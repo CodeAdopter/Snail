@@ -1,0 +1,166 @@
+# Reading source files ahead of the loader on worker threads.
+#
+# Opening a file costs much more than reading it, partly because antivirus software inspects each
+# file opened, so files are opened and read in parallel while the loader parses. The loader still
+# processes files in its usual order, and reads a file itself when it needs the file before a
+# worker reaches it.
+#
+# The files the current file uses are needed next, in order, so workers take them from the top of
+# a stack. The other .snail files in each folder a `use` reads from are queued behind them as a
+# guess, since programs tend to use most files in their folders.
+
+use base/mem
+use base/text
+use base/map
+use base/sys
+use base/paths
+
+const AheadSlots = 65536
+
+struct Ahead
+    path: str
+    data: *u8
+    size: i64
+    state: i32      # 0 waiting, 1 being read, 2 read
+
+struct ReadAhead
+    lock: i32           # guards the slots' states and results, count, next, urgent, stop and work
+    work: int           # raised when work is queued or the readers are stopped; idle readers wait on it
+    slots: *Ahead
+    count: i64          # slots handed out
+    next: i64           # where readers look for a guess to take
+    urgent: [..]i64     # slots wanted soon, the soonest last
+    stop: bool
+    index: Map          # path (ignoring case on Windows) -> its slot (loader thread only)
+    folders: Map        # folders whose files were queued, compared as paths (loader thread only)
+    readers: [..]u64
+
+var ahead: ReadAhead
+
+fn ahead_start()
+    # A load that failed inside try_call leaves its readers running, so they are stopped first.
+    ahead_stop()
+    ahead.slots = take(AheadSlots * sizeof(Ahead)) as *Ahead
+    ahead.index.fold = paths_ignore_case()
+    ahead.folders.fold = paths_ignore_case()
+    let n = clamp(cpu_count() - 1, 1, 4)
+    for t in 0..n
+        ahead.readers.push(spawn(ahead_reader, &ahead))
+
+fn ahead_stop()
+    if ahead.slots == null: return
+    lock(&ahead.lock)
+    ahead.stop = true
+    ahead.work += 1
+    unlock(&ahead.lock)
+    wake_all(&ahead.work)
+    for t in ahead.readers
+        join(t)
+    ahead.readers.free()
+    ahead.urgent.free()
+    ahead.slots = null
+    ahead.count = 0
+    ahead.next = 0
+    ahead.stop = false
+    ahead.index.clear()
+    ahead.folders.clear()
+
+# Runs on reader threads and must not allocate from the arena, which is not thread-safe. Urgent
+# slots are served before guesses; the file is read outside the lock. A reader with nothing to do
+# sleeps until the work counter changes, which it reads under the lock, so a change made after
+# that read wakes it at once. The wait's time limit is only a safeguard.
+fn ahead_reader(r: *ReadAhead)
+    loop
+        lock(&r.lock)
+        var take_slot: i64 = -1
+        while take_slot < 0 and r.urgent.len > 0
+            let i = r.urgent.pop()
+            if r.slots[i].state == 0
+                take_slot = i
+        if take_slot < 0
+            while r.next < r.count and r.slots[r.next].state != 0
+                r.next += 1
+            if r.next < r.count
+                take_slot = r.next
+                r.next += 1
+        if take_slot >= 0
+            let s = &r.slots[take_slot]
+            s.state = 1
+            unlock(&r.lock)
+            var size: i64 = 0
+            let data = snc_read_file(s.path.ptr, s.path.len as int, &size)
+            lock(&r.lock)
+            s.data = data
+            s.size = size
+            s.state = 2
+            unlock(&r.lock)
+            continue
+        let stop = r.stop
+        let seen = r.work
+        unlock(&r.lock)
+        if stop: return
+        wait_change(&r.work, seen, 100)
+
+# Queues the files a file uses, which the loader wants next and in this order, then the other
+# .snail files in their folders. The paths must stay valid for the whole compile.
+fn ahead_queue(paths: []str)
+    if ahead.slots == null: return
+    # Pushed in reverse, so the first use is on top of the stack.
+    var k = paths.len - 1
+    while k >= 0
+        let i = ahead_slot(paths[k])
+        if i >= 0
+            lock(&ahead.lock)
+            ahead.urgent.push(i)
+            ahead.work += 1
+            unlock(&ahead.lock)
+            wake_all(&ahead.work)
+        k -= 1
+    for p in paths
+        let folder = directory_name(p)
+        if is_null(folder) or not ahead.folders.add(folder): continue
+        let (entries, _) = list_dir(folder)
+        for e in entries
+            if not e.is_dir and ends_with_ignore_case(e.name, ".snail")
+                ahead_slot(combine(folder, e.name))
+
+# The slot that reads path, made when there is none yet; -1 when the slots ran out.
+fn ahead_slot(path: str) -> i64
+    let (s, fresh) = ahead.index.put(path)
+    if not fresh: return s.num
+    if ahead.count >= AheadSlots
+        s.num = -1
+        return -1
+    # The file's stamp is taken before any reader can read it, as read_file takes it before reading.
+    watch_file(path)
+    lock(&ahead.lock)
+    s.num = ahead.count
+    ahead.slots[ahead.count].path = path
+    ahead.count += 1
+    ahead.work += 1
+    unlock(&ahead.lock)
+    wake_all(&ahead.work)
+    return s.num
+
+# read_file, using what a reader read when one did. A slot no reader has taken yet is claimed and
+# read here; one being read is waited for.
+fn ahead_read(path: str) -> ([]u8, bool)
+    let found = ahead.slots == null ? null : ahead.index.find(path)
+    if found == null or found.num < 0: return read_file(path)
+    let s = &ahead.slots[found.num]
+    lock(&ahead.lock)
+    if s.state == 0
+        s.state = 1
+        unlock(&ahead.lock)
+        return read_file(path)
+    unlock(&ahead.lock)
+    loop
+        lock(&ahead.lock)
+        if s.state == 2
+            let data = s.data
+            let size = s.size
+            unlock(&ahead.lock)
+            # A read that failed is repeated here, so it fails exactly as it would have.
+            if data == null: return read_file(path)
+            return file_bytes(data, size), true
+        unlock(&ahead.lock)

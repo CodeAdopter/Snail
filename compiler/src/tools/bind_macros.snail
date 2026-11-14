@@ -1,0 +1,272 @@
+# snailc bind: macro constants, evaluated by compiling and running a C program that prints them.
+
+use base/mem
+use base/text
+use base/map
+use base/sort
+use base/sys
+use base/paths
+use base/process
+use syntax/ast_types
+use check/eval
+use emit/emitter
+use tools/dump_ast
+use tools/bind_types
+
+# Writes the constants defined by the header's object-like macros: numbers with their C types,
+# and strings as cstr. Each candidate is compiled as a constant expression, so a macro that is not
+# one, such as an alias of a function, fails on its own line and is dropped.
+fn write_macros(sb: *Text)
+    var dm_args: [..]str
+    for a in ["-E", "-dM"]
+        dm_args.push(a)
+    for x in bd.include_flags
+        dm_args.push(x)
+    dm_args.push(combine(bd.dir, "bind.c"))
+    let (ok, defines) = capture(bd.clang, dm_args.ptr[0..dm_args.len])
+    if not ok: bind_fail(cat2("clang could not read the header:\n", defines))
+
+    # Names already written as declarations or enum members are not repeated as constants.
+    var taken: Map
+    for k in 0..bd.written.entries.len
+        let s = &bd.written.entries[k]
+        if s.live()
+            taken.add(s.key)
+    for k in 0..bd.enums.entries.len
+        let s = &bd.enums.entries[k]
+        if not s.live(): continue
+        for m in (s.ptr as *BindEnum).members
+            taken.add(m.name)
+
+    var strings: [..]str
+    var candidates: [..]str
+    var start: i64 = 0
+    while start <= defines.len
+        var end = start
+        while end < defines.len and defines[end] != '\n'
+            end += 1
+        var line = defines[start..end]
+        start = end + 1
+        while line.len > 0 and line[line.len - 1] == '\r'
+            line = line[0..line.len - 1]
+        # "#define NAME" or "#define NAME body", where NAME is an identifier followed by the end of
+        # the line or white space; function-like macros (NAME followed by '(') are not matched.
+        if not starts_with(line, "#define "): continue
+        var k: i64 = 8
+        if k >= line.len or not (is_ascii_letter(line[k]) or line[k] == '_'): continue
+        let name_start = k
+        while k < line.len and (is_ascii_letter(line[k]) or is_digit(line[k]) or line[k] == '_')
+            k += 1
+        let name = line[name_start..k]
+        var body = ""
+        if k < line.len
+            if not is_space(line[k]): continue
+            body = trim(line[k..line.len])
+        if not wanted(name) or taken.has(name) or body.len == 0: continue
+        # A macro such as SDL_LINE takes a different value wherever it is used, so it is not a
+        # constant.
+        if contains_text(body, "__LINE__") or contains_text(body, "__COUNTER__") or contains_text(body, "__FILE__") or contains_text(body, "__TIME__") or contains_text(body, "__DATE__")
+            continue
+        if body[0] == '"'
+            strings.push(name)
+        else
+            candidates.push(name)
+
+    # Compile and run the constant reader. When it does not compile, the candidates whose lines
+    # failed are dropped and it is tried again, at most 50 times.
+    var values: Map     # name -> *BindValue
+    let eval = combine(bd.dir, "eval.c")
+    let exe = combine(bd.dir, "eval.exe")
+    var attempt = 0
+    while attempt < 50 and candidates.len > 0
+        attempt += 1
+        var c: Text
+        c.add(cat3("#include \"", bd.header, "\"\n#include <stdio.h>\n"))
+        c.add("#define SN_KIND(x) _Generic((x), _Bool: 1, char: 2, signed char: 2, unsigned char: 3, short: 2, unsigned short: 3, int: 2, unsigned int: 3, long: 2, unsigned long: 3, long long: 4, unsigned long long: 5, float: 6, double: 7, default: 0)\n")
+        # Candidate i is on eval.c line first_line + i, after the two includes and SN_KIND, so an
+        # error's line number identifies the candidate.
+        let first_line = 4
+        for i, name in candidates
+            c.add(cat(["static const int k", int_text(i), " = SN_KIND(", name, "); static const unsigned long long u",
+                int_text(i), " = (unsigned long long)(", name, "); static const double d", int_text(i), " = (double)(",
+                name, ");\n"]))
+        c.add("int main(void)\n{{\n")
+        for i, name in candidates
+            c.add(cat(["    printf(\"", name, " %d %llu %.17g\\n\", k", int_text(i), ", u", int_text(i), ", d",
+                int_text(i), ");\n"]))
+        c.add("    return 0;\n}\n")
+        write_text(eval, c.view())
+        c.free_all()
+        var build_args: [..]str
+        for a in ["-w", "-O0", "-ferror-limit=0"]
+            build_args.push(a)
+        for x in bd.include_flags
+            build_args.push(x)
+        for a in ["-o", exe, eval]
+            build_args.push(a)
+        let (built, errors) = capture(bd.clang, build_args.ptr[0..build_args.len])
+        if built
+            var none: [..]str
+            let (ran, printed) = capture(exe, none.ptr[0..0])
+            if not ran: bind_fail("the constant reader failed to run")
+            var s: i64 = 0
+            while s < printed.len
+                var e = s
+                while e < printed.len and printed[e] != '\n'
+                    e += 1
+                let row = trim(printed[s..e])
+                s = e + 1
+                if row.len == 0: continue
+                # Each row: name, kind, bits, value as a double.
+                let sp1 = index_of(row, ' ')
+                let rest1 = row[sp1 + 1..row.len]
+                let sp2 = index_of(rest1, ' ')
+                let rest2 = rest1[sp2 + 1..rest1.len]
+                let sp3 = index_of(rest2, ' ')
+                let v = take(sizeof(BindValue)) as *BindValue
+                v.kind = parse_long(rest1[0..sp2]).1 as int
+                v.bits = parse_ulong(sp3 < 0 ? rest2 : rest2[0..sp3])
+                values.set(row[0..sp1], v)
+            break
+
+        # Every "eval.c:<line>:<column>:" in the errors marks its candidate as bad. An error inside
+        # a macro is reported in its header, with a note naming the eval.c line it came from.
+        var bad: Map
+        var any_bad = false
+        var p: i64 = 0
+        loop
+            let at = index_of_text(errors[p..errors.len], "eval.c:")
+            if at < 0: break
+            var q = p + at + 7
+            p = q
+            let digits_start = q
+            while q < errors.len and is_digit(errors[q])
+                q += 1
+            if q == digits_start or q >= errors.len or errors[q] != ':': continue
+            var r = q + 1
+            let col_start = r
+            while r < errors.len and is_digit(errors[r])
+                r += 1
+            if r == col_start or r >= errors.len or errors[r] != ':': continue
+            let index = parse_long(errors[digits_start..q]).1 - first_line
+            if index >= 0 and index < candidates.len
+                bad.add_id(index as u64)
+                any_bad = true
+        if not any_bad: bind_fail(cat2("the constant reader did not compile:\n", errors))
+        var kept: [..]str
+        for i, name in candidates
+            if not bad.has_id(i as u64)
+                kept.push(name)
+        candidates = kept
+
+    # A flag constant takes the typedef its name starts with, so SDL_INIT_VIDEO is an SDL_InitFlags.
+    # Written integer typedefs are keyed by flag_key of their name without a "Flags" suffix;
+    # typedefs ending in "ID" are left out, and the first typedef with a given key wins.
+    var integer_typedefs: Map   # key -> typedef name, in text
+    for k in 0..bd.typedefs.entries.len
+        let s = &bd.typedefs.entries[k]
+        if not s.live(): continue
+        let name = s.key
+        let t = s.ptr as *BindTypedef
+        let mapped = map_type(t.desugared)
+        if not bd.written.has(name) or not is_integer_name(mapped) or ends_with(name, "ID")
+            continue
+        let key = flag_key(ends_with(name, "Flags") ? name[0..name.len - 5] : name)
+        if integer_typedefs.has(key): continue
+        let (slot, _) = integer_typedefs.put(key)
+        slot.text = name
+
+    # Values are visited by name, so the skipped list and the checks have a fixed order.
+    var lines: [..]SortItem
+    var names: [..]SortItem
+    for k in 0..values.entries.len
+        let s = &values.entries[k]
+        if s.live()
+            names.push(SortItem(key: s.key, ptr: s.ptr))
+    sort_items(&names)
+    for item in names
+        let name = item.key
+        let v = item.ptr as *BindValue
+        if v.kind == 0
+            bd.skipped.push(cat2(name, ": not a number"))
+            continue
+        if v.kind == 6 or v.kind == 7
+            lines.push(SortItem(key: cat4("extern const ", name, ": ", v.kind == 6 ? "f32" : "f64")))
+            continue
+        var type = v.kind == 1 ? "bool" : v.kind == 2 ? "int" : v.kind == 3 ? "u32" : v.kind == 4 ? "i64" : "u64"
+        # The name's prefixes are tried longest first, down to two '_'-separated segments.
+        let segments = split_char(name, '_')
+        var s = segments.len - 1
+        while s >= 2
+            let found = integer_typedefs.find(flag_key(join_texts("_", segments.ptr[0..s])))
+            if found != null
+                type = found.text
+                break
+            s -= 1
+        let signed: i64 = v.kind == 2 or v.kind == 4 ? v.bits as i64 : 0
+        # Unsigned values of 0x10000 and above are written in hex.
+        var value = ""
+        if v.kind == 1
+            value = v.bits != 0 ? "true" : "false"
+        elif v.kind == 2 or v.kind == 4
+            value = int_text(signed)
+        elif v.bits >= 0x10000
+            let b = v.bits
+            value = keep(format(&scratch, "0x{b:X}"))
+        else
+            value = uint_text(v.bits)
+        lines.push(SortItem(key: cat6("extern const ", name, ": ", type, " = ", value)))
+        if v.kind != 1
+            bd.checks.push(BindCheck(name, v.kind == 2 or v.kind == 4 ? value : cat2(value, "u")))
+    var sorted_strings: [..]SortItem
+    for name in strings
+        sorted_strings.push(SortItem(key: name))
+    sort_items(&sorted_strings)
+    for x in sorted_strings
+        lines.push(SortItem(key: cat3("extern const ", x.key, ": cstr")))
+    if lines.len == 0: return
+
+    # The constants are written sorted by their full line, ordinally.
+    sb.ch('\n')
+    sort_items(&lines)
+    for line in lines
+        sb.add(line.key)
+        sb.ch('\n')
+
+fn is_integer_name(t: str) -> bool
+    if is_null(t): return false
+    return t == "u8" or t == "u16" or t == "u32" or t == "u64" or t == "i8" or t == "i16" or t == "int" or t == "i64"
+
+# A name without its underscores, in ASCII upper case, so SDL_INIT and SDL_Init get the same key.
+fn flag_key(s: str) -> str
+    var b: Text
+    for i in 0..s.len
+        if s[i] != '_'
+            b.ch(upper_ascii(s[i]))
+    let r = b.done()
+    b.free_all()
+    return r
+
+# Every enum member and integer constant written, bools excepted, is checked against the header in
+# one compile, so a mistake in reading the header fails here, not later in a program that happens
+# to use the value.
+fn verify()
+    var c: Text
+    c.add(cat3("#include \"", bd.header, "\"\n"))
+    for x in bd.checks
+        # The most negative i64 cannot be written as a literal, so it is written as an expression.
+        let v = x.value == "-9223372036854775808" ? "-9223372036854775807LL - 1" : cat2(x.value, "LL")
+        c.add(cat7("_Static_assert((long long)(", x.name, ") == (long long)(", v, "), \"", x.name, "\");\n"))
+    let file = combine(bd.dir, "verify.c")
+    # An unsigned value's "u" suffix followed by "LL" becomes "ULL".
+    write_text(file, replace_text(c.view(), "uLL)", "ULL)"))
+    c.free_all()
+    var args: [..]str
+    for a in ["-fsyntax-only", "-ferror-limit=0"]
+        args.push(a)
+    for x in bd.include_flags
+        args.push(x)
+    args.push(file)
+    let (ok, errors) = capture(bd.clang, args.ptr[0..args.len])
+    if not ok: bind_fail(cat2("values read from the header do not match it:\n", errors))
+    write_stderr(cat3("checked ", int_text(bd.checks.len), " values against the header\n"))

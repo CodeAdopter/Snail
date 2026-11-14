@@ -1,0 +1,171 @@
+# Arena memory and text building.
+#
+# All allocations come from a bump arena that is never freed: snailc and the tools that use this
+# library are single short-lived runs, so allocation is a pointer increment. Text helpers copy into the arena with a trailing zero byte
+# so any result can be passed to C unchanged.
+
+extern fn realloc(p: *void, size: u64) -> *void
+extern fn memcmp(a: *void, b: *void, size: u64) -> int
+extern fn memchr(p: *void, c: int, size: u64) -> *void
+extern "free" fn c_free(p: *void)
+extern fn strtod(text: *u8, end: *void) -> f64
+
+const ChunkBytes: i64 = 64 << 20
+
+struct Arena
+    at: *u8
+    left: i64
+    used: i64
+
+    # Returns bytes zeroed bytes, 8-byte aligned. Chunks come from the OS, which zeroes pages on
+    # first touch, and memory is never reused, so nothing is cleared explicitly. A request that does
+    # not fit starts a new chunk and abandons the rest of the current one.
+    fn take(bytes: i64) -> *u8
+        let n = (bytes + 7) & ~7
+        if n > left
+            let size = max(ChunkBytes, n)
+            at = alloc_large[u8](size)
+            left = size
+        let p = at
+        at = at + n
+        left -= n
+        used += n
+        return p
+
+var heap: Arena
+
+fn take(bytes: i64) -> *u8
+    return heap.take(bytes)
+
+# Copies s into the arena followed by a zero byte, so it can be passed to C as is.
+fn keep(s: str) -> str
+    if s.len == 0: return ""
+    let p = heap.take(s.len + 1)
+    copy(p, s.ptr, s.len)
+    return p[0..s.len] as str
+
+# Concatenates parts into one zero-terminated text in the arena.
+fn cat(parts: []str) -> str
+    var n: i64 = 0
+    for part in parts
+        n += part.len
+    if n == 0: return ""
+    let p = heap.take(n + 1)
+    var at: i64 = 0
+    for part in parts
+        if part.len > 0
+            copy(p + at, part.ptr, part.len)
+        at += part.len
+    return p[0..n] as str
+
+fn cat2(a: str, b: str) -> str
+    return cat([a, b])
+
+# cat3..cat12 concatenate their arguments like cat. Snail evaluates call arguments left to right, so
+# pieces that emit C, numbering temporaries or registering types as a side effect, run in the
+# order they are written and the output is deterministic. C does not specify the evaluation order
+# of an array literal's items, so cat([...]) must only receive pieces that are already computed.
+fn cat3(a: str, b: str, c: str) -> str
+    return cat([a, b, c])
+
+fn cat4(a: str, b: str, c: str, d: str) -> str
+    return cat([a, b, c, d])
+
+fn cat5(a: str, b: str, c: str, d: str, e: str) -> str
+    return cat([a, b, c, d, e])
+
+fn cat6(a: str, b: str, c: str, d: str, e: str, f: str) -> str
+    return cat([a, b, c, d, e, f])
+
+fn cat7(a: str, b: str, c: str, d: str, e: str, f: str, g: str) -> str
+    return cat([a, b, c, d, e, f, g])
+
+fn cat8(a: str, b: str, c: str, d: str, e: str, f: str, g: str, h: str) -> str
+    return cat([a, b, c, d, e, f, g, h])
+
+fn cat9(a: str, b: str, c: str, d: str, e: str, f: str, g: str, h: str, i: str) -> str
+    return cat([a, b, c, d, e, f, g, h, i])
+
+fn cat10(a: str, b: str, c: str, d: str, e: str, f: str, g: str, h: str, i: str, j: str) -> str
+    return cat([a, b, c, d, e, f, g, h, i, j])
+
+fn cat11(a: str, b: str, c: str, d: str, e: str, f: str, g: str, h: str, i: str, j: str, k: str) -> str
+    return cat([a, b, c, d, e, f, g, h, i, j, k])
+
+fn cat12(a: str, b: str, c: str, d: str, e: str, f: str, g: str, h: str, i: str, j: str, k: str, l: str) -> str
+    return cat([a, b, c, d, e, f, g, h, i, j, k, l])
+
+# Joins parts with sep between consecutive items.
+fn join_texts(sep: str, parts: []str) -> str
+    var t: Text
+    for i, p in parts
+        if i > 0
+            t.add(sep)
+        t.add(p)
+    let r = t.done()
+    t.free_all()
+    return r
+
+fn join_list(sep: str, parts: *[..]str) -> str
+    return join_texts(sep, parts.ptr[0..parts.len])
+
+# The shared buffer format() writes into. The next format() overwrites it, so copy a result out
+# with keep() before then.
+var scratch: [1 << 16]u8
+
+fn int_text(n: i64) -> str
+    return keep(format(&scratch, "{n}"))
+
+fn uint_text(n: u64) -> str
+    return keep(format(&scratch, "{n}"))
+
+# A growable byte buffer on the C heap, not the arena, for text too large or too piecemeal for cat.
+# view() is valid until the buffer next grows; done() copies the text into the arena. Call
+# free_all() to release the buffer.
+struct Text
+    ptr: *u8
+    len: i64
+    cap: i64
+
+    fn room(n: i64)
+        if len + n <= cap: return
+        var c: i64 = cap < 1024 ? 1024 : cap * 2
+        while c < len + n
+            c *= 2
+        ptr = realloc(ptr, c as u64) as *u8
+        cap = c
+
+    fn add(s: str)
+        if s.len == 0: return
+        room(s.len)
+        copy(ptr + len, s.ptr, s.len)
+        len += s.len
+
+    fn ch(c: u8)
+        room(1)
+        ptr[len] = c
+        len += 1
+
+    fn add_int(n: i64)
+        add(format(&scratch, "{n}"))
+
+    fn add_uint(n: u64)
+        add(format(&scratch, "{n}"))
+
+    # The text so far, in place: not zero-terminated.
+    fn view() -> str
+        return ptr[0..len] as str
+
+    # The text so far, copied into the arena with a trailing zero byte.
+    fn done() -> str
+        return keep(ptr[0..len] as str)
+
+    fn clear()
+        len = 0
+
+    fn free_all()
+        if ptr != null
+            c_free(ptr)
+        ptr = null
+        len = 0
+        cap = 0

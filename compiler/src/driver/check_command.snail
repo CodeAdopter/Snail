@@ -1,0 +1,99 @@
+# snailc check: the whole front end plus clang's syntax check of the generated C, with clang's
+# diagnostics mapped back to Snail source lines.
+
+use base/mem
+use base/sys
+use base/error
+use base/paths
+use base/process
+use driver/options
+use gpu/shader_compile
+use driver/program
+use driver/recursion_notes
+
+# Deletes dir and everything in it, ignoring failures.
+fn delete_tree(dir: str)
+    let (entries, ok) = list_dir(dir)
+    if ok
+        for k in 0..entries.len
+            let e = &entries[k]
+            let path = combine(dir, e.name)
+            if e.is_dir
+                delete_tree(path)
+            else
+                delete_file(path)
+    remove_dir(dir)
+
+# A scratch folder of this process's own: snailc-check\<process id> in the temp folder.
+fn check_dir() -> str
+    return make_dirs(combine(combine(temp_dir(), "snailc-check"), int_text(process_id())))
+
+fn syntax_args(options: *Options, c_file: str) -> [..]str
+    var args = clang_flags(options)
+    for a in ["-fsyntax-only", "-fno-caret-diagnostics", "-fno-show-column", c_file]
+        args.push(a)
+    return args
+
+# find_tool fails when the tool is missing; running it through this job under try_call turns that
+# failure into a result.
+struct ToolJob
+    name: str
+    explicit: str
+    path: str
+
+fn tool_job(env: *void)
+    let job = env as *ToolJob
+    job.path = find_tool(job.name, job.explicit)
+
+# Generic functions are checked once, not per instance, so an error that only one instance has can
+# first show up in clang. check therefore also runs clang over the C (syntax and types only, no
+# code generation), with #line directives so its errors point at Snail lines.
+fn check_command(entry: str, options: *Options) -> bool
+    let dir = check_dir()
+    let c_file = combine(dir, cat2(file_name_without_extension(entry), ".c"))
+    var job = CompileJob(entry: entry, debug: options.debug, line_file: c_file, options: options)
+    if not try_call(compile_job, &job)
+        delete_tree(dir)
+        fail(error_pos, error_message)
+    write_text(c_file, job.c)
+    var tool = ToolJob(name: "clang", explicit: options.cc)
+    if not try_call(tool_job, &tool)
+        print_zeroing_notes()
+        write_stdout("ok (clang not found, so the C was not checked)\n")
+        delete_tree(dir)
+        return true
+    var args = syntax_args(options, c_file)
+    let (ok, output) = capture(tool.path, args.ptr[0..args.len])
+    if not ok
+        write_stderr(output)
+        write_stderr("snailc: clang rejected the generated C; the lines above are where it came from in the Snail source\n")
+        delete_tree(dir)
+        return false
+    print_zeroing_notes()
+    write_stdout("ok\n")
+    delete_tree(dir)
+    return true
+
+# After clang rejects a build, regenerates the C with #line directives and checks it again, so the
+# errors are also shown at the Snail lines they came from. Link errors pass this check, so nothing
+# more is printed for them.
+fn show_at_snail_lines(entry: str, options: *Options)
+    let dir = check_dir()
+    let c_file = combine(dir, cat2(file_name_without_extension(entry), ".c"))
+    # The front end keeps global state, so it is reset and the program compiled again from scratch.
+    reset_compile_state()
+    var job = CompileJob(entry: entry, debug: options.debug, line_file: c_file, options: options)
+    if not try_call(compile_job, &job)
+        delete_tree(dir)
+        return
+    write_text(c_file, job.c)
+    var tool = ToolJob(name: "clang", explicit: options.cc)
+    if not try_call(tool_job, &tool)
+        delete_tree(dir)
+        return
+    var args = syntax_args(options, c_file)
+    let (ok, output) = capture(tool.path, args.ptr[0..args.len])
+    if not ok and output.len > 0
+        write_stderr("snailc: the same errors at the Snail lines they came from:\n")
+        write_stderr(output)
+    delete_tree(dir)

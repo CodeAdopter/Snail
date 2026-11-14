@@ -1,0 +1,390 @@
+# Call emission: functions, methods, constructors, compile-time dispatch and argument coercion.
+
+use base/mem
+use base/text
+use base/error
+use base/paths
+use check/types
+use check/builtin_types
+use check/symbols
+use syntax/ast_types
+use syntax/ast_exprs
+use check/relations
+use check/lifetimes
+use check/calls
+use check/eval
+use emit/emitter
+use emit/functions
+use emit/statements
+use emit/defaults
+use emit/expressions
+
+fn em_call(c: *CallExpr) -> str
+    match c.call_kind
+        CFunction, CMethod
+            # C cannot return an array, so the function returns its box; the array is read from
+            # .items.
+            if c.ty.kind == KArray: return cat2(fn_call(c, c.fn_sym), ".items")
+            return fn_call(c, c.fn_sym)
+
+        CValue
+            let ft = c.callee.ty as *FnTy
+            var f = paren(em_expr(c.callee, null))
+            var values: [..]*Expr
+            var types: [..]*Ty
+            var texts: [..]str
+            for i in 0..c.ordered.len
+                values.push(c.ordered[i])
+                types.push(ft.params[i])
+                texts.push(coerce(c.ordered[i], ft.params[i]))
+            var held: [..]str
+            hold_in_order(&values, &types, &texts, &held)
+            # The callee is used twice, for .fn and .env, so a callee that calls something is
+            # evaluated once, into a temporary held before the arguments.
+            if calls_something(c.callee)
+                let t = temp()
+                need_type(c.callee.ty)
+                held.push("")
+                var k = held.len - 1
+                while k > 0
+                    held[k] = held[k - 1]
+                    k -= 1
+                held[0] = cat5(c_type(c.callee.ty), " ", t, " = ", cat2(f, ";"))
+                f = t
+            var args: Text
+            args.add(f)
+            args.add(".env")
+            for x in texts
+                args.add(", ")
+                args.add(x)
+            let call = cat4(f, ".fn(", args.done(), ")")
+            args.free_all()
+            if held.len == 0: return call
+            return cat5("({{ ", join_list(" ", &held), " ", call, "; })")
+
+        CCValue
+            let ft = c.callee.ty as *FnTy
+            need_type(c.callee.ty)
+            var f = paren(em_expr(c.callee, null))
+            var values: [..]*Expr
+            var types: [..]*Ty
+            var texts: [..]str
+            for i in 0..c.ordered.len
+                values.push(c.ordered[i])
+                types.push(ft.params[i])
+                texts.push(coerce(c.ordered[i], ft.params[i]))
+            var held: [..]str
+            hold_in_order(&values, &types, &texts, &held)
+            # The callee is evaluated before the arguments: when it and an argument both call
+            # something, the callee is held first.
+            var any_calls = false
+            for v in values
+                if calls_something(v)
+                    any_calls = true
+            if calls_something(c.callee) and any_calls
+                let t = temp()
+                held.push("")
+                var k = held.len - 1
+                while k > 0
+                    held[k] = held[k - 1]
+                    k -= 1
+                held[0] = cat5(c_type(c.callee.ty), " ", t, " = ", cat2(f, ";"))
+                f = t
+            let call = cat4(f, "(", join_list(", ", &texts), ")")
+            if held.len == 0: return call
+            return cat5("({{ ", join_list(" ", &held), " ", call, "; })")
+
+        CConstructor: return em_constructor(c)
+
+        CPackedConstructor
+            let pk = c.ty as *PackedTy
+            let base_type = c_type(pk.base)
+            var parts: [..]str
+            for i in 0..pk.fields.len
+                let v = c.ordered[i]
+                if v == null: continue
+                let f = pk.fields[i]
+                let value = em_expr(v, f.ty)
+                let signed = is_integer_like(f.ty) and repr(f.ty).is_signed()
+                let mask: u64 = f.width == 64 ? 0xFFFFFFFFFFFFFFFF : (1 << f.width) - 1
+                let widened = signed ? cat7("((", base_type, ")", paren(value), " & ",
+                    hex_text(mask), ")") : cat4("(", base_type, ")", paren(value))
+                parts.push(f.offset == 0 ? widened : cat5("(", widened, " << ", int_text(f.offset), ")"))
+            let r = cat5("((", pk.type_name, ")(", parts.len == 0 ? "0" : join_list(" | ", &parts), "))")
+            parts.free()
+            return r
+
+        CCast
+            let from = c.ordered[0].ty
+            if (is_half(c.ty) or is_half(from)) and half_convertible(c.ty) and half_convertible(from)
+                return convert_half(em_expr(c.ordered[0], null), from, c.ty)
+            if c.ty == ty_bool: return cat3("(", paren(em_expr(c.ordered[0], null)), " != 0)")
+            return cat4("((", c_type(c.ty), ")", cat2(paren(em_expr(c.ordered[0], null)), ")"))
+
+        CBuiltin: return builtin_call(c)
+    fail(c.pos, "cannot emit this call")
+    return ""
+
+struct FieldCopy
+    field: str
+    value: str
+
+fn em_constructor(c: *CallExpr) -> str
+    let st = c.ty as *StructTy
+    need_type(c.ty)
+    var fields: [..]str
+    defer fields.free()
+    var copies: [..]FieldCopy
+    defer copies.free()
+
+    # With a base, T(x: 1, ..base), the base is evaluated first into a temporary, and the fields
+    # not given are copied from it.
+    let from = c.base == null ? "" : temp()
+    let from_held = c.base == null ? "" : cat6(st.type_name, " ", from, " = ", em_expr(c.base, c.ty), "; ")
+    if c.base != null
+        for i in 0..st.fields.len
+            if c.ordered[i] != null: continue
+            let name = st.fields[i].cname
+            if st.fields[i].ty.kind == KArray
+                copies.push(FieldCopy(name, cat3(from, ".", name)))
+            else
+                fields.push(cat6(".", name, " = ", from, ".", name))
+
+    # Without a base, a field not given takes its declared default, or the field defaults of its
+    # type.
+    if c.base == null and not struct_is_union(st)
+        for i in 0..st.fields.len
+            if c.ordered[i] != null: continue
+            let start = field_start(st.fields[i])
+            if not is_null(start)
+                fields.push(cat4(".", st.fields[i].cname, " = ", start))
+
+    # The given fields, evaluated in the order they are written.
+    var values: [..]*Expr
+    defer values.free()
+    var types: [..]*Ty
+    defer types.free()
+    var texts: [..]str
+    defer texts.free()
+    var names: [..]str
+    defer names.free()
+    var at: [..]int
+    defer at.free()
+    for i in 0..st.fields.len
+        let v = c.ordered[i]
+        if v == null: continue
+        let name = st.fields[i].cname
+        let ft = st.fields[i].ty
+        # C initializes an array field only from a brace list, so any other array value is copied
+        # in with memcpy after the struct is built.
+        if ft.kind == KArray and v.kind == EArray and is_plain_array_lit(v as *ListExpr)
+            fields.push(cat4(".", name, " = ", array_init(v as *ListExpr, ft as *ArrayTy)))
+        elif ft.kind == KArray
+            copies.push(FieldCopy(name, em_expr(v, ft)))
+        else
+            values.push(v)
+            types.push(ft)
+            texts.push(em_expr(v, ft))
+            names.push(name)
+            at.push(i as int)
+
+    var held: [..]str
+    defer held.free()
+    hold_as_written(c, &at, &values, &types, &texts, &held)
+    for k in 0..names.len
+        fields.push(cat4(".", names[k], " = ", texts[k]))
+    let made = cat5("((", st.type_name, "){{ ", fields.len == 0 ? "0" : join_list(", ", &fields), " })")
+    let first = cat2(from_held, held.len > 0 ? cat2(join_list(" ", &held), " ") : "")
+    if copies.len == 0: return first.len == 0 ? made : cat5("({{ ", first, made, "; })", "")
+
+    let t = temp()
+    var b: Text
+    for k in copies
+        b.add(cat8("memcpy(", t, ".", k.field, ", ", k.value, ", sizeof(", cat5(t, ".", k.field, ")); ", "")))
+    let r = cat9("({{ ", first, st.type_name, " ", t, " = ", made, "; ", cat3(b.done(), t, "; })"))
+    b.free_all()
+    return r
+
+# Scratch lists for emitting a call, reused from call to call: one set per nesting depth of calls
+# within arguments, so emitting a call allocates nothing once the sets have grown.
+struct CallLists
+    args: [..]str
+    values: [..]*Expr
+    types: [..]*Ty
+    slots: [..]int
+    at: [..]int
+    texts: [..]str
+    held: [..]str
+
+var call_lists: [..]*CallLists
+var call_depth: i64
+
+# The cleared scratch lists for the next call depth. The caller decrements call_depth when done.
+fn enter_call_lists() -> *CallLists
+    if call_depth == call_lists.len
+        call_lists.push(take(sizeof(CallLists)) as *CallLists)
+    let f = call_lists[call_depth]
+    call_depth += 1
+    f.args.clear()
+    f.values.clear()
+    f.types.clear()
+    f.slots.clear()
+    f.at.clear()
+    f.texts.clear()
+    f.held.clear()
+    return f
+
+fn fn_call(c: *CallExpr, target: *FnSym) -> str
+    let f = enter_call_lists()
+    defer call_depth -= 1
+    let args = &f.args
+    var holder = null_text()
+    if target.self != null
+        let recv = c.receiver
+        if target.owner.kind == KStruct
+            if recv.ty.kind == KPtr
+                args.push(em_expr(recv, null))
+            elif recv.kind == EName and (recv as *NameExpr).name_kind == NLocal and ((recv as *NameExpr).target as *LocalSym).is_ref
+                args.push(ref_pointer((recv as *NameExpr).target as *LocalSym))
+            elif not is_addressable(recv)
+                # A receiver with no address is copied into a temporary whose address is passed.
+                let t = temp()
+                need_type(recv.ty)
+                holder = cat5(c_type(recv.ty), " ", t, " = ", cat2(em_expr(recv, null), ";"))
+                args.push(cat2("&", t))
+            else
+                args.push(cat2("&", paren(em_expr(recv, null))))
+        else
+            args.push(em_expr(recv, target.owner as *Ty))
+    let values = &f.values
+    let types = &f.types
+    let slots = &f.slots
+    let at = &f.at
+    for i in 0..target.params.len
+        let p = target.params[i]
+        let arg = c.ordered[i]
+        if p.is_ref
+            if arg.kind == EName and (arg as *NameExpr).name_kind == NLocal and ((arg as *NameExpr).target as *LocalSym).is_ref
+                args.push(ref_pointer((arg as *NameExpr).target as *LocalSym))
+            else
+                args.push(cat2("&", paren(em_expr(arg, null))))
+        else
+            values.push(arg)
+            types.push(p.ty)
+            slots.push(args.len as int)
+            at.push(i as int)
+            args.push(coerce(arg, p.ty))
+    let texts = &f.texts
+    for k in slots
+        texts.push(args[k])
+    let held = &f.held
+    hold_as_written(c, at, values, types, texts, held)
+    for k in 0..slots.len
+        args[slots[k]] = texts[k]
+    if held.len > 0
+        holder = cat2(is_null(holder) ? "" : cat2(holder, " "), join_list(" ", held))
+    let arg_list = join_list(", ", args)
+
+    # An extern is a C function declared in a header, with no body to emit. A returned pointer is
+    # cast to the type its Snail binding declares, since C treats char * and u8 * as distinct
+    # types.
+    if target.is_extern()
+        if em.device
+            fail(c.pos, cat(["GPU code (a @kernel and the functions it calls) cannot call the C function '", target.name, "'"]))
+        let callee = em.split ? extern_wrapper(target) : target.cname
+        let ext = target.ret.kind == KPtr ? cat7("((", c_type(target.ret), ")", callee, "(",
+            arg_list, "))") : cat4(callee, "(", arg_list, ")")
+        return is_null(holder) ? ext : cat5("({{ ", holder, " ", ext, "; })")
+
+    # Compile-time arguments known here select one instance; one known only at run time
+    # dispatches over every possible value.
+    let known = take(c.cargs.len * sizeof(Value) + 8) as *Value
+    for i in 0..c.cargs.len
+        if is_comptime(c.cargs[i])
+            known[i] = eval(c.cargs[i], em.env, 0)
+    let call = dispatch(c, target, known[0..c.cargs.len], 0, arg_list)
+    return is_null(holder) ? call : cat5("({{ ", holder, " ", call, "; })")
+
+# A split build calls an extern through a wrapper defined in sn_data.c. Every C file includes the
+# headers, and a static function in a header gets its own copy, with its own static variables, in
+# each file that calls it; the wrapper routes all calls to a single copy.
+fn extern_wrapper(f: *FnSym) -> str
+    if em.wrappers.add_id(f as u64)
+        em.wrapper_list.push(f)
+        for p in f.params
+            need_type(p.ty)
+    return cat2("sn_x_", f.cname)
+
+# The call of the instance chosen by the compile-time argument values. An argument whose value is
+# not known here (its ty is null) must be a bool or an enum: the call becomes a ?: chain that
+# compares the argument with each possible value, the last value taking the final branch.
+fn dispatch(c: *CallExpr, target: *FnSym, values: []Value, index: i64, arg_list: str) -> str
+    if index == values.len
+        let cargs = take(values.len * sizeof(Value) + 8) as *Value
+        for i, v in values
+            cargs[i] = convert_value(v, target.cparams[i].ty)
+        let inst = require(target, cargs[0..values.len])
+        return cat4(inst.cname, "(", arg_list, ")")
+    if values[index].ty != null: return dispatch(c, target, values, index + 1, arg_list)
+
+    let type = target.cparams[index].ty
+    var options: [..]i64
+    if type.kind == KEnum
+        for m in (type as *EnumTy).members
+            var seen = false
+            for o in options
+                if o == m.value
+                    seen = true
+            if not seen
+                options.push(m.value)
+    elif type == ty_bool
+        options.push(0)
+        options.push(1)
+    else
+        fail(c.cargs[index].pos, cat(["compile-time argument '", target.cparams[index].name,
+            "' must be known here; only bools and enums can be chosen at run time"]))
+
+    # The chain repeats the argument in every comparison, so an argument that calls something is
+    # held in a temporary first: it is evaluated once, before the chosen call, as written.
+    var subject = em_expr(c.cargs[index], null)
+    var held = ""
+    if calls_something(c.cargs[index])
+        let t = temp()
+        held = cat5("__auto_type ", t, " = ", subject, "; ")
+        subject = t
+    var b: Text
+    if held.len > 0
+        b.add("({{ ")
+        b.add(held)
+    b.ch('(')
+    for k in 0..options.len
+        let copy = take(values.len * sizeof(Value) + 8) as *Value
+        for i, v in values
+            copy[i] = v
+        copy[index] = value(options[k], type)
+        let call = dispatch(c, target, copy[0..values.len], index + 1, arg_list)
+        if k == options.len - 1
+            b.add(call)
+        else
+            b.add(cat6(paren(subject), " == ", literal(value(options[k], type), type), " ? ", call, " : "))
+    b.ch(')')
+    if held.len > 0
+        b.add("; })")
+    options.free()
+    let r = b.done()
+    b.free_all()
+    return r
+
+# An argument converted to its parameter type where C has no implicit conversion: an array or a
+# list passed as a slice.
+fn coerce(arg: *Expr, to: *Ty) -> str
+    if to.kind == KSlice and arg.ty.kind == KArray
+        need_type(to)
+        return cat5("((", c_type(to), "){{ ", em_expr(arg, null),
+            cat3(", ", int_text((arg.ty as *ArrayTy).length), " })"))
+    if to.kind == KSlice and arg.ty.kind == KList
+        need_type(to)
+        need_type(arg.ty)
+        return cat6("({{ ", c_type(arg.ty), " sn_q_ = ", em_expr(arg, null), "; (",
+            cat2(c_type(to), "){{ sn_q_.ptr, sn_q_.len }; })"))
+    return em_expr(arg, to)

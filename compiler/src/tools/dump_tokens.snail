@@ -1,0 +1,108 @@
+# snailc tokens: every token of the named files, one per line. A debugging aid for the lexer.
+#
+# Each file starts with a "== path" line. A token line holds line:column, the kind, the escaped
+# text and, for numbers and characters, the value; a file that does not lex shows its error.
+
+use base/mem
+use base/sys
+use base/error
+use syntax/tokens
+use syntax/lexer
+
+# The names of the Tok kinds, in the enum's order (syntax/tokens.snail).
+const TokNames = ["Ident", "Int", "Float", "String", "Char", "Newline", "Indent", "Dedent", "Eof",
+    "LParen", "RParen", "LBracket", "RBracket", "Comma", "Colon", "Dot", "DotDot", "Arrow", "At", "Question",
+    "Plus", "Minus", "Star", "Slash", "Percent", "Amp", "Pipe", "Caret", "Tilde", "Shl", "Shr",
+    "Assign", "EqEq", "NotEq", "Lt", "Le", "Gt", "Ge",
+    "PlusEq", "MinusEq", "StarEq", "SlashEq", "PercentEq", "AmpEq", "PipeEq", "CaretEq", "ShlEq", "ShrEq",
+    "Fn", "Let", "Var", "Const", "If", "Elif", "Else", "For", "In", "While", "Loop", "Break", "Continue",
+    "Return", "Match", "With", "Defer",
+    "Struct", "Enum", "Packed", "Type", "And", "Or", "Not", "As", "True", "False", "Null", "Ref", "Init", "Use",
+    "Static", "New", "Extern", "Extend"]
+
+# The files named on the command line from argument first on: each a path, or @list for a file
+# holding one path per line. "-o path" sets *output instead.
+fn named_files(first: int, output: *str) -> [..]str
+    var files: [..]str
+    var i = first
+    while i < arg_count()
+        let a = arg(i)
+        if a == "-o" and i + 1 < arg_count()
+            output[0] = arg(i + 1)
+            i += 2
+            continue
+        if a.len > 0 and a[0] == '@'
+            let (data, ok) = read_file(a[1..a.len])
+            if ok
+                let text = normalize_newlines(data) as str
+                var s: i64 = 0
+                for k in 0..text.len + 1
+                    if k == text.len or text[k] == '\n'
+                        if k > s
+                            files.push(text[s..k])
+                        s = k + 1
+        else
+            files.push(a)
+        i += 1
+    return files
+
+# Appends text with backslashes and control characters escaped, so each token or node stays on
+# one line.
+fn add_escaped(out: *Text, text: str)
+    for k in 0..text.len
+        let c = text[k]
+        if c == '\\': out.add("\\\\")
+        elif c == '\n': out.add("\\n")
+        elif c == '\r': out.add("\\r")
+        elif c == '\t': out.add("\\t")
+        elif c < 0x20: out.add(format(&scratch, "\\x{c:02X}"))
+        else: out.ch(c)
+
+# try_call passes one pointer, so the lexer's arguments travel in a LexJob.
+struct LexJob
+    file: i32
+    src: []u8
+    tokens: *[..]Token
+
+fn lex_job(env: *void)
+    let job = env as *LexJob
+    lex(job.file, job.src, job.tokens)
+
+fn dump_tokens() -> int
+    var output = ""
+    let files = named_files(2, &output)
+    var out: Text
+    var tokens: [..]Token
+    for path in files
+        out.add("== ")
+        out.add(path)
+        out.ch('\n')
+        let (data, _) = read_file(path)
+        var job = LexJob(file: file_id(path), src: normalize_newlines(data), tokens: &tokens)
+        tokens.clear()
+        if not try_call(lex_job, &job)
+            out.add(format(&scratch, "error {error_pos.line}:{error_pos.col} "))
+            add_escaped(&out, error_message)
+            out.ch('\n')
+            continue
+        for k in 0..tokens.len
+            let t = &tokens[k]
+            out.add_int(t.line)
+            out.ch(':')
+            out.add_int(t.col)
+            out.ch(' ')
+            out.add(TokNames[t.kind as int])
+            out.ch(' ')
+            add_escaped(&out, t.text)
+            # A Float token's value is its bits, shown in hex.
+            if t.kind == Int or t.kind == Char
+                out.add(" =")
+                out.add_uint(t.value)
+            elif t.kind == Float
+                out.add(format(&scratch, " ={t.value:016X}"))
+            out.ch('\n')
+    if output.len > 0
+        write_text(output, out.view())
+    else
+        write_stdout(out.view())
+    return 0

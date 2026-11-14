@@ -1,0 +1,217 @@
+# Shader cache keys. A key is the first 24 hex digits of the SHA-256 of everything that affects
+# DXC's output: the shader's text, every HLSL file in its folder and every file it includes, the
+# entry point, the stage and the DXC binary. Keys for calls with literal arguments are computed in
+# parallel before function bodies are checked.
+
+use base/mem
+use base/text
+use base/map
+use base/sort
+use base/sys
+use base/paths
+use base/sha256
+use syntax/ast_types
+use syntax/ast_decls
+use syntax/ast_exprs
+use gpu/key_memo
+use gpu/shader_includes
+use gpu/shaders
+
+var shader_folders: Map    # folder as spelled -> *[..]str, its .hlsl and .hlsli files, sorted
+
+# The DXC binary's length and write time, part of every key, cached for the DXC path last used.
+var stat_dxc: str
+var stat_dxc_size: i64
+var stat_dxc_ticks: i64
+
+# The .hlsl and .hlsli files in a folder, the shader itself included, cached per folder. They are
+# sorted by name ignoring ASCII case with a stable sort, so a key hashes them in a fixed order
+# whatever order the folder lists them in.
+fn hlsl_neighbours(folder: str) -> *[..]str
+    let known = shader_folders.get(folder) as *[..]str
+    if known != null: return known
+    let list = take(sizeof([..]str)) as *[..]str
+    let (entries, _) = list_dir(folder)
+    for k in 0..entries.len
+        let e = &entries[k]
+        if e.is_dir: continue
+        if ends_with_ignore_case(e.name, ".hlsl") or ends_with_ignore_case(e.name, ".hlsli")
+            list.push(combine(folder, e.name))
+    sort_ignore_case(list)
+    shader_folders.set(keep(folder), list)
+    return list
+
+# What a shader's cache key hashes, in order: the profile, entry point and DXC identity, the
+# shader's text, every HLSL file in its folder by name and text, and every file it includes by
+# path and text.
+fn shader_key_parts(dxc: str, path: str, stage: int, entry: str, libraries: *Map) -> [..]str
+    var parts: [..]str
+    let folder = directory_name(path)
+    if dxc != stat_dxc
+        let (size, ticks, _) = file_stat(dxc)
+        stat_dxc = dxc
+        stat_dxc_size = size
+        stat_dxc_ticks = ticks
+    let dxc_size = stat_dxc_size
+    let dxc_ticks = stat_dxc_ticks
+    parts.push(cat([ShaderProfiles[stage], "|", entry, "|", int_text(dxc_size), "|", int_text(dxc_ticks), "|"]))
+    parts.push(shader_text(path))
+    for n in hlsl_neighbours(folder)
+        parts.push("|")
+        parts.push(file_name_of(n))
+        parts.push("|")
+        parts.push(shader_text(n))
+    let includes = shader_includes(path, libraries)
+    for inc in includes
+        parts.push("|")
+        parts.push(inc)
+        parts.push("|")
+        parts.push(shader_text(inc))
+    return parts
+
+# Writes the first 24 hex digits of the parts' SHA-256 to out and returns the number of bytes
+# hashed. Allocates nothing from the arena, so it is safe on a worker thread.
+fn hash_parts(parts: *[..]str, out: *u8) -> i64
+    var key: Sha256
+    key.start()
+    for p in parts
+        key.update(p)
+    let total = key.total as i64
+    var digest: [64]u8
+    key.hex_into(&digest[0])
+    copy(out, &digest[0], 24)
+    return total
+
+# Each key hashes its shader's whole folder, so computing keys one at a time would dominate large
+# builds (one program has 1,129 keys that hash 1.1 GB). Before function bodies are checked, the
+# shader() calls are collected from the syntax tree, the files they need are read once, and the
+# hashing is spread over every core. A call the checker reaches takes its key from here; a call
+# this pass missed computes its own key in compile_shader.
+
+struct KeyJob
+    parts: [..]str
+    hash: [24]u8
+    bytes: i64
+    # The worker also probes the cache folder the key names, so the checker makes none of those
+    # file system calls itself. room is a path buffer that starts with the shader cache's path and
+    # a separator (root_len bytes); the worker appends the key and a file name.
+    room: *u8
+    root_len: i64
+    found: bool         # the cache folder holds code.dxil and listing.txt
+    dxil_size: i64      # code.dxil's size in bytes
+    listing: *u8        # listing.txt's contents
+    listing_size: i64
+    description: str    # key_description's hash, by which the memo knows the key
+    remembered: bool    # the memo held the key, so nothing is hashed
+
+# The job list shared by the workers; each claims the next job by atomically incrementing next.
+struct KeyWork
+    jobs: *[..]*KeyJob
+    next: i64
+
+var shader_keys: Map        # "dxc|path|stage|entry" -> *KeyJob, filled in by the workers
+
+fn key_worker(work: *KeyWork)
+    loop
+        let i = atomic_add(&work.next, 1)
+        if i >= work.jobs.len: break
+        let job = work.jobs[i]
+        if not job.remembered
+            job.bytes = hash_parts(&job.parts, &job.hash[0])
+        look_in_cache(job)
+
+# Runs on a worker thread, so it allocates nothing from the arena: paths are built in the job's
+# room. Sets found only when the key's folder exists, code.dxil can be stat'ed and listing.txt
+# can be read.
+fn look_in_cache(job: *KeyJob)
+    let room = job.room
+    var n = job.root_len
+    copy(&room[n], &job.hash[0], 24)
+    n += 24
+    if snc_kind(room, n as int) != 2: return
+    let dxil = "\\code.dxil"
+    copy(&room[n], dxil.ptr, dxil.len)
+    var ticks: i64 = 0
+    if snc_stat(room, (n + dxil.len) as int, &job.dxil_size, &ticks) != 1: return
+    let listing = "\\listing.txt"
+    copy(&room[n], listing.ptr, listing.len)
+    job.listing = snc_read_file(room, (n + listing.len) as int, &job.listing_size)
+    job.found = job.listing != null
+
+# Finds every shader() call in the program's declarations and computes their keys in parallel,
+# taking each key from the memo when its inputs' stamps are unchanged. A call that cannot be keyed
+# here is keyed by compile_shader when the checker reaches it.
+fn precompute_shader_keys(files: *[..]*SourceFile, dxc: str, libraries: *Map)
+    if is_null(dxc) or not file_exists(dxc): return
+    var calls: [..]*CallExpr
+    for sf in files
+        for d in sf.decls
+            match d.kind
+                DFn
+                    let f = d as *FnDecl
+                    for p in f.params
+                        find_shader_calls(p.default, &calls)
+                    find_shader_calls_in_block(f.body, &calls)
+                DInit: find_shader_calls_in_block((d as *InitDecl).body, &calls)
+                DGlobal: find_shader_calls((d as *GlobalDecl).init, &calls)
+                DStruct, DEnum, DPacked, DDistinct
+                    for m in (d as *TypeDecl).methods
+                        find_shader_calls_in_block(m.body, &calls)
+                DExtend
+                    for m in (d as *ExtendDecl).methods
+                        find_shader_calls_in_block(m.body, &calls)
+                else: continue
+
+    var jobs: [..]*KeyJob
+    let local_app_data = local_data_dir()
+    let root = cat2(combine(combine(local_app_data, "snailc"), "shaders"), "\\")
+    for c in calls
+        # Only shader("file", stage: "entry") with plain string literals is keyed ahead.
+        let a0 = c.args[0]
+        let a1 = c.args[1]
+        if not is_null(a0.name) or is_null(a1.name) or not is_plain_str(a0.value) or not is_plain_str(a1.value)
+            continue
+        let stage = stage_of(a1.name)
+        if stage < 0: continue
+        let path = shader_file(a0.value as *StrLit, c.pos, libraries)
+        if is_null(path): continue
+        let entry = (a1.value as *StrLit).parts[0].text
+        let call_key = cat([dxc, "|", path, "|", int_text(stage), "|", entry])
+        if shader_keys.has(call_key): continue
+        let job = take(sizeof(KeyJob)) as *KeyJob
+        # The memo knows keys by their inputs' lengths and write times; only a key it does not
+        # hold reads its files and is hashed.
+        job.description = key_description(dxc, path, stage, entry, libraries)
+        let known = memo_key(job.description)
+        if is_null(known)
+            job.parts = shader_key_parts(dxc, path, stage, entry, libraries)
+        else
+            copy(&job.hash[0], known.ptr, 24)
+            job.remembered = true
+        # 64 bytes past the root hold the 24-digit key and the longest file name, "\listing.txt".
+        job.room = take(root.len + 64) as *u8
+        copy(job.room, root.ptr, root.len)
+        job.root_len = root.len
+        shader_keys.set(call_key, job)
+        jobs.push(job)
+    if jobs.len == 0: return
+    phase_end("check: shader keys, finding and reading")
+
+    # Detect SHA hardware support before the workers start, so they do not race to set it lazily.
+    snc_has_sha()
+    sha_hardware = snc_has_sha()
+    # The calling thread works too, so one thread fewer is spawned.
+    var work = KeyWork(jobs: &jobs, next: 0)
+    let threads = min(cpu_count() as i64, jobs.len)
+    var handles: [..]u64
+    for t in 1..threads
+        handles.push(spawn(key_worker, &work))
+    key_worker(&work)
+    for h in handles
+        join(h)
+    handles.free()
+    calls.free()
+    for job in jobs
+        if not job.remembered
+            memo_note_key(job.description, keep(job.hash[0..24] as str))
+    memo_save()

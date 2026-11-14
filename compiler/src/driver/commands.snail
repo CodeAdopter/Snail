@@ -1,0 +1,107 @@
+# Command-line handling shared by the build commands.
+
+use base/mem
+use base/text
+use base/sys
+use base/paths
+use base/process
+use syntax/ast_types
+use driver/options
+use driver/project
+use driver/program
+use driver/builder
+use driver/manifest
+use driver/debug_build
+
+fn is_command(c: str) -> bool
+    return c == "build" or c == "run" or c == "serve" or c == "check" or c == "emit" or c == "size" or c == "uses"
+
+# A folder holding a snail.toml names that project as the target, as in `snailc run tools/test`.
+# Only the folder itself is searched, so an argument that merely names some folder is still
+# passed to the program.
+fn is_project_folder(path: str) -> bool
+    return dir_exists(path) and file_exists(combine(path, "snail.toml"))
+
+# What may be named as the program to build: a .snail file or a project folder.
+fn is_target(a: str) -> bool
+    return ends_with_ignore_case(a, ".snail") or is_project_folder(a)
+
+# project_apply fails on an invalid project file; running it through this job under try_call lets
+# the caller report the error itself.
+struct ApplyJob
+    project: *Project
+    options: *Options
+    entry: str
+
+fn apply_job(env: *void)
+    let job = env as *ApplyJob
+    job.entry = project_apply(job.project, job.options)
+
+# The options run and serve read before the program's own arguments.
+fn is_build_option(a: str) -> bool
+    for o in ["-o", "-c", "--config", "--debug", "--pgo", "--no-pgo", "--keep-c", "--march", "--universal",
+        "--tune", "--cc", "--dxc", "--lib", "--time", "--opt", "--symbols", "--debug-info", "--gpu-arch"]
+        if a == o: return true
+    return false
+
+# The build options that take the next argument as their value.
+fn option_takes_value(a: str) -> bool
+    for o in ["-o", "-c", "--config", "--pgo", "--march", "--cc", "--dxc", "--lib", "--opt", "--gpu-arch"]
+        if a == o: return true
+    return false
+
+# A debug build (debug_build.snail). run builds into the program's build folder and runs the
+# executable from there. build and serve write it where -o says when -o is given, or else to a
+# debug folder beside where the release build goes.
+fn debug_command(command: str, entry: str, options: *Options, explicit_output: bool, run_args: *[..]str, clock: f64,
+    all_args: *[..]str) -> int
+    options.debug = true
+    options.split = true
+    let name = file_name_without_extension(entry)
+    let dir = build_folder(entry, "debug")
+    var exe = combine(dir, exe_name(name))
+    if command != "run"
+        if explicit_output
+            exe = options.output
+        elif not is_null(options.output)
+            exe = combine(combine(directory_name(options.output), "debug"), file_name_of(options.output))
+        else
+            exe = combine(combine(combine(directory_name(entry), "build"), "debug"), exe_name(name))
+    if command == "serve" and file_exists(exe) and file_in_use(exe)
+        write_stderr(cat3("snailc: ", exe, " is in use; is the server still running?\n"))
+        return 1
+
+    let manifest = manifest_path(dir, command, exe)
+    let header = manifest_header(all_args)
+    if manifest_holds(manifest, header)
+        copy_files(options, exe)
+        if options.time
+            write_stderr(cat3("snailc: nothing changed (", int_text((now_ms() - clock) as i64), " ms)\n"))
+    else
+        # A line file turns the #line directives on, so clang's errors and bounds-check panics name
+        # Snail lines.
+        compile_program(entry, true, "split", options)
+        # What the C compile reads is covered by the build steps' stamps, which the manifest lists.
+        watching = false
+        if options.time
+            write_stderr(cat3("snailc: front end ", int_text((now_ms() - clock) as i64), " ms\n"))
+        if not build_split(exe, dir, options): return 1
+        write_manifest(manifest, header)
+
+    if command == "run": return run_program(exe, run_args.ptr[0..run_args.len])
+    if command == "serve"
+        var serve_args: [..]str
+        serve_args.push("serve")
+        for x in run_args
+            serve_args.push(x)
+        return run_program(exe, serve_args.ptr[0..serve_args.len])
+    return 0
+
+# Parses an unsigned decimal option value of at most 9 digits, which always fits in an int.
+fn parse_int_arg(s: str) -> (int, bool)
+    if s.len == 0 or s.len > 9: return 0, false
+    var n = 0
+    for i in 0..s.len
+        if s[i] < '0' or s[i] > '9': return 0, false
+        n = n * 10 + (s[i] - '0')
+    return n, true

@@ -1,0 +1,85 @@
+# The built-ins GPU code shares with the CPU: wrapping and checked arithmetic, rotation, likely,
+# unlikely, unreachable, static_assert, the ordered atomics and cycles(). The same functions run on
+# both sides, and the GPU's results must equal the CPU's bit for bit. tools/test builds this with
+# --lib lib/cuda; without an NVIDIA GPU it prints "no GPU".
+
+use cuda/driver
+
+const Count = 1024
+
+# One value per input, through every arithmetic built-in.
+fn mix(i: int) -> u64
+    static_assert(sizeof(u64) == 8)
+    let x = wrapping_mul(i as u64, 0x9E3779B97F4A7C15 as u64)
+    let a = wrapping_mul(i * 1000003, 2147483 + i)
+    let (sum, fits) = checked_add(a, 2000000000)
+    let (product, fits2) = checked_mul(i as u32, 4000000 as u32)
+    var v = x.rotl(i % 64) ^ ((x as u32).rotr(i % 32) as u64) ^ (sum as u32 as u64) ^ (product as u64)
+    if fits: v ^= 1
+    if fits2: v ^= 2
+    if likely(i >= 0): v = wrapping_add(v, 3 as u64)
+    if unlikely(i == Count - 1): v ^= 0xFFFF
+    return v
+
+# Every path returns before the unreachable() at the end.
+fn remainder(i: int) -> int
+    if i % 3 == 0: return 0
+    if i % 3 == 1: return 1
+    if i % 3 == 2: return 2
+    unreachable()
+
+@kernel
+fn compute(n: int, out: *u64, classes: *i32)
+    let i = block_index().x * block_size().x + thread_index().x
+    if i < n
+        out[i] = mix(i)
+        classes[i] = remainder(i)
+
+# Each thread stores with release, fences, and reads its value back with acquire; the first lane
+# of each warp also checks that cycles() counts up across a loop.
+@kernel
+fn ordered(n: int, cells: *i32, ticks: *i32)
+    let i = block_index().x * block_size().x + thread_index().x
+    if i < n
+        let start = cycles()
+        atomic_store_release(&cells[i], i * 2)
+        atomic_fence()
+        cells[i] = atomic_load_acquire(&cells[i]) + 1
+        if lane_index() == 0
+            ticks[i / 32] = cycles() > start ? 1 : 0
+
+fn main()
+    let (gpu, ok) = gpu_open(0)
+    if not ok
+        print("no GPU")
+        return
+    var module = load_module(gpu_code())
+    var out = device_alloc(Count * 8)
+    var classes = device_alloc(Count * 4)
+    var cells = device_alloc(Count * 4)
+    var ticks = device_alloc(Count / 32 * 4)
+    launch(&module, Count / 256, 256, 0, gpu_args(compute, Count, out, classes))
+    launch(&module, Count / 256, 256, 0, gpu_args(ordered, Count, cells, ticks))
+    gpu_sync()
+    let got = alloc[u64](Count)
+    let got_classes = alloc[i32](Count)
+    let got_cells = alloc[i32](Count)
+    let got_ticks = alloc[i32](Count / 32)
+    download(got, out, Count * 8)
+    download(got_classes, classes, Count * 4)
+    download(got_cells, cells, Count * 4)
+    download(got_ticks, ticks, Count / 32 * 4)
+
+    var wrong = 0
+    for i in 0..Count
+        if got[i] != mix(i) or got_classes[i] != remainder(i): wrong += 1
+    print("mix: {wrong} wrong")
+    var wrong_cells = 0
+    for i in 0..Count
+        if got_cells[i] != i * 2 + 1: wrong_cells += 1
+    print("atomics: {wrong_cells} wrong")
+    var counted = true
+    for i in 0..Count / 32
+        if got_ticks[i] != 1: counted = false
+    print("cycles: {counted}")
+    print("done")

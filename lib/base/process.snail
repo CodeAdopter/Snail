@@ -1,0 +1,150 @@
+# Running child processes with both output streams captured concurrently.
+#
+# Arguments are quoted for CommandLineToArgvW, and c/sys_posix.h splits command lines by the same
+# rules on Linux, so each argument reaches the child unchanged.
+
+use base/mem
+use base/text
+use base/sys
+
+# Appends arg to a command line so that CommandLineToArgvW reads it back unchanged. An argument
+# with no whitespace or quotes is written as is. Otherwise it is enclosed in quotes, each quote is
+# escaped as \", and a run of backslashes is doubled when it precedes a quote or the closing quote
+# (elsewhere backslashes are literal). An empty argument is written as "".
+fn append_argument(t: *Text, arg: str)
+    if t.len != 0
+        t.ch(' ')
+    var plain = arg.len != 0
+    for i in 0..arg.len
+        if is_space(arg[i]) or arg[i] == '"'
+            plain = false
+            break
+    if plain
+        t.add(arg)
+        return
+    t.ch('"')
+    var i: i64 = 0
+    while i < arg.len
+        let c = arg[i]
+        i += 1
+        if c == '\\'
+            var n = 1
+            while i < arg.len and arg[i] == '\\'
+                i += 1
+                n += 1
+            if i == arg.len
+                for k in 0..n * 2
+                    t.ch('\\')
+            elif arg[i] == '"'
+                for k in 0..n * 2 + 1
+                    t.ch('\\')
+                t.ch('"')
+                i += 1
+            else
+                for k in 0..n
+                    t.ch('\\')
+            continue
+        if c == '"'
+            t.ch('\\')
+            t.ch('"')
+            continue
+        t.ch(c)
+    t.ch('"')
+
+# Builds a command line: the trimmed program path in quotes (unless it is already quoted), then
+# each argument, quoted as needed. The program name is parsed without backslash escapes, so it is
+# only enclosed in quotes.
+fn command_line(tool: str, args: []str) -> str
+    var t: Text
+    let name = trim(tool)
+    let quoted = name.len >= 2 and name[0] == '"' and name[name.len - 1] == '"'
+    if not quoted
+        t.ch('"')
+    t.add(name)
+    if not quoted
+        t.ch('"')
+    for a in args
+        append_argument(&t, a)
+    let r = t.done()
+    t.free_all()
+    return r
+
+# Runs tool and returns whether it exited with code 0, and its stdout followed by its stderr.
+fn capture(tool: str, args: []str) -> (bool, str)
+    let r = run_command(command_line(tool, args), 1, "", false)
+    return r.code == 0, cat2(r.out, r.err)
+
+# As capture, writing input to the tool's stdin.
+fn capture_input(tool: str, args: []str, input: str) -> (bool, str)
+    let r = run_command(command_line(tool, args), 1, input, true)
+    return r.code == 0, cat2(r.out, r.err)
+
+# Runs tool with its output captured, then writes its stdout and then its stderr to this process's
+# stderr. Returns whether it exited with code 0.
+fn run_tool(tool: str, args: []str) -> bool
+    let r = run_command(command_line(tool, args), 1, "", false)
+    if r.out.len > 0
+        write_stderr(r.out)
+    if r.err.len > 0
+        write_stderr(r.err)
+    return r.code == 0
+
+# Runs exe attached to this console, without capturing its output, and returns its exit code.
+fn run_program(exe: str, args: []str) -> int
+    return run_command(command_line(exe, args), 0, "", false).code
+
+# One command of run_all and its result. snc_run allocates the output buffers on the C heap, since
+# worker threads must not allocate from the arena.
+struct RunJob
+    command: str
+    code: int
+    out: *u8
+    out_len: i64
+    err: *u8
+    err_len: i64
+
+struct RunWork
+    jobs: *RunJob
+    count: i64
+    next: i64           # index of the next unclaimed job, advanced atomically
+
+# Runs command lines concurrently, up to one per core with the calling thread taking part, and
+# captures both output streams of each. Results are in the order of the commands, regardless of
+# the order they finish in.
+fn run_all(commands: []str) -> [..]RunResult
+    var results: [..]RunResult
+    if commands.len == 0: return results
+    let jobs = take(commands.len * sizeof(RunJob)) as *RunJob
+    for i, c in commands
+        jobs[i].command = c
+    var work = RunWork(jobs: jobs, count: commands.len, next: 0)
+    let threads = min(cpu_count() as i64, commands.len)
+    var handles: [..]u64
+    for t in 1..threads
+        handles.push(spawn(run_worker, &work))
+    run_worker(&work)
+    for h in handles
+        join(h)
+    handles.free()
+    # The commands may have changed files, so cached folder listings are stale.
+    forget_listings()
+    for i in 0..commands.len
+        let j = &jobs[i]
+        var r: RunResult
+        r.code = j.code
+        if j.out != null
+            r.out = keep(j.out[0..j.out_len] as str)
+            snc_free(j.out)
+        if j.err != null
+            r.err = keep(j.err[0..j.err_len] as str)
+            snc_free(j.err)
+        results.push(r)
+    return results
+
+# Runs on worker threads and must not allocate from the arena, which is not thread-safe.
+fn run_worker(work: *RunWork)
+    loop
+        let i = atomic_add(&work.next, 1)
+        if i >= work.count: break
+        let j = &work.jobs[i]
+        j.code = snc_run(j.command.ptr, j.command.len as int, 1, null, 0, &j.out, &j.out_len, &j.err, &j.err_len)

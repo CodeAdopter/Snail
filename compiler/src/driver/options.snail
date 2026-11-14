@@ -1,0 +1,124 @@
+# Build options and library mounting.
+
+use base/mem
+use base/text
+use base/map
+use base/sys
+use base/error
+use base/paths
+
+# A library folder that was asked for, and where, for error messages.
+struct LibRoot
+    root: str
+    at: Pos
+
+struct Options
+    output: str             # null for none
+    debug: bool
+    pgo_args: str           # null for none
+    pgo_input: [..]str      # lines for the training run's stdin
+    has_pgo_input: bool
+    keep_c: bool
+    march: str
+    universal: bool
+    # A tune build, which is always a release build: each @tune constant becomes a per-thread
+    # variable the program sets as it runs, and each @tune global becomes per-thread. Without it,
+    # @tune changes nothing.
+    tune: bool
+    cc: str
+    time: bool
+    # Clang optimization level. Defaults to 2: on branch-heavy benchmarks -O2 measured 4-5% faster
+    # than -O3, which can be faster on tight loops.
+    opt: str
+    # Optimized code plus a PDB and the kept C file, so a profiler can map samples to lines.
+    symbols: bool
+    # Optimized code plus a PDB in Snail lines and unwind tables, so a crash report or a debugger
+    # can walk the stack and name each frame's Snail line.
+    debug_info: bool
+    # snailc size: rows per table, and the files to save the numbers to or compare them with.
+    size_top: int
+    size_save: str
+    size_diff: str
+    # The libraries asked for; the libraries mounted, each under its folder's name; and the C
+    # include folders, library folders, libraries and files they need.
+    lib_roots: [..]LibRoot
+    libraries: Map          # name, ignoring case -> root path in the slot's text
+    include_dirs: [..]str
+    lib_dirs: [..]str
+    links: [..]str
+    copies: [..]str
+    dxc: str                # the shader compiler shader() runs; null for none
+    # The NVIDIA architectures @kernel functions are compiled for, as PTX, comma-separated in
+    # ascending order (gpu_arch_list). PTX runs on its architecture and every newer one, so the
+    # default covers every GPU from Turing (sm_75) on, and its sm_80 copy gives Ampere and newer
+    # GPUs the code that needs them, such as warp_mma (docs/gpu.md).
+    gpu_arch: str
+    split: bool             # write the C split (emit/split.snail), as a debug build does
+    embed_base: str         # the folder #embed paths are written relative to; null for absolute paths
+    build_dir: str          # where the build keeps what it can reuse; null for none
+    version: str            # snail.toml's version, which version() gives the program; "" for none
+
+fn new_options() -> *Options
+    let o = take(sizeof(Options)) as *Options
+    o.version = ""
+    o.march = "native"
+    o.opt = "2"
+    o.gpu_arch = "sm_75,sm_80"
+    o.size_top = 20
+    o.libraries.fold = true
+    return o
+
+# The architectures a gpu_arch setting names ("sm_75,sm_80", spaces allowed), in ascending order
+# without repeats, or an empty list when any part is not an architecture: "sm_" and two or more
+# digits, with an optional suffix a or f (sm_90a, sm_100f).
+fn gpu_arch_list(text: str) -> [..]str
+    var archs: [..]str
+    for part in split_char(text, ',')
+        let arch = trim(part)
+        if gpu_arch_number(arch) == 0
+            archs.clear()
+            return archs
+        var i = archs.len
+        while i > 0 and gpu_arch_number(archs[i - 1]) > gpu_arch_number(arch)
+            i -= 1
+        if i > 0 and archs[i - 1] == arch: continue
+        archs.push(arch)
+        var j = archs.len - 1
+        while j > i
+            archs[j] = archs[j - 1]
+            j -= 1
+        archs[i] = arch
+    return archs
+
+# The number of an architecture name, 75 for sm_75 and 90 for sm_90a, or 0 when it is not one.
+fn gpu_arch_number(arch: str) -> int
+    if not starts_with(arch, "sm_"): return 0
+    var n = 0
+    var i: i64 = 3
+    while i < arch.len and is_digit(arch[i])
+        n = n * 10 + (arch[i] - '0')
+        i += 1
+    if i < 5: return 0
+    if i < arch.len and (i + 1 != arch.len or (arch[i] != 'a' and arch[i] != 'f')): return 0
+    return n
+
+# Mounts every library asked for, and the libraries their library.toml files ask for in turn;
+# project_apply_library appends those to lib_roots while the loop runs. A library is named by its
+# folder: the same folder may be asked for more than once, but two folders with one name fail.
+fn mount_libraries(o: *Options)
+    var i: i64 = 0
+    while i < o.lib_roots.len
+        let at = o.lib_roots[i].at
+        let root = trim_end_seps(o.lib_roots[i].root)
+        i += 1
+        if not dir_exists(root): fail(at, cat(["library folder '", root, "' not found"]))
+        let name = file_name_of(root)
+        let mounted = o.libraries.find(name)
+        if mounted != null
+            if same_path(mounted.text, root): continue
+            fail(at, cat(["two libraries are named '", name, "': ", mounted.text, " and ", root]))
+        let (s, _) = o.libraries.put(name)
+        s.text = root
+        let manifest = combine(root, "library.toml")
+        if file_exists(manifest)
+            project_apply_library(load_project(manifest), o)

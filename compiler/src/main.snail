@@ -1,0 +1,309 @@
+# snailc, the Snail compiler: compiles Snail to C and builds it with clang.
+
+use base/mem
+use base/text
+use base/sys
+use base/error
+use base/paths
+use base/process
+use driver/config
+use syntax/ast_types
+use driver/options
+use driver/project
+use check/builtins
+use check/calls
+use emit/calls
+use check/members
+use check/constructors
+use check/folding
+use emit/c_names
+use gpu/hlsl_layout
+use gpu/hlsl_headers
+use emit/builtins
+use emit/evaluation_order
+use emit/printing
+use emit/lambdas
+use tools/size_diff
+use gpu/shader_compile
+use emit/split
+use driver/program
+use driver/check_command
+use driver/builder
+use driver/manifest
+use driver/debug_build
+use tools/dump_tokens
+use tools/dump_ast
+use tools/uses
+use tools/names
+use tools/size_report
+use tools/bind
+use driver/usage
+use driver/commands
+
+fn main()
+    snc_profile_start()
+    var args: [..]str
+    for i in 1..arg_count()
+        args.push(arg(i))
+    if args.len == 1 and (args[0] == "version" or args[0] == "--version" or args[0] == "-v")
+        write_stdout(cat(["snailc ", Version, " (", os_name(), " ", Arch, ")\n"]))
+        exit(0)
+    if args.len == 0 or args[0] == "help" or args[0] == "--help" or args[0] == "-h"
+        write_stderr(cat2(Usage, "\n"))
+        exit(args.len == 0 ? 2 : 0)
+
+    # Tool commands, which do not take the build options.
+    let command = args[0]
+    if command == "bind": exit(bind_run(&args))
+    if command == "names": exit(names_run(&args))
+    if command == "tokens": exit(dump_tokens())
+    if command == "ast": exit(dump_ast())
+    if not is_command(command)
+        write_stderr(cat3("unknown command '", command, "'; see snailc help\n"))
+        exit(2)
+    # Record what the compile reads, so the next build can tell whether anything changed
+    # (manifest.snail).
+    watching = command == "run" or command == "build" or command == "serve"
+
+    # The target (a .snail file or a project folder) may come after snailc's own options; it is
+    # moved to args[1], where the entry is looked for below.
+    var file_at = 1
+    while file_at < args.len and is_build_option(args[file_at])
+        file_at += option_takes_value(args[file_at]) ? 2 : 1
+    if file_at > 1 and file_at < args.len and is_target(args[file_at])
+        let file = args[file_at]
+        var k = file_at
+        while k > 1
+            args[k] = args[k - 1]
+            k -= 1
+        args[1] = file
+
+    # The entry file: a .snail file named on the command line, a stand-in program for a library
+    # folder given to uses, the main file of a project folder named on the command line, or else
+    # the main file of the nearest snail.toml.
+    let options = new_options()
+    var entry = ""
+    var first = 1
+    var stand_in = null_text()
+    if args.len > 1 and ends_with_ignore_case(args[1], ".snail")
+        entry = full_path(args[1])
+        first = 2
+    elif command == "uses" and args.len > 1 and dir_exists(args[1])
+        # Every file of the library, reached through a stand-in program that uses them all.
+        let root = trim_end_seps(full_path(args[1]))
+        options.lib_roots.push(LibRoot(root, Pos(file_id("snailc"), 0, 0)))
+        entry = library_program(root)
+        stand_in = entry
+        first = 2
+    else
+        var folder = current_dir()
+        if args.len > 1 and is_project_folder(args[1])
+            folder = full_path(args[1])
+            first = 2
+        let project = find_project(folder)
+        if project == null
+            write_stderr("snailc: name a .snail file, or run inside a folder with a snail.toml (see snailc help)\n")
+            exit(2)
+        var job = ApplyJob(project: project, options: options)
+        if not try_call(apply_job, &job)
+            write_stderr(cat([pos_text(error_pos), ": error: ", error_message, "\n"]))
+            exit(2)
+        entry = job.entry
+
+    # snailc's options, which override the project file's settings.
+    var run_args: [..]str
+    var config = ""
+    # Set by the options only a release build has: --pgo, --universal, --tune, --opt and --symbols.
+    var release_only = false
+    var explicit_output = false
+    var i = first
+    while i < args.len
+        let a = args[i]
+        i += 1
+        # run and serve read snailc's options up to the first argument that is not one, and pass
+        # that argument and the rest to the program; -- passes everything after it.
+        if (command == "run" or command == "serve") and (a == "--" or not is_build_option(a))
+            if a != "--"
+                run_args.push(a)
+            while i < args.len
+                run_args.push(args[i])
+                i += 1
+            break
+        let has_next = i < args.len
+        if option_takes_value(a) and not has_next
+            write_stderr(cat3("snailc: ", a, " needs a value\n"))
+            exit(2)
+        if a == "-o"
+            options.output = full_path(args[i])
+            explicit_output = true
+            i += 1
+        elif (a == "-c" or a == "--config") and has_next
+            config = args[i]
+            i += 1
+            if config != "debug" and config != "release"
+                write_stderr(cat3("snailc: -c takes debug or release, not '", config, "'\n"))
+                exit(2)
+        elif a == "--debug"
+            config = "debug"
+            options.debug_info = true
+        elif a == "--pgo"
+            options.pgo_args = args[i]
+            release_only = true
+            i += 1
+        elif a == "--no-pgo"
+            options.pgo_args = null_text()
+            options.has_pgo_input = false
+            options.pgo_input.clear()
+        elif a == "--keep-c"
+            options.keep_c = true
+        elif a == "--march"
+            options.march = args[i]
+            i += 1
+        elif a == "--universal"
+            options.universal = true
+            release_only = true
+        elif a == "--tune"
+            options.tune = true
+            release_only = true
+        elif a == "--cc"
+            options.cc = args[i]
+            i += 1
+        elif a == "--dxc" and has_next
+            options.dxc = full_path(args[i])
+            i += 1
+        elif a == "--gpu-arch" and has_next
+            options.gpu_arch = args[i]
+            i += 1
+            if gpu_arch_list(options.gpu_arch).len == 0
+                write_stderr(cat3("snailc: --gpu-arch takes NVIDIA architectures such as sm_75,sm_80, not '",
+                    options.gpu_arch, "'\n"))
+                exit(2)
+        elif a == "--lib" and has_next
+            options.lib_roots.push(LibRoot(full_path(args[i]), Pos(file_id("snailc"), 0, 0)))
+            i += 1
+        elif a == "--time"
+            options.time = true
+        elif a == "--opt"
+            options.opt = args[i]
+            release_only = true
+            i += 1
+        elif a == "--symbols"
+            options.symbols = true
+            options.keep_c = true
+            release_only = true
+        elif a == "--debug-info"
+            options.debug_info = true
+        elif a == "--split"
+            options.split = true
+        elif a == "--top" and command == "size" and has_next and parse_int_arg(args[i]).1 and parse_int_arg(args[i]).0 > 0
+            options.size_top = parse_int_arg(args[i]).0
+            i += 1
+        elif a == "--all" and command == "size"
+            options.size_top = 0x7FFFFFFF
+        elif a == "--save" and command == "size" and has_next
+            options.size_save = full_path(args[i])
+            i += 1
+        elif a == "--diff" and command == "size" and has_next
+            options.size_diff = full_path(args[i])
+            i += 1
+        else
+            write_stderr(cat3("unknown option '", a, "'\n"))
+            exit(2)
+
+    # Commands that compile but do not build an executable.
+    let clock = now_ms()
+    mount_libraries(options)
+    if command == "check": exit(check_command(entry, options) ? 0 : 1)
+    if command == "size": exit(size_run(entry, options))
+    if command == "uses": exit(uses_run(entry, options, stand_in))
+
+    # Without -c, a release build is chosen for serve, a release-only option or a tune build; run
+    # and build otherwise make a debug build.
+    if config.len == 0
+        config = command == "serve" or release_only or options.tune ? "release" : "debug"
+    # A tune build's constants are per-thread variables, which the split C of a debug build cannot
+    # share between its files: each file holds its own static copy of the tune registry.
+    if options.tune and (config == "debug" or options.split)
+        write_stderr("snailc: a tune build is a release build; drop -c debug, --debug and --split\n")
+        exit(2)
+    let builds = command == "run" or command == "build" or command == "serve"
+    if config == "debug" and builds
+        exit(debug_command(command, entry, options, explicit_output, &run_args, clock, &args))
+
+    # A release build, or emit.
+    let name = file_name_without_extension(entry)
+    let build_exe = is_null(options.output) ? combine(combine(directory_name(entry), "build"),
+        exe_name(name)) : options.output
+    # A release build keeps what it can reuse in the program's build folder, and run's executable
+    # lives there too.
+    if builds
+        options.build_dir = build_folder(entry, "release")
+    let run_exe = command == "run" ? combine(options.build_dir, exe_name(name)) : combine(
+        combine(temp_dir(), "snailc-run"), exe_name(name))
+    if command == "run"
+        # A quick build for running: no profile-guided training round and no universal build.
+        options.pgo_args = null_text()
+        options.has_pgo_input = false
+        options.universal = false
+    # serve runs the real build where it lives, since a server reads its settings from files beside
+    # it; the executable cannot be replaced while a previous server still runs.
+    if command == "serve" and file_exists(build_exe) and file_in_use(build_exe)
+        write_stderr(cat3("snailc: ", build_exe, " is in use; is the server still running?\n"))
+        exit(1)
+    let exe = command == "run" ? run_exe : build_exe
+
+    var manifest = ""
+    var header = ""
+    var unchanged = false
+    if builds
+        manifest = manifest_path(options.build_dir, command, exe)
+        header = manifest_header(&args)
+        unchanged = manifest_holds(manifest, header)
+    if unchanged
+        copy_files(options, exe)
+        if options.time
+            write_stderr(cat3("snailc: nothing changed (", int_text((now_ms() - clock) as i64), " ms)\n"))
+    else
+        # With debug information the C carries #line directives, so debug info and bounds-check
+        # panics name Snail lines; the line file is the C file build_c writes beside the executable.
+        var line_file = null_text()
+        if options.debug or options.debug_info
+            if command == "build" or command == "serve": line_file = change_extension(build_exe, ".c")
+            elif command == "run": line_file = change_extension(run_exe, ".c")
+        # C written by emit is kept and may be moved with its sources, so it names embedded files
+        # relative to its own folder, where clang looks first.
+        if command == "emit" and not options.split
+            let out = is_null(options.output) ? change_extension(entry, ".c") : options.output
+            options.embed_base = directory_name(full_path(out))
+        let c = compile_program(entry, options.debug, line_file, options)
+        # What the C compile reads is covered by the build steps' stamps, which the manifest lists.
+        watching = false
+        if options.time
+            write_stderr(cat3("snailc: front end ", int_text((now_ms() - clock) as i64), " ms\n"))
+
+        if command == "emit"
+            if options.split
+                # -o names a folder for the split build's files.
+                let dir = is_null(options.output) ? combine(directory_name(entry), "split") : options.output
+                make_dirs_for(dir)
+                for f in split_files
+                    write_text(combine(dir, f.name), f.text)
+                exit(0)
+            let path = is_null(options.output) ? change_extension(entry, ".c") : options.output
+            write_text(path, c)
+            exit(0)
+        if not build_c(c, exe, options)
+            show_at_snail_lines(entry, options)
+            exit(1)
+        write_manifest(manifest, header)
+
+    if command == "build": exit(0)
+    if command == "serve"
+        var serve_args: [..]str
+        serve_args.push("serve")
+        for x in run_args
+            serve_args.push(x)
+        exit(run_program(build_exe, serve_args.ptr[0..serve_args.len]))
+    if command == "run": exit(run_program(run_exe, run_args.ptr[0..run_args.len]))
+    write_stderr(cat3("unknown command '", command, "'\n"))
+    exit(2)

@@ -1,0 +1,565 @@
+# Checking of calls to built-in functions and methods, and of values printed through @display.
+
+use base/mem
+use base/text
+use base/error
+use check/types
+use check/builtin_types
+use check/type_interning
+use check/symbols
+use syntax/ast_types
+use syntax/ast_exprs
+use check/checker
+use check/scopes
+use check/relations
+use check/declarations
+use check/constants
+use check/lifetimes
+use check/statements
+use check/expressions
+use check/calls
+use check/shader_calls
+use check/gpu_calls
+use check/static_asserts
+use check/integer_builtins
+
+# The type a float built-in such as sqrt computes in. A float vector argument makes it that vector
+# type, computed lane by lane. Otherwise any f64 argument gives f64, then any f32 argument or a mix
+# of f16 and bf16 gives f32, then an f16 or bf16 argument gives its own type. Integer and untyped
+# arguments alone take the expected float type; failing that, untyped constants known at compile
+# time give an untyped float, and anything else gives f64.
+fn float_result(args: []*Expr, scope: *Scope, expected: *Ty, name: str, pos: Pos) -> *Ty
+    var want: *Ty = null
+    if expected != null and (is_prim_float(expected) or expected.kind == KVec and (expected as *VecTy).elem.is_float())
+        want = expected
+    for a in args
+        check_expr(a, scope, want)
+    var result: *Ty = null
+    var vt: *VecTy = null
+    for a in args
+        if a.ty.kind == KVec
+            vt = a.ty as *VecTy
+            break
+    var any_f64 = false
+    var any_f32 = false
+    var half: *Ty = null
+    var mixed_halves = false
+    var all_constants = true
+    for a in args
+        if a.ty == ty_f64: any_f64 = true
+        if a.ty == ty_f32: any_f32 = true
+        if is_half(a.ty)
+            if half != null and half != a.ty
+                mixed_halves = true
+            half = a.ty
+        if not (a.ty == ty_untyped_float or a.ty == ty_untyped_int): all_constants = false
+    if vt != null
+        if not vt.elem.is_float()
+            fail(pos, cat([name, " needs float vectors, not ", ty_name(vt as *Ty)]))
+        result = vt as *Ty
+    elif any_f64: result = ty_f64
+    elif any_f32 or mixed_halves: result = ty_f32
+    elif half != null: result = half
+    elif want != null and want.kind == KPrim: result = want
+    elif all_constants and all_comptime(args): result = ty_untyped_float
+    else: result = ty_f64
+    for a in args
+        var ok = false
+        if result.kind == KVec
+            ok = a.ty == result or is_prim_float(a.ty) or is_prim_int(a.ty)
+        else
+            ok = is_prim_float(a.ty) or is_prim_int(a.ty) or is_integer_like(a.ty) and a.ty.kind != KEnum
+        if not ok: fail(a.pos, cat([name, " needs numbers, not ", ty_name(a.ty)]))
+    return result
+
+# Whether every argument is known at compile time. It stops at the first that is not: is_comptime
+# can check the bodies of called functions, so testing further arguments would change what is
+# checked and when.
+fn all_comptime(args: []*Expr) -> bool
+    for a in args
+        if not is_comptime(a): return false
+    return true
+
+# Requires between lo and hi arguments.
+fn arity(c: *CallExpr, name: str, args: []*Expr, lo: int, hi: int)
+    if args.len < lo or args.len > hi
+        if lo == hi: fail(c.pos, cat(["'", name, "' takes ", int_text(lo), " argument(s)"]))
+        fail(c.pos, cat(["'", name, "' takes ", int_text(lo), " to ", int_text(hi), " arguments"]))
+
+# Checks every argument with the same expected type.
+fn each(args: []*Expr, scope: *Scope, want: *Ty)
+    for a in args
+        check_expr(a, scope, want)
+
+# The types print and format show directly. print shows a value of another type through its
+# @display method (see displayed).
+fn is_printable(t: *Ty) -> bool
+    return t == ty_str or t == ty_cstr or is_integer_like(t) or is_prim_float(t) or t == ty_bool
+
+# The expression print shows for a checked value: a call of its type's @display method when it has
+# one, else the value itself. The call is an ordinary method call and costs what the method costs.
+fn displayed(e: *Expr, scope: *Scope) -> *Expr
+    let method = display_method(e.ty)
+    if method == null: return e
+    let m = new_expr(EMember, sizeof(MemberExpr), e.pos) as *MemberExpr
+    m.target = e
+    m.name = method.name
+    let call = new_expr(ECall, sizeof(CallExpr), e.pos) as *CallExpr
+    call.callee = m as *Expr
+    check_method_call(call, m, method, null, scope, null)
+    m.member_kind = MMethod
+    m.info = call
+    m.ty = call.ty
+    return m as *Expr
+
+# Whether a format spec names a conversion, as any spec containing a letter does ("08x"). A
+# conversion prints the value's number rather than its @display text.
+fn names_conversion(spec: str) -> bool
+    if is_null(spec): return false
+    for i in 0..spec.len
+        let ch = spec[i]
+        if ch >= 'a' and ch <= 'z' or ch >= 'A' and ch <= 'Z': return true
+    return false
+
+# The type t points to, or null when t is not a pointer.
+fn ptr_elem(t: *Ty) -> *Ty
+    return t.kind == KPtr ? (t as *PtrTy).elem : null
+
+fn is_vec_of(t: *Ty, p: PrimKind) -> bool
+    return t.kind == KVec and (t as *VecTy).elem.prim == p
+
+# Checks a call of a built-in function or method and sets its result type. receiver is the value a
+# built-in method is called on (list.push, vec.store), and vec_type the type named before a
+# built-in such as f32x8.splat or f64.from_bits. c.ordered receives the arguments as written.
+fn check_builtin(c: *CallExpr, name: str, receiver: *Expr, cargs: []*Expr, has_cargs: bool, scope: *Scope,
+        expected: *Ty, vec_type: *Ty)
+    c.call_kind = CBuiltin
+    c.builtin = name
+    c.receiver = receiver
+    if has_cargs and not (name == "alloc" or name == "alloc_large" or name == "shared_memory")
+        fail(c.pos, cat(["'", name, "' takes no compile-time arguments"]))
+    # shader() takes its stage as a named argument, so it is checked before the rule that
+    # built-ins take plain arguments.
+    if name == "shader"
+        check_shader(c)
+        return
+    for a in c.args
+        if not is_null(a.name) or a.is_ref: fail(c.pos, cat(["'", name, "' takes plain arguments"]))
+
+    let n = c.args.len
+    let argp = take(n * 8 + 8) as **Expr
+    for i, a in c.args
+        argp[i] = a.value
+    let args = argp[0..n]
+
+    if check_gpu_builtin(c, name, args, cargs, has_cargs, scope, expected)
+        c.ordered.clear()
+        for a in args
+            c.ordered.push(a)
+        return
+    if check_integer_builtin(c, name, receiver, args, scope, expected): return
+
+    let fa = float_arity(name)
+    if fa > 0
+        arity(c, name, args, fa, fa)
+        c.ty = float_result(args, scope, expected, name, c.pos)
+        c.ordered.clear()
+        for a in args
+            c.ordered.push(a)
+        return
+
+    if name == "print" or name == "write"
+        arity(c, name, args, 0, 1)
+        each(args, scope, null)
+        if args.len == 1
+            args[0] = displayed(args[0], scope)
+        if args.len == 1 and not is_printable(args[0].ty)
+            fail(args[0].pos, cat(["cannot print a ", ty_name(args[0].ty)]))
+        c.ty = ty_void
+    elif name == "format"
+        # format(&buffer, "text {x}") writes what print would into a byte array or slice.
+        arity(c, name, args, 2, 2)
+        each(args, scope, null)
+        let t0 = args[0].ty
+        let into_array = t0.kind == KPtr and (t0 as *PtrTy).elem.kind == KArray and ((t0 as *PtrTy).elem as *ArrayTy).elem == ty_u8
+        if not (into_array or is_u8_slice(t0))
+            fail(args[0].pos, cat(["format writes into a byte buffer: format(&buffer, \"...\") with buffer: [N]u8, or a []u8, not ",
+                ty_name(t0)]))
+        # A value with a @display method shows through it, as print and interpolation show it.
+        args[1] = displayed(args[1], scope)
+        if not is_printable(args[1].ty)
+            fail(args[1].pos, cat(["cannot format a ", ty_name(args[1].ty)]))
+        c.ty = ty_str
+    elif name == "min" or name == "max"
+        arity(c, name, args, 2, 2)
+        check_expr(args[0], scope, expected)
+        check_expr(args[1], scope, args[0].ty == ty_untyped_int ? expected : args[0].ty)
+        c.ty = unify(args[0], args[1], c.pos)
+    elif name == "abs"
+        arity(c, name, args, 1, 1)
+        each(args, scope, expected)
+        let t0 = args[0].ty
+        if not (is_integer_like(t0) or is_prim_float(t0) or t0.kind == KVec)
+            fail(c.pos, "abs needs a number")
+        c.ty = is_prim_float(t0) or t0.kind == KVec ? t0 : t0 == ty_untyped_int ? ty_untyped_int : promote(t0)
+    elif name == "clamp"
+        arity(c, name, args, 3, 3)
+        each(args, scope, expected)
+        c.ty = unify(args[0], args[1], c.pos)
+        # unify reads only the types of its operands, so a placeholder literal carries the type
+        # of the first two arguments.
+        let zero_lit = new_expr(EInt, sizeof(IntLit), c.pos)
+        zero_lit.ty = c.ty
+        c.ty = unify(zero_lit, args[2], c.pos)
+    elif name == "dot4"
+        # dot4(acc, a, b) adds to each i32 lane of acc the four products of the unsigned bytes of
+        # a and the signed bytes of b in that lane, as VNNI's vpdpbusd does.
+        arity(c, name, args, 3, 3)
+        each(args, scope, null)
+        let t0 = args[0].ty
+        if not is_vec_of(t0, I32) or (t0 as *VecTy).lanes < 4 or (t0 as *VecTy).lanes > 16
+            fail(args[0].pos, cat(["dot4 adds into an i32x4, i32x8 or i32x16, not ", ty_name(t0)]))
+        let lanes = (t0 as *VecTy).lanes
+        if not is_vec_of(args[1].ty, U8) or (args[1].ty as *VecTy).lanes != 4 * lanes
+            fail(args[1].pos, cat(["dot4 needs a u8x", int_text(4 * lanes), " second, not ", ty_name(args[1].ty)]))
+        if not is_vec_of(args[2].ty, I8) or (args[2].ty as *VecTy).lanes != 4 * lanes
+            fail(args[2].pos, cat(["dot4 needs an i8x", int_text(4 * lanes), " third, not ", ty_name(args[2].ty)]))
+        c.ty = t0
+    elif name == "mul_high"
+        # mul_high(a, b) is the high 64 bits of the 128-bit product of two u64 values.
+        arity(c, name, args, 2, 2)
+        each(args, scope, ty_u64)
+        for arg in args
+            if not is_integer_like(arg.ty) or arg.ty.kind == KEnum or arg.ty.kind == KPacked
+                fail(arg.pos, cat(["mul_high needs integers, not ", ty_name(arg.ty)]))
+        c.ty = ty_u64
+    elif name == "now_ms"
+        arity(c, name, args, 0, 0)
+        c.ty = ty_f64
+    elif name == "now_ns"
+        arity(c, name, args, 0, 0)
+        c.ty = ty_i64
+    elif name == "prefetch"
+        arity(c, name, args, 1, 1)
+        each(args, scope, null)
+        if args[0].ty.kind != KPtr: fail(c.pos, "prefetch needs a pointer")
+        c.ty = ty_void
+    elif name == "alloc" or name == "alloc_large"
+        if not has_cargs or cargs.len != 1 or cargs[0].kind != ETypeArg
+            fail(c.pos, cat(["write ", name, "[Type](count)"]))
+        let ta = cargs[0] as *TypeOpExpr
+        let elem = resolve_type(ta.type)
+        # Indexing a pointer to an array indexes within that one array (see check_index), so the
+        # other arrays of the allocation would be out of reach.
+        if elem.kind == KArray
+            fail(c.pos, cat([name, " cannot hand out arrays: a pointer to an array indexes inside that one array; put the array in a struct"]))
+        arity(c, name, args, 1, 1)
+        each(args, scope, ty_i64)
+        if not is_integer_like(args[0].ty): fail(c.pos, "alloc needs a count")
+        c.cargs.clear()
+        c.cargs.push(cargs[0])
+        cargs[0].ty = meta_of(elem)
+        c.ty = ptr_of(elem)
+    elif name == "free" or name == "free_large"
+        arity(c, name, args, 1, 1)
+        each(args, scope, null)
+        if args[0].ty.kind != KPtr: fail(c.pos, cat([name, " needs a pointer"]))
+        c.ty = ty_void
+    elif name == "large_pages"
+        arity(c, name, args, 0, 0)
+        c.ty = ty_bool
+    elif name == "assert"
+        arity(c, name, args, 1, 1)
+        check_condition(args[0], scope)
+        c.ty = ty_void
+    elif name == "static_assert"
+        check_static_assert(c, args, scope)
+    elif name == "likely" or name == "unlikely"
+        # likely(c) and unlikely(c) are c's truth value, with a hint to the optimizer about which
+        # way c usually goes.
+        arity(c, name, args, 1, 1)
+        check_condition(args[0], scope)
+        c.ty = ty_bool
+    elif name == "unreachable"
+        arity(c, name, args, 0, 0)
+        c.ty = ty_void
+    elif name == "cycles"
+        arity(c, name, args, 0, 0)
+        c.ty = ty_u64
+    elif name == "panic"
+        arity(c, name, args, 1, 1)
+        each(args, scope, ty_str)
+        if args[0].ty != ty_str: fail(c.pos, "panic needs a message")
+        c.ty = ty_void
+    elif name == "exit"
+        arity(c, name, args, 1, 1)
+        each(args, scope, ty_i32)
+        c.ty = ty_void
+    elif name == "copy"
+        arity(c, name, args, 3, 3)
+        each(args, scope, null)
+        let d = ptr_elem(args[0].ty)
+        let s = ptr_elem(args[1].ty)
+        if d == null or s == null or d != s
+            fail(c.pos, "copy(destination, source, count) needs two pointers to the same type")
+        c.ty = ty_void
+    elif name == "zero"
+        arity(c, name, args, 1, 2)
+        each(args, scope, null)
+        if args[0].ty.kind != KPtr: fail(c.pos, "zero(pointer, count) needs a pointer")
+        c.ty = ty_void
+    elif name == "parse_int" or name == "parse_float" or name == "parse_hex"
+        arity(c, name, args, 1, 1)
+        each(args, scope, ty_str)
+        if args[0].ty != ty_str: fail(c.pos, cat([name, " needs a str"]))
+        c.ty = name == "parse_int" ? ty_i64 : name == "parse_float" ? ty_f64 : ty_u64
+    elif name == "pin"
+        # pin(mask) takes a bit per CPU, for the first 64 CPUs; pin(cpus) takes CPU numbers in an
+        # array, slice or list of ints, for any number of CPUs.
+        arity(c, name, args, 1, 1)
+        each(args, scope, ty_u64)
+        let t = args[0].ty
+        var elem: *Ty = null
+        if t.kind == KArray and (t as *ArrayTy).by == null: elem = (t as *ArrayTy).elem
+        if t.kind == KSlice: elem = (t as *SliceTy).elem
+        if t.kind == KList: elem = (t as *ListTy).elem
+        if elem != null and elem != ty_i32
+            fail(args[0].pos, cat(["pin takes CPU numbers as ints, not ", ty_name(elem)]))
+        if elem == null and not is_integer_like(t)
+            fail(c.pos, "pin needs a CPU mask, an integer with a bit per CPU, or the CPU numbers: pin([2, 3])")
+        c.ty = ty_void
+    elif name == "read_line"
+        arity(c, name, args, 0, 0)
+        let elems = take(16) as **Ty
+        elems[0] = ty_str
+        elems[1] = ty_bool
+        c.ty = tuple_of(elems[0..2])
+    elif name == "arg_count"
+        arity(c, name, args, 0, 0)
+        c.ty = ty_i32
+    elif name == "arg"
+        arity(c, name, args, 1, 1)
+        each(args, scope, ty_i32)
+        c.ty = ty_str
+    elif name == "flush"
+        arity(c, name, args, 0, 0)
+        c.ty = ty_void
+    elif name == "sleep_ms"
+        arity(c, name, args, 1, 1)
+        each(args, scope, ty_i32)
+        c.ty = ty_void
+    elif name == "cpu_count"
+        arity(c, name, args, 0, 0)
+        c.ty = ty_i32
+    elif name == "pext" or name == "pdep"
+        arity(c, name, args, 2, 2)
+        each(args, scope, ty_u64)
+        if not is_integer_like(args[0].ty) or not is_integer_like(args[1].ty)
+            fail(c.pos, cat([name, " needs two integers"]))
+        c.ty = ty_u64
+    elif name == "has_pext"
+        arity(c, name, args, 0, 0)
+        c.ty = ty_bool
+    elif name == "cpu_variant" or name == "build_date" or name == "version"
+        arity(c, name, args, 0, 0)
+        c.ty = ty_str
+    elif name == "tune_count"
+        arity(c, name, args, 0, 0)
+        c.ty = ty_i32
+    elif name == "tune_name" or name == "tune_default" or name == "tune_integer" or name == "tune_get"
+        arity(c, name, args, 1, 1)
+        check_expr(args[0], scope, ty_i32)
+        require_assignable(args[0], ty_i32)
+        c.ty = name == "tune_name" ? ty_str : name == "tune_integer" ? ty_bool : ty_f64
+    elif name == "tune_set"
+        arity(c, name, args, 2, 2)
+        check_expr(args[0], scope, ty_i32)
+        require_assignable(args[0], ty_i32)
+        check_expr(args[1], scope, ty_f64)
+        require_assignable(args[1], ty_f64)
+        c.ty = ty_void
+    elif name == "embed"
+        arity(c, name, args, 1, 1)
+        if not is_plain_str(args[0])
+            fail(c.pos, "embed needs the file's name in quotes: embed(\"font.bin\")")
+        let file = args[0] as *StrLit
+        file.ty = ty_str
+        let path = take(sizeof(str)) as *str
+        path[0] = named_file(file, c.pos)
+        c.builtin_data = path
+        c.ty = slice_of(ty_u8)
+    elif starts_with(name, "list.")
+        # List methods modify the list, so a list held by value must be assignable; one reached
+        # through a pointer always is.
+        if receiver.ty.kind == KList
+            require_lvalue(receiver, scope)
+        let lt = (receiver.ty.kind == KPtr ? (receiver.ty as *PtrTy).elem : receiver.ty) as *ListTy
+        if name == "list.push"
+            arity(c, name, args, 1, 1)
+            each(args, scope, lt.elem)
+            require_assignable(args[0], lt.elem)
+            if lt.elem.kind == KFn
+                require_keepable(args[0])
+            c.ty = ty_void
+        elif name == "list.remove" or name == "list.reserve" or name == "list.resize"
+            arity(c, name, args, 1, 1)
+            each(args, scope, null)
+            if not is_integer_like(args[0].ty)
+                fail(args[0].pos, cat(["'", name[5..name.len], "' needs an integer, not ", ty_name(args[0].ty)]))
+            c.ty = name == "list.remove" ? lt.elem : ty_void
+        else
+            arity(c, name, args, 0, 0)
+            c.ty = name == "list.pop" ? lt.elem : name == "list.add" ? ptr_of(lt.elem) : ty_void
+    elif name == "sort"
+        # sort on a list, slice or array orders its items in place and keeps equal items in order:
+        # by < for numbers, enums and str, or by a comparison that is true when its first argument
+        # must come before its second.
+        arity(c, name, args, 0, 1)
+        let base = receiver.ty.kind == KPtr ? (receiver.ty as *PtrTy).elem : receiver.ty
+        if receiver.ty.kind == KArray
+            require_lvalue(receiver, scope)
+        let elem = (base.kind == KList ? (base as *ListTy).elem : base.kind == KSlice ? (base as *SliceTy).elem :
+            (base as *ArrayTy).elem)
+        if elem.kind == KArray
+            fail(c.pos, "sort cannot move arrays, since C cannot assign them; put each array in a struct")
+        if args.len == 0
+            if not (is_integer_like(elem) and elem.kind != KPacked or is_prim_float(elem) and not is_half(elem) or elem == ty_str)
+                fail(c.pos, cat(["sort() orders numbers, enums and str; give a comparison to sort ", ty_name(elem),
+                    ", as in sort(|a, b| a.key < b.key)"]))
+        else
+            let params = take(16) as **Ty
+            params[0] = elem
+            params[1] = elem
+            let ft = fn_ty_of(params[0..2], ty_bool, false)
+            check_expr(args[0], scope, ft)
+            require_assignable(args[0], ft)
+        c.ty = ty_void
+    elif name == "pop"
+        # x.pop() clears the lowest set bit of an integer variable and gives its position, so x
+        # needs an address.
+        arity(c, name, args, 0, 0)
+        require_lvalue(receiver, scope)
+        if receiver.kind == EMember and (receiver as *MemberExpr).member_kind == MPackedField
+            fail(c.pos, "pop needs a variable; a packed field has no address")
+        if receiver.ty.kind == KPtr
+            fail(c.pos, "pop needs an integer variable, not a pointer to one")
+        let index = bit_index_of(receiver.ty)
+        c.ty = index != null ? index : ty_i32
+    elif name == "vec.splat"
+        let vt = vec_type as *VecTy
+        arity(c, name, args, 1, 1)
+        each(args, scope, vt.elem as *Ty)
+        require_assignable(args[0], vt.elem as *Ty)
+        c.ty = vec_type
+    elif name == "float.from_bits"
+        # from_bits on a float type, as in f32.from_bits, reads the bits as that type, so a float
+        # converted to bits and back is unchanged, NaN payloads included.
+        let bits = vec_type == ty_f32 ? ty_u32 : is_half(vec_type) ? ty_u16 : ty_u64
+        arity(c, name, args, 1, 1)
+        each(args, scope, bits)
+        if not is_integer_like(args[0].ty) or args[0].ty.kind == KEnum or args[0].ty.kind == KPacked
+            fail(args[0].pos, cat(["from_bits needs the bits as an integer, a ", ty_name(bits), " for ", ty_name(vec_type),
+                ", not ", ty_name(args[0].ty)]))
+        c.ty = vec_type
+    elif name == "vec.load"
+        let vt = vec_type as *VecTy
+        arity(c, name, args, 1, 1)
+        each(args, scope, null)
+        let lp = ptr_elem(args[0].ty)
+        if lp == null or lane_bits(lp) != vt.elem.bits()
+            fail(c.pos, cat([ty_name(vec_type), ".load needs a pointer to ", int_text(vt.elem.bits()), "-bit values"]))
+        c.ty = vec_type
+    elif name == "vec.store"
+        let vt = receiver.ty as *VecTy
+        arity(c, name, args, 1, 1)
+        each(args, scope, null)
+        let sp = ptr_elem(args[0].ty)
+        if sp == null or lane_bits(sp) != vt.elem.bits()
+            fail(c.pos, cat(["store needs a pointer to ", int_text(vt.elem.bits()), "-bit values"]))
+        c.ty = ty_void
+    elif name == "vec.compress_store"
+        let vt = receiver.ty as *VecTy
+        arity(c, name, args, 2, 2)
+        each(args, scope, null)
+        let cp = ptr_elem(args[0].ty)
+        if cp == null or lane_bits(cp) != vt.elem.bits()
+            fail(c.pos, cat(["compress_store needs a pointer to ", int_text(vt.elem.bits()), "-bit values"]))
+        if not is_integer_like(args[1].ty)
+            fail(c.pos, "compress_store needs a mask: an integer with a bit per lane")
+        c.ty = ty_i32
+    elif name == "atomic_load" or name == "atomic_load_acquire"
+        arity(c, name, args, 1, 1)
+        each(args, scope, null)
+        let ap = ptr_elem(args[0].ty)
+        if ap == null or not (is_integer_like(ap) or ap == ty_bool or is_half(ap))
+            fail(c.pos, cat([name, " needs a pointer to an integer, bool, f16 or bf16"]))
+        c.ty = ap
+    elif name == "atomic_store" or name == "atomic_store_release" or name == "atomic_add" or name == "atomic_or" or name == "atomic_and" or name == "atomic_xor" or name == "atomic_swap" or name == "atomic_min" or name == "atomic_max"
+        arity(c, name, args, 2, 2)
+        check_expr(args[0], scope, null)
+        let sp2 = ptr_elem(args[0].ty)
+        let stores = name == "atomic_store" or name == "atomic_store_release"
+        # atomic_add also adds floats, which GPU reductions need. The stores and atomic_swap take
+        # f16 and bf16 too, moving their bits.
+        let float_ok = name == "atomic_add" and sp2 != null and is_prim_float(sp2)
+        let half_ok = (stores or name == "atomic_swap") and is_half(sp2)
+        if sp2 == null or not (is_integer_like(sp2) or sp2 == ty_bool or float_ok or half_ok)
+            fail(c.pos, cat([name, name == "atomic_add" ? " needs a pointer to an integer, float or bool" : stores or name == "atomic_swap" ? " needs a pointer to an integer, bool, f16 or bf16" : " needs a pointer to an integer or bool"]))
+        if (name == "atomic_or" or name == "atomic_and" or name == "atomic_xor" or name == "atomic_min" or name == "atomic_max") and sp2 == ty_bool
+            fail(c.pos, cat([name, " needs a pointer to an integer"]))
+        check_expr(args[1], scope, sp2)
+        require_assignable(args[1], sp2)
+        # Each read-modify-write operation gives the value held before it; a store gives nothing.
+        c.ty = stores ? ty_void : sp2
+    elif name == "atomic_fence"
+        arity(c, name, args, 0, 0)
+        c.ty = ty_void
+    elif name == "atomic_cas"
+        # atomic_cas(&x, expected, desired) stores desired if x holds expected, and gives whether
+        # it did.
+        arity(c, name, args, 3, 3)
+        check_expr(args[0], scope, null)
+        let cp2 = ptr_elem(args[0].ty)
+        if cp2 == null or not (is_integer_like(cp2) or cp2 == ty_bool or cp2.kind == KPtr or is_half(cp2))
+            fail(c.pos, "atomic_cas needs a pointer to an integer, bool, pointer, f16 or bf16")
+        for i in 1..3
+            check_expr(args[i], scope, cp2)
+            require_assignable(args[i], cp2)
+        c.ty = ty_bool
+    elif name == "spawn"
+        # spawn(work, data) runs work(data) on a new thread and gives the thread's handle. work
+        # must name a function that takes one pointer and returns nothing.
+        arity(c, name, args, 2, 2)
+        var target: *FnSym = null
+        if args[0].kind == EName
+            target = ck.functions.get((args[0] as *NameExpr).name) as *FnSym
+        if target == null
+            fail(c.pos, "spawn needs a function name and a pointer: spawn(work, data)")
+        let fname = args[0] as *NameExpr
+        if target.cparams.len > 0 or target.params.len != 1 or target.params[0].ty.kind != KPtr or target.params[0].is_ref or target.ret != ty_void
+            fail(c.pos, cat(["a spawned function takes one pointer and returns nothing: fn ", fname.name,
+                "(data: *T)"]))
+        check_expr(args[1], scope, target.params[0].ty)
+        require_assignable(args[1], target.params[0].ty)
+        c.fn_sym = target
+        refer_fn(fname.pos, target, target.display())
+        fname.name_kind = NFunction
+        fname.target = target
+        fname.ty = ty_void
+        c.ty = ty_u64
+    elif name == "join"
+        arity(c, name, args, 1, 1)
+        each(args, scope, ty_u64)
+        if not is_integer_like(args[0].ty): fail(c.pos, "join needs a thread handle from spawn")
+        c.ty = ty_void
+    elif name == "lock" or name == "unlock"
+        arity(c, name, args, 1, 1)
+        each(args, scope, null)
+        if ptr_elem(args[0].ty) != ty_i32
+            fail(c.pos, cat([name, " needs a pointer to an int used as the lock"]))
+        c.ty = ty_void
+    else
+        fail(c.pos, cat(["unknown built-in '", name, "'"]))
+    c.ordered.clear()
+    for a in args
+        c.ordered.push(a)

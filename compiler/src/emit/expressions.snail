@@ -1,0 +1,541 @@
+# Expression emission: operators, members, indexing and conversions.
+
+use base/mem
+use base/text
+use base/error
+use base/paths
+use syntax/tokens
+use syntax/lexer
+use check/types
+use check/builtin_types
+use check/symbols
+use syntax/ast_exprs
+use check/relations
+use check/constants
+use check/lifetimes
+use check/eval
+use emit/emitter
+use emit/functions
+use emit/statements
+use emit/array_values
+use emit/defaults
+
+# A condition, without the outer parentheses the caller writes itself.
+fn em_cond(e: *Expr) -> str
+    return strip_parens(em_expr(e, ty_bool))
+
+# s without its outer parentheses when they enclose all of it. A statement expression, ({ ... }),
+# keeps them, as they are part of its syntax.
+fn strip_parens(s: str) -> str
+    if s.len > 1 and s[0] == '(' and not starts_with(s, "({{") and balanced(s)
+        return s[1..s.len - 1]
+    return s
+
+# Whether the outer parentheses of s enclose all of it.
+fn balanced(s: str) -> bool
+    var depth = 0
+    for i in 0..s.len
+        if s[i] == '(': depth += 1
+        elif s[i] == ')': depth -= 1
+        if depth == 0 and i < s.len - 1: return false
+    return true
+
+fn is_array_const(e: *Expr) -> bool
+    let c = const_sym_of(e)
+    return c != null and c.is_array
+
+# Whether e names an extern C constant. Such expressions are not folded, so the C keeps the
+# constant's name and reads like the header.
+fn names_extern_const(e: *Expr) -> bool
+    match e.kind
+        EName
+            let c = const_sym_of(e)
+            return c != null and c.is_extern()
+        EBinary
+            let b = e as *BinaryExpr
+            return names_extern_const(b.left) or names_extern_const(b.right)
+        EUnary: return names_extern_const((e as *UnaryExpr).operand)
+        ECast: return names_extern_const((e as *CastExpr).value)
+        ETernary
+            let t = e as *TernaryExpr
+            return names_extern_const(t.cond) or names_extern_const(t.then) or names_extern_const(t.otherwise)
+        else: return false
+
+# Records a C constant's declared value for a _Static_assert. em.extern_checks stays sorted by
+# name, then value, without duplicates.
+fn add_extern_check(name: str, value: str)
+    var at = em.extern_checks.len
+    for i in 0..em.extern_checks.len
+        let x = em.extern_checks[i]
+        var c = compare_ordinal(x.name, name)
+        if c == 0
+            c = compare_ordinal(x.value, value)
+        if c == 0: return
+        if c > 0
+            at = i
+            break
+    em.extern_checks.push(ExternCheck(name, value))
+    var k = em.extern_checks.len - 1
+    while k > at
+        em.extern_checks[k] = em.extern_checks[k - 1]
+        k -= 1
+    em.extern_checks[at] = ExternCheck(name, value)
+
+fn em_expr(e: *Expr, want: *Ty) -> str
+    # f16 and bf16 are structs in C, so a conversion to or from one is written out wherever a
+    # value of another numeric type is wanted. An untyped constant takes the wanted type directly.
+    if want != null and want != e.ty and (is_half(want) or is_half(e.ty))
+        if e.ty != ty_untyped_float and e.ty != ty_untyped_int and half_convertible(e.ty) and half_convertible(want)
+            return convert_half(em_expr(e, null), e.ty, want)
+    # An array or a list converts to a slice wherever a slice is wanted: an argument, a field, a
+    # variable.
+    if want != null and want.kind == KSlice and (e.ty.kind == KArray or e.ty.kind == KList)
+        return coerce(e, want)
+    # A cstr converts to a str, measured with strlen, wherever a str is wanted. A null cstr gives
+    # an empty str.
+    if want == ty_str and e.ty == ty_cstr
+        em.uses_cstr = true
+        return cat3("({{ cstr sn_c_ = ", em_expr(e, null),
+            "; (str){{ (u8 *)sn_c_, sn_c_ ? (i64)strlen(sn_c_) : 0 }; })")
+    # Compile-time values are folded to literals, except strings, array constants and
+    # expressions naming extern constants. An untyped constant takes the wanted numeric type.
+    if e.kind != EStr and not is_array_const(e) and not names_extern_const(e) and is_comptime(e)
+        let folded = eval(e, em.env, 0)
+        if folded.ty != null
+            var t = e.ty
+            if (t == ty_untyped_int or t == ty_untyped_float) and want != null and (is_integer_like(want)
+                    or is_prim_float(want)) and want.kind != KEnum
+                t = want
+            return literal(convert_value(folded, t), t)
+
+    match e.kind
+        ENull
+            if want != null and want.kind == KFn
+                need_type(want)
+                return cat3("((", c_type(want), "){{ 0 })")
+            return "NULL"
+        ELambda: return em_lambda(e as *LambdaExpr)
+        EMatch
+            # The subject is evaluated once, into a temporary, and each arm's labels are tested in
+            # turn. Without an else, the last arm is the fallback.
+            let me = e as *MatchExpr
+            let st = concrete(me.subject.ty)
+            let t = temp()
+            var conds: [..]str
+            var values: [..]str
+            for a in me.arms
+                var cond: Text
+                for j, l in a.labels
+                    if j > 0
+                        cond.add(" || ")
+                    cond.add(t)
+                    cond.add(" == ")
+                    cond.add(em_expr(l, st))
+                conds.push(cond.done())
+                cond.free_all()
+                values.push(em_expr(a.value, me.ty))
+            var chain = me.else_value != null ? em_expr(me.else_value, me.ty) : values[values.len - 1]
+            let last = me.else_value != null ? conds.len : conds.len - 1
+            var k = last - 1
+            while k >= 0
+                chain = cat6("(", conds[k], ") ? ", paren(values[k]), " : ", paren(chain))
+                k -= 1
+            need_type(me.ty)
+            let head = cat6("({{ ", c_type(st), " ", t, " = ", em_expr(me.subject, st))
+            let r = cat10(head, "; ", c_type(me.ty), " ", t, "_v = ", chain, "; ", t, "_v; })")
+            conds.free()
+            values.free()
+            return r
+        EStr
+            let s = e as *StrLit
+            if em.device: fail(s.pos, "GPU code (a @kernel and the functions it calls) has no strings")
+            if s.is_interpolated(): fail(s.pos, "an interpolated string can only be printed")
+            if want == ty_cstr: return c_string(s.parts[0].text)
+            return str_const(s.parts[0].text)
+        ESizeOf
+            let so = e as *TypeOpExpr
+            need_type(so.measured)
+            if so.measure == MeasureAlign: return cat3("((i64)_Alignof(", c_type(so.measured), "))")
+            if so.measure == MeasureOffset
+                return cat5("((i64)offsetof(", c_type(so.measured), ", ", so.field_cname, "))")
+            return cat3("((i64)sizeof(", c_type(so.measured), "))")
+
+        EName
+            let n = e as *NameExpr
+            match n.name_kind
+                NLocal
+                    let l = n.target as *LocalSym
+                    let v = em.env.get(l)
+                    if v.ty != null: return literal(v, l.ty)
+                    if em.reached.has_id(l as u64): return cat3("(*sn_env->", l.cname, ")")
+                    return l.is_ref ? cat3("(*", l.cname, ")") : l.cname
+                NSelfField: return cat2("self->", (n.target as *FieldInfo).cname)
+                NGlobal
+                    let g = n.target as *GlobalSym
+                    if em.device or g.is_shared: return device_global(g, n.pos)
+                    return g.cname
+                NFunctionValue
+                    if em.device
+                        fail(n.pos, cat(["GPU code (a @kernel and the functions it calls) has no function values; call '", n.name, "' directly"]))
+                    if n.ty.kind == KCFn
+                        need_type(n.ty)
+                        var none: []Value
+                        return cat4("((", c_type(n.ty), ")", cat2(require(n.target as *FnSym, none).cname, ")"))
+                    return function_value(n.target as *FnSym, n.ty)
+                NConst
+                    let c = n.target as *ConstSym
+                    if em.device: return device_const(c, n.pos)
+                    if c.is_string and want == ty_cstr
+                        em.uses_cstr = true
+                        return cat3("((cstr)", c.cname, ".ptr)")
+                    if c.is_extern() and c.value.ty != null
+                        add_extern_check(c.cname, literal(c.value, c.ty))
+                    return c.cname
+            fail(n.pos, cat(["'", n.name, "' is not a value"]))
+
+        EMember: return em_member(e as *MemberExpr)
+        EIndex: return em_index(e as *IndexExpr)
+        ECall: return em_call(e as *CallExpr)
+        EUnary
+            let u = e as *UnaryExpr
+            if u.op_call != null: return em_call(u.op_call)
+            if u.op == Not: return cat3("(!", paren(em_expr(u.operand, null)), ")")
+            if u.op == Minus and is_half(u.ty): return half_negate(em_expr(u.operand, null), u.ty)
+            if u.op == Minus and is_half_vec(u.ty)
+                need_type(u.ty)
+                return half_vector_negate(u.ty as *VecTy, em_expr(u.operand, null))
+            if u.op == Minus: return cat3("(-", paren(em_expr(u.operand, null)), ")")
+            return cat3("(~", paren(em_expr(u.operand, bit_index_of(u.ty) != null ? u.ty : null)), ")")
+        EBinary: return em_binary(e as *BinaryExpr)
+        ETernary
+            let t = e as *TernaryExpr
+            if is_comptime(t.cond)
+                let c0 = eval(t.cond, em.env, 0)
+                if c0.ty != null: return em_expr(c0.is_true() ? t.then : t.otherwise, t.ty)
+            return cat7("(", em_expr(t.cond, ty_bool), " ? ", em_expr(t.then, t.ty), " : ",
+                em_expr(t.otherwise, t.ty), ")")
+        ECast
+            let cast = e as *CastExpr
+            if (is_half(cast.ty) or is_half(cast.value.ty)) and half_convertible(cast.ty) and half_convertible(cast.value.ty)
+                return convert_half(em_expr(cast.value, null), cast.value.ty, cast.ty)
+            if cast.ty == ty_bool: return cat3("(", paren(em_expr(cast.value, null)), " != 0)")
+            need_type(cast.ty)
+            if cast.ty.kind == KVec and cast.value.ty.kind == KVec and (is_half_vec(cast.ty) or is_half_vec(cast.value.ty))
+                return half_vector_cast(cast.value, cast.ty as *VecTy)
+            if cast.ty.kind == KVec and cast.value.ty.kind == KVec
+                let to_vec = cast.ty as *VecTy
+                let from_vec = cast.value.ty as *VecTy
+                need_type(cast.value.ty)
+                # With the same lane count each lane is converted; a vector of the same size with
+                # a different lane count is reinterpreted bit for bit.
+                if from_vec.lanes == to_vec.lanes
+                    return cat5("__builtin_convertvector(", em_expr(cast.value, null), ", ", ty_name(cast.ty), ")")
+                return cat5("__builtin_bit_cast(", ty_name(cast.ty), ", ", em_expr(cast.value, null), ")")
+            # A str and a byte slice are distinct C types, so the value is rebuilt from its pointer
+            # and length.
+            if cast.ty == ty_str and cast.value.ty.kind == KSlice or cast.ty.kind == KSlice and cast.value.ty == ty_str
+                need_type(cast.value.ty)
+                let t = temp()
+                return cat12("({{ ", c_type(cast.value.ty), " ", t, " = ", em_expr(cast.value, null),
+                    "; (", c_type(cast.ty), "){{ (u8 *)", t, ".ptr, ", cat3(t, ".len }; })", ""))
+            return cat4("((", c_type(cast.ty), ")", cat2(paren(em_expr(cast.value, null)), ")"))
+        ETuple
+            let tu = e as *ListExpr
+            let tt = (want != null and want.kind == KTuple ? want : tu.ty) as *TupleTy
+            need_type(tt as *Ty)
+            var b: Text
+            b.add("((")
+            b.add(c_type(tt as *Ty))
+            b.add("){{ ")
+            for i, item in tu.items
+                if i > 0
+                    b.add(", ")
+                b.add(em_expr(item, tt.elems[i]))
+            b.add(" })")
+            let r = b.done()
+            b.free_all()
+            return r
+        EArray
+            let al = e as *ListExpr
+            let at = al.ty as *ArrayTy
+            if not is_plain_array_lit(al): return rows_value(al, at)
+            # An array of arrays is written with its full C type, Vec3 [4][3], since C puts the
+            # outer length first; a flat array takes its length from the initializer.
+            if at.elem.kind == KArray
+                return cat4("((", c_type(al.ty), ")", cat2(array_init(al, at), ")"))
+            return cat4("((", c_type(at.elem), "[])", cat2(array_init(al, at), ")"))
+        ENew
+            let pt = e.ty as *PtrTy
+            need_type(pt.elem)
+            if has_defaults(pt.elem): return defaulted_memory("sn_alloc", pt.elem, null_text())
+            return cat5("((", c_type(e.ty), ")sn_alloc(sizeof(", c_type(pt.elem), ")))")
+        EAddrOf
+            let a = e as *OperandExpr
+            if a.operand.kind == EName and (a.operand as *NameExpr).name_kind == NLocal
+                let r = (a.operand as *NameExpr).target as *LocalSym
+                if r.is_ref: return ref_pointer(r)
+            return cat3("(&", em_expr(a.operand, null), ")")
+        EDeref: return cat3("(*", paren(em_expr((e as *OperandExpr).operand, null)), ")")
+    fail(e.pos, "cannot emit this expression")
+    return ""
+
+fn is_word_byte(c: u8) -> bool
+    return is_ascii_letter(c) or is_digit(c) or c == '_' or c >= 0x80
+
+# s in parentheses, unless it is a name or member chain (a.b, a->b) or already fully
+# parenthesized.
+fn paren(s: str) -> str
+    if s.len > 0 and is_word_byte(s[0])
+        var plain = true
+        for i in 0..s.len
+            let c = s[i]
+            if not (is_word_byte(c) or c == '.' or c == '>' or c == '-')
+                plain = false
+                break
+        if plain: return s
+    if s.len > 0 and s[0] == '(' and balanced(s): return s
+    return cat3("(", s, ")")
+
+fn em_member(m: *MemberExpr) -> str
+    match m.member_kind
+        MField: return cat3(em_expr(m.target, null), m.through_pointer ? "->" : ".", (m.info as *FieldInfo).cname)
+        MTupleField: return cat4(em_expr(m.target, null), m.through_pointer ? "->" : ".", "_", int_text(m.tuple_index))
+        MPackedField: return packed_get(em_expr(m.target, null), m.info as *PackedFieldInfo)
+        MMethod: return em_call(m.info as *CallExpr)
+        MBuiltin
+            let t = m.target.ty
+            if m.name == "sum"
+                let widened = widened_sum(m)
+                if widened.len > 0: return widened
+            let x = em_expr(m.target, null)
+            let name = m.name
+            # A float's .bits is its IEEE 754 representation; an untyped float is read as an f64.
+            if is_prim_float(t)
+                if is_half(t): return cat3("(", paren(x), ").bits")
+                if t == ty_f32: return cat3("__builtin_bit_cast(u32, ", strip_parens(x), ")")
+                return cat3("__builtin_bit_cast(u64, ", t == ty_f64 ? strip_parens(x) : cat2("(f64)", paren(x)), ")")
+            if t.kind == KSlice or t == ty_str: return cat3(paren(x), ".", name)
+            if t.kind == KList or t.kind == KPtr and ((t as *PtrTy).elem.kind == KList
+                    or (t as *PtrTy).elem.kind == KSlice)
+                return cat3(paren(x), m.through_pointer ? "->" : ".", name)
+            # An array's length is constant. One that was not folded belongs to an array a call
+            # produces, so the call still runs and its result is discarded.
+            if t.kind == KArray
+                return name == "len" ? cat5("((void)", paren(x), ", (i64)", int_text((t as *ArrayTy).length), ")") : x
+            if t.kind == KVec
+                let vt = t as *VecTy
+                need_type(t)
+                let vn = ty_name(t)
+                if name == "bits": return cat5("sn_vmask_", vn, "(", x, ")")
+                if is_half_vec(t) and (name == "sum" or name == "min" or name == "max")
+                    return half_vector_reduce(vt, name, x)
+                # clang's __builtin_reduce_add accepts only integer vectors, so float lanes are
+                # added one at a time, in lane order.
+                if name == "sum" and is_prim_float(vt.elem as *Ty)
+                    return cat(["({{ ", vn, " sn_sum_v = ", x, "; ", c_type(vt.elem as *Ty),
+                        " sn_sum = sn_sum_v[0]; for (int sn_i = 1; sn_i < ", int_text(vt.lanes),
+                        "; sn_i++) sn_sum += sn_sum_v[sn_i]; sn_sum; })"])
+                if name == "sum": return cat3("__builtin_reduce_add(", x, ")")
+                if name == "min": return cat3("__builtin_reduce_min(", x, ")")
+                if name == "max": return cat3("__builtin_reduce_max(", x, ")")
+                if name == "any": return cat5("(sn_vmask_", vn, "(", x, ") != 0)")
+                let mask: u64 = vt.lanes == 64 ? 0xFFFFFFFFFFFFFFFF : (1 << vt.lanes) - 1
+                return cat7("(sn_vmask_", vn, "(", x, ") == ", hex_text(mask), "ULL)")
+            # .first and .last of a @bits set are bit positions, cast to the set's index type.
+            let cast = (name == "first" or name == "last") and m.ty != ty_i32 ? cat3("(", c_type(m.ty), ")") : ""
+            if name == "count": return cat3("sn_popcount(", x, ")")
+            if name == "first": return cat4(cast, "sn_ctz(", x, ")")
+            if name == "last": return cat4(cast, "(63 - sn_clz(", x, "))")
+            if name == "many": return cat3("sn_many(", x, ")")
+            if name == "swap_bytes"
+                let bits = repr(t).bits()
+                if bits == 64: return cat3("__builtin_bswap64(", x, ")")
+                if bits == 32: return cat3("__builtin_bswap32(", x, ")")
+                if bits == 16: return cat3("__builtin_bswap16(", x, ")")
+                return x
+            if name == "any": return cat3("(", paren(x), " != 0)")
+            return cat3("(", paren(x), " == 0)")
+    fail(m.pos, "cannot emit this member")
+    return ""
+
+# (v as i32xN).sum for an i16xN vector v, N from 8 to 64, as sn_sum_i16_N (runtime/snail_simd.h):
+# pmaddwd against a vector of ones adds adjacent lane pairs into i32 lanes, doing the sign
+# extension and half the additions in one instruction. The sum of two i16 values always fits an
+# i32, so the result equals the widened sum. Returns "" when the pattern does not apply.
+fn widened_sum(m: *MemberExpr) -> str
+    if m.target.kind != ECast or m.target.ty.kind != KVec: return ""
+    let cast = m.target as *CastExpr
+    if cast.value.ty.kind != KVec: return ""
+    let from = cast.value.ty as *VecTy
+    let to = cast.ty as *VecTy
+    if from.elem as *Ty != ty_i16 or from.lanes != to.lanes or is_prim_float(to.elem as *Ty) or to.elem.bits() != 32
+        return ""
+    if from.lanes != 8 and from.lanes != 16 and from.lanes != 32 and from.lanes != 64: return ""
+    need_type(cast.value.ty)
+    em.uses_simd = true
+    let lanes = int_text(from.lanes)
+    return cat(["((", c_type(to.elem as *Ty), ")sn_sum_i16_", lanes, "(__builtin_bit_cast(sn_vi16x",
+        lanes, ", ", em_expr(cast.value, null), ")))"])
+
+# Reads a packed field by shift and mask. A signed field is shifted to the top of 64 bits and
+# arithmetically shifted back down, which sign-extends it.
+fn packed_get(holder: str, f: *PackedFieldInfo) -> str
+    let h = paren(holder)
+    let mask: u64 = f.width == 64 ? 0xFFFFFFFFFFFFFFFF : (1 << f.width) - 1
+    if f.ty == ty_bool: return cat5("(((", h, " >> ", int_text(f.offset), ") & 1) != 0)")
+    let signed = is_integer_like(f.ty) and repr(f.ty).is_signed()
+    let type = c_type(f.ty)
+    if signed
+        return cat9("((", type, ")(((i64)((u64)", h, " << ", int_text(64 - f.offset - f.width),
+            ")) >> ", int_text(64 - f.width), "))")
+    if f.offset == 0 and f.width >= repr(f.ty).bits(): return cat5("((", type, ")", h, ")")
+    if f.offset == 0: return cat7("((", type, ")(", h, " & ", hex_text(mask), "))")
+    return cat9("((", type, ")((", h, " >> ", int_text(f.offset), ") & ", hex_text(mask), "))")
+
+fn em_index(ix: *IndexExpr) -> str
+    let target = ix.target
+    var t = target.ty
+    var x = em_expr(target, null)
+    if t.kind == KPtr and ((t as *PtrTy).elem.kind == KList or (t as *PtrTy).elem.kind == KSlice)
+        x = cat3("(*", paren(x), ")")
+        t = (t as *PtrTy).elem
+
+    if ix.indices[0].kind == ERange
+        let r = ix.indices[0] as *RangeExpr
+        let lo = em_expr(r.lo, ty_i64)
+        let hi = em_expr(r.hi, ty_i64)
+        if ix.ty == ty_str: return cat7("sn_str_slice(", x, ", ", lo, ", ", hi, ")")
+        if ix.ty.kind == KSlice
+            need_type(ix.ty)
+            # Through a pointer to an array, the slice starts at the array's first item.
+            var ptr = x
+            if t.kind == KSlice or t.kind == KList or t == ty_str
+                ptr = cat2(paren(x), ".ptr")
+            elif t.kind == KPtr and (t as *PtrTy).elem.kind == KArray
+                ptr = cat3("(*", paren(x), ")")
+            if not calls_something(r.lo)
+                return cat12("((", c_type(ix.ty), "){{ ", paren(ptr), " + ", paren(lo), ", ",
+                    paren(hi), " - ", paren(lo), " })", "")
+            # The start is used twice, so a start that calls something is evaluated once, into a
+            # temporary, after the sliced value.
+            let p = temp()
+            let h = temp()
+            return cat12("({{ __auto_type ", p, " = ", ptr, "; i64 ", h, " = ", lo, "; (", c_type(ix.ty),
+                "){{ ", cat2(p, cat9(" + ", h, ", ", paren(hi), " - ", h, " }; })", "", "")))
+
+    var index = em_expr(ix.indices[0], null)
+    # A checked index also reads the length, so a sequence that a call produces is evaluated
+    # once, into a temporary.
+    if em.debug and (t.kind == KSlice or t.kind == KList) and calls_something(target)
+        let items = temp()
+        let spot = temp()
+        need_type(t)
+        return cat12("(*({{ ", c_decl(t, items), " = ", x, "; i64 ", spot, " = ", index, "; &",
+            items, ".ptr[sn_check(", cat5(spot, ", ", items, ".len)]; }))", ""))
+    # An index that calls something may grow the list being indexed, which can move its items, so
+    # the index is evaluated before the items pointer is read.
+    if t.kind == KList and calls_something(ix.indices[0])
+        let h = temp()
+        let spot = em.debug ? cat5("sn_check(", h, ", ", paren(x), ".len)") : h
+        return cat8("(*({{ i64 ", h, " = ", index, "; &", paren(x), ".ptr[", cat2(spot, "]; }))"))
+    if em.debug and t.kind == KArray
+        index = cat5("sn_check(", index, ", ", int_text((t as *ArrayTy).length), ")")
+    if em.debug and (t.kind == KSlice or t.kind == KList)
+        index = cat5("sn_check(", index, ", ", paren(x), ".len)")
+    if t.kind == KSlice or t.kind == KList or t == ty_str
+        return cat4(paren(x), ".ptr[", index, "]")
+    if t.kind == KPtr and (t as *PtrTy).elem.kind == KArray
+        return cat5("(*", paren(x), ")[", index, "]")
+    if is_half_vec(t): return half_vector_lane(t as *VecTy, x, index)
+    return cat4(x, "[", index, "]")
+
+fn em_binary(b: *BinaryExpr) -> str
+    if b.op_call != null
+        return b.negate_op_call ? cat3("(!", em_call(b.op_call), ")") : em_call(b.op_call)
+    let op = b.op
+    if op == And or op == Or
+        return cat5("(", em_expr(b.left, ty_bool), op == And ? " && " : " || ", em_expr(b.right, ty_bool), ")")
+    if op == In
+        return cat5("(((u64)", paren(em_expr(b.right, null)), " >> ", paren(em_expr(b.left, null)), ") & 1)")
+    if (op == EqEq or op == NotEq) and (b.left.ty.kind == KFn or b.right.ty.kind == KFn)
+        return cat5("(", paren(em_expr(b.left.ty.kind == KFn ? b.left : b.right, null)), ".fn ", op_c(op), " 0)")
+    if (op == EqEq or op == NotEq) and b.left.ty == ty_str
+        return cat6("(", op == NotEq ? "!" : "", "sn_str_eq(", em_expr(b.left, null), ", ",
+            cat2(em_expr(b.right, null), "))"))
+    if is_half_vec(b.left.ty) or is_half_vec(b.right.ty): return half_vector_binary(b)
+
+    let lt = b.left.ty
+    let rt = b.right.ty
+    let l = em_expr(b.left, constant_want(b, lt, rt))
+    let r = em_expr(b.right, constant_want(b, rt, lt))
+    # hold_in_order holds nothing unless both operands are evaluated at run time.
+    if is_scalar_operand(lt) and is_scalar_operand(rt) and not is_comptime(b.left) and not is_comptime(b.right)
+        let f = enter_call_lists()
+        defer call_depth -= 1
+        let texts = &f.texts
+        texts.push(l)
+        texts.push(r)
+        let values = &f.values
+        values.push(b.left)
+        values.push(b.right)
+        let types = &f.types
+        types.push(lt)
+        types.push(rt)
+        let held = &f.held
+        hold_in_order(values, types, texts, held)
+        if held.len > 0
+            return cat5("({{ ", join_list(" ", held), " ", em_binary_text(b, texts[0], texts[1], lt), "; })")
+    return em_binary_text(b, l, r, lt)
+
+fn is_scalar_operand(t: *Ty) -> bool
+    return t.kind == KPrim or t.kind == KEnum or t.kind == KDistinct or t.kind == KPtr
+
+# The type a constant operand is written in: an untyped integer takes the other operand's type
+# (except in a shift), and an untyped float takes the float type the operation uses, so f32
+# arithmetic stays f32 in C.
+fn constant_want(b: *BinaryExpr, self: *Ty, other: *Ty) -> *Ty
+    if self == ty_untyped_int and not (b.op == Shl or b.op == Shr): return concrete(other)
+    if self != ty_untyped_float: return null
+    if other == ty_f32 or other == ty_f64 or is_half(other): return other
+    return b.ty == ty_f32 or b.ty == ty_f64 ? b.ty : null
+
+fn em_binary_text(b: *BinaryExpr, left: str, r: str, lt: *Ty) -> str
+    var l = left
+    let op = b.op
+    # A constant beside an f16 or bf16 was written as that type (constant_want).
+    let rt = b.right.ty
+    if is_half(lt) or is_half(rt) or is_half(b.ty)
+        let a = lt == ty_untyped_float or lt == ty_untyped_int ? (is_half(rt) ? rt : ty_f64) : lt
+        let c = rt == ty_untyped_float or rt == ty_untyped_int ? (is_half(lt) ? lt : ty_f64) : rt
+        return half_binary(op_c(op), l, a, r, c, b.ty)
+    # A vector comparison yields a mask of signed lanes, which is cast to the comparison's vector
+    # type.
+    if b.ty.kind == KVec and (op == EqEq or op == NotEq or op == Lt or op == Le or op == Gt or op == Ge)
+        return cat9("((", ty_name(b.ty), ")(", l, " ", op_c(op), " ", r, "))")
+    # An untyped constant shifted by a run-time amount is shifted in 64 bits: it is cast to the
+    # result type, u64, first.
+    if (op == Shl or op == Shr) and lt == ty_untyped_int and b.ty != ty_untyped_int
+        l = cat4("((", c_type(b.ty), ")", cat2(l, ")"))
+    return cat7("(", l, " ", op_c(op), " ", r, ")")
+
+fn op_c(op: Tok) -> str
+    match op
+        Plus, PlusEq: return "+"
+        Minus, MinusEq: return "-"
+        Star, StarEq: return "*"
+        Slash, SlashEq: return "/"
+        Percent, PercentEq: return "%"
+        Amp, AmpEq: return "&"
+        Pipe, PipeEq: return "|"
+        Caret, CaretEq: return "^"
+        Shl, ShlEq: return "<<"
+        Shr, ShrEq: return ">>"
+        EqEq: return "=="
+        NotEq: return "!="
+        Lt: return "<"
+        Le: return "<="
+        Gt: return ">"
+        Ge: return ">="
+        else
+            panic(cat2("op_c: ", TokNames[op as int]))
+            return ""

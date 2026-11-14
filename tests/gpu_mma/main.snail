@@ -1,0 +1,139 @@
+# Tests warp_mma on the tensor cores with c = a * b, an M x K by K x N product, one warp per 16 x 8
+# tile of c. Each warp loads its fragments in PTX's layout for mma.m16n8k16 (docs/gpu.md). With
+# small integers every product and sum is exact, so the GPU must match the CPU exactly. With random
+# values the GPU's f32 accumulation rounds, so its results must be within 1e-4 of the f64 reference.
+# tools/test builds this with --lib lib/cuda; without an NVIDIA GPU it prints "no GPU".
+# On a GPU older than the architectures its kernels are built for, it prints "GPU too old".
+
+use cuda/driver
+
+const M = 64
+const N = 48
+const K = 96
+
+@kernel
+fn matmul_bf16(n: int, k: int, a: *bf16, b: *bf16, c: *f32)
+    let lane = lane_index()
+    let group = lane / 4
+    let pair = (lane % 4) * 2
+    let row0 = block_index().y * 16
+    let col0 = block_index().x * 8
+    var acc: [4]f32
+    var kk = 0
+    while kk < k
+        var fa: [8]bf16
+        var fb: [4]bf16
+        for i in 0..8
+            let r = row0 + group + (i % 4 >= 2 ? 8 : 0)
+            let col = kk + pair + (i & 1) + (i >= 4 ? 8 : 0)
+            fa[i] = a[r * k + col]
+        for i in 0..4
+            let r = kk + pair + (i & 1) + (i >= 2 ? 8 : 0)
+            fb[i] = b[r * n + col0 + group]
+        warp_mma(&acc, &fa, &fb)
+        kk += 16
+    for i in 0..4
+        let r = row0 + group + (i >= 2 ? 8 : 0)
+        let col = col0 + pair + (i & 1)
+        c[r * n + col] = acc[i]
+
+@kernel
+fn matmul_f16(n: int, k: int, a: *f16, b: *f16, c: *f32)
+    let lane = lane_index()
+    let group = lane / 4
+    let pair = (lane % 4) * 2
+    let row0 = block_index().y * 16
+    let col0 = block_index().x * 8
+    var acc: [4]f32
+    var kk = 0
+    while kk < k
+        var fa: [8]f16
+        var fb: [4]f16
+        for i in 0..8
+            let r = row0 + group + (i % 4 >= 2 ? 8 : 0)
+            let col = kk + pair + (i & 1) + (i >= 4 ? 8 : 0)
+            fa[i] = a[r * k + col]
+        for i in 0..4
+            let r = kk + pair + (i & 1) + (i >= 2 ? 8 : 0)
+            fb[i] = b[r * n + col0 + group]
+        warp_mma(&acc, &fa, &fb)
+        kk += 16
+    for i in 0..4
+        let r = row0 + group + (i >= 2 ? 8 : 0)
+        let col = col0 + pair + (i & 1)
+        c[r * n + col] = acc[i]
+
+# The product on the CPU, in f64.
+fn reference(a: *f32, b: *f32, c: *f64)
+    for r in 0..M
+        for col in 0..N
+            var s: f64 = 0.0
+            for i in 0..K
+                s += a[r * K + i] as f64 * b[i * N + col] as f64
+            c[r * N + col] = s
+
+fn main()
+    let (gpu, ok) = gpu_open(0)
+    if not ok
+        print("no GPU")
+        return
+    if not can_load(gpu_code())
+        print("GPU too old")
+        return
+    var code = load_module(gpu_code())
+    let af = alloc[f32](M * K)
+    let bf = alloc[f32](K * N)
+    let want = alloc[f64](M * N)
+    let out = alloc[f32](M * N)
+    let ab = alloc[bf16](M * K)
+    let bb = alloc[bf16](K * N)
+    let ah = alloc[f16](M * K)
+    let bh = alloc[f16](K * N)
+    var da = device_alloc(M * K * 2)
+    var db = device_alloc(K * N * 2)
+    var dc = device_alloc(M * N * 4)
+
+    for round in 0..2
+        # Round 0: integers in [-4, 4], so every result is exact. Round 1: random values in [-1, 1).
+        var seed: u64 = 99
+        for i in 0..M * K
+            seed = seed * 6364136223846793005 + 1442695040888963407
+            af[i] = round == 0 ? ((i * 7) % 9 - 4) as f32 : (((seed >> 40) as f64 / 8388608.0) - 1.0) as f32
+        for i in 0..K * N
+            seed = seed * 6364136223846793005 + 1442695040888963407
+            bf[i] = round == 0 ? ((i * 5) % 7 - 3) as f32 : (((seed >> 40) as f64 / 8388608.0) - 1.0) as f32
+        for kind in 0..2
+            for i in 0..M * K
+                ab[i] = af[i] as bf16
+                ah[i] = af[i] as f16
+            for i in 0..K * N
+                bb[i] = bf[i] as bf16
+                bh[i] = bf[i] as f16
+            # The reference multiplies the rounded inputs.
+            for i in 0..M * K
+                af[i] = kind == 0 ? ab[i] as f32 : ah[i] as f32
+            for i in 0..K * N
+                bf[i] = kind == 0 ? bb[i] as f32 : bh[i] as f32
+            reference(af, bf, want)
+            if kind == 0
+                upload(da, ab, M * K * 2)
+                upload(db, bb, K * N * 2)
+                launch_on(&code, Stream(handle: null), N / 8, M / 16, 1, 32, 1, 1, 0, gpu_args(matmul_bf16, N, K, da, db, dc))
+            else
+                upload(da, ah, M * K * 2)
+                upload(db, bh, K * N * 2)
+                launch_on(&code, Stream(handle: null), N / 8, M / 16, 1, 32, 1, 1, 0, gpu_args(matmul_f16, N, K, da, db, dc))
+            download(out, dc, M * N * 4)
+            let name = kind == 0 ? "bf16" : "f16"
+            var wrong = 0
+            var worst: f64 = 0.0
+            for i in 0..M * N
+                if out[i] as f64 != want[i]
+                    wrong += 1
+                worst = max(worst, abs(out[i] as f64 - want[i]))
+            if round == 0
+                print("mma {name} exact: {wrong} wrong")
+            else
+                print("mma {name} random: {worst < 1.0e-4 ? "ok" : "too far"}")
+    gpu_sync()
+    print("done")

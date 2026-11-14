@@ -1,0 +1,338 @@
+# Kernels written in Snail (docs/gpu.md), run on the GPU through lib/cuda and checked against the
+# same computation on the CPU. tools/test builds this with --lib lib/cuda; without an NVIDIA GPU
+# it prints "no GPU".
+# On a GPU older than the architectures its kernels are built for, it prints "GPU too old".
+
+use cuda/driver
+
+const N = 1 << 20
+
+# Called by the combine kernel and by the CPU, which uses it to compute the expected results.
+fn mix(a: f32, b: f32) -> f32
+    return a * 2.0 + b
+
+@kernel
+fn combine(n: int, a: *f32, b: *f32, out: *f32)
+    let i = block_index().x * block_size().x + thread_index().x
+    if i < n
+        out[i] = mix(a[i], b[i])
+
+@shared
+var partial: [256]f32
+
+# Each block of 256 threads sums its part in shared memory, then adds it to *total.
+@kernel
+fn block_sum(n: int, x: *f32, total: *f32)
+    let t = thread_index().x
+    let i = block_index().x * 256 + t
+    partial[t] = i < n ? x[i] : 0.0
+    sync_threads()
+    var stride = 128
+    while stride > 0
+        if t < stride
+            partial[t] += partial[t + stride]
+        sync_threads()
+        stride /= 2
+    if t == 0
+        atomic_add(total, partial[0])
+
+# Each warp sums 32 values with shuffles; lane 0 adds the sum to *total and increments *warps.
+@kernel
+fn warp_sum(n: int, x: *i64, total: *i64, warps: *i32)
+    let i = block_index().x * block_size().x + thread_index().x
+    var v: i64 = i < n ? x[i] : 0
+    var offset = 16
+    while offset > 0
+        v += warp_shuffle_down(v, offset)
+        offset /= 2
+    if lane_index() == 0
+        atomic_add(total, v)
+        atomic_add(warps, 1)
+
+struct Cell
+    row: i32
+    column: i32
+    value: f32
+
+# Launched on a 2-D grid, one thread per cell of a rows x columns table.
+@kernel
+fn label(rows: int, columns: int, cells: *Cell)
+    let c = block_index().x * block_size().x + thread_index().x
+    let r = block_index().y * block_size().y + thread_index().y
+    if r < rows and c < columns
+        let cell = &cells[r * columns + c]
+        cell.row = r
+        cell.column = c
+        cell.value = sqrt((r * columns + c) as f32)
+
+# Converts and computes with f16 and bf16. Each operation rounds its result once, from f32 or f64,
+# so the GPU must produce the CPU's bits exactly. scale tests passing an f16 as a kernel argument.
+fn half_results(x: f32, y: f32, scale: f16, out: *u16)
+    let a = x as f16
+    let b = y as bf16
+    out[0] = a.bits
+    out[1] = b.bits
+    out[2] = (a * (y as f16) + a).bits
+    out[3] = (b / (x as bf16) - b).bits
+    out[4] = ((x as f64 * 3.0) as f16).bits
+    out[5] = ((a as f32 + 1.0) as bf16).bits
+    var c = a
+    c *= scale
+    c -= 0.5
+    out[6] = c.bits
+    out[7] = max(abs(a), scale).bits
+
+@kernel
+fn halves(n: int, x: *f32, y: *f32, scale: f16, out: *u16)
+    let i = block_index().x * block_size().x + thread_index().x
+    if i < n
+        half_results(x[i], y[i], scale, &out[i * 8])
+
+# Math on vectors in GPU code computes each lane with the scalar function, so every lane must have
+# the scalar result's bits.
+fn vector_math(x: *f32, d: *f64, vectors: *f32, scalars: *f32, dv: *f64, ds: *f64)
+    let v = f32x4.load(x)
+    let w = f64x2.load(d)
+    sin(v).store(&vectors[0])
+    exp(v * 0.25).store(&vectors[4])
+    atan2(v, 2.0).store(&vectors[8])
+    erf(v).store(&vectors[12])
+    rsqrt(abs(v) + 1.0).store(&vectors[16])
+    fast_tanh(v).store(&vectors[20])
+    for k in 0..4
+        let s = x[k]
+        scalars[k] = sin(s)
+        scalars[4 + k] = exp(s * 0.25)
+        scalars[8 + k] = atan2(s, 2.0)
+        scalars[12 + k] = erf(s)
+        scalars[16 + k] = rsqrt(abs(s) + 1.0)
+        scalars[20 + k] = fast_tanh(s)
+    cos(w).store(&dv[0])
+    pow(abs(w), 1.5).store(&dv[2])
+    tanh(w).store(&dv[4])
+    for k in 0..2
+        ds[k] = cos(d[k])
+        ds[2 + k] = pow(abs(d[k]), 1.5)
+        ds[4 + k] = tanh(d[k])
+
+@kernel
+fn vector_lanes(n: int, x: *f32, d: *f64, vectors: *f32, scalars: *f32, dv: *f64, ds: *f64)
+    let i = block_index().x * block_size().x + thread_index().x
+    if i < n
+        vector_math(&x[i * 4], &d[i * 2], &vectors[i * 24], &scalars[i * 24], &dv[i * 6], &ds[i * 6])
+
+# Vectors of f16 and bf16 compute in f32 and round each lane once, so the GPU must give the CPU's
+# bits lane for lane. The f16 inputs are scaled by 2^-18 to below 256, so no lane computes
+# inf - inf: the NaN that gives differs between the CPU's f32 arithmetic and the GPU's.
+fn half_vector_results(x: *f32, out: *u16)
+    var h: [8]f16
+    var b: [8]bf16
+    for k in 0..8
+        h[k] = x[k] * 0.000003814697265625
+        b[k] = x[k] * 3.0
+    let v = f16x8.load(&h[0])
+    let w = bf16x8.load(&b[0])
+    var r = v * v - v / f16x8.splat(3.0) + 0.5
+    r[1] = v[2] * 2.0
+    r += sqrt(abs(v))
+    r.store(&out[0])
+    let t = (w * w + 1.0) as f16x8
+    t.store(&out[8])
+    let m = max(v, w as f16x8)
+    m.store(&out[16])
+    let e = floor(v * 0.125) as bf16x8
+    e.store(&out[24])
+
+@kernel
+fn half_vectors(n: int, x: *f32, out: *u16)
+    let i = block_index().x * block_size().x + thread_index().x
+    if i < n
+        half_vector_results(&x[i * 8], &out[i * 32])
+
+# Every thread adds 1 to an f16 count, and the first 256 to a bf16 count; both stay exact.
+@kernel
+fn half_counts(f: *f16, b: *bf16)
+    let i = block_index().x * block_size().x + thread_index().x
+    atomic_add(f, 1.0)
+    if i < 256
+        atomic_add(b, 1.0)
+
+# Finds the smallest and largest value with atomic_min and atomic_max on i32.
+@kernel
+fn extremes(n: int, x: *i32, lo: *i32, hi: *i32)
+    let i = block_index().x * block_size().x + thread_index().x
+    if i < n
+        atomic_min(lo, x[i])
+        atomic_max(hi, x[i])
+
+fn main()
+    let (gpu, ok) = gpu_open(0)
+    if not ok
+        print("no GPU")
+        return
+    if not can_load(gpu_code())
+        print("GPU too old")
+        return
+    var code = load_module(gpu_code())
+    let bytes: i64 = N * 4
+
+    let a = alloc[f32](N)
+    let b = alloc[f32](N)
+    for i in 0..N
+        a[i] = (i % 1000) as f32 * 0.25
+        b[i] = (i % 7) as f32
+    var da = device_alloc(bytes)
+    var db = device_alloc(bytes)
+    var dout = device_alloc(bytes)
+    upload(da, a, bytes)
+    upload(db, b, bytes)
+    launch(&code, (N + 255) / 256, 256, 0, gpu_args(combine, N, da, db, dout))
+    let out = alloc[f32](N)
+    download(out, dout, bytes)
+    var wrong = 0
+    for i in 0..N
+        if out[i] != mix(a[i], b[i])
+            wrong += 1
+    print("combine: {wrong} wrong")
+
+    var total = device_alloc(4)
+    launch(&code, (N + 255) / 256, 256, 0, gpu_args(block_sum, N, db, total))
+    var sum: f32 = 0.0
+    download(&sum, total, 4)
+    var expected: f64 = 0.0
+    for i in 0..N
+        expected += b[i] as f64
+    print("block_sum: {sum == expected as f32}")
+
+    let values = alloc[i64](N)
+    var want: i64 = 0
+    for i in 0..N
+        values[i] = (i as i64) * 1000003 % 999983 - 500000
+        want += values[i]
+    var dvalues = device_alloc(N * 8)
+    upload(dvalues, values, N * 8)
+    var dtotal = device_alloc(8)
+    var dwarps = device_alloc(4)
+    launch(&code, N / 256, 256, 0, gpu_args(warp_sum, N, dvalues, dtotal, dwarps))
+    var got: i64 = 0
+    var warps: i32 = 0
+    download(&got, dtotal, 8)
+    download(&warps, dwarps, 4)
+    print("warp_sum: {got == want}, {warps} warps")
+
+    let rows = 300
+    let columns = 500
+    var dcells = device_alloc(rows * columns * sizeof(Cell))
+    launch_on(&code, Stream(handle: null), (columns + 15) / 16, (rows + 15) / 16, 1, 16, 16, 1, 0, gpu_args(label, rows, columns, dcells))
+    let cells = alloc[Cell](rows * columns)
+    download(cells, dcells, rows * columns * sizeof(Cell))
+    wrong = 0
+    for r in 0..rows
+        for c in 0..columns
+            let cell = &cells[r * columns + c]
+            if cell.row != r or cell.column != c or cell.value != sqrt((r * columns + c) as f32)
+                wrong += 1
+    print("label: {wrong} wrong")
+
+    let ints = alloc[i32](N)
+    for i in 0..N
+        ints[i] = ((i as i64) * 7919 % 200003 - 100000) as i32
+    var dints = device_alloc(bytes)
+    upload(dints, ints, bytes)
+    var dlo = device_alloc(4)
+    var dhi = device_alloc(4)
+    device_fill32(dlo, 0x7FFFFFFF, 1)
+    device_fill32(dhi, 0x80000000, 1)
+    launch(&code, (N + 255) / 256, 256, 0, gpu_args(extremes, N, dints, dlo, dhi))
+    var lo: i32 = 0
+    var hi: i32 = 0
+    download(&lo, dlo, 4)
+    download(&hi, dhi, 4)
+    var lo_want: i32 = 0x7FFFFFFF
+    var hi_want: i32 = 0 - 0x7FFFFFFF - 1
+    for i in 0..N
+        lo_want = min(lo_want, ints[i])
+        hi_want = max(hi_want, ints[i])
+    print("extremes: {lo == lo_want and hi == hi_want}")
+
+    # Finite inputs of both signs from 2^-34 to 2^26, covering f16 subnormals, normals and overflow.
+    let hx = alloc[f32](N)
+    let hy = alloc[f32](N)
+    var seed: u64 = 12345
+    for i in 0..N
+        seed = seed * 6364136223846793005 + 1442695040888963407
+        let exponent = ((seed >> 40) % 60) as f64 - 34.0
+        let sign = (seed >> 33) & 1 == 0 ? 1.0 : -1.0
+        hx[i] = (sign * exp2(exponent) * (1.0 + ((seed >> 8) & 0xFFFFFF) as f64 / 16777216.0)) as f32
+        hy[i] = (((seed >> 20) & 0xFFFF) as f64 / 16384.0 + 0.001) as f32
+    var dhx = device_alloc(bytes)
+    var dhy = device_alloc(bytes)
+    var dhalf = device_alloc(N * 16)
+    upload(dhx, hx, bytes)
+    upload(dhy, hy, bytes)
+    let scale: f16 = 1.375
+    launch(&code, (N + 255) / 256, 256, 0, gpu_args(halves, N, dhx, dhy, scale, dhalf))
+    let gpu_bits = alloc[u16](N * 8)
+    download(gpu_bits, dhalf, N * 16)
+    var cpu_bits: [8]u16
+    var differ = 0
+    for i in 0..N
+        half_results(hx[i], hy[i], scale, &cpu_bits[0])
+        for k in 0..8
+            if cpu_bits[k] != gpu_bits[i * 8 + k]
+                differ += 1
+    print("halves: {differ} differ")
+
+    let threads = 4096
+    var dvx = device_alloc(threads * 16)
+    var dvd = device_alloc(threads * 16)
+    var dvectors = device_alloc(threads * 96)
+    var dscalars = device_alloc(threads * 96)
+    var ddv = device_alloc(threads * 48)
+    var dds = device_alloc(threads * 48)
+    upload(dvx, hx, threads * 16)
+    let wide = alloc[f64](threads * 2)
+    for i in 0..threads * 2
+        wide[i] = hx[i] as f64 * 1.0e3 + hy[i] as f64
+    upload(dvd, wide, threads * 16)
+    launch(&code, threads / 256, 256, 0, gpu_args(vector_lanes, threads, dvx, dvd, dvectors, dscalars, ddv, dds))
+    let vectors = alloc[u32](threads * 24)
+    let scalars = alloc[u32](threads * 24)
+    let dv = alloc[u64](threads * 6)
+    let ds = alloc[u64](threads * 6)
+    download(vectors, dvectors, threads * 96)
+    download(scalars, dscalars, threads * 96)
+    download(dv, ddv, threads * 48)
+    download(ds, dds, threads * 48)
+    differ = 0
+    for i in 0..threads * 24
+        if vectors[i] != scalars[i]
+            differ += 1
+    for i in 0..threads * 6
+        if dv[i] != ds[i]
+            differ += 1
+    print("vector math: {differ} differ")
+
+    var dhv = device_alloc(threads * 64)
+    var dhv_x = device_alloc(threads * 32)
+    upload(dhv_x, hx, threads * 32)
+    launch(&code, threads / 256, 256, 0, gpu_args(half_vectors, threads, dhv_x, dhv))
+    let gpu_lanes = alloc[u16](threads * 32)
+    download(gpu_lanes, dhv, threads * 64)
+    var cpu_lanes: [32]u16
+    differ = 0
+    for i in 0..threads
+        half_vector_results(&hx[i * 8], &cpu_lanes[0])
+        for k in 0..32
+            if cpu_lanes[k] != gpu_lanes[i * 32 + k]
+                differ += 1
+    print("half vectors: {differ} differ")
+
+    var dcounts = device_alloc(4)
+    device_zero(dcounts)
+    launch(&code, 8, 256, 0, gpu_args(half_counts, dcounts.ptr, dcounts.ptr + 2))
+    var counts: [2]f16
+    download(&counts[0], dcounts, 4)
+    print("half atomics: {counts[0]} {bf16.from_bits(counts[1].bits)}")
+    gpu_sync()
+    print("done")

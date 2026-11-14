@@ -1,0 +1,181 @@
+# Incremental debug builds.
+#
+# The C is split into many files (emit/split.snail): a shared header compiled once into a
+# precompiled header, and function files compiled at -O0 in parallel, one per core, and linked by
+# lld. Each program and configuration has its own folder, and a step whose inputs are unchanged is
+# skipped:
+#
+#   sn_common.pch   rebuilt when the header text, flags, clang or any C header it read changed
+#   sn_NN.obj       rebuilt when the file's text or the precompiled header changed, or anything
+#                   it read itself (files embed() places in sn_data.c)
+#   the executable  relinked when any object, the link flags or the libraries changed
+#
+# Each step's stamp (name.key) holds the SHA-256 of its inputs followed by the size and write time
+# of each file the step read, as listed in clang's dependency output.
+
+use base/mem
+use base/map
+use base/sys
+use base/paths
+use base/process
+use driver/options
+use driver/build_stamps
+use emit/embeds
+use emit/split
+use driver/builder
+use driver/manifest
+
+# The folder where a program's debug or release builds keep what they reuse:
+# <local data>\snailc\builds\<name>-<config>-<path hash>, where <local data> is local_data_dir() in
+# base/sys (%LOCALAPPDATA% on Windows, $XDG_CACHE_HOME or else ~/.cache on Linux).
+fn build_folder(entry: str, config: str) -> str
+    let local = local_data_dir()
+    let builds = combine(combine(local, "snailc"), "builds")
+    let name = cat5(file_name_without_extension(entry), "-", config, "-", split_hash(entry))
+    return combine(builds, name)
+
+# The clang flags for a debug build's split C: unoptimized, with unwind tables, and debug info when
+# asked for.
+fn debug_flags(o: *Options) -> [..]str
+    var flags = base_flags(true)
+    # The precompiled header keeps the __DATE__ that sn_build_date read on the day it was made.
+    flags.push("-Wno-pch-date-time")
+    flags.push("-O0")
+    flags.push(cat2("-march=", o.march))
+    if o.debug_info
+        flags.push("-g")
+        # A PDB on Windows; DWARF, clang's default, on Linux.
+        if on_windows()
+            flags.push("-gcodeview")
+    add_include_flags(o, &flags)
+    return flags
+
+fn arg_list(list: *[..]str) -> []str
+    return list.ptr[0..list.len]
+
+# Builds the split C in split_files into exe, keeping intermediate files and stamps in dir. Prints
+# clang's errors and returns whether the build succeeded.
+fn build_split(exe: str, dir: str, o: *Options) -> bool
+    let clock = now_ms()
+    make_dirs_for(dir)
+    make_dirs_for(directory_name(exe))
+    copy_files(o, exe)
+    let clang = find_tool("clang", o.cc)
+    let identity = tool_identity(clang)
+    var flags = debug_flags(o)
+    let flag_text = join_list("\n", &flags)
+    let own = cat2(dir, "\\")
+
+    # The precompiled header.
+    let header = split_files[0]
+    let h_file = combine(dir, header.name)
+    let pch = combine(dir, "sn_common.pch")
+    let pch_stamp = combine(dir, "sn_common.key")
+    let pch_key = sha_of(["pch", identity, flag_text, header.text])
+    var made_pch = false
+    if not file_exists(pch) or not stamp_holds(pch_stamp, pch_key)
+        write_text(h_file, header.text)
+        var args: [..]str
+        for f in flags
+            args.push(f)
+        for a in ["-x", "c-header", h_file, "-o", pch, "-MD", "-MF", combine(dir, "sn_common.d"), "-MT", "sn"]
+            args.push(a)
+        if not run_tool(clang, arg_list(&args)): return false
+        var none: Map
+        var deps = read_deps(combine(dir, "sn_common.d"), own, &none)
+        write_stamp(pch_stamp, pch_key, &deps)
+        made_pch = true
+    note_stamp(pch_stamp, pch_key)
+    # Every object's key includes the header's whole stamp, so a rebuilt header, or a change to
+    # any C header it read, recompiles every object. The objects' own stamps then leave out the
+    # files the header's stamp already covers.
+    let (stamp_data, _) = read_file(pch_stamp)
+    let pch_identity = sha_of(["pch", stamp_data as str])
+    var header_files: Map
+    header_files.fold = paths_ignore_case()
+    for f in stamp_files(stamp_data as str)
+        header_files.add(f)
+
+    # The function files and the data file: those that changed are compiled in parallel.
+    var objects: [..]str
+    var keys: [..]str
+    var commands: [..]str
+    var compiled: [..]i64
+    for k in 1..split_files.len
+        let f = split_files[k]
+        let base = combine(dir, file_name_without_extension(f.name))
+        let obj = cat2(base, ".obj")
+        let key = sha_of(["obj", pch_identity, f.name, f.text])
+        objects.push(obj)
+        keys.push(key)
+        note_stamp(cat2(base, ".key"), key)
+        if file_exists(obj) and stamp_holds(cat2(base, ".key"), key): continue
+        let c_file = combine(dir, f.name)
+        write_text(c_file, f.text)
+        var args: [..]str
+        for x in flags
+            args.push(x)
+        for a in ["-include-pch", pch, "-c", c_file, "-o", obj, "-MD", "-MF", cat2(base, ".d"), "-MT", "sn"]
+            args.push(a)
+        commands.push(command_line(clang, arg_list(&args)))
+        compiled.push(k)
+        args.free()
+    let results = run_all(arg_list(&commands))
+    var ok = true
+    for i, r in results
+        let base = combine(dir, file_name_without_extension(split_files[compiled[i]].name))
+        if r.out.len > 0
+            write_stderr(r.out)
+        if r.err.len > 0
+            write_stderr(r.err)
+        if r.code != 0
+            ok = false
+            continue
+        var deps = read_deps(cat2(base, ".d"), own, &header_files)
+        # keys[k - 1] belongs to split_files[k], since split_files[0] is the header.
+        write_stamp(cat2(base, ".key"), keys[compiled[i] - 1], &deps)
+    if not ok: return false
+
+    # The link.
+    var link = link_flags(o)
+    if o.debug_info
+        link.push("-g")
+    # run's and build's executables can come from the same folder, so each has a link stamp of
+    # its own.
+    let link_stamp = combine(dir, cat3("link-", split_hash(exe), ".key"))
+    var link_parts: [..]str
+    link_parts.push("link 2")
+    link_parts.push(identity)
+    link_parts.push(exe)
+    for x in link
+        link_parts.push(x)
+    for x in keys
+        link_parts.push(x)
+    let link_key = sha_of(arg_list(&link_parts))
+    note_stamp(link_stamp, link_key)
+    var linked = false
+    if not file_exists(exe) or not stamp_holds(link_stamp, link_key)
+        var args: [..]str
+        args.push("-fuse-ld=lld")
+        args.push("-o")
+        args.push(exe)
+        for x in objects
+            args.push(x)
+        for x in link
+            args.push(x)
+        if not run_tool(clang, arg_list(&args)): return false
+        # The stamp lists the objects too: an object compiled again from the same text, because a
+        # file it embeds changed, keeps its key but must still relink.
+        var outputs: [..]str
+        outputs.push(exe)
+        for x in objects
+            outputs.push(x)
+        for x in library_files(o)
+            outputs.push(x)
+        write_stamp(link_stamp, link_key, &outputs)
+        linked = true
+    if o.time
+        write_stderr(cat(["snailc: debug build ", int_text((now_ms() - clock) as i64), " ms: ",
+            made_pch ? "header made, " : "", int_text(commands.len), " of ", int_text(objects.len), " files compiled",
+            linked ? ", linked" : "", "\n"]))
+    return true

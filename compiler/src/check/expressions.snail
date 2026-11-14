@@ -1,0 +1,498 @@
+# Expression checking: literals, operators, casts, indexing, match expressions and lambdas.
+
+use base/mem
+use base/map
+use base/error
+use syntax/tokens
+use check/types
+use check/builtin_types
+use check/type_interning
+use check/symbols
+use syntax/ast_stmts
+use syntax/ast_exprs
+use check/scopes
+use check/relations
+use check/declarations
+use check/lifetimes
+use check/operators
+use check/statements
+
+# Checks an expression and sets its type. `expected` is the type the context wants, or null. It
+# guides inference (untyped constants, enum members written without their enum, lambda parameters)
+# but is not a requirement: callers check assignability themselves.
+fn check_expr(e: *Expr, scope: *Scope, expected: *Ty)
+    match e.kind
+        EInt
+            e.ty = ty_untyped_int
+            return
+        EFloat
+            e.ty = ty_untyped_float
+            return
+        EBool
+            e.ty = ty_bool
+            return
+        ENull
+            e.ty = ty_null
+            return
+        ELambda
+            check_lambda(e as *LambdaExpr, scope, expected)
+            return
+        EMatch
+            check_match_expr(e as *MatchExpr, scope, expected)
+            return
+        EStr
+            for part in (e as *StrLit).parts
+                if not part.is_interp: continue
+                check_expr(part.expr, scope, null)
+                # A value prints through its type's @display method unless the format spec names
+                # a conversion, which prints the underlying number.
+                if not names_conversion(part.format)
+                    part.expr = displayed(part.expr, scope)
+                let k = part.expr.ty.kind
+                if k == KMeta or k == KTuple or k == KStruct or k == KArray or k == KSlice or k == KList or k == KVec or k == KFn or k == KCFn or part.expr.ty == ty_void
+                    fail(part.expr.pos, cat(["cannot print a ", ty_name(part.expr.ty)]))
+            e.ty = ty_str
+            return
+        EName
+            check_name(e as *NameExpr, scope, expected)
+            return
+        EMember
+            check_member(e as *MemberExpr, scope, expected)
+            return
+        EIndex
+            check_index(e as *IndexExpr, scope)
+            return
+        ECall
+            check_call(e as *CallExpr, scope, expected)
+            return
+        EUnary
+            let u = e as *UnaryExpr
+            check_expr(u.operand, scope, u.op == Not ? ty_bool : expected)
+            let ot = u.operand.ty
+            if u.op != Not and ot.kind == KStruct
+                u.op_call = operator_call(op_text(u.op), one(u.operand), u.pos)
+                e.ty = u.op_call.ty
+                return
+            if u.op == Not
+                if not is_condition_type(ot)
+                    fail(u.pos, cat(["'not' needs a bool, integer or pointer, not ", ty_name(ot)]))
+                e.ty = ty_bool
+            elif ot.kind == KVec
+                e.ty = ot
+            elif u.op == Minus
+                if is_prim_float(ot): e.ty = ot
+                elif is_integer_like(ot): e.ty = ot == ty_untyped_int ? ty_untyped_int : promote(ot)
+                else: fail(u.pos, cat(["cannot negate ", ty_name(ot)]))
+            else
+                if not is_integer_like(ot)
+                    fail(u.pos, cat(["'~' needs an integer, not ", ty_name(ot)]))
+                e.ty = bit_index_of(ot) != null or ot == ty_untyped_int ? ot : promote(ot)
+            return
+        EBinary
+            check_binary(e as *BinaryExpr, scope, expected)
+            return
+        ETernary
+            let t = e as *TernaryExpr
+            check_condition(t.cond, scope)
+            check_expr(t.then, scope, expected)
+            check_expr(t.otherwise, scope, expected != null ? expected : t.then.ty == ty_untyped_int ? null : t.then.ty)
+            # Where a cstr is expected and both branches convert to one, as string literals do,
+            # the ternary is a cstr. This is tested before unify, which would make two string
+            # literals a str.
+            if expected == ty_cstr and assignable(t.then.ty, expected, t.then) and assignable(t.otherwise.ty, expected, t.otherwise)
+                e.ty = expected
+                return
+            # unify runs under try_call so that its failure can fall back to the expected type.
+            var job = UnifyJob(a: t.then, b: t.otherwise, pos: t.pos)
+            if try_call(unify_job, &job)
+                e.ty = job.result
+                return
+            # Branches with no common type may still both convert to the expected type, as a
+            # string literal and null do for a cstr. Otherwise unify's error is reported.
+            if expected != null and assignable(t.then.ty, expected, t.then) and assignable(t.otherwise.ty, expected, t.otherwise)
+                e.ty = expected
+                return
+            fail(error_pos, error_message)
+        ECast
+            let cast = e as *CastExpr
+            let target = resolve_type(cast.type)
+            check_expr(cast.value, scope, target)
+            let from = cast.value.ty
+            let numeric_from = is_integer_like(from) or is_prim_float(from) or from == ty_bool
+            let numeric_to = is_integer_like(target) or is_prim_float(target) or target == ty_bool
+            # A byte pointer and a cstr convert to each other, and so do []u8 and str, which share
+            # a layout (pointer and length).
+            let bytes = is_byte_ptr(from) and target == ty_cstr or from == ty_cstr and is_byte_ptr(target)
+            let text = is_u8_slice(from) and target == ty_str or from == ty_str and is_u8_slice(target)
+            # A distinct type over a pointer casts as that pointer does, so a C function pointer
+            # converts to a callback type bound as `extern type SDL_HitTest = *void`.
+            let f = from.kind == KDistinct and (from as *DistinctTy).base.kind == KPtr ? (from as *DistinctTy).base : from
+            let to = target.kind == KDistinct and (target as *DistinctTy).base.kind == KPtr ? (target as *DistinctTy).base : target
+            # A C function pointer is an address: it converts to and from pointers, u64 and i64,
+            # as when its value is read from a COM method table.
+            let cfn = (f.kind == KPtr or f.kind == KCFn or f == ty_u64 or f == ty_i64) and to.kind == KCFn or f.kind == KCFn and (to.kind == KPtr or to == ty_u64 or to == ty_i64)
+            # Vectors with the same lane count convert lane by lane (i8x32 as i16x32 widens).
+            # Otherwise vectors of the same total width reinterpret the bits (u8x32 as i32x8).
+            var vec = false
+            if from.kind == KVec and target.kind == KVec
+                let fv = from as *VecTy
+                let tv = target as *VecTy
+                vec = fv.lanes == tv.lanes or fv.lanes * fv.elem.bits() == tv.lanes * tv.elem.bits()
+            let ok = numeric_from and numeric_to or f.kind == KPtr and to.kind == KPtr or f.kind == KPtr and (to == ty_u64 or to == ty_i64) or bytes or text or cfn or vec or from == target
+            if not ok
+                fail(cast.pos, cat(["cannot convert ", ty_name(from), " to ", ty_name(target)]))
+            e.ty = target
+            return
+        ERange
+            fail(e.pos, "a range (a..b) can only be used in a for loop or to slice")
+        ETuple
+            let tu = e as *ListExpr
+            let elems = take(tu.items.len * 8) as **Ty
+            for i, item in tu.items
+                var want: *Ty = null
+                if expected != null and expected.kind == KTuple and i < (expected as *TupleTy).elems.len
+                    want = (expected as *TupleTy).elems[i]
+                check_expr(item, scope, want)
+                elems[i] = want != null and assignable(item.ty, want, null) ? want : landed(item)
+            e.ty = tuple_of(elems[0..tu.items.len])
+            return
+        EArray
+            let arr = e as *ListExpr
+            # The element type comes from an expected array or slice type, so [0.5, 1.0] passed
+            # as a []f32 has f32 elements.
+            var elem: *Ty = null
+            if expected != null and expected.kind == KArray: elem = (expected as *ArrayTy).elem
+            elif expected != null and expected.kind == KSlice: elem = (expected as *SliceTy).elem
+            if elem == null and arr.items.len > 0
+                # When every item is an untyped integer constant, the element type is the widest
+                # type any item lands in (i32, i64 or u64), so a large constant after small ones
+                # keeps every bit. Otherwise the first item's type is expected of the rest, so an
+                # enum member whose name several enums share needs no qualification.
+                check_expr(arr.items[0], scope, null)
+                if arr.items[0].ty == ty_untyped_int
+                    for i in 1..arr.items.len
+                        check_expr(arr.items[i], scope, null)
+                    var all = true
+                    for item in arr.items
+                        if item.ty != ty_untyped_int
+                            all = false
+                            break
+                    if all
+                        var has_u64 = false
+                        var has_i64 = false
+                        for item in arr.items
+                            let l = landed(item)
+                            if l == ty_u64: has_u64 = true
+                            if l == ty_i64: has_i64 = true
+                        elem = has_u64 ? ty_u64 : has_i64 ? ty_i64 : ty_i32
+            for item in arr.items
+                check_expr(item, scope, elem)
+                if elem == null
+                    elem = landed(item)
+                require_assignable(item, elem)
+            if elem == null: fail(arr.pos, "cannot tell the element type of an empty array")
+            if elem.kind == KFn
+                for item in arr.items
+                    require_keepable(item)
+            if expected != null and expected.kind == KArray and (expected as *ArrayTy).length != arr.items.len
+                fail(arr.pos, cat(["expected ", int_text((expected as *ArrayTy).length), " elements, found ",
+                    int_text(arr.items.len)]))
+            e.ty = array_of(elem, arr.items.len, null)
+            return
+        ENew
+            e.ty = ptr_of(resolve_type((e as *TypeOpExpr).type))
+            return
+        EAddrOf
+            let a = e as *OperandExpr
+            check_expr(a.operand, scope, null)
+            if not addressable_operand(a.operand)
+                fail(a.pos, "can only take the address of a variable, field or element")
+            if into_temporary(a.operand)
+                fail(a.pos, "an array a call gives, or a literal of rows copied in, is gone after its statement, so nothing may point into it; keep it in a let first")
+            e.ty = ptr_of(a.operand.ty)
+            return
+        EDeref
+            let d = e as *OperandExpr
+            check_expr(d.operand, scope, null)
+            if d.operand.ty.kind != KPtr
+                fail(d.pos, cat(["cannot dereference ", ty_name(d.operand.ty)]))
+            e.ty = (d.operand.ty as *PtrTy).elem
+            return
+        ESizeOf
+            let so = e as *TypeOpExpr
+            so.measured = resolve_type(so.type)
+            if so.measure == MeasureOffset
+                if so.measured.kind != KStruct
+                    fail(so.pos, cat(["offsetof needs a struct or union, not ", ty_name(so.measured),
+                        so.measured.kind == KPacked ? ", whose fields are bits of one integer" : ""]))
+                let field = (so.measured as *StructTy).find(so.field)
+                if field == null
+                    fail(so.pos, cat([ty_name(so.measured), " has no field '", so.field, "'"]))
+                so.field_cname = field.cname
+            e.ty = ty_i64
+            return
+    fail(e.pos, "unsupported expression")
+
+fn addressable_operand(e: *Expr) -> bool
+    # What a method receiver may be passed by (is_addressable), and also a slice, whose C value is
+    # a compound literal, which has an address.
+    return is_addressable(e) or e.kind == EIndex
+
+fn is_byte_ptr(t: *Ty) -> bool
+    if t.kind != KPtr: return false
+    let elem = (t as *PtrTy).elem
+    return elem == ty_u8 or elem == ty_i8
+
+fn is_u8_slice(t: *Ty) -> bool
+    return t.kind == KSlice and (t as *SliceTy).elem == ty_u8
+
+# The arguments and result of unify, for running it under try_call.
+struct UnifyJob
+    a: *Expr
+    b: *Expr
+    pos: Pos
+    result: *Ty
+
+fn unify_job(env: *void)
+    let job = env as *UnifyJob
+    job.result = unify(job.a, job.b, job.pos)
+
+# Whether a place lies inside a temporary array (see is_temporary_array), as f()[0] and f()[1].x
+# do. A field reached through a pointer is not inside the temporary.
+fn into_temporary(e: *Expr) -> bool
+    if e.kind == EIndex
+        let ix = e as *IndexExpr
+        if ix.target.ty.kind == KArray
+            return is_temporary_array(ix.target) or into_temporary(ix.target)
+        return false
+    if e.kind == EMember
+        let m = e as *MemberExpr
+        if m.member_kind == MField and not m.through_pointer: return into_temporary(m.target)
+    return false
+
+# The common type of two values, such as the branches of a ternary. An untyped constant takes the
+# other side's numeric type, null takes a pointer's type, two float types give f64, and two
+# integer types follow C's usual arithmetic conversions. An enum unifies only with itself.
+fn unify(a: *Expr, b: *Expr, pos: Pos) -> *Ty
+    let x = a.ty
+    let y = b.ty
+    if x == y: return x
+    if x == ty_null and is_pointer_like(y): return y
+    if y == ty_null and is_pointer_like(x): return x
+    if x == ty_untyped_int and is_integer_like(y) or x == ty_untyped_int and is_prim_float(y)
+        return y
+    if y == ty_untyped_int and is_integer_like(x) or y == ty_untyped_int and is_prim_float(x)
+        return x
+    if x == ty_untyped_float and is_prim_float(y): return y
+    if y == ty_untyped_float and is_prim_float(x): return x
+    if is_prim_float(x) and is_prim_float(y): return ty_f64
+    if is_integer_like(x) and is_integer_like(y) and x.kind != KEnum and y.kind != KEnum
+        return integer_union(x, y, pos)
+    fail(pos, cat(["the two branches have different types: ", ty_name(x), " and ", ty_name(y)]))
+    return null
+
+# The struct whose method is being checked, or null.
+fn owner_struct(scope: *Scope) -> *StructTy
+    let f = scope.fn_sym
+    if f == null or f.owner == null or f.owner.kind != KStruct: return null
+    return f.owner as *StructTy
+
+# A match used as a value. Every arm's value has the expected type or, with none expected, the
+# first arm's landed type. Labels are distinct compile-time constants. Without an else, an enum
+# subject must have every member covered, and any other subject is an error.
+fn check_match_expr(m: *MatchExpr, scope: *Scope, expected: *Ty)
+    check_expr(m.subject, scope, null)
+    let subject = m.subject.ty
+    if not is_integer_like(subject): fail(m.subject.pos, "match needs an integer or enum value")
+    var seen: Map
+    var result = expected
+    for arm in m.arms
+        for label in arm.labels
+            check_expr(label, scope, subject)
+            require_assignable(label, subject)
+            if not seen.add_id(eval_required(label, scope).bits as u64)
+                fail(label.pos, "this case is already covered")
+        check_expr(arm.value, scope, result)
+        if result == null
+            result = landed(arm.value)
+        require_assignable(arm.value, result)
+    if m.else_value != null
+        check_expr(m.else_value, scope, result)
+        if result == null
+            result = landed(m.else_value)
+        require_assignable(m.else_value, result)
+    else
+        var missing = subject.kind != KEnum
+        if not missing
+            for x in (subject as *EnumTy).members
+                if not seen.has_id(x.value as u64)
+                    missing = true
+                    break
+        if missing
+            fail(m.pos, subject.kind == KEnum
+                ? "this match gives no value for some members; name them all or add an else"
+                : "a match that gives a value needs an else")
+    free_map(&seen)
+    if result == null or result == ty_void: fail(m.pos, "this match gives no value")
+    m.ty = result
+
+# A lambda's parameters take their types from the expected function type, and its body must
+# produce that type's result. A lambda whose parameters all have written types needs no expected
+# type; its result type is then its body's landed type. A lambda whose body is an assignment
+# returns void.
+fn check_lambda(lam: *LambdaExpr, scope: *Scope, expected: *Ty)
+    let n = lam.param_types.len
+    let typed = take(n * 8) as **Ty
+    var self_typed = true
+    for i, t in lam.param_types
+        typed[i] = t == null ? null : resolve_type(t)
+        if typed[i] == null
+            self_typed = false
+    let want_fn = expected != null and expected.kind == KFn
+    if not want_fn and not self_typed
+        fail(lam.pos, "a lambda goes where a function type is wanted, such as a parameter fn(f64) -> bool or let f: fn(f64) -> bool, or names its parameters' types as in |x: f64| x * 2.0")
+    let parms = want_fn ? (expected as *FnTy).params : typed[0..n]
+    if lam.params.len != parms.len
+        fail(lam.pos, cat(["a ", expected == null ? "" : ty_name(expected), " takes ", int_text(parms.len),
+            " parameter(s), this lambda has ", int_text(lam.params.len)]))
+    for i in 0..n
+        if typed[i] != null and typed[i] != parms[i]
+            fail(lam.param_types[i].pos, cat(["lambda parameter ", lam.params[i], " must be ", ty_name(parms[i]),
+                " here, not ", ty_name(typed[i])]))
+    let inner = new_scope(scope, null)
+    inner.lambda = lam
+    for i in 0..lam.params.len
+        let sym = new_local(lam.params[i], parms[i])
+        declare(inner, sym, lam.pos)
+        lam.param_syms.push(sym)
+    if not want_fn
+        if lam.assign != null
+            lam.ty = fn_ty_of(parms, ty_void, false)
+            check_stmt(lam.assign as *Stmt, inner)
+            return
+        check_expr(lam.body, inner, null)
+        let ret = lam.body.ty == ty_void ? ty_void : landed(lam.body)
+        if ret.kind == KMeta or ret == ty_null
+            fail(lam.body.pos, cat(["a lambda cannot give a ", ty_name(ret)]))
+        lam.ty = fn_ty_of(parms, not_array_result(not_fn_value(ret, lam.body.pos), lam.body.pos), false)
+        if ret != ty_void
+            require_assignable(lam.body, ret)
+        return
+    let ft = expected as *FnTy
+    lam.ty = expected
+    if lam.assign != null
+        if ft.ret != ty_void
+            fail(lam.pos, cat(["an assignment gives no value, and a ", ty_name(expected), " must give one"]))
+        check_stmt(lam.assign as *Stmt, inner)
+        return
+    check_expr(lam.body, inner, ft.ret == ty_void ? null : ft.ret)
+    if ft.ret != ty_void
+        require_assignable(lam.body, ft.ret)
+
+fn check_index(ix: *IndexExpr, scope: *Scope)
+    check_expr(ix.target, scope, null)
+    var t = ix.target.ty
+    if t.kind == KMeta or ix.target.kind == EName and ((ix.target as *NameExpr).name_kind == NFunction or (ix.target as *NameExpr).name_kind == NBuiltin)
+        fail(ix.pos, "compile-time arguments must be followed by a call")
+    if ix.indices.len != 1: fail(ix.pos, "expected one index")
+    if t.kind == KPtr
+        let elem = (t as *PtrTy).elem
+        # A pointer to an array, list or slice indexes the elements it points to; any other
+        # pointer indexes as a C pointer.
+        if elem.kind == KArray or elem.kind == KList or elem.kind == KSlice
+            t = elem
+
+    let index = ix.indices[0]
+    if index.kind == ERange
+        let r = index as *RangeExpr
+        check_expr(r.lo, scope, null)
+        check_expr(r.hi, scope, null)
+        if not is_integer_like(r.lo.ty) or not is_integer_like(r.hi.ty)
+            fail(r.pos, "slice bounds must be integers")
+        if is_temporary_array(ix.target)
+            fail(ix.pos, "a slice of an array a call gives, or of a literal of rows copied in, would point at it after its statement; keep the array in a let first")
+        match t.kind
+            KArray: ix.ty = slice_of((t as *ArrayTy).elem)
+            KSlice: ix.ty = t
+            KList: ix.ty = slice_of((t as *ListTy).elem)
+            KPtr: ix.ty = slice_of((t as *PtrTy).elem)
+            else
+                if t == ty_str: ix.ty = ty_str
+                else: fail(ix.pos, cat(["cannot slice ", ty_name(t)]))
+        r.ty = ty_i64
+        return
+
+    # An array declared as [Key]T is indexed by the enum Key, so members need no qualification.
+    var by: *EnumTy = null
+    if t.kind == KArray
+        by = (t as *ArrayTy).by
+    check_expr(index, scope, by as *Ty)
+    if not is_integer_like(index.ty)
+        fail(index.pos, cat(["an index must be an integer, not ", ty_name(index.ty)]))
+    if by != null and index.ty.kind == KEnum and index.ty != by as *Ty
+        fail(index.pos, cat([ty_name(t), " is indexed by ", by.type_name, ", not ", (index.ty as *EnumTy).type_name]))
+    match t.kind
+        KArray: ix.ty = (t as *ArrayTy).elem
+        KSlice: ix.ty = (t as *SliceTy).elem
+        KList: ix.ty = (t as *ListTy).elem
+        KPtr: ix.ty = (t as *PtrTy).elem
+        KVec: ix.ty = (t as *VecTy).elem as *Ty
+        else
+            if t == ty_str: ix.ty = ty_u8
+            else: fail(ix.pos, cat(["cannot index ", ty_name(t)]))
+
+fn check_binary(b: *BinaryExpr, scope: *Scope, expected: *Ty)
+    let op = b.op
+    if op == And or op == Or
+        check_condition(b.left, scope)
+        check_condition(b.right, scope)
+        b.ty = ty_bool
+        return
+
+    if op == EqEq or op == NotEq or op == Lt or op == Le or op == Gt or op == Ge
+        check_expr(b.left, scope, null)
+        check_expr(b.right, scope, b.left.ty.kind == KMeta ? null : b.left.ty)
+        if b.left.ty == ty_untyped_int and b.right.ty.kind == KEnum
+            fail(b.pos, "compare an enum with its members, not numbers")
+        let l = b.left.ty
+        let r = b.right.ty
+        if l.kind == KStruct or r.kind == KStruct
+            let both = two(b.left, b.right)
+            # A struct with == but no != operator compares with the negation of ==.
+            if op == NotEq and find_operator("!=", both, b.pos) == null and find_operator("==", both, b.pos) != null
+                b.op_call = operator_call("==", both, b.pos)
+                b.negate_op_call = true
+            else
+                b.op_call = operator_call(op_text(op), both, b.pos)
+            b.ty = b.op_call.ty
+            return
+        if l.kind == KVec or r.kind == KVec
+            b.ty = binary_result(op, b.left, b.right, b.pos)
+            return
+        let eq = op == EqEq or op == NotEq
+        let ok = is_integer_like(l) and is_integer_like(r) and (l.kind != KPacked or l == r or r == ty_untyped_int) and (r.kind != KPacked or l == r or l == ty_untyped_int) or (is_prim_float(l) or is_integer_like(l)) and (is_prim_float(r) or is_integer_like(r)) or l == ty_bool and r == ty_bool and eq or l == ty_str and r == ty_str and eq or (is_pointer_like(l) or l == ty_null) and (is_pointer_like(r) or r == ty_null) or eq and (l.kind == KFn and r == ty_null or r.kind == KFn and l == ty_null)
+        if not ok: fail(b.pos, cat(["cannot compare ", ty_name(l), " with ", ty_name(r)]))
+        if l.kind == KEnum and r.kind == KEnum and l != r
+            fail(b.pos, cat(["cannot compare ", ty_name(l), " with ", ty_name(r)]))
+        b.ty = ty_bool
+        return
+
+    if op == In
+        check_expr(b.left, scope, null)
+        check_expr(b.right, scope, null)
+        if not is_integer_like(b.left.ty) or not is_integer_like(b.right.ty)
+            fail(b.pos, "'in' tests a bit position against an integer: i in bits")
+        b.ty = ty_bool
+        return
+
+    check_expr(b.left, scope, expected)
+    check_expr(b.right, scope, b.left.ty.kind == KEnum or b.left.ty.kind == KVec ? b.left.ty : expected)
+    if b.left.ty.kind == KStruct or b.right.ty.kind == KStruct
+        b.op_call = operator_call(op_text(op), two(b.left, b.right), b.pos)
+        b.ty = b.op_call.ty
+        return
+    b.ty = binary_result(op, b.left, b.right, b.pos)
+    # A right shift of untyped constants takes an expected unsigned type, so ~0 >> 8 as a u64
+    # shifts in zeros. Evaluated as a signed -1 it would keep every bit set.
+    if op == Shr and b.ty == ty_untyped_int and expected != null and is_integer_like(expected) and expected.kind != KEnum and not repr(expected).is_signed()
+        b.ty = expected

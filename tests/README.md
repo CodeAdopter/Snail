@@ -1,0 +1,49 @@
+# Tests
+
+Run every test from the repository root with the Snail test runner (`tools/test`):
+
+```
+snailc run tools/test                              # tests compiler/build/snailc.exe
+snailc run tools/test -- --snailc path\to\snailc.exe
+snailc run tools/test -- --baseline old.exe        # also require byte-identical generated C
+```
+
+`--baseline` emits C for every test program with both compilers and fails on any difference; add
+other programs to the comparison with `--program file.snail`. Use it for changes that must not
+alter the generated code.
+
+## Layout
+
+| Path | What it checks |
+|---|---|
+| `cases/NAME.snail` + `NAME.out` | The program builds, runs and prints exactly `NAME.out`. |
+| `cases/NAME.snail` starting `# error N: TEXT` | `snailc check` fails with an error at line `N` containing `TEXT`. |
+| `hello.snail` | A tour of the language. |
+| `library/` | Libraries: `library.toml`, C headers, embedded files and versions. |
+| `embed/` | `embed()`. |
+| `tune/` | Tune builds and their errors. |
+| `debug/` | Debug-build bounds checks report the Snail line. |
+| `windows_header/` | A program that includes `windows.h` before the runtime (Windows only). |
+| `shaders/`, `shader_lib/`, `shader_space/`, `shared/` | `shader()` with DXC, includes from libraries, register-space errors. |
+| `hlsl_headers/` | HLSL headers written from `@hlsl`, shared by several Snail files. |
+| `names/`, `uses/`, `size/`, `notes/` | The `names`, `uses` and `size` reports and the recursion notes. |
+| `cuda/` | `lib/cuda` with C kernels (`kernels.c`) that the runner compiles to PTX with clang. |
+| `gpu/`, `gpu_math/`, `gpu_mma/` | `@kernel` functions written in Snail, the GPU's math against the CPU's C library, and `warp_mma` on the tensor cores. |
+| `gpu_builtins/` | The integer, hint and ordered-atomic built-ins in GPU code, against the CPU's results. |
+| `gpu_fail/` | A failed `assert`, `panic` or bounds check in GPU code prints its message once. |
+
+`tools/test` also runs every program in `examples/` against its saved output (see
+`examples/README.md`).
+
+Some suites run in temporary folders: universal builds with embedded files, and profile-guided
+builds whose training run reads standard input.
+
+Shader tests need DXC. The runner uses `SNAIL_DXC`, then `dxc.exe` on `PATH`, then the newest
+Windows SDK's, and skips the shader tests when none is found. The `cuda/` and `gpu*/` tests need an
+NVIDIA GPU and driver, and are skipped without them.
+
+## Adding a test
+
+Add a `cases/NAME.snail` with its expected output in `NAME.out`, or an error case with the
+`# error` header. Keep each case focused on one feature. Expected output must not depend on
+timing, addresses or the machine.

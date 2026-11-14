@@ -1,0 +1,370 @@
+# Emitter state and the layout of the generated C program.
+#
+# The whole program is written as C. Only functions reachable from main and the init blocks are
+# emitted. A function with compile-time parameters is instantiated once per argument set used,
+# with the arguments substituted as constants and branches on them already resolved.
+#
+# Output must be deterministic: temporaries are numbered and types recorded in the order the text
+# is produced, so every piece of C is built in a fixed order. A call whose arguments produce C
+# passes them to cat3..cat12, whose arguments Snail evaluates left to right, never as items of an
+# array literal passed to cat, which C evaluates in unspecified order.
+
+use base/mem
+use base/text
+use base/map
+use base/error
+use check/types
+use check/builtin_types
+use check/symbols
+use syntax/ast_types
+use syntax/ast_decls
+use syntax/ast_stmts
+use syntax/ast_exprs
+use check/checker
+use check/eval
+
+# One C function: a Snail function with one set of compile-time argument values.
+struct Instance
+    fn_sym: *FnSym
+    cargs: []Value
+    cname: str
+    prototype: str
+    # Split builds only: the C of the function, the C of the lambdas written inside it, and their
+    # count, since lambdas are numbered per enclosing function.
+    body: str
+    lambdas: Text
+    lambda_count: int
+
+# The deferred statements of one block, run in reverse order at each exit from it. loop_body
+# marks the body of a loop, where break and continue stop running defers.
+struct DeferScope
+    stmts: [..]*Stmt
+    loop_body: bool
+
+# A local of at least ZeroingNoteBytes that an instance zero-initializes.
+struct Zeroed
+    owner: *Instance
+    let_stmt: *LetStmt
+    ty: *Ty
+    bytes: i64
+
+# A C constant's name and the value Snail declares for it, checked with _Static_assert.
+struct ExternCheck
+    name: str
+    value: str
+
+# The instances one instance calls: a set, and a list of them in first-call order.
+struct CallSet
+    set: Map
+    list: [..]*Instance
+
+# All emitter state, held in the global em.
+struct Emitter
+    debug: bool
+    line_file: str              # the C file's path when #line directives are written, else null
+    bodies: Text
+    instances: Map              # key -> *Instance
+    instance_list: [..]*Instance
+    pending: [..]*Instance
+    pending_head: i64
+    needed: Map                 # Ty set
+    needed_list: [..]*Ty
+    uses_simd: bool             # a built-in that needs runtime/snail_simd.h, such as dot4, is used
+    uses_sort: bool             # sort is called, so runtime/snail_sort.h is included
+    uses_cstr: bool
+    uses_tune: bool             # a tune_ built-in is used, so the @tune registry is written
+    # The instance being written, the instances each one calls, and the large locals each one
+    # zeroes: snailc check uses them to report zeroing that runs on every call of a recursive
+    # function.
+    current: *Instance
+    calls: Map                  # Instance -> *CallSet
+    zeroed: [..]Zeroed
+    # With #line directives: the Snail position of the C being written, and the line number the C
+    # compiler assigns to the next C line.
+    snail_pos: Pos
+    presumed_line: int
+    # State for the function being written.
+    fn_sym: *FnSym
+    env: *Env
+    temp: int
+    indent: int
+    sb: *Text
+    defer_scopes: *[..]*DeferScope
+    next_is_loop_body: bool
+    extern_checks: [..]ExternCheck   # sorted by name, then value, without duplicates
+    boxes: Map                  # ArrayTy set
+    box_list: [..]*ArrayTy
+    default_inits: Map          # Ty -> initializer text; num 1 when it has none
+    sliced: Map                 # ConstSym set: array constants a static slice points at
+    static_data: Text
+    embedded: Map               # path, case-insensitive -> C name, in text
+    embed_base: str             # the folder #embed paths are relative to; null for absolute paths
+    shaders_written: Map        # key, case-insensitive -> C name, in text
+    enum_names_used: Map        # EnumTy set
+    trampoline_names: Map
+    trampolines: Text
+    lambdas: Text
+    function_values: Map        # FnSym -> its thunk's name, in text
+    reached: *Map               # LocalSym set: the variables the lambda being written captures
+    lambda_count: int
+    thunk_prototypes: Map       # FnSym -> text
+    early_thunks: [..]*FnSym    # thunks named by static initializers, declared before the globals
+    # A split build (split.snail) writes the program as one header and many C files, so the files
+    # compile in parallel and only changed files are recompiled.
+    split: bool
+    writing: *Instance          # the function whose body is being written; null between them
+    split_thunks: Text          # thunks and trampolines, with external linkage
+    split_prototypes: [..]str   # their prototypes, for the header
+    split_data: [..]str         # the definitions of embedded files and shaders
+    split_data_decls: [..]str   # their declarations, for the header
+    wrappers: Map               # FnSym set: externs called through a wrapper
+    wrapper_list: [..]*FnSym
+    # Set while the emitter writes the GPU code (emit/device.snail): the @kernel functions and the
+    # functions they call, as C for clang's NVPTX target. device_consts records the array and
+    # struct constants that GPU code names; the GPU C defines only those.
+    device: bool
+    device_consts: Map          # ConstSym set
+    device_const_list: [..]*ConstSym
+    device_shared: Map          # GlobalSym set: the @shared globals GPU code names
+    device_shared_list: [..]*GlobalSym
+
+var em: Emitter
+
+# Zero-initialized locals at least this large are recorded in em.zeroed.
+const ZeroingNoteBytes: i64 = 256
+
+# A debug build's bounds check: the runtime's sn_check, but reporting the file and line.
+const DebugCheck = "#undef sn_check\nstatic i64 sn_check_failed_at(i64 index, i64 length, const char *file, int line)\n{{\n    fflush(stdout);\n    fprintf(stderr, \"panic: index %lld out of range 0..%lld at %s:%d\\n\", (long long)index, (long long)length, file, line);\n    exit(1);\n}\n#define sn_check(i, n) ({{ i64 sn_i_ = (i64)(i); i64 sn_n_ = (i64)(n); (u64)sn_i_ < (u64)sn_n_ ? sn_i_ : sn_check_failed_at(sn_i_, sn_n_, __FILE__, __LINE__); })"
+
+fn new_env() -> *Env
+    return take(sizeof(Env)) as *Env
+
+fn new_emitter(debug: bool, line_file: str)
+    em.debug = debug
+    em.line_file = line_file
+    em.embedded.fold = paths_ignore_case()
+    em.shaders_written.fold = paths_ignore_case()
+    em.env = new_env()
+    em.sb = take(sizeof(Text)) as *Text
+    em.defer_scopes = take(sizeof([..]*DeferScope)) as *[..]*DeferScope
+    em.reached = take(sizeof(Map)) as *Map
+
+# Writes a #line directive when the Snail line of the C being written is not the line the C
+# compiler presumes.
+fn sync_line()
+    if is_null(em.line_file) or em.snail_pos.line <= 0 or em.presumed_line == em.snail_pos.line
+        return
+    em.sb.add("#line ")
+    em.sb.add_int(em.snail_pos.line)
+    em.sb.ch(' ')
+    em.sb.add(c_string(file_name(em.snail_pos.file)))
+    em.sb.ch('\n')
+    em.presumed_line = em.snail_pos.line
+
+fn emit_program(runtime: str, list_runtime: str, simd_runtime: str) -> str
+    let main = ck.functions.get("main") as *FnSym
+    if main == null: fail(Pos(file_id("<program>"), 1, 1), "the program has no 'fn main'")
+    if main.cparams.len > 0 or main.params.len > 0
+        fail(main.decl.pos, "main takes no parameters; use arg_count() and arg(i)")
+
+    var none: []Value
+    let main_instance = require(main, none)
+    for init in ck.inits
+        require(init, none)
+    for g in ck.global_order
+        need_type(g.ty)
+    for c in ck.const_order
+        if c.is_aggregate or c.is_array
+            need_type(c.ty)
+
+    # Global initializers that are not constant run at startup in sn_init, before the init blocks.
+    # A global without an initializer whose type has field defaults starts at its default value:
+    # through a static initializer, or for an array, a fill loop that runs before the other
+    # initializers.
+    var global_inits: Text
+    var global_starts: Map      # GlobalSym -> text
+    for g in ck.global_order
+        if g.decl.init != null: continue
+        em.fn_sym = null
+        em.env = new_env()
+        if g.ty.kind == KArray
+            let fill = default_fill(g.cname, g.ty)
+            if not is_null(fill)
+                if g.is_tuned: fail(g.decl.pos, TunedStart)
+                global_inits.add("    ")
+                global_inits.add(fill)
+                global_inits.ch('\n')
+                continue
+        let start = default_init(g.ty)
+        if not is_null(start)
+            let (s, _) = global_starts.put_id(g as u64)
+            s.text = start
+    for g in ck.global_order
+        if g.decl.init == null or is_static_init(g.decl.init): continue
+        if g.is_tuned: fail(g.decl.pos, TunedStart)
+        em.fn_sym = null
+        em.env = new_env()
+        # C cannot assign an array, so an array computed at startup is copied in with memcpy.
+        if g.ty.kind == KArray
+            global_inits.add(cat7("    memcpy(", g.cname, ", ", em_expr(g.decl.init, g.ty),
+                ", sizeof(", g.cname, "));\n"))
+            continue
+        global_inits.add(cat5("    ", g.cname, " = ", em_expr(g.decl.init, g.ty), ";\n"))
+
+    # Struct and array constant initializers are built before the bodies are emitted, so the
+    # functions they name are queued for emission too.
+    var aggregate_inits: [..]str
+    for c in ck.const_order
+        if c.is_aggregate
+            aggregate_inits.push(static_init(c.decl.value, c.ty))
+    var array_inits: [..]str
+    for c in ck.const_order
+        if c.is_array
+            array_inits.push(static_init(c.decl.value, c.ty))
+
+    # Emitting a body may require more instances, which join the queue.
+    while em.pending_head < em.pending.len
+        let inst = em.pending[em.pending_head]
+        em.pending_head += 1
+        emit_instance(inst)
+
+    var output: Text
+    # The C headers come before the runtime, so they are parsed before its short type names (i64,
+    # u8, str and others) are defined. Each is included once, in first-seen order.
+    var headers: [..]str
+    for f in ck.files
+        for d in f.decls
+            if d.kind != DInclude: continue
+            let h = (d as *ExternIncludeDecl).header
+            var seen = false
+            for x in headers
+                if x == h
+                    seen = true
+            if not seen
+                headers.push(h)
+    if em.split
+        return split_program(&headers, runtime, list_runtime, simd_runtime, &global_inits,
+            &global_starts, &aggregate_inits, &array_inits, main, main_instance)
+    for h in headers
+        output.add("#include \"")
+        output.add(h)
+        output.add("\"\n")
+    if headers.len > 0
+        output.ch('\n')
+    output.add(runtime)
+    var any_list = false
+    for t in em.needed_list
+        if t.kind == KList
+            any_list = true
+    if any_list
+        output.ch('\n')
+        output.add(list_runtime)
+    if em.uses_simd
+        output.ch('\n')
+        output.add(simd_runtime)
+    if em.uses_sort
+        output.ch('\n')
+        output.add(sort_runtime_text())
+    # A debug build's #line directives make __FILE__ and __LINE__ refer to the Snail source, so a
+    # failed bounds check reports the Snail location.
+    if em.debug
+        output.add(DebugCheck)
+    output.add("\n// ---- types ----\n\n")
+    emit_types(&output)
+    # The sizes that constants took from the Snail declarations of C types (check/eval.snail),
+    # checked against C's. The message names the Snail line that used the size, since clang
+    # reports the C line.
+    for k, t in ck.extern_sizes
+        let (size, _) = size_of(t)
+        let c = c_type(t)
+        let message = cat([c, " is ", int_text(size), " bytes as Snail declares it, which ", pos_text(ck.extern_size_at[k]),
+            " relies on, but not as its header defines it"])
+        output.add(cat5("_Static_assert(sizeof(", c, ") == ", int_text(size), cat3(", ", c_string(message), ");\n")))
+    if em.extern_checks.len > 0
+        # The values declared in Snail for C constants, checked against the headers.
+        output.ch('\n')
+        for x in em.extern_checks
+            output.add(cat7("_Static_assert(", x.name, " == ", x.value, ", \"", x.name,
+                " does not match its header\");\n"))
+
+    output.add("\n// ---- globals ----\n\n")
+    for f in em.early_thunks
+        output.add(em.thunk_prototypes.find_id(f as u64).text)
+        output.add(";\n")
+    for g in ck.global_order
+        if not global_starts.has_id(g as u64)
+            write_global(&output, g, &global_starts)
+    write_tuned(&output)
+    for c in ck.const_order
+        if not c.is_string: continue
+        let text = (c.decl.value as *StrLit).parts[0].text
+        output.add(cat7("static const str ", c.cname, " = {{ (u8 *)", c_string(text), ", ",
+            int_text(text.len), " };\n"))
+    # Array constants that a static slice points at are declared before the constants whose
+    # initializers name them.
+    for c in ck.const_order
+        if em.sliced.has_id(c as u64)
+            output.add(cat3("static const ", c_decl(c.ty, c.cname), " __attribute__((aligned(64)));\n"))
+    var k: i64 = 0
+    for c in ck.const_order
+        if not c.is_array: continue
+        output.add(cat5("static const ", c_decl(c.ty, c.cname), " __attribute__((aligned(64))) = ",
+            array_inits[k], ";\n"))
+        k += 1
+    k = 0
+    for c in ck.const_order
+        if not c.is_aggregate: continue
+        output.add(cat5("static const ", c_decl(c.ty, c.cname), " = ", aggregate_inits[k], ";\n"))
+        k += 1
+    # Globals that start at field defaults come after the constants those defaults may name.
+    for g in ck.global_order
+        if global_starts.has_id(g as u64)
+            write_global(&output, g, &global_starts)
+    output.add(em.static_data.view())
+
+    output.add("\n// ---- functions ----\n\n")
+    for inst in em.instance_list
+        output.add(inst.prototype)
+        output.add(";\n")
+    output.ch('\n')
+    output.add(em.trampolines.view())
+    output.add(em.lambdas.view())
+    output.add(em.bodies.view())
+    # The code that follows has no Snail source, so line numbers return to the C file's own: the
+    # line after the directive is line (newlines so far) + 2.
+    if not is_null(em.line_file)
+        var line = 2
+        let text = output.view()
+        for i in 0..text.len
+            if text[i] == '\n'
+                line += 1
+        output.add(cat5("#line ", int_text(line), " ", c_string(em.line_file), "\n"))
+
+    output.add("static void sn_init(void)\n{{\n")
+    output.add(global_inits.view())
+    for init in ck.inits
+        output.add(cat3("    ", init.cname, "();\n"))
+    output.add("}\n\n")
+    var call_main = ""
+    if main.ret == ty_void
+        call_main = cat2(main_instance.cname, "();\n    sn_flush();\n    return 0;")
+    else
+        call_main = cat3("int sn_code = (int)", main_instance.cname, "();\n    sn_flush();\n    return sn_code;")
+    output.add(cat3("int main(int argc, char **argv)\n{{\n    sn_start(argc, argv);\n    sn_init();\n    ",
+        call_main, "\n}\n"))
+    global_inits.free_all()
+    return output.view()
+
+# Writes one line of C at the current indentation, after a #line directive when needed.
+fn line(text: str)
+    sync_line()
+    for i in 0..em.indent * 4
+        em.sb.ch(' ')
+    em.sb.add(text)
+    em.sb.ch('\n')
+    em.presumed_line += 1
+
+# A new temporary name: _z1, _z2 and so on, numbered per function in the order C is produced.
+fn temp() -> str
+    em.temp += 1
+    return cat2("_z", int_text(em.temp))

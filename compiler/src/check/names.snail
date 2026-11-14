@@ -1,0 +1,195 @@
+# Name resolution: locals, globals, constants, functions, types and enum members written without
+# their enum's name.
+
+use base/mem
+use base/map
+use base/error
+use check/types
+use check/builtin_types
+use check/type_interning
+use check/symbols
+use syntax/ast_decls
+use syntax/ast_exprs
+use check/checker
+use check/scopes
+use check/constants
+use check/expressions
+
+# Resolves a bare name. The first match wins, in this order: a local, a field of the method's
+# struct, a member of the expected enum, a constant, a global, a function, a type, a member of
+# exactly one enum, and a built-in function.
+fn check_name(n: *NameExpr, scope: *Scope, expected: *Ty)
+    let local = scope.find(n.name)
+    if local != null
+        n.name_kind = NLocal
+        n.target = local
+        n.ty = local.ty
+        return
+
+    let owner = owner_struct(scope)
+    if owner != null and not scope.fn_sym.is_static
+        let field = owner.find(n.name)
+        if field != null
+            # Looked up only for its effect: inside a lambda, this records self as a capture.
+            scope.find("self")
+            n.name_kind = NSelfField
+            n.target = field
+            n.ty = field.ty
+            refer_ty(n.pos, owner as *NamedTy, cat([owner.type_name, ".", n.name]))
+            return
+
+    if expected != null and expected.kind == KEnum
+        let want = expected as *EnumTy
+        let preferred = want.find(n.name)
+        if preferred != null
+            n.name_kind = NEnumMember
+            n.target = preferred
+            n.ty = expected
+            refer_ty(n.pos, want as *NamedTy, n.name)
+            return
+
+    let c = ck.consts.get(n.name) as *ConstSym
+    if c != null
+        resolve_const(c)
+        n.name_kind = NConst
+        n.target = c
+        n.ty = c.ty
+        refer(n.pos, c.decl.pos, true, n.name)
+        return
+
+    let g = ck.globals.get(n.name) as *GlobalSym
+    if g != null
+        if g.ty == ty_void
+            fail(n.pos, cat(["'", n.name, "' is used before its type is known; give it a type"]))
+        n.name_kind = NGlobal
+        n.target = g
+        n.ty = g.ty
+        refer(n.pos, g.decl.pos, true, n.name)
+        return
+
+    # A function named where a function value is expected becomes that value. It must not be
+    # extern, must match the signature exactly, and must have no compile-time or ref parameters.
+    let f = ck.functions.get(n.name) as *FnSym
+    if f != null and expected != null and expected.kind == KFn
+        if f.cparams.len > 0 or f.is_extern() or has_ref_param(f) or not same_signature(f, expected as *FnTy)
+            fail(n.pos, cat(["'", n.name, "' is not a ", ty_name(expected)]))
+        n.name_kind = NFunctionValue
+        n.target = f
+        n.ty = expected
+        refer_fn(n.pos, f, n.name)
+        return
+
+    # A C function pointer additionally needs a declared function with the C calling convention,
+    # which a @nosave function (preserve_none) does not have.
+    if f != null and expected != null and expected.kind == KCFn
+        if f.cparams.len > 0 or f.is_extern() or f.decl == null or (f.decl as *Decl).has_attr("nosave") or has_ref_param(f) or not same_signature(f, expected as *FnTy)
+            fail(n.pos, cat(["'", n.name, "' is not a ", ty_name(expected)]))
+        n.name_kind = NFunctionValue
+        n.target = f
+        n.ty = expected
+        refer_fn(n.pos, f, n.name)
+        return
+
+    if f != null
+        n.name_kind = NFunction
+        n.target = f
+        n.ty = ty_void
+        refer_fn(n.pos, f, n.name)
+        return
+
+    let t = lookup_type(n.name)
+    if t != null
+        n.name_kind = NType
+        n.target = t
+        n.ty = meta_of(t)
+        if is_named(t)
+            refer_ty(n.pos, t as *NamedTy, n.name)
+        return
+
+    let members = enum_members_named(n.name)
+    if members.len == 1
+        let m = members[0]
+        n.name_kind = NEnumMember
+        n.target = m
+        n.ty = m.owner as *Ty
+        refer_ty(n.pos, m.owner as *NamedTy, n.name)
+        return
+    if members.len > 1
+        var t2: Text
+        for i, m in members
+            if i > 0
+                t2.add(", ")
+            t2.add(m.owner.type_name)
+        fail(n.pos, cat(["'", n.name, "' is a member of several enums (", t2.done(), "); write it as Type.", n.name]))
+
+    if is_builtin_function(n.name)
+        n.name_kind = NBuiltin
+        n.ty = ty_void
+        return
+
+    if n.name == "undefined"
+        fail(n.pos, "'undefined' can only start a local variable: var name: T = undefined")
+    fail(n.pos, cat(["unknown name '", n.name, "'"]))
+
+fn has_ref_param(f: *FnSym) -> bool
+    for p in f.params
+        if p.is_ref: return true
+    return false
+
+fn same_signature(f: *FnSym, ft: *FnTy) -> bool
+    if f.ret != ft.ret or f.params.len != ft.params.len: return false
+    for i in 0..f.params.len
+        if f.params[i].ty != ft.params[i]: return false
+    return true
+
+# Enum members by name, built once ck.enums_final is set. enum_index_types is the size of the
+# type table the index was built from; the index is rebuilt when the table grows.
+var enum_index: Map
+var enum_index_types: i64 = -1
+
+# The members of all enums with the given name, in type declaration order. Until ck.enums_final is
+# set, enum bodies are still being read, so every enum is scanned on each call.
+fn enum_members_named(name: str) -> []*EnumMember
+    if not ck.enums_final
+        var found: [..]*EnumMember
+        for i in 0..ck.types.entries.len
+            let s = &ck.types.entries[i]
+            if not s.live() or (s.ptr as *Ty).kind != KEnum: continue
+            let m = (s.ptr as *EnumTy).find(name)
+            if m != null
+                found.push(m)
+        let q = take(found.len * sizeof(*EnumMember)) as **EnumMember
+        for i in 0..found.len
+            q[i] = found[i]
+        let n = found.len
+        found.free()
+        return q[0..n]
+    if enum_index_types != ck.types.entries.len
+        enum_index.clear()
+        enum_index_types = ck.types.entries.len
+        for i in 0..ck.types.entries.len
+            let s = &ck.types.entries[i]
+            if not s.live() or (s.ptr as *Ty).kind != KEnum: continue
+            for m in (s.ptr as *EnumTy).members
+                var list = enum_index.get(m.name) as *[..]*EnumMember
+                if list == null
+                    list = take(sizeof([..]*EnumMember)) as *[..]*EnumMember
+                    enum_index.set(m.name, list)
+                list.push(m)
+    let list = enum_index.get(name) as *[..]*EnumMember
+    if list == null
+        let none: **EnumMember = null
+        return none[0..0]
+    return list.ptr[0..list.len]
+
+# The type a name denotes: a primitive, a built-in struct (ShaderCode, Dim3, GpuArgs), a declared
+# type, or a vector type such as f32x8. Null when the name is not a type.
+fn lookup_type(name: str) -> *Ty
+    let prim = prim_by_name.get(name) as *Ty
+    if prim != null: return prim
+    if name == "ShaderCode": return shader_code_type() as *Ty
+    if name == "Dim3": return dim3_type() as *Ty
+    if name == "GpuArgs": return gpu_args_type() as *Ty
+    let named = named_type(name)
+    if named != null: return named as *Ty
+    return parse_vec(name)

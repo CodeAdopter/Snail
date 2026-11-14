@@ -1,0 +1,125 @@
+# Parsing of string literals: escapes and interpolated values with their format specifications.
+
+use base/mem
+use base/error
+use syntax/tokens
+use syntax/lexer
+use syntax/ast_exprs
+
+extend Parser
+    # Splits a string token into parts: text with escapes decoded, and interpolated values
+    # written {expr} or {expr:format}. {{ and }} stand for literal braces.
+    fn parse_string_literal(t: *Token) -> *Expr
+        let pos = t.pos(file)
+        let lit = new_expr(EStr, sizeof(StrLit), pos) as *StrLit
+        lit.raw = t.text
+        let raw = t.text
+        let mark = stack.mark()
+
+        # A literal with no escapes or braces is a single text part, the raw text itself.
+        var plain = true
+        for k in 0..raw.len
+            let c = raw[k]
+            if c == '\\' or c == '{' or c == '}'
+                plain = false
+                break
+        if plain
+            stack.push(text_part(raw))
+            let (q, n) = stack.pop_to(mark)
+            lit.parts = (q as **StrPart)[0..n]
+            return lit as *Expr
+
+        var text: Text
+        var i: i64 = 0
+        while i < raw.len
+            let c = raw[i]
+            if c == '\\'
+                let e = raw[i + 1]
+                match e
+                    'n': text.ch('\n')
+                    't': text.ch('\t')
+                    'r': text.ch('\r')
+                    '0': text.ch(0)
+                    '\\': text.ch('\\')
+                    '"': text.ch('"')
+                    '{': text.ch('{')
+                    '}': text.ch('}')
+                    '\'': text.ch('\'')
+                    else
+                        let (_, size) = decode_utf8(raw as []u8, i + 1)
+                        fail(pos, cat(["unknown escape '\\", raw[i + 1..i + 1 + size], "'"]))
+                i += 2
+            elif c == '{' and i + 1 < raw.len and raw[i + 1] == '{'
+                text.ch('{')
+                i += 2
+            elif c == '}' and i + 1 < raw.len and raw[i + 1] == '}'
+                text.ch('}')
+                i += 2
+            elif c == '{'
+                # Find the closing '}' and the ':' that starts the format specification, at bracket
+                # depth zero. A ':' that completes a ternary's '?' is not a format separator, and
+                # string literals inside the expression are skipped.
+                var nesting = 0
+                var ternaries = 0
+                var j = i + 1
+                var colon: i64 = -1
+                while j < raw.len
+                    let d = raw[j]
+                    if d == '"'
+                        j += 1
+                        while j < raw.len and raw[j] != '"'
+                            if raw[j] == '\\'
+                                j += 1
+                            j += 1
+                        j += 1
+                        continue
+                    if d == '(' or d == '[': nesting += 1
+                    elif d == ')' or d == ']': nesting -= 1
+                    elif d == '?' and nesting == 0: ternaries += 1
+                    elif d == ':' and nesting == 0 and ternaries > 0: ternaries -= 1
+                    elif d == ':' and nesting == 0 and colon < 0: colon = j
+                    elif d == '}' and nesting == 0: break
+                    j += 1
+                if j >= raw.len: fail(pos, "unterminated '{{' in string")
+                let expr_text = colon >= 0 ? raw[i + 1..colon] : raw[i + 1..j]
+
+                if text.len > 0
+                    stack.push(text_part(text.done()))
+                    text.clear()
+                let part = take(sizeof(StrPart)) as *StrPart
+                part.is_interp = true
+                if colon >= 0
+                    part.format = raw[colon + 1..j]
+                part.expr = parse_interpolated(expr_text, pos)
+                stack.push(part)
+                i = j + 1
+            else
+                text.ch(c)
+                i += 1
+
+        # Every literal has at least one part, if only an empty text.
+        if text.len > 0 or stack.mark() == mark
+            stack.push(text_part(text.len > 0 ? text.done() : empty_str()))
+        text.free_all()
+        let (q, n) = stack.pop_to(mark)
+        lit.parts = (q as **StrPart)[0..n]
+        return lit as *Expr
+
+    # Parses the expression of an interpolation by lexing "(" + expr_text + ")". The parentheses
+    # keep leading spaces from lexing as indentation. Every token takes the literal's position, so
+    # errors point at the literal.
+    fn parse_interpolated(expr_text: str, pos: Pos) -> *Expr
+        let n = expr_text.len + 2
+        let src = take(n + 16)
+        src[0] = '('
+        copy(src + 1, expr_text.ptr, expr_text.len)
+        src[n - 1] = ')'
+        var tokens: [..]Token
+        lex(file, src[0..n], &tokens)
+        for k in 0..tokens.len
+            tokens[k].line = pos.line
+            tokens[k].col = pos.col
+        var sub = Parser(tokens: tokens[0..tokens.len], file: file, stack: stack)
+        let e = sub.parse_expr()
+        tokens.free()
+        return e

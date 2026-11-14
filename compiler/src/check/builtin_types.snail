@@ -1,0 +1,162 @@
+# The primitive types, type classification helpers, and type names as shown in diagnostics.
+
+use base/mem
+use base/map
+use check/types
+
+var prim_types: [19]*PrimTy     # indexed by PrimKind, which has 19 members
+
+fn make_prim(p: PrimKind, name: str) -> *Ty
+    let t = take(sizeof(PrimTy)) as *PrimTy
+    t.kind = KPrim
+    t.named = name
+    t.prim = p
+    prim_types[p as int] = t
+    return t as *Ty
+
+var ty_i8: *Ty
+var ty_i16: *Ty
+var ty_i32: *Ty
+var ty_i64: *Ty
+var ty_u8: *Ty
+var ty_u16: *Ty
+var ty_u32: *Ty
+var ty_u64: *Ty
+var ty_bool: *Ty
+var ty_f32: *Ty
+var ty_f64: *Ty
+var ty_f16: *Ty
+var ty_bf16: *Ty
+var ty_void: *Ty
+var ty_str: *Ty
+var ty_untyped_int: *Ty
+var ty_untyped_float: *Ty
+var ty_null: *Ty
+var ty_cstr: *Ty
+
+var prim_by_name: Map
+
+init
+    # i32 is shown as int; both names resolve to it.
+    ty_i8 = make_prim(I8, "i8")
+    ty_i16 = make_prim(I16, "i16")
+    ty_i32 = make_prim(I32, "int")
+    ty_i64 = make_prim(I64, "i64")
+    ty_u8 = make_prim(U8, "u8")
+    ty_u16 = make_prim(U16, "u16")
+    ty_u32 = make_prim(U32, "u32")
+    ty_u64 = make_prim(U64, "u64")
+    ty_bool = make_prim(Bool, "bool")
+    ty_f32 = make_prim(F32, "f32")
+    ty_f64 = make_prim(F64, "f64")
+    ty_f16 = make_prim(F16, "f16")
+    ty_bf16 = make_prim(BF16, "bf16")
+    ty_void = make_prim(Void, "void")
+    ty_str = make_prim(Str, "str")
+    ty_untyped_int = make_prim(UntypedInt, "integer constant")
+    ty_untyped_float = make_prim(UntypedFloat, "float constant")
+    ty_null = make_prim(Null, "null")
+    ty_cstr = make_prim(CStr, "cstr")
+    for (name, t) in [("i8", ty_i8), ("i16", ty_i16), ("i32", ty_i32), ("int", ty_i32), ("i64", ty_i64),
+            ("u8", ty_u8), ("u16", ty_u16), ("u32", ty_u32), ("u64", ty_u64), ("bool", ty_bool),
+            ("f32", ty_f32), ("f64", ty_f64), ("f16", ty_f16), ("bf16", ty_bf16), ("void", ty_void), ("str", ty_str),
+            ("cstr", ty_cstr)]
+        prim_by_name.set(name, t)
+
+# The primitive integer type of a width and signedness. Any other width gives u64.
+fn int_type(bits: int, signed: bool) -> *Ty
+    if signed
+        match bits
+            8: return ty_i8
+            16: return ty_i16
+            32: return ty_i32
+            64: return ty_i64
+    match bits
+        8: return ty_u8
+        16: return ty_u16
+        32: return ty_u32
+    return ty_u64
+
+fn as_prim(t: *Ty) -> *PrimTy
+    return t != null and t.kind == KPrim ? t as *PrimTy : null
+
+fn is_named(t: *Ty) -> bool
+    return t != null and (t.kind == KEnum or t.kind == KStruct or t.kind == KPacked or t.kind == KDistinct)
+
+fn is_prim_int(t: *Ty) -> bool
+    let p = as_prim(t)
+    return p != null and p.is_int()
+
+# The type of a @bits set's bit positions; null for any other type.
+fn bit_index_of(t: *Ty) -> *Ty
+    if t == null or t.kind != KDistinct: return null
+    return (t as *DistinctTy).bit_index
+
+fn is_ordinal(t: *Ty) -> bool
+    return t != null and t.kind == KDistinct and (t as *DistinctTy).is_ordinal
+
+fn is_prim_float(t: *Ty) -> bool
+    let p = as_prim(t)
+    return p != null and p.is_float()
+
+# Whether t is one of the 16-bit float types, f16 or bf16.
+fn is_half(t: *Ty) -> bool
+    return t != null and (t == ty_f16 or t == ty_bf16)
+
+# Whether t is a vector of f16 or bf16 lanes, such as f16x8.
+fn is_half_vec(t: *Ty) -> bool
+    return t != null and t.kind == KVec and is_half((t as *VecTy).elem as *Ty)
+
+fn prim_of(t: *Ty) -> PrimKind
+    return (t as *PrimTy).prim
+
+# The type's name as shown in diagnostics and reports. A composite type's name is built on first
+# use and cached in Ty.named.
+fn ty_name(t: *Ty) -> str
+    if t.named.len > 0 or t.kind == KPrim: return t.named
+    var name = ""
+    match t.kind
+        KEnum, KStruct, KPacked, KDistinct: name = (t as *NamedTy).type_name
+        KArray
+            let a = t as *ArrayTy
+            if a.by == null: name = cat(["[", int_text(a.length), "]", ty_name(a.elem)])
+            else: name = cat(["[", ty_name(a.by as *Ty), "]", ty_name(a.elem)])
+        KSlice: name = cat2("[]", ty_name((t as *SliceTy).elem))
+        KList: name = cat2("[..]", ty_name((t as *ListTy).elem))
+        KPtr: name = cat2("*", ty_name((t as *PtrTy).elem))
+        KFn, KCFn
+            let f = t as *FnTy
+            var b: Text
+            b.add(t.kind == KCFn ? "extern fn(" : "fn(")
+            for i, p in f.params
+                if i > 0
+                    b.add(", ")
+                b.add(ty_name(p))
+            b.ch(')')
+            if f.ret != ty_void
+                b.add(" -> ")
+                b.add(ty_name(f.ret))
+            name = b.done()
+            b.free_all()
+        KTuple
+            let tt = t as *TupleTy
+            var b: Text
+            b.ch('(')
+            for i, e in tt.elems
+                if i > 0
+                    b.add(", ")
+                b.add(ty_name(e))
+            b.ch(')')
+            name = b.done()
+            b.free_all()
+        KVec
+            # A vector of i32 is spelled i32x<n>; the int alias is not accepted in vector names.
+            let v = t as *VecTy
+            let elem = v.elem.named == "int" ? "i32" : v.elem.named
+            name = cat([elem, "x", int_text(v.lanes)])
+        KMeta: name = cat2("type ", ty_name((t as *MetaTy).type))
+    # Only composite names are cached. A named type's name is assigned after the type is
+    # allocated, so it is always read from type_name.
+    if not is_named(t)
+        t.named = name
+    return name

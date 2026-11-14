@@ -1,0 +1,217 @@
+# Syntax tree: declarations and source files.
+#
+# Node families share a common prefix: every node struct in a family begins with the family's
+# fields in the same order, so a family pointer can be cast to the node type its kind names.
+#
+# Lists built by the parser are arena slices; lists filled in by the checker are growable lists.
+
+use base/mem
+use base/error
+use check/types
+use check/symbols
+use syntax/ast_types
+
+enum DeclKind: u8
+    DFn
+    DStruct
+    DEnum
+    DPacked
+    DDistinct
+    DExtend
+    DConst
+    DInclude
+    DGlobal
+    DInit
+    DAssert
+
+struct Decl
+    kind: DeclKind
+    pos: Pos
+    name: str
+    attrs: []*Attr
+    file: *SourceFile
+
+    fn has_attr(name: str) -> bool
+        for a in attrs
+            if a.name == name: return true
+        return false
+
+    fn is_type() -> bool
+        return kind == DStruct or kind == DEnum or kind == DPacked or kind == DDistinct
+
+struct Param
+    pos: Pos
+    name: str
+    type: *TypeExpr
+    is_ref: bool
+    default: *Expr
+
+struct FnDecl
+    kind: DeclKind
+    pos: Pos
+    name: str
+    attrs: []*Attr
+    file: *SourceFile
+    cparams: []*Param   # compile-time parameters, written in brackets: fn name[a: T](...)
+    params: []*Param
+    ret: *TypeExpr
+    body: *Block
+    is_static: bool
+    is_extern: bool
+    extern_name: str    # the C name of an extern function; its Snail name unless given
+    is_operator: bool   # fn +(a: Vec3, b: Vec3): name is the operator token
+    owner: *TypeDecl
+    sym: *FnSym
+
+# The common prefix of the type declarations: struct, enum, packed and distinct.
+struct TypeDecl
+    kind: DeclKind
+    pos: Pos
+    name: str
+    attrs: []*Attr
+    file: *SourceFile
+    methods: []*FnDecl
+    ty: *NamedTy
+    # A C type from an included header: referred to by its C name and never defined in the
+    # generated C.
+    is_extern: bool
+
+struct FieldDecl
+    pos: Pos
+    name: str
+    type: *TypeExpr
+    width: *Expr        # a packed field's width in bits; null takes the type's natural width
+    default: *Expr      # the constant the field starts at instead of zero, as in bounce: f64 = 1.0
+    attrs: []*Attr
+
+struct StructDecl
+    kind: DeclKind
+    pos: Pos
+    name: str
+    attrs: []*Attr
+    file: *SourceFile
+    methods: []*FnDecl
+    ty: *NamedTy
+    is_extern: bool
+    fields: []*FieldDecl
+    is_union: bool
+    is_opaque: bool     # extern type Name: a C type with no known layout, used through pointers
+
+struct EnumMemberDecl
+    name: str
+    value: *Expr
+    pos: Pos
+
+struct EnumDecl
+    kind: DeclKind
+    pos: Pos
+    name: str
+    attrs: []*Attr
+    file: *SourceFile
+    methods: []*FnDecl
+    ty: *NamedTy
+    is_extern: bool
+    base: *TypeExpr     # the integer type after ':'; if null, the checker picks one
+    members: []*EnumMemberDecl
+
+struct PackedDecl
+    kind: DeclKind
+    pos: Pos
+    name: str
+    attrs: []*Attr
+    file: *SourceFile
+    methods: []*FnDecl
+    ty: *NamedTy
+    is_extern: bool
+    base: *TypeExpr     # the integer type the fields pack into
+    fields: []*FieldDecl
+
+struct DistinctDecl
+    kind: DeclKind
+    pos: Pos
+    name: str
+    attrs: []*Attr
+    file: *SourceFile
+    methods: []*FnDecl
+    ty: *NamedTy
+    is_extern: bool
+    base: *TypeExpr
+
+struct ExtendDecl
+    kind: DeclKind
+    pos: Pos
+    name: str
+    attrs: []*Attr
+    file: *SourceFile
+    methods: []*FnDecl
+
+struct ConstDecl
+    kind: DeclKind
+    pos: Pos
+    name: str
+    attrs: []*Attr
+    file: *SourceFile
+    type: *TypeExpr
+    value: *Expr        # null only for an extern constant declared without a value
+    sym: *ConstSym
+    is_extern: bool
+
+# extern include "header.h": a C header the generated C includes, so that the externs declared
+# with it resolve to their C definitions.
+struct ExternIncludeDecl
+    kind: DeclKind
+    pos: Pos
+    name: str
+    attrs: []*Attr
+    file: *SourceFile
+    header: str
+
+struct GlobalDecl
+    kind: DeclKind
+    pos: Pos
+    name: str
+    attrs: []*Attr
+    file: *SourceFile
+    type: *TypeExpr
+    init: *Expr
+    sym: *GlobalSym
+
+struct InitDecl
+    kind: DeclKind
+    pos: Pos
+    name: str
+    attrs: []*Attr
+    file: *SourceFile
+    body: *Block
+    sym: *FnSym
+
+# A top-level static_assert(condition) or static_assert(condition, "message"), checked once the
+# program's constants are known.
+struct AssertDecl
+    kind: DeclKind
+    pos: Pos
+    name: str
+    attrs: []*Attr
+    file: *SourceFile
+    call: *Expr
+
+struct SourceFile
+    path: str
+    file: i32           # the file number that positions in this file carry
+    module_name: str
+    uses: [..]str
+    use_positions: [..]Pos
+    used_files: [..]str # the full path each entry of uses resolved to
+    decls: []*Decl
+    # The folder that use paths in this file resolve against: the main file's folder, or the root
+    # of the library named by library. A file reached through a use path starting with ../ is a
+    # root of its own, so its folder is the root for it and the files it uses.
+    root: str
+    library: str
+
+# Allocates a zeroed declaration; bytes is the size of the node struct that kind selects.
+fn new_decl(kind: DeclKind, bytes: i64) -> *Decl
+    let d = take(bytes) as *Decl
+    d.kind = kind
+    d.name = ""     # never null: a declaration without a name has an empty one
+    return d

@@ -1,0 +1,163 @@
+# Tooling
+
+`snailc` compiles Snail to C and builds the C with clang. This document covers its commands,
+project files, libraries and build configurations.
+
+## Commands
+
+| Command | Purpose |
+|---|---|
+| `snailc build [options] [target]` | Build an executable. A debug build unless `-c release`. |
+| `snailc run [options] [target] [args...]` | Build, then run the program with `args`. |
+| `snailc serve [options] [target] [args...]` | Release build, then run `<exe> serve [args...]` from the executable's folder. |
+| `snailc check [target]` | Check the program, including clang's view of the generated C, without building. |
+| `snailc emit [target] [-o out.c]` | Write the generated C. |
+| `snailc size [target] [options]` | Report machine-code size by function, compile-time copy, inlined call and line. |
+| `snailc uses [target \| library]` | Report `use` lines each file should add or remove. |
+| `snailc names <library> [programs...]` | Report global names declared more than once. |
+| `snailc bind <header.h> --prefix P_ [-I dir] [-o out.snail]` | Generate extern declarations for a C library. |
+| `snailc version` | Print the compiler's version and platform. |
+
+The *target* is a `.snail` file, or a folder holding a `snail.toml`. Without a target, `snailc`
+uses the `snail.toml` in the current folder or the nearest folder above it. For `run`, options
+for `snailc` come before the program's own arguments; `--` ends them.
+
+## Project files
+
+A program's `snail.toml` sits beside its sources. Paths are relative to the file.
+
+```toml
+main = "src/main.snail"          # required: the main file
+version = "1.2.0"                # optional; the program reads it with version()
+output = "build/app.exe"         # where `build` writes the executable (build/app on Linux)
+opt = 2                          # clang optimization level for release builds
+march = "native"                 # target CPU for release builds
+universal = false                # see Universal builds
+pgo = "bench 1"                  # train a profile-guided build with these arguments
+pgo_input = ["bench", "quit"]    # and/or with these lines on stdin
+tune = false                     # see docs/language.md, Tune builds
+debug_info = false               # keep a PDB in Snail lines and unwind tables
+libs = ["../engine"]             # libraries (see below)
+include = ["vendor/include"]     # folders for headers named by `extern include`
+libpath = ["vendor/lib"]         # folders for C libraries
+link = ["SDL3"]                  # C libraries to link
+copy = ["vendor/lib/SDL3.dll"]   # files copied next to the executable
+dxc = "vendor/dxc/dxc.exe"       # the HLSL compiler for shader()
+gpu_arch = "sm_75,sm_80"         # the NVIDIA architectures @kernel code is built for (see gpu.md)
+```
+
+On Linux, programs have no extension, so an `output` ending in `.exe` names the same path without
+it; one `snail.toml` then builds `build/app.exe` on Windows and `build/app` on Linux.
+
+### Platform sections
+
+Settings that differ between Windows and Linux go at the end of the file, in a `[windows]` or
+`[linux]` section. A section's settings apply on its platform only, up to the next section or the
+end of the file. Its lists add to the lists given above the sections; its other values replace
+theirs. Both sections are parsed on every platform, so an error in either is reported on both.
+
+```toml
+main = "main.snail"
+link = ["SDL3"]
+
+[windows]
+include = ["C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.8/include"]
+libpath = ["C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.8/lib/x64"]
+link = ["cuda", "advapi32"]      # SDL3, cuda and advapi32 on Windows
+
+[linux]
+include = ["/usr/local/cuda/include"]
+link = ["cuda"]                  # SDL3 and cuda on Linux
+```
+
+A `library.toml` may use the same sections for the settings it supports.
+
+## Libraries
+
+A library is a folder of Snail files shared by several programs. `libs` mounts libraries, and a
+library is known by its folder's name: with `libs = ["../../engine"]`, `use engine/gpu/device`
+reads `../../engine/gpu/device.snail`. `--lib <folder>` mounts a library from the command line.
+
+A library's `library.toml`, in its root folder, may set `libs`, `include`, `libpath`, `link`, `dxc`
+and `copy`. These apply to every program using the library, so a program only names the library.
+A library may mount other libraries in turn.
+
+## Build configurations
+
+| | Debug (`-c debug`, default for `build` and `run`) | Release (`-c release`, default for `serve`) |
+|---|---|---|
+| Optimizer | off | clang `-O2` by default (`opt`) |
+| Bounds checks | every index, reporting the Snail line | none |
+| C output | split over many files, compiled in parallel and cached | one file, cached as a whole |
+| Output folder | `build/debug/` | `build/` |
+
+A debug build compiles only the C files whose inputs changed, and when nothing changed it starts
+the program immediately. In a 466,000-line program, a clean debug build takes about 3.5 s, a rebuild
+after editing one function about 1.5 s, and a no-change start about 0.15 s. A release build that
+finds nothing changed is not rebuilt either.
+
+Options that only a release build supports (`--pgo`, `--universal`, `--opt`, `--symbols`) select a
+release build.
+
+### Build options
+
+These override `snail.toml`.
+
+| Option | Effect |
+|---|---|
+| `-c debug\|release` | The configuration. |
+| `-o file.exe` | The executable's path (default: `build/` beside the main file, `build/debug/` for debug). |
+| `--opt 2\|3` | Clang optimization level. The default is 2, which measured 4-5% faster than 3 on branch-heavy benchmarks; 3 can be faster on tight loops. |
+| `--march cpu` | Target CPU (default `native`). |
+| `--pgo "args"` | Profile-guided build: an instrumented build runs with `args` as training, then the program is rebuilt using the profile. |
+| `--no-pgo` | Skip the profile-guided step `snail.toml` asks for. |
+| `--universal` | One executable holding a copy per CPU generation (see below). |
+| `--tune` | A tune build. |
+| `--keep-c` | Keep the generated C next to the executable. |
+| `--debug` | A debug build with debug information (a PDB on Windows, DWARF on Linux). The C carries `#line` directives, so debuggers and bounds-check panics (`panic: index 4 out of range 0..4 at grid.snail:141`) report Snail lines. |
+| `--symbols` | An optimized build with debug information and the C kept, for profiling. |
+| `--debug-info` | An optimized build with debug information in Snail lines and unwind tables, so debuggers and crash reports can walk the stack, inlined calls included. Code matches the plain build except that unwind tables can pad a few calls and reorder blocks, so leave it off when measuring speed. On Windows it links with `/OPT:REF` but not identical-code folding, so each function keeps its own name. |
+| `--cc clang` | The clang to use (default: `PATH`, then, on Windows, `C:\Program Files\LLVM\bin`). |
+| `--lib folder` | Mount a library. |
+| `--dxc dxc.exe` | The HLSL compiler for `shader()`. |
+| `--gpu-arch sm_NN,...` | The NVIDIA architectures `@kernel` code is compiled for (default `sm_75,sm_80`, see [gpu.md](gpu.md)). |
+
+### Universal builds
+
+`--universal` builds one executable that holds seven copies of the program, each compiled for a
+different CPU generation, and selects the best one at startup:
+
+| Variant | Target |
+|---|---|
+| `v4icl` | AVX-512 with VNNI, VBMI/VBMI2 and BITALG (Ice Lake and later, Zen 4 and later) |
+| `v4vnni` | AVX-512 with VNNI |
+| `v4` | AVX-512 |
+| `v3vnni` | AVX2, BMI2 and AVX-VNNI |
+| `v3` | AVX2 and BMI2 |
+| `v3m` | AVX2 without BMI2, for CPUs whose PEXT and PDEP are microcoded and slow (AMD before Zen 3) |
+| `v2` | SSE4.2 and POPCNT |
+
+`cpu_variant()` tells the program which copy is running. Setting `SNAIL_CPU` to a variant name
+forces it; a variant the CPU cannot run is refused with a message. Files from `embed` are stored
+once, not once per copy.
+
+## Diagnostics and reports
+
+- `snailc check` reports errors at Snail lines, including errors clang finds in the generated C.
+  It also notes large locals that are zeroed on every call inside recursion.
+- `snailc size` compiles the program's C to an object file and charges every byte of machine code
+  to the Snail function, compile-time copy, inlined call and source line it came from. `--top n`
+  sets the rows per table, `--all` shows every row, and `--opt s` measures size-optimized code. To
+  measure a change, run with `--save before.txt`, then later with `--diff before.txt`.
+- `snailc uses` lists the `use` lines each file should add or remove, judged by what it refers to.
+  `snailc uses <library>` checks every file in a library. Both exit 1 when a line should change.
+- `snailc names <library> [programs...]` reports every global name declared twice across a
+  library and the programs using it. Enum members may share names with each other and with types.
+- `snailc bind` is described in [c-interop.md](c-interop.md).
+
+## Editor support
+
+`editor/vscode` contains syntax highlighting for VS Code, which `tools/install` installs (see the
+README). Reload the VS Code window after installing.
+`editor/vscode/examples/highlighting.snail` is a runnable program that contains every kind of
+token the highlighting colors.

@@ -1,0 +1,136 @@
+# snailc bind: C type spellings translated to Snail types.
+
+use base/mem
+use base/text
+use base/paths
+use syntax/ast_types
+use gpu/shader_compile
+
+# The return type in a function's type as clang writes it, as in "int (int, char *)". A function
+# that returns a function pointer is written "R (*(params))(fp_params)", so its return type is
+# R (*)(fp_params).
+fn return_part(signature: str) -> str
+    let open = index_of(signature, '(')
+    if open <= 0: return signature
+    if open + 2 < signature.len and signature[open + 1] == '*' and signature[open + 2] == '('
+        let close = matching_paren(signature, open + 2)
+        if close > 0: return trim(cat3(signature[0..open], "(*", signature[close + 1..signature.len]))
+    return trim(signature[0..open])
+
+# The index of the ')' that closes the '(' at s[at], or -1.
+fn matching_paren(s: str, at: i64) -> i64
+    var depth = 0
+    for k in at..s.len
+        if s[k] == '(': depth += 1
+        elif s[k] == ')'
+            depth -= 1
+            if depth == 0: return k
+    return -1
+
+# Removes each attribute, from "__attribute__((" to where its parentheses balance, so arguments
+# such as aligned(16) are removed with it.
+fn drop_attributes(text: str) -> str
+    var s = text
+    loop
+        let at = index_of_text(s, "__attribute__((")
+        if at < 0: return s
+        let close = matching_paren(s, at + 13)
+        if close < 0: return s
+        s = cat2(s[0..at], s[close + 1..s.len])
+
+# Replaces each whole-word occurrence of word with a space, so removing restrict leaves a name such
+# as restricted alone.
+fn blank_word(s: str, word: str) -> str
+    var b: Text
+    var i: i64 = 0
+    let n = word.len
+    while i < s.len
+        if i + n <= s.len and s[i..i + n] == word and (i == 0 or not is_word_char(s[i - 1])) and (
+            i + n == s.len or not is_word_char(s[i + n]))
+            b.ch(' ')
+            i += n
+            continue
+        b.ch(s[i])
+        i += 1
+    let r = b.done()
+    b.free_all()
+    return r
+
+# Replaces each whole-word "const" with a space.
+fn blank_const(s: str) -> str
+    return blank_word(s, "const")
+
+# Whether s contains "const" as a whole word.
+fn has_const(s: str) -> bool
+    for i in 0..s.len
+        if i + 5 <= s.len and s[i..i + 5] == "const" and (i == 0 or not is_word_char(s[i - 1])) and (
+            i + 5 == s.len or not is_word_char(s[i + 5]))
+            return true
+    return false
+
+# Replaces each run of white space with one space.
+fn squeeze_space(s: str) -> str
+    var b: Text
+    var i: i64 = 0
+    while i < s.len
+        if is_space(s[i])
+            b.ch(' ')
+            while i < s.len and is_space(s[i])
+                i += 1
+            continue
+        b.ch(s[i])
+        i += 1
+    let r = b.done()
+    b.free_all()
+    return r
+
+# Removes a whole-word "const" that ends the text, with the white space before and after it.
+fn drop_trailing_const(s: str) -> str
+    var e = s.len
+    while e > 0 and is_space(s[e - 1])
+        e -= 1
+    if e < 5 or s[e - 5..e] != "const": return s
+    let b0 = e - 5
+    if b0 > 0 and is_word_char(s[b0 - 1]): return s
+    var b = b0
+    while b > 0 and is_space(s[b - 1])
+        b -= 1
+    return s[0..b]
+
+# The Snail type for a C type as clang writes it, or null when Snail has none.
+fn map_type(type: str) -> str
+    var c = trim(squeeze_space(blank_word(blank_word(blank_word(drop_attributes(type), "__restrict"), "restrict"),
+        "volatile")))
+    if contains_char(c, '('): return "*void"
+    # A fixed-size array "T[N]" becomes [N]T.
+    if c.len > 0 and c[c.len - 1] == ']'
+        var k = c.len - 2
+        while k >= 0 and is_digit(c[k])
+            k -= 1
+        if k >= 0 and k < c.len - 2 and c[k] == '['
+            let elem = map_type(c[0..k])
+            return is_null(elem) ? null_text() : cat4("[", c[k + 1..c.len - 1], "]", elem)
+    if c.len > 0 and c[c.len - 1] == '*'
+        # A const on the pointer itself is dropped; only a const on the pointed-to type makes a
+        # char pointer a cstr.
+        let inner = trim(drop_trailing_const(c[0..c.len - 1]))
+        if inner.len > 0 and inner[inner.len - 1] == '*'
+            let pointer = map_type(inner)
+            return is_null(pointer) ? null_text() : cat2("*", pointer)
+        let constant = has_const(inner)
+        let bare = trim(squeeze_space(blank_const(inner)))
+        if bare == "char": return constant ? "cstr" : "*u8"
+        if bare == "void": return "*void"
+        let target = map_type(bare)
+        return is_null(target) ? null_text() : cat2("*", target)
+    c = trim(squeeze_space(blank_const(c)))
+    for i, name in BuiltinC
+        if c == name: return BuiltinSnail[i]
+    for tag in ["struct ", "union ", "enum "]
+        if starts_with(c, tag) and bd.type_names.has(c[tag.len..c.len]): return c[tag.len..c.len]
+    # SDL's fixed-width integer typedefs.
+    if c == "Uint8" or c == "Sint8" or c == "Uint16" or c == "Sint16" or c == "Uint32" or c == "Sint32" or c == "Uint64" or c == "Sint64"
+        let sized = cat2(c[0] == 'U' ? "u" : "i", c[4..c.len])
+        return sized == "i32" ? "int" : sized
+    if bd.type_names.has(c): return c
+    return null_text()

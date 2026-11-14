@@ -1,0 +1,180 @@
+# Constants: resolution of constant declarations, static initializers and field defaults.
+
+use base/mem
+use base/error
+use check/types
+use check/builtin_types
+use check/symbols
+use syntax/ast_exprs
+use check/checker
+use check/scopes
+use check/relations
+use check/declarations
+
+fn is_version_call(e: *Expr) -> bool
+    return e.kind == ECall and (e as *CallExpr).call_kind == CBuiltin and (e as *CallExpr).builtin == "version"
+
+# A string literal holding the program's version from snail.toml, which is what version() yields.
+fn version_text(pos: Pos) -> *Expr
+    let part = take(sizeof(StrPart)) as *StrPart
+    part.text = ck.options.version
+    var parts: [..]*StrPart
+    parts.push(part)
+    let lit = new_expr(EStr, sizeof(StrLit), pos) as *StrLit
+    lit.ty = ty_str
+    lit.raw = ck.options.version
+    lit.parts = parts.ptr[0..1]
+    return lit as *Expr
+
+fn resolve_const(c: *ConstSym)
+    if c.ty != null: return
+    if c.evaluating: fail(c.decl.pos, cat(["constant '", c.name, "' depends on itself"]))
+    c.evaluating = true
+    let scope = new_scope(null, null)
+    let declared = c.decl.type == null ? null : resolve_type(c.decl.type)
+    var value = c.decl.value
+    let tuned = find_attr(c.decl.attrs, "tune") != null
+    if tuned and (c.decl.is_extern or value.kind == EStr or value.kind == EArray or value.kind == ETuple)
+        fail(c.decl.pos, "@tune takes a number constant: @tune const Margin = 150")
+
+    if c.decl.is_extern
+        # Referenced by its C name. A value given here lets Snail fold it and use it as a match
+        # label.
+        c.ty = declared
+        if value != null
+            check_expr(value, scope, declared)
+            require_assignable(value, declared)
+            var v = eval_required(value, scope)
+            v.ty = c.ty
+            c.value = convert_value(v, c.ty)
+        c.evaluating = false
+        return
+
+    check_expr(value, scope, declared)
+    if is_version_call(value)
+        # version() is known at compile time, so the constant holds snail.toml's version as a
+        # string literal.
+        value = version_text(value.pos)
+        c.decl.value = value
+    if is_plain_str(value)
+        c.is_string = true
+        c.ty = ty_str
+    elif value.kind == ECall and (value as *CallExpr).call_kind == CConstructor and value.ty.kind == KStruct or value.kind == ETuple
+        if declared != null
+            require_assignable(value, declared)
+        c.ty = declared != null ? declared : landed(value)
+        require_static(value, scope, c.ty)
+        c.is_aggregate = true
+    elif value.kind == EArray
+        c.is_array = true
+        c.ty = declared != null ? declared : value.ty
+        require_static(value, scope, c.ty)
+    else
+        if declared != null
+            require_assignable(value, declared)
+        var v = eval_required(value, scope)
+        c.ty = declared != null ? declared : value.ty
+        v.ty = c.ty
+        # An f16 or bf16 constant holds its value rounded to the type, as the program stores it.
+        c.value = is_half(c.ty) ? convert_value(v, c.ty) : v
+        if tuned
+            # In a tune build the constant is a variable, so it takes the type its value lands as
+            # and has a single C type.
+            let t = declared != null ? declared : landed(value)
+            if not (is_prim_int(t) or is_prim_float(t))
+                fail(c.decl.pos, "@tune takes a number constant: @tune const Margin = 150")
+            if ck.options.tune
+                c.ty = t
+                c.value = convert_value(v, t)
+                c.is_tuned = true
+    c.evaluating = false
+
+fn const_sym_of(e: *Expr) -> *ConstSym
+    if e.kind != EName: return null
+    let n = e as *NameExpr
+    return n.name_kind == NConst ? n.target as *ConstSym : null
+
+# Requires e to be writable as a C static initializer, as constants and field defaults must be: a
+# folded number, a non-interpolated string, a function name, null, a string, array or aggregate
+# constant, or a struct, tuple or array literal of these. A slice must name an array constant, so
+# it points at data with static storage duration.
+fn require_static(e: *Expr, scope: *Scope, want: *Ty)
+    if want.kind == KSlice and e.ty.kind == KArray
+        let c = const_sym_of(e)
+        if c == null or not c.is_array
+            fail(e.pos, "a slice in a constant or a field default is the name of an array constant, so it points at data that lasts: const Sizes = [1, 2, 3]")
+        return
+    match e.kind
+        ECall
+            let call = e as *CallExpr
+            if call.call_kind == CConstructor and e.ty.kind == KStruct
+                let st = e.ty as *StructTy
+                if call.base != null
+                    fail(call.base.pos, "a constant cannot be built from another with ..; write its fields out")
+                for i in 0..call.ordered.len
+                    let a = call.ordered[i]
+                    if a != null
+                        require_static(a, scope, st.fields[i].ty)
+                return
+        EName
+            let c = const_sym_of(e)
+            if c != null and (c.is_aggregate or c.is_array or c.is_string): return
+        EStr
+            if not (e as *StrLit).is_interpolated(): return
+        EArray
+            for item in (e as *ListExpr).items
+                require_static(item, scope, want.kind == KArray ? (want as *ArrayTy).elem : item.ty)
+            return
+        ETuple
+            let items = (e as *ListExpr).items
+            for i, item in items
+                var w = item.ty
+                if want.kind == KTuple and i < (want as *TupleTy).elems.len
+                    w = (want as *TupleTy).elems[i]
+                require_static(item, scope, w)
+            return
+    # A function's address is a constant C resolves at link time.
+    if e.ty.kind == KFn or e.kind == ENull
+        if not (e.kind == ENull or e.kind == EName and (e as *NameExpr).name_kind == NFunctionValue)
+            fail(e.pos, "a function value in a constant is a function's name or null")
+        return
+    # Anything else must fold to a number.
+    eval_required(e, scope)
+
+# A field default must be a static constant of the field's type. It is written wherever a value
+# holding the field is initialized.
+fn check_field_default(f: *FieldInfo, d: *Expr)
+    let scope = new_scope(null, null)
+    check_expr(d, scope, f.ty)
+    require_assignable(d, f.ty)
+    require_static(d, scope, f.ty)
+
+# Whether a value of type t starts with some field at its default rather than all zero: a struct
+# with a field default, or a struct, tuple or array that contains one. A union always starts all
+# zero. Results are memoized in ck.with_defaults.
+fn has_defaults(t: *Ty) -> bool
+    let known = ck.with_defaults.find_id(t as u64)
+    if known != null: return known.num == 1
+    # The entry reads 0 while t is computed. No struct contains itself by value, so a type reached
+    # again during the recursion contributes nothing.
+    let (s, _) = ck.with_defaults.put_id(t as u64)
+    s.num = 0
+    var has = false
+    match t.kind
+        KStruct
+            let st = t as *StructTy
+            if not struct_is_union(st)
+                for f in st.fields
+                    if f.default != null or has_defaults(f.ty)
+                        has = true
+                        break
+        KArray: has = has_defaults((t as *ArrayTy).elem)
+        KTuple
+            for e in (t as *TupleTy).elems
+                if has_defaults(e)
+                    has = true
+                    break
+    # The recursion may have grown the map and moved its entries, so the entry is found again.
+    let after = ck.with_defaults.find_id(t as u64)
+    after.num = has ? 1 : 0
+    return has

@@ -1,0 +1,153 @@
+# Function instances: discovery of reachable instances and emission of their bodies.
+
+use base/mem
+use base/error
+use check/types
+use check/builtin_types
+use check/type_interning
+use check/symbols
+use syntax/ast_decls
+use emit/emitter
+
+# The instance of f for the compile-time argument values cargs, created and queued for emission
+# on first use. Also records that the instance being written calls it.
+fn require(f: *FnSym, cargs: []Value) -> *Instance
+    var key: Text
+    key.add(f.cname)
+    key.ch('|')
+    for i, v in cargs
+        if i > 0
+            key.ch(',')
+        key.add_int(v.bits)
+    let found = em.instances.find(key.view())
+    var inst: *Instance = null
+    if found != null
+        inst = found.ptr as *Instance
+    else
+        var cname = f.cname
+        for i, v in cargs
+            cname = cat3(cname, "__", value_name(v, f.cparams[i].ty))
+        inst = take(sizeof(Instance)) as *Instance
+        inst.fn_sym = f
+        let held = take(cargs.len * sizeof(Value) + 8) as *Value
+        for i, v in cargs
+            held[i] = v
+        inst.cargs = held[0..cargs.len]
+        inst.cname = cname
+        let (s, _) = em.instances.put(key.done())
+        s.ptr = inst
+        em.instance_list.push(inst)
+        em.pending.push(inst)
+        if em.instance_list.len > 20000
+            var at = Pos(file_id("?"), 0, 0)
+            if f.decl != null
+                at = f.decl.pos
+            fail(at, "too many function instances; is a compile-time argument growing without end?")
+    key.free_all()
+    if em.current != null
+        var callees = em.calls.get_id(em.current as u64) as *CallSet
+        if callees == null
+            callees = take(sizeof(CallSet)) as *CallSet
+            em.calls.set_id(em.current as u64, callees)
+        if callees.set.add_id(inst as u64)
+            callees.list.push(inst)
+    return inst
+
+# A compile-time value as part of an instance's C name: an enum member's name, true or false, or
+# the integer, with m for a minus sign.
+fn value_name(v: Value, t: *Ty) -> str
+    if t.kind == KEnum
+        for m in (t as *EnumTy).members
+            if m.value == v.bits: return m.name
+    if t == ty_bool: return v.bits != 0 ? "true" : "false"
+    return v.bits < 0 ? cat2("m", int_text(0 - v.bits)) : int_text(v.bits)
+
+fn emit_instance(inst: *Instance)
+    em.current = inst
+    let f = inst.fn_sym
+    em.fn_sym = f
+    em.env = new_env()
+    for i, v in inst.cargs
+        em.env.set(f.cparams[i], v)
+    em.temp = 0
+    em.indent = 1
+    let body_text = take(sizeof(Text)) as *Text
+    em.sb = body_text
+
+    var parameters: [..]str
+    if f.self != null
+        need_type(f.self.ty)
+        parameters.push(c_decl(f.self.ty, "self"))
+    for p in f.params
+        need_type(p.ty)
+        parameters.push(p.is_ref ? c_decl(ptr_of(p.ty), p.cname) : c_decl(p.ty, p.cname))
+    need_type(f.ret)
+
+    var attrs: [..]str
+    let d = f.decl
+    # A split build's functions are called from other C files, so they are not static, and
+    # @inline is dropped: a function cannot be inlined into another file, and a split build is a
+    # debug build, which inlines nothing anyway.
+    if d != null
+        let decl = d as *Decl
+        # A kernel is an entry point of the GPU code, found by its name, so it is not static.
+        if em.device and is_kernel(f)
+            attrs.push("__attribute__((nvptx_kernel))")
+        elif em.split
+            if decl.has_attr("noinline")
+                attrs.push("__attribute__((noinline))")
+        elif decl.has_attr("inline")
+            attrs.push("static inline __attribute__((always_inline))")
+        elif decl.has_attr("noinline")
+            attrs.push("static __attribute__((noinline))")
+        else
+            attrs.push("static")
+        if decl.has_attr("cold")
+            attrs.push("__attribute__((cold))")
+        if decl.has_attr("hot")
+            attrs.push("__attribute__((hot))")
+        if decl.has_attr("flatten")
+            attrs.push("__attribute__((flatten))")
+        # preserve_none: the function saves no registers, and its callers save only what they
+        # still need, around the call. Meant for recursive functions on Windows whose calls often
+        # return early, which would otherwise push and pop all eight callee-saved registers.
+        if decl.has_attr("nosave")
+            attrs.push("__attribute__((preserve_none))")
+    elif not em.split
+        attrs.push("static")
+
+    let call = cat4(inst.cname, "(", parameters.len == 0 ? "void" : join_list(", ", &parameters), ")")
+    let lead = attrs.len == 0 ? "" : cat2(join_list(" ", &attrs), " ")
+    # A function returning a pointer to an array needs C's inside-out declarator, T (*name(...))[N].
+    if f.ret.kind == KPtr and (f.ret as *PtrTy).elem.kind == KArray
+        inst.prototype = cat2(lead, c_decl(f.ret, call))
+    else
+        inst.prototype = cat4(lead, result_type(f.ret), " ", call)
+    parameters.free()
+    attrs.free()
+    # The prototype and the closing brace map to the declaration, or to the init block.
+    var fn_pos: Pos
+    if d != null: fn_pos = d.pos
+    elif f.init != null: fn_pos = f.init.pos
+    em.snail_pos = fn_pos
+    em.presumed_line = -1
+    em.indent = 0
+    line(inst.prototype)
+    line("{{")
+    em.indent = 1
+    let outer_defers = em.defer_scopes
+    em.defer_scopes = take(sizeof([..]*DeferScope)) as *[..]*DeferScope
+    em.next_is_loop_body = false
+    em.writing = inst
+    emit_block_body(f.body)
+    em.writing = null
+    em.defer_scopes = outer_defers
+    em.snail_pos = fn_pos
+    em.indent = 0
+    line("}")
+    body_text.ch('\n')
+    if em.split
+        inst.body = keep(body_text.view())
+    else
+        em.bodies.add(body_text.view())
+    body_text.free_all()

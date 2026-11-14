@@ -1,0 +1,449 @@
+# Parsing of source files, `use` lines, attributes and top-level declarations.
+
+use base/mem
+use base/text
+use base/error
+use syntax/tokens
+use syntax/ast_types
+use syntax/ast_decls
+use syntax/ast_exprs
+
+extend Parser
+    # A use line may name several paths separated by commas, and may appear between
+    # declarations.
+    fn parse_source_file(sf: *SourceFile)
+        skip_newlines()
+        let mark = stack.mark()
+        while not at(Eof)
+            if at(Use)
+                next()
+                loop
+                    sf.use_positions.push(here())
+                    sf.uses.push(parse_use_path())
+                    if not accept(Comma): break
+                expect(Newline, "end of line")
+            else
+                let decl = parse_decl()
+                decl.file = sf
+                stack.push(decl)
+            skip_newlines()
+        let (q, n) = stack.pop_to(mark)
+        sf.decls = (q as **Decl)[0..n]
+
+    # A use path is a name or a '/'-separated path of names, such as graphics/gpu/device.
+    # Keywords are accepted as folder and file names, and .. names the parent folder, so a test,
+    # for example, can reach a file outside its own folder.
+    fn parse_use_path() -> str
+        let first = use_segment()
+        if not at(Slash): return first
+        var path: Text
+        path.add(first)
+        while accept(Slash)
+            path.ch('/')
+            path.add(use_segment())
+        let r = path.done()
+        path.free_all()
+        return r
+
+    fn use_segment() -> str
+        let t = next()
+        if t.kind == DotDot: return ".."
+        if t.kind == String
+            fail(t.pos(file), cat(["write the path without quotes: use ", t.text]))
+        if t.text.len == 0 or not is_word_start(t.text as []u8, 0) or not is_word(t.text)
+            fail(t.pos(file), cat(["expected a file name in 'use', found ", token_display(t)]))
+        return t.text
+
+    # Parses @name and @name(args) attributes. With skip, line breaks may follow each one, as for
+    # attributes on their own lines before a declaration.
+    fn parse_attrs(skip: bool) -> []*Attr
+        let mark = stack.mark()
+        while at(At)
+            next()
+            let a = take(sizeof(Attr)) as *Attr
+            let name = next()
+            if not is_known_attr(name.text)
+                fail(name.pos(file), cat(["unknown attribute '@", name.text, "'; the attributes are ", known_attr_list()]))
+            a.name = name.text
+            if accept(LParen)
+                let args = stack.mark()
+                if not at(RParen)
+                    loop
+                        stack.push(parse_expr())
+                        if not accept(Comma): break
+                expect(RParen, "')'")
+                a.args = exprs(args)
+            stack.push(a)
+            if skip
+                skip_newlines()
+        let (q, n) = stack.pop_to(mark)
+        return (q as **Attr)[0..n]
+
+    # A declaration's position is that of its first token after the attributes.
+    fn parse_decl() -> *Decl
+        let attrs = parse_attrs(true)
+        let pos = here()
+        var decl: *Decl = null
+        let t = peek()
+        match t.kind
+            Fn: decl = parse_fn(null, false, false) as *Decl
+            Extern: decl = parse_extern()
+            Struct: decl = parse_struct() as *Decl
+            Enum: decl = parse_enum() as *Decl
+            Packed: decl = parse_packed() as *Decl
+            Type: decl = parse_distinct() as *Decl
+            Extend: decl = parse_extend() as *Decl
+            Const: decl = parse_const_decl() as *Decl
+            Var: decl = parse_global() as *Decl
+            Init: decl = parse_init() as *Decl
+            else
+                # union and static_assert are not keywords, so they arrive as identifiers.
+                if t.kind == Ident and t.text == "union"
+                    decl = parse_union() as *Decl
+                elif t.kind == Ident and t.text == "static_assert"
+                    decl = parse_assert() as *Decl
+                else
+                    fail(here(), cat(["expected a declaration, found ", token_display(t)]))
+        decl.attrs = join_attrs(decl.attrs, attrs)
+        decl.pos = pos
+        return decl
+
+    fn parse_fn(owner: *TypeDecl, is_static: bool, is_method: bool) -> *FnDecl
+        expect(Fn, "'fn'")
+        let f = new_decl(DFn, sizeof(FnDecl)) as *FnDecl
+        f.pos = here()
+        f.owner = owner
+        f.is_static = is_static
+        if is_operator_token(peek().kind)
+            if owner != null
+                fail(here(), "an operator is a free function that takes both sides: fn +(a: Vec3, b: Vec3) -> Vec3")
+            f.name = next().text
+            f.is_operator = true
+            parse_params(f)
+            f.body = parse_block()
+            return f
+        # A method name may be a keyword, as a field name may: arena.init.
+        f.name = is_method ? expect_name("method name") : expect_ident("function name")
+        if accept(LBracket)
+            let mark = stack.mark()
+            loop
+                stack.push(parse_param(false))
+                if not accept(Comma): break
+            expect(RBracket, "']'")
+            let (q, n) = stack.pop_to(mark)
+            f.cparams = (q as **Param)[0..n]
+        parse_params(f)
+        f.body = parse_block()
+        return f
+
+    fn parse_params(f: *FnDecl)
+        expect(LParen, "'('")
+        let mark = stack.mark()
+        if not at(RParen)
+            loop
+                stack.push(parse_param(true))
+                if not accept(Comma): break
+        expect(RParen, "')'")
+        let (q, n) = stack.pop_to(mark)
+        f.params = (q as **Param)[0..n]
+        if accept(Arrow)
+            f.ret = parse_type()
+
+    # Declarations of C entities defined elsewhere: a header to include, and the types,
+    # constants and functions it provides.
+    fn parse_extern() -> *Decl
+        expect(Extern, "'extern'")
+        if at(Ident) and peek().text == "include"
+            next()
+            let inc = new_decl(DInclude, sizeof(ExternIncludeDecl)) as *ExternIncludeDecl
+            inc.header = expect(String, "the header to include, in quotes").text
+            expect(Newline, "end of line")
+            return inc as *Decl
+        # extern type Name = T declares a C integer type; without '=', an opaque type used only
+        # through pointers.
+        if accept(Type)
+            let name = expect_ident("type name")
+            if accept(Assign)
+                let d = new_decl(DDistinct, sizeof(DistinctDecl)) as *DistinctDecl
+                d.name = name
+                d.base = parse_type()
+                d.is_extern = true
+                expect(Newline, "end of line")
+                return d as *Decl
+            expect(Newline,
+                "'=' and the integer type, or the end of the line for a type only used through pointers")
+            let s = new_decl(DStruct, sizeof(StructDecl)) as *StructDecl
+            s.name = name
+            s.is_extern = true
+            s.is_opaque = true
+            return s as *Decl
+        if accept(Struct)
+            let s = parse_struct_rest()
+            s.is_extern = true
+            return s as *Decl
+        if at(Ident) and peek().text == "union"
+            next()
+            let u = parse_struct_rest()
+            u.is_extern = true
+            u.is_union = true
+            return u as *Decl
+        if at(Enum)
+            let e = parse_enum()
+            e.is_extern = true
+            return e as *Decl
+        if accept(Const)
+            let c = new_decl(DConst, sizeof(ConstDecl)) as *ConstDecl
+            c.name = expect_ident("constant name")
+            c.is_extern = true
+            expect(Colon, "':' and the constant's type")
+            c.type = parse_type()
+            if accept(Assign)
+                c.value = parse_expr()
+            expect(Newline, "end of line")
+            return c as *Decl
+
+        # extern "c_name" fn name(...): the string gives the C name when it differs.
+        var cname = ""
+        var has_cname = false
+        if at(String)
+            cname = next().text
+            has_cname = true
+        expect(Fn, "'fn', 'type', 'struct', 'union', 'enum', 'const' or 'include'")
+        let f = new_decl(DFn, sizeof(FnDecl)) as *FnDecl
+        f.pos = here()
+        f.is_extern = true
+        f.name = expect_ident("function name")
+        f.extern_name = has_cname ? cname : f.name
+        parse_params(f)
+        expect(Newline, "end of line")
+        return f as *Decl
+
+    fn expect_name(what: str) -> str
+        if not is_name(peek())
+            fail(here(), cat(["expected ", what, ", found ", token_display(peek())]))
+        return next().text
+
+    fn parse_param(allow_ref: bool) -> *Param
+        let param = take(sizeof(Param)) as *Param
+        param.pos = here()
+        if allow_ref and accept(Ref)
+            param.is_ref = true
+        param.name = expect_local_name("parameter name")
+        expect(Colon, "':' and a type")
+        param.type = parse_type()
+        if accept(Assign)
+            param.default = parse_expr()
+        return param
+
+    # Parses a type body into members (fields or enum members) and methods. The two may
+    # interleave, so each goes into its own list. A declaration without an indented body has
+    # neither.
+    fn parse_type_body(owner: *TypeDecl, body: BodyKind, members: *[..]*void, methods: *[..]*FnDecl)
+        if not accept(Newline): return
+        skip_newlines()
+        if not accept(Indent): return
+        while not at(Dedent) and not at(Eof)
+            let attrs = parse_attrs(true)
+            if at(Fn) or at(Static)
+                let is_static = accept(Static)
+                let method = parse_fn(owner, is_static, true)
+                method.attrs = join_attrs(method.attrs, attrs)
+                methods.push(method)
+            else
+                if attrs.len > 0
+                    pending_field_attrs = attrs
+                    has_pending_attrs = true
+                parse_member(owner, body, members)
+                has_pending_attrs = false
+                pending_field_attrs = attrs[0..0]
+            skip_newlines()
+        expect(Dedent, "end of block")
+
+    fn parse_member(owner: *TypeDecl, body: BodyKind, members: *[..]*void)
+        match body
+            BodyStruct
+                let field = take(sizeof(FieldDecl)) as *FieldDecl
+                field.pos = here()
+                field.name = expect_name("field name")
+                expect(Colon, "':' and a type")
+                field.type = parse_type()
+                # Attributes may also follow the type and the default value.
+                var attrs = has_pending_attrs ? pending_field_attrs : field.attrs
+                attrs = join_attrs(attrs, parse_attrs(false))
+                if accept(Assign)
+                    field.default = parse_expr()
+                    attrs = join_attrs(attrs, parse_attrs(false))
+                field.attrs = attrs
+                if not at(Dedent)
+                    expect(Newline, "end of line")
+                members.push(field)
+            BodyEnum
+                # Several members may share a line, separated by commas; a trailing comma is
+                # allowed.
+                var pos = here()
+                var name = expect_ident("enum member")
+                var value: *Expr = null
+                if accept(Assign)
+                    value = parse_expr()
+                members.push(enum_member(name, value, pos))
+                while accept(Comma)
+                    if at(Newline): break
+                    pos = here()
+                    name = expect_ident("enum member")
+                    value = null
+                    if accept(Assign)
+                        value = parse_expr()
+                    members.push(enum_member(name, value, pos))
+                if not at(Dedent)
+                    expect(Newline, "end of line")
+            BodyPacked
+                # name: T, optionally followed by ': width' in bits.
+                let field = take(sizeof(FieldDecl)) as *FieldDecl
+                field.pos = here()
+                field.name = expect_ident("field name")
+                expect(Colon, "':' and a type")
+                field.type = parse_type()
+                if accept(Colon)
+                    field.width = parse_expr()
+                if not at(Dedent)
+                    expect(Newline, "end of line")
+                members.push(field)
+            BodyDistinct: fail(here(), "a distinct type's body may only hold methods")
+            BodyExtend: fail(here(), "an extend block may only hold methods")
+
+    # Parses the body of a type declaration, storing its methods in owner. Returns the members as
+    # an arena array and its length.
+    fn type_body(owner: *TypeDecl, body: BodyKind) -> (**void, i64)
+        var members: [..]*void
+        var methods: [..]*FnDecl
+        parse_type_body(owner, body, &members, &methods)
+        owner.methods = (arena_copy(&methods as *[..]*void) as **FnDecl)[0..methods.len]
+        let r = arena_copy(&members)
+        let n = members.len
+        members.free()
+        methods.free()
+        return r, n
+
+    fn parse_struct() -> *StructDecl
+        expect(Struct, "'struct'")
+        return parse_struct_rest()
+
+    # A union's fields share storage: it is as large as its largest field and holds one field at
+    # a time.
+    fn parse_union() -> *StructDecl
+        next()
+        let u = parse_struct_rest()
+        u.is_union = true
+        return u
+
+    fn parse_struct_rest() -> *StructDecl
+        let d = new_decl(DStruct, sizeof(StructDecl)) as *StructDecl
+        d.name = expect_ident("struct name")
+        let (q, n) = type_body(d as *TypeDecl, BodyStruct)
+        d.fields = (q as **FieldDecl)[0..n]
+        return d
+
+    fn parse_enum() -> *EnumDecl
+        expect(Enum, "'enum'")
+        let d = new_decl(DEnum, sizeof(EnumDecl)) as *EnumDecl
+        d.name = expect_ident("enum name")
+        if accept(Colon)
+            d.base = parse_type()
+        let (q, n) = type_body(d as *TypeDecl, BodyEnum)
+        d.members = (q as **EnumMemberDecl)[0..n]
+        return d
+
+    fn parse_packed() -> *PackedDecl
+        expect(Packed, "'packed'")
+        let d = new_decl(DPacked, sizeof(PackedDecl)) as *PackedDecl
+        d.name = expect_ident("packed type name")
+        expect(Colon, "':' and the integer type it packs into")
+        d.base = parse_type()
+        let (q, n) = type_body(d as *TypeDecl, BodyPacked)
+        d.fields = (q as **FieldDecl)[0..n]
+        return d
+
+    # type Name = Base: a distinct type over Base, whose body may hold only methods.
+    fn parse_distinct() -> *DistinctDecl
+        expect(Type, "'type'")
+        let d = new_decl(DDistinct, sizeof(DistinctDecl)) as *DistinctDecl
+        d.name = expect_ident("type name")
+        expect(Assign, "'='")
+        d.base = parse_type()
+        type_body(d as *TypeDecl, BodyDistinct)
+        return d
+
+    fn parse_extend() -> *ExtendDecl
+        expect(Extend, "'extend'")
+        let d = new_decl(DExtend, sizeof(ExtendDecl)) as *ExtendDecl
+        d.name = expect_ident("the name of the type to extend")
+        var members: [..]*void
+        var methods: [..]*FnDecl
+        parse_type_body(null, BodyExtend, &members, &methods)
+        d.methods = (arena_copy(&methods as *[..]*void) as **FnDecl)[0..methods.len]
+        members.free()
+        methods.free()
+        return d
+
+    fn parse_const_decl() -> *ConstDecl
+        expect(Const, "'const'")
+        let d = new_decl(DConst, sizeof(ConstDecl)) as *ConstDecl
+        d.name = expect_ident("constant name")
+        if accept(Colon)
+            d.type = parse_type()
+        expect(Assign, "'='")
+        d.value = parse_expr()
+        expect(Newline, "end of line")
+        return d
+
+    fn parse_global() -> *GlobalDecl
+        expect(Var, "'var'")
+        let d = new_decl(DGlobal, sizeof(GlobalDecl)) as *GlobalDecl
+        d.name = expect_local_name("variable name")
+        if accept(Colon)
+            d.type = parse_type()
+        if accept(Assign)
+            d.init = parse_expr()
+        d.attrs = join_attrs(d.attrs, parse_attrs(false))
+        if not at(Eof)
+            expect(Newline, "end of line")
+        return d
+
+    # A top-level static_assert(...): the call, which the checker checks as it checks one inside a
+    # function body.
+    fn parse_assert() -> *AssertDecl
+        let d = new_decl(DAssert, sizeof(AssertDecl)) as *AssertDecl
+        d.name = "static_assert"
+        d.call = parse_expr()
+        if d.call.kind != ECall
+            fail(d.call.pos, "write static_assert(condition) or static_assert(condition, \"message\")")
+        if not at(Eof)
+            expect(Newline, "end of line")
+        return d
+
+    fn parse_init() -> *InitDecl
+        expect(Init, "'init'")
+        let d = new_decl(DInit, sizeof(InitDecl)) as *InitDecl
+        d.name = "init"
+        d.body = parse_block()
+        return d
+
+# Every attribute the compiler reads (docs/language.md, Attributes). Any other name is an error, so
+# a misspelled attribute does not go unnoticed.
+const KnownAttrs = ["align", "bits", "cold", "display", "flatten", "hlsl", "hot", "inline", "kernel", "noinline",
+    "nosave", "ordinal", "shared", "tune", "volatile"]
+
+fn is_known_attr(name: str) -> bool
+    for n in KnownAttrs
+        if n == name: return true
+    return false
+
+fn known_attr_list() -> str
+    var b: Text
+    for i, n in KnownAttrs
+        if i > 0
+            b.add(", ")
+        b.add(n)
+    let r = b.done()
+    b.free_all()
+    return r

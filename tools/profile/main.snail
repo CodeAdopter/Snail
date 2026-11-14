@@ -1,0 +1,55 @@
+# Profiles snailc on Windows with the sampler compiled into it, and reports where the time went.
+#
+#   snailc run tools/profile -- <snailc.exe> <snailc arguments...> [--top N] [--callers a,b]
+#
+# The profiled compiler must be built with --debug-info, which keeps the unwind tables the sampler
+# walks and the debug info llvm-symbolizer reads. With SNAILC_PROFILE set to a file name, snailc
+# samples its main thread's call stack every 0.5 ms and writes the stacks to that file at exit,
+# innermost frame first: an offset into snailc.exe, or @name for a frame in a DLL.
+#
+# --callers lists, for each named function, the call paths (three frames out) that reached it.
+
+use base/mem
+use base/text
+use base/sys
+use base/paths
+use base/process
+use report
+
+fn main()
+    var top = 40
+    var callers: [..]str
+    var command: [..]str
+    var i = 1
+    while i < arg_count()
+        let a = arg(i)
+        if a == "--top" and i + 1 < arg_count()
+            top = parse_int(arg(i + 1)) as int
+            i += 2
+        elif a == "--callers" and i + 1 < arg_count()
+            for name in split_char(arg(i + 1), ',')
+                callers.push(name)
+            i += 2
+        else
+            command.push(a)
+            i += 1
+    if command.len == 0
+        write_stderr("usage: snailc run tools/profile -- <snailc.exe> <arguments...> [--top N] [--callers a,b]\n")
+        exit(2)
+
+    let exe = full_path(command[0])
+    let samples_path = combine(temp_dir(), cat3("snailc-profile-", int_text(process_id()), ".txt"))
+    set_env_var("SNAILC_PROFILE", samples_path)
+    run_command(command_line(exe, command.ptr[1..command.len]), 1, "", false)
+    let (data, ok) = read_file(samples_path)
+    if not ok
+        write_stderr("no samples were written; is the compiler built with --debug-info?\n")
+        exit(1)
+    delete_file(samples_path)
+
+    var stacks: [..][..]str
+    for line in split_char(data as str, '\n')
+        let trimmed = trim(line)
+        if trimmed.len > 0
+            stacks.push(split_char(trimmed, ' '))
+    report(exe, &stacks, top, callers.ptr[0..callers.len])

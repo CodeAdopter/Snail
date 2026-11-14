@@ -1,0 +1,135 @@
+# Arithmetic used by constant folding: bit counts, float functions, float min and max, and
+# float-to-integer conversion.
+
+use check/types
+use check/builtin_types
+use check/symbols
+use check/relations
+
+fn popcount(x: u64) -> int
+    var n = 0
+    var v = x
+    while v != 0
+        v &= v - 1
+        n += 1
+    return n
+
+# 64 for zero, as the run-time sn_ctz gives.
+fn trailing_zeros(x: u64) -> int
+    if x == 0: return 64
+    var n = 0
+    var v = x
+    while v & 1 == 0
+        v >>= 1
+        n += 1
+    return n
+
+# 64 for zero, as the run-time sn_clz gives.
+fn leading_zeros(x: u64) -> int
+    if x == 0: return 64
+    var n = 0
+    var v = x
+    while v & 0x8000000000000000 == 0
+        v <<= 1
+        n += 1
+    return n
+
+# A value as a double: its float when its type is a float type, else its integer converted.
+fn as_double(v: Value) -> f64
+    return is_prim_float(v.ty) ? v.float : v.bits as f64
+
+# The minimum and maximum of two floats as the run-time code computes them (sn_min and sn_max in
+# runtime/snail.h): a < b ? a : b, so a NaN operand gives the other operand or NaN by position,
+# and -0 and +0 compare equal.
+fn fold_min(a: f64, b: f64) -> f64
+    return a < b ? a : b
+
+fn fold_max(a: f64, b: f64) -> f64
+    return a > b ? a : b
+
+# C's erf and erff, called directly: the snailc that builds this compiler may lack the erf built-in.
+extern include "math.h"
+extern "erf" fn libm_erf(x: f64) -> f64
+extern "erff" fn libm_erff(x: f32) -> f32
+
+# Folds a float built-in through the C library function that the call runs at run time: the f32
+# function when single is set, as for f32, f16 and bf16 (which compute in f32), and the f64
+# function otherwise, so a folded call has the bits the same call has at run time. rsqrt is
+# 1 / sqrt(x), a fast_ function is the accurate one, and any name not listed is fmod.
+fn fold_float(name: str, x: []f64, single: bool) -> f64
+    if starts_with(name, "fast_"): return fold_float(name[5..name.len], x, single)
+    if single
+        let b: f32 = x.len > 1 ? x[1] as f32 : 0.0
+        let c: f32 = x.len > 2 ? x[2] as f32 : 0.0
+        return fold_float32(name, x[0] as f32, b, c) as f64
+    if name == "erf": return libm_erf(x[0])
+    if name == "rsqrt": return 1.0 / sqrt(x[0])
+    if name == "sqrt": return sqrt(x[0])
+    if name == "sin": return sin(x[0])
+    if name == "cos": return cos(x[0])
+    if name == "tan": return tan(x[0])
+    if name == "asin": return asin(x[0])
+    if name == "acos": return acos(x[0])
+    if name == "atan": return atan(x[0])
+    if name == "atan2": return atan2(x[0], x[1])
+    if name == "sinh": return sinh(x[0])
+    if name == "cosh": return cosh(x[0])
+    if name == "tanh": return tanh(x[0])
+    if name == "exp": return exp(x[0])
+    if name == "exp2": return exp2(x[0])
+    if name == "log": return log(x[0])
+    if name == "log2": return log2(x[0])
+    if name == "log10": return log10(x[0])
+    if name == "pow": return pow(x[0], x[1])
+    if name == "floor": return floor(x[0])
+    if name == "ceil": return ceil(x[0])
+    if name == "round": return round(x[0])
+    if name == "trunc": return trunc(x[0])
+    if name == "fma": return fma(x[0], x[1], x[2])
+    if name == "copysign": return copysign(x[0], x[1])
+    if name == "hypot": return hypot(x[0], x[1])
+    return fmod(x[0], x[1])
+
+# fold_float in single precision: each built-in on f32 arguments is the C library's f32 function.
+fn fold_float32(name: str, a: f32, b: f32, c: f32) -> f32
+    if name == "erf": return libm_erff(a)
+    if name == "rsqrt": return 1.0 / sqrt(a)
+    if name == "sqrt": return sqrt(a)
+    if name == "sin": return sin(a)
+    if name == "cos": return cos(a)
+    if name == "tan": return tan(a)
+    if name == "asin": return asin(a)
+    if name == "acos": return acos(a)
+    if name == "atan": return atan(a)
+    if name == "atan2": return atan2(a, b)
+    if name == "sinh": return sinh(a)
+    if name == "cosh": return cosh(a)
+    if name == "tanh": return tanh(a)
+    if name == "exp": return exp(a)
+    if name == "exp2": return exp2(a)
+    if name == "log": return log(a)
+    if name == "log2": return log2(a)
+    if name == "log10": return log10(a)
+    if name == "pow": return pow(a, b)
+    if name == "floor": return floor(a)
+    if name == "ceil": return ceil(a)
+    if name == "round": return round(a)
+    if name == "trunc": return trunc(a)
+    if name == "fma": return fma(a, b, c)
+    if name == "copysign": return copysign(a, b)
+    if name == "hypot": return hypot(a, b)
+    return fmod(a, b)
+
+fn is_unsigned64(t: *Ty) -> bool
+    if t == ty_untyped_int or not is_integer_like(t): return false
+    let r = repr(t)
+    return not r.is_signed() and r.bits() == 64
+
+# A double truncated to i64, saturating: out-of-range values give the nearest bound, and NaN gives
+# 0. A cast that folds an out-of-range value is an error (fold_conversion in check/eval.snail), so
+# this defines only what no program can observe.
+fn truncate_to_i64(d: f64) -> i64
+    if d != d: return 0
+    if d >= 9223372036854775807.0: return 0x7FFFFFFFFFFFFFFF
+    if d <= -9223372036854775808.0: return 0 - 0x7FFFFFFFFFFFFFFF - 1
+    return d as i64

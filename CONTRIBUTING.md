@@ -1,0 +1,170 @@
+# Contributing to Snail
+
+Thank you for helping improve Snail. This document covers how the repository is organized, how
+to build and test it, and the conventions every change follows.
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `compiler/src/` | `snailc`, written in Snail. See the subsystem table below. |
+| `runtime/` | C prelude embedded into every generated program. |
+| `lib/base/` | Support library shared by the compiler and the tools; `c/sys.h` is its system interface, with a Win32 and a POSIX side. |
+| `lib/cuda/` | An optional library for NVIDIA GPUs through the CUDA driver API. |
+| `tools/` | Snail programs for developing Snail: `test`, `install`, `profile`. |
+| `tests/` | Regression tests (see `tests/README.md`). |
+| `examples/` | Example programs for learning Snail, from easy to hard (see `examples/README.md`). |
+| `editor/vscode/` | VS Code syntax highlighting. |
+| `docs/` | Documentation; `docs/dependencies.md` lists every external requirement and non-Snail file. |
+
+The compiler is organized by subsystem. Each file covers one topic and begins with a header
+comment describing it. `docs/compiler.md` describes how the stages fit together.
+
+| Folder | Responsibility |
+|---|---|
+| `syntax/` | Tokens, lexer, syntax tree, and the parser (split by grammar area through `extend Parser`). |
+| `check/` | Types, symbols, name resolution, type checking and compile-time evaluation. |
+| `emit/` | C generation: program layout, statements, expressions, calls, C types and C names. |
+| `gpu/` | HLSL shaders: include resolution, cache keys, DXC invocation, shared HLSL headers. |
+| `driver/` | Options, project files, program loading, clang invocation, debug and release builds, caching. |
+| `tools/` | Auxiliary commands: `bind`, `size`, `uses`, `names`, token and syntax-tree dumps. |
+
+All Snail declarations share one namespace. A file's `use` lines list the files it directly
+depends on, ordered from lower to higher layers; a reference to a higher layer (for example
+mutual recursion between the checker's files) resolves through the shared namespace without a
+`use` line, since `use` cycles are not allowed.
+
+The compiler mounts `lib/base` as a library (see the root `snail.toml`), so `use base/text` in the
+compiler and in the tools reads `lib/base/text.snail`.
+
+## Building and testing
+
+At the repository root, with an installed `snailc` (see `README.md`):
+
+```
+snailc build -c release            # writes compiler/build/snailc.exe (compiler/build/snailc on Linux)
+snailc run tools/test              # runs every regression test against it
+```
+
+`tools/test` accepts `--snailc <exe>` to test another compiler and `--baseline <exe>` to require
+byte-identical generated C; see `tests/README.md`.
+
+## Verifying changes
+
+Every change must keep the test suite passing. Refactors that are not meant to change behavior
+have a stronger, exact check: the C the compiler generates for itself must not change.
+
+`snailc emit` writes no Snail line numbers into release C, so comments, blank lines, indentation
+and line breaks inside brackets do not affect it. Before and after a comment, formatting or
+pure reorganization change, run from the repository root:
+
+```
+snailc emit -o before.c      # on the unchanged tree
+snailc emit -o after.c       # after the change
+```
+
+The two files must be byte-identical, apart from the absolute paths in the `#embed` lines of
+the runtime headers when the checkouts live in different folders. Identical output
+proves the change cannot alter the compiler's behavior.
+
+For changes that do alter the compiler, also check that the C generated for the test programs
+is unchanged unless the change intends otherwise.
+
+## Code style
+
+The goal is code that an experienced systems programmer can read, debug and maintain without
+context from its history. Favor clarity over brevity, but never add abstraction or runtime cost
+for its own sake.
+
+### Comments
+
+Write comments in a concise, professional engineering style.
+
+The programs in `examples/` are the exception: they teach the language, so their comments are
+written for beginners in plain, friendly language. `examples/README.md` describes that style.
+
+- Explain **why**: purpose, constraints, invariants, non-obvious behavior, and the consequence
+  of getting it wrong. Do not restate what the code plainly does.
+- Use precise technical terms and short, direct sentences in the present tense.
+- No narrative, metaphors, rhetorical or playful phrasing, and no history ("ported from",
+  "as the old compiler did"). State the rule itself.
+- Do not comment self-explanatory code. Remove comments that only repeat a name.
+- Use American English spelling (optimize, initialize, behavior).
+- A file starts with a header comment stating its responsibility, followed by `use` lines.
+- A declaration's comment sits directly above it. A trailing comment explains a single field or
+  value.
+- Wrap comment text at 100 columns.
+
+Examples:
+
+```snail
+# Bad: narrates and restates.
+# The value is worked out before the deferred statements run, which may change what it read.
+
+# Good: states the rule and its reason.
+# The return value is evaluated before deferred statements run, since they may modify state
+# the value reads.
+```
+
+```snail
+# Bad: history instead of the invariant.
+# They enumerate as .NET's Dictionary does, because the C the C# compiler writes follows that order.
+
+# Good: the invariant and why it matters.
+# Iteration order is deterministic and the generated C depends on it: entries are kept in
+# insertion order, and a removed entry's slot is reused by the next insertion.
+```
+
+```snail
+# Bad: comment that repeats the code.
+# Returns true if the type is a pointer.
+fn is_pointer(t: *Ty) -> bool
+
+# Good: no comment; the name says it.
+fn is_pointer(t: *Ty) -> bool
+```
+
+### Formatting
+
+- Indent with four spaces. Separate top-level declarations with one blank line, and logical
+  steps inside long functions with a blank line.
+- A one-line conditional or loop (`if cond: stmt`) is fine for a short guard clause such as an
+  early `return`, `continue`, `break` or `fail`, and for a short, uniform `if`/`elif`/`else`
+  chain that maps conditions to simple values, when every line fits in 100 columns. Otherwise
+  use the block form:
+
+  ```snail
+  if offset > bits
+      fail(pd.pos, "packed fields do not fit")
+  ```
+- Keep lines under 120 columns. Break long expressions inside parentheses or brackets, where a
+  line may continue, aligning continuation lines one indent deeper.
+- Avoid dense expressions: give a complex sub-expression a named `let` when it clarifies intent
+  and costs nothing.
+
+### Naming
+
+- `snake_case` for functions, variables, fields and methods; `PascalCase` for types, enum
+  members and constants.
+- Use descriptive names. Short names are acceptable only for conventional, narrowly scoped
+  values: `t` for a type, `e` for an expression, `i` for an index.
+- Name a function for what it returns or does, not how.
+
+### Determinism
+
+The generated C must be identical for identical input, on every machine:
+
+- Never iterate a container in an order that depends on addresses or hashing. `base/map`
+  iterates in insertion order.
+- Temporaries are numbered in the order C text is produced. Build pieces of C that produce
+  temporaries in a fixed order: pass them as separate arguments to `cat3`..`cat12`, which
+  Snail evaluates left to right, not as items of an array literal passed to `cat`.
+
+## Commits
+
+- One logical change per commit, with the tests passing at every commit.
+- Subject line in the imperative mood, under 72 characters. The body explains what changed
+  and why, and how it was verified.
+- The compiler's own source must build with the latest release, since that is how a fresh clone
+  is built (see `README.md`, "Building from source"). Use a new language feature in the compiler
+  only after a release that supports it.

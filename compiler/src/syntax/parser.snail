@@ -1,0 +1,186 @@
+# Recursive-descent parser: token access, list building and the entry point.
+#
+# The grammar is split by topic across parse_decls, parse_types, parse_stmts, parse_exprs and
+# parse_strings, each extending Parser.
+#
+# Lists under construction are pushed onto one shared pointer stack as parsing nests, and moved
+# into arena slices when complete. A nested list is always completed before its parent.
+
+use base/mem
+use base/text
+use base/error
+use syntax/tokens
+use syntax/lexer
+use syntax/ast_types
+use syntax/ast_decls
+use syntax/ast_exprs
+use syntax/parse_decls
+use syntax/parse_types
+use syntax/parse_stmts
+use syntax/parse_exprs
+use syntax/parse_strings
+
+struct PtrStack
+    items: [..]*void
+
+    fn mark() -> i64
+        return items.len
+
+    fn push(p: *void)
+        items.push(p)
+
+    # Moves the items above mark into a new arena array and removes them from the stack. The
+    # pointer is null when there are none.
+    fn pop_to(mark: i64) -> (**void, i64)
+        let n = items.len - mark
+        if n == 0: return null, 0
+        let p = take(n * sizeof(*void)) as **void
+        copy(p, &items[mark], n)
+        items.resize(mark)
+        return p, n
+
+fn is_assign_op(k: Tok) -> bool
+    return k == Assign or k == PlusEq or k == MinusEq or k == StarEq or k == SlashEq or k == PercentEq or k == AmpEq or k == PipeEq or k == CaretEq or k == ShlEq or k == ShrEq
+
+# Tokens that may name an operator function, as in fn +(a: Vec3, b: Vec3).
+fn is_operator_token(k: Tok) -> bool
+    return k == Plus or k == Minus or k == Star or k == Slash or k == Percent or k == Amp or k == Pipe or k == Caret or k == Shl or k == Shr or k == EqEq or k == NotEq or k == Lt or k == Le or k == Gt or k == Ge or k == Tilde
+
+# Keywords that never begin an expression or a statement inside a body, so they may also name
+# parameters, locals and fields there: type, init, struct and the like.
+fn is_soft_keyword(k: Tok) -> bool
+    return k == Type or k == Packed or k == Init or k == Use or k == Static or k == Extern or k == Extend or k == Struct or k == Enum
+
+fn is_word_start(s: []u8, i: i64) -> bool
+    return s[i] == '_' or is_letter_at(s, i)
+
+# Whether every character of s is a letter, an ASCII digit or '_'. Letters beyond ASCII are those
+# is_letter_code accepts.
+fn is_word(s: str) -> bool
+    var i: i64 = 0
+    let b = s as []u8
+    while i < b.len
+        let c = b[i]
+        if c < 0x80
+            if not (is_ascii_letter(c) or is_digit(c) or c == '_'): return false
+            i += 1
+        else
+            let (cp, size) = decode_utf8(b, i)
+            if not is_letter_code(cp): return false
+            i += size
+    return true
+
+# Whether t can be a field or member name. Keywords qualify, since C fields are often named type
+# and the like. A String token does not: its text is the unquoted contents.
+fn is_name(t: *Token) -> bool
+    return t.text.len > 0 and is_word_start(t.text as []u8, 0) and t.kind != String and is_word(t.text)
+
+enum BodyKind: u8
+    BodyStruct
+    BodyEnum
+    BodyPacked
+    BodyDistinct
+    BodyExtend
+
+struct Parser
+    tokens: []Token
+    file: i32
+    p: i64
+    # Set after a match expression: its arms end at a Dedent, which also ends the statement
+    # holding it, so end_simple must not expect a Newline.
+    closed_by_arms: bool
+    # Attributes written on the lines before a field, for parse_member to attach.
+    pending_field_attrs: []*Attr
+    has_pending_attrs: bool
+    stack: *PtrStack
+
+    fn peek() -> *Token
+        return &tokens[p]
+
+    # The token offset positions ahead, or the final Eof if that is past the end.
+    fn peek_at(offset: i64) -> *Token
+        return &tokens[min(p + offset, tokens.len - 1)]
+
+    fn at(kind: Tok) -> bool
+        return tokens[p].kind == kind
+
+    fn next() -> *Token
+        let t = &tokens[p]
+        p += 1
+        return t
+
+    fn here() -> Pos
+        return tokens[p].pos(file)
+
+    fn accept(kind: Tok) -> bool
+        if tokens[p].kind != kind: return false
+        p += 1
+        return true
+
+    fn expect(kind: Tok, what: str) -> *Token
+        if tokens[p].kind != kind
+            fail(here(), cat(["expected ", what, ", found ", token_display(peek())]))
+        return next()
+
+    fn expect_ident(what: str) -> str
+        return expect(Ident, what).text
+
+    # An identifier, or a soft keyword used as a name.
+    fn expect_local_name(what: str) -> str
+        if is_soft_keyword(peek().kind): return next().text
+        return expect_ident(what)
+
+    fn skip_newlines()
+        while tokens[p].kind == Newline
+            p += 1
+
+    # The expressions pushed since mark, as an arena slice.
+    fn exprs(mark: i64) -> []*Expr
+        let (q, n) = stack.pop_to(mark)
+        return (q as **Expr)[0..n]
+
+fn text_part(s: str) -> *StrPart
+    let part = take(sizeof(StrPart)) as *StrPart
+    part.text = s
+    return part
+
+# An empty str with a non-null pointer, as opposed to an absent (null) one.
+fn empty_str() -> str
+    return ""
+
+fn enum_member(name: str, value: *Expr, pos: Pos) -> *EnumMemberDecl
+    let m = take(sizeof(EnumMemberDecl)) as *EnumMemberDecl
+    m.name = name
+    m.value = value
+    m.pos = pos
+    return m
+
+fn join_attrs(a: []*Attr, b: []*Attr) -> []*Attr
+    if b.len == 0: return a
+    if a.len == 0: return b
+    let q = take((a.len + b.len) * sizeof(*Attr)) as **Attr
+    copy(q, a.ptr, a.len)
+    copy(q + a.len, b.ptr, b.len)
+    return q[0..a.len + b.len]
+
+# Copies a list's items into a new arena array; null when the list is empty.
+fn arena_copy(list: *[..]*void) -> **void
+    let n = list.len
+    if n == 0: return null
+    let q = take(n * sizeof(*void)) as **void
+    copy(q, &list[0], n)
+    return q
+
+# Shared by every Parser, including the sub-parsers of interpolated expressions.
+var parse_stack: PtrStack
+
+# Token buffer reused for every file. Files are parsed one at a time and no token outlives its
+# file's parse, so the buffer grows once to the largest file instead of regrowing for each.
+var file_tokens: [..]Token
+
+# Lexes and parses one source file, storing its declarations in sf.
+fn parse_file(sf: *SourceFile, src: []u8)
+    file_tokens.clear()
+    lex(sf.file, src, &file_tokens)
+    var parser = Parser(tokens: file_tokens[0..file_tokens.len], file: sf.file, stack: &parse_stack)
+    parser.parse_source_file(sf)

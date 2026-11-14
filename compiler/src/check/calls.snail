@@ -1,0 +1,387 @@
+# Call checking: functions, methods, function values, C function pointers, and the implicit
+# forwarding of compile-time parameters.
+
+use base/mem
+use base/text
+use base/error
+use check/types
+use check/builtin_types
+use check/symbols
+use syntax/ast_types
+use syntax/ast_exprs
+use check/checker
+use check/scopes
+use check/relations
+use check/statements
+use check/expressions
+use check/names
+
+fn check_call(c: *CallExpr, scope: *Scope, expected: *Ty)
+    check_call_kind(c, scope, expected)
+    # Only a struct constructor accepts a `..base` argument.
+    if c.call_kind != CConstructor
+        for a in c.args
+            if a.is_base: fail(a.value.pos, "only a struct literal is built from another with ..")
+
+# A name expression for self, the implicit receiver of a method called by its bare name.
+fn self_name(pos: Pos, sym: *LocalSym) -> *Expr
+    let n = new_name("self", pos)
+    n.name_kind = NLocal
+    n.target = sym
+    n.ty = sym.ty
+    return n as *Expr
+
+# Resolves what a call calls and checks it. A bare name is tried, in order, as a local function
+# value, a function-valued field of self's struct, a method of the current type, a function, a
+# type (constructor or conversion), a built-in, and any other name of function type.
+fn check_call_kind(c: *CallExpr, scope: *Scope, expected: *Ty)
+    var callee = c.callee
+    var cargs: []*Expr
+    var has_cargs = false
+    # f[args](...) passes compile-time arguments.
+    if callee.kind == EIndex and is_function_like((callee as *IndexExpr).target, scope)
+        cargs = (callee as *IndexExpr).indices
+        has_cargs = true
+        callee = (callee as *IndexExpr).target
+
+    if callee.kind == EName
+        let n = callee as *NameExpr
+        let local = scope.find(n.name)
+        if local != null
+            if local.ty.kind == KCFn
+                check_expr(n as *Expr, scope, null)
+                check_cfn_call(c, n as *Expr, has_cargs, scope)
+                return
+            if local.ty.kind != KFn
+                fail(n.pos, cat(["'", n.name, "' is a variable, not a function"]))
+            check_expr(n as *Expr, scope, null)
+            check_fn_value_call(c, n as *Expr, has_cargs, scope)
+            return
+
+        # A method of the same name takes precedence over a function-valued field.
+        let fields = owner_struct(scope)
+        if fields != null and not scope.fn_sym.is_static
+            let f = fields.find(n.name)
+            if f != null and f.ty.kind == KFn and not fields.methods.has(n.name)
+                check_expr(n as *Expr, scope, null)
+                check_fn_value_call(c, n as *Expr, has_cargs, scope)
+                return
+
+        if scope.fn_sym != null and scope.fn_sym.owner != null
+            let owner = scope.fn_sym.owner
+            let own = owner.methods.get(n.name) as *FnSym
+            if own != null
+                var receiver: *Expr = null
+                if not own.is_static
+                    if scope.fn_sym.self == null
+                        fail(n.pos, cat(["'", n.name, "' needs a ", owner.type_name, "; a static method has none"]))
+                    # Finding self through the scope records it as a capture inside a lambda.
+                    var self = scope.find("self")
+                    if self == null
+                        self = scope.fn_sym.self
+                    receiver = self_name(n.pos, self)
+                bind_call(c, own, receiver, cargs, has_cargs, scope)
+                return
+
+        let f = ck.functions.get(n.name) as *FnSym
+        if f != null
+            bind_call(c, f, null, cargs, has_cargs, scope)
+            return
+
+        let t = lookup_type(n.name)
+        if t != null
+            if has_cargs: fail(n.pos, "types take no compile-time arguments")
+            check_constructor(c, t, scope, n.pos)
+            return
+
+        if is_builtin_function(n.name)
+            check_builtin(c, n.name, null, cargs, has_cargs, scope, expected, null)
+            return
+
+        check_name(n, scope, null)
+        if n.ty.kind == KCFn
+            check_cfn_call(c, n as *Expr, has_cargs, scope)
+            return
+        if n.ty.kind == KFn
+            check_fn_value_call(c, n as *Expr, has_cargs, scope)
+            return
+        fail(n.pos, cat(["'", n.name, "' is not a function"]))
+
+    if callee.kind == EMember
+        let m = callee as *MemberExpr
+        check_expr(m.target, scope, null)
+        # Type.name(...) calls a static method, or a built-in of vector types (splat, load) or
+        # float types (from_bits).
+        if m.target.ty.kind == KMeta
+            let mt = meta_type(m.target.ty)
+            if is_named(mt)
+                let stat = (mt as *NamedTy).methods.get(m.name) as *FnSym
+                if stat != null
+                    if not stat.is_static
+                        fail(m.pos, cat(["'", m.name, "' needs a ", ty_name(mt), " value: call it on one"]))
+                    bind_call(c, stat, null, cargs, has_cargs, scope)
+                    return
+            if mt.kind == KVec and (m.name == "splat" or m.name == "load")
+                check_builtin(c, cat2("vec.", m.name), null, cargs, has_cargs, scope, expected, mt)
+                return
+            if (mt == ty_f32 or mt == ty_f64 or is_half(mt)) and m.name == "from_bits"
+                check_builtin(c, "float.from_bits", null, cargs, has_cargs, scope, expected, mt)
+                return
+            fail(m.pos, cat([ty_name(mt), " has no function '", m.name, "'"]))
+
+        let value = m.target.ty.kind == KPtr ? (m.target.ty as *PtrTy).elem : m.target.ty
+        if is_named(value)
+            let method = (value as *NamedTy).methods.get(m.name) as *FnSym
+            if method != null
+                if method.is_static
+                    fail(m.pos, cat(["'", m.name, "' is static: call it as ", ty_name(value), ".", m.name, "(...)"]))
+                bind_call(c, method, m.target, cargs, has_cargs, scope)
+                return
+
+        # Built-in methods of lists, bit-set integers and vectors, then fields of function type.
+        let name = m.name
+        if value.kind == KList and (name == "push" or name == "pop" or name == "add" or name == "remove" or name == "clear" or name == "reserve" or name == "resize" or name == "free")
+            check_builtin(c, cat2("list.", name), m.target, cargs, has_cargs, scope, expected, null)
+            return
+        if name == "pop" and is_integer_like(value) and value.kind != KEnum and value.kind != KPacked
+            check_builtin(c, "pop", m.target, cargs, has_cargs, scope, expected, null)
+            return
+        if (name == "rotl" or name == "rotr") and is_integer_like(value) and value.kind != KEnum and value.kind != KPacked
+            check_builtin(c, name, m.target, cargs, has_cargs, scope, expected, null)
+            return
+        if name == "sort" and (value.kind == KList or value.kind == KSlice or value.kind == KArray)
+            check_builtin(c, "sort", m.target, cargs, has_cargs, scope, expected, null)
+            return
+        if value.kind == KVec and (name == "store" or name == "compress_store")
+            check_builtin(c, cat2("vec.", name), m.target, cargs, has_cargs, scope, expected, null)
+            return
+        if value.kind == KStruct
+            let field = (value as *StructTy).find(name)
+            if field != null and field.ty.kind == KCFn
+                check_expr(m as *Expr, scope, null)
+                check_cfn_call(c, m as *Expr, has_cargs, scope)
+                return
+            if field != null and field.ty.kind == KFn
+                check_expr(m as *Expr, scope, null)
+                check_fn_value_call(c, m as *Expr, has_cargs, scope)
+                return
+        fail(m.pos, cat([ty_name(m.target.ty), " has no method '", name, "'"]))
+
+    check_expr(callee, scope, null)
+    if callee.ty.kind == KCFn
+        check_cfn_call(c, callee, has_cargs, scope)
+        return
+    if callee.ty.kind == KFn
+        check_fn_value_call(c, callee, has_cargs, scope)
+        return
+    fail(c.pos, "this is not something that can be called")
+
+# The width in bits of one lane that a vector load or store reads or writes through a pointer to
+# t. repr() handles only integer types, so a float is measured directly; this lets f32x16.load
+# take a *f32.
+fn lane_bits(t: *Ty) -> int
+    return is_prim_float(t) ? as_prim(t).bits() : repr(t).bits()
+
+# Whether every argument is positional, with no `ref` or `..`.
+fn plain_args_only(c: *CallExpr) -> bool
+    for a in c.args
+        if not is_null(a.name) or a.is_ref or a.is_base: return false
+    return true
+
+fn order_as_written(c: *CallExpr)
+    c.ordered.clear()
+    for a in c.args
+        c.ordered.push(a.value)
+
+# A call through a function value held in a parameter, local, field, global or element. The
+# callee is already checked. A function type has no parameter names, so arguments are positional.
+fn check_fn_value_call(c: *CallExpr, callee: *Expr, has_cargs: bool, scope: *Scope)
+    let ft = callee.ty as *FnTy
+    var what = "this function value"
+    if callee.kind == EName: what = cat(["'", (callee as *NameExpr).name, "'"])
+    elif callee.kind == EMember: what = cat(["'", (callee as *MemberExpr).name, "'"])
+    if has_cargs: fail(callee.pos, "a function value takes no compile-time arguments")
+    if not plain_args_only(c): fail(c.pos, "a function value takes plain arguments")
+    if c.args.len != ft.params.len
+        fail(c.pos, cat([what, " takes ", int_text(ft.params.len), " argument(s), found ",
+            int_text(c.args.len)]))
+    for i in 0..c.args.len
+        check_expr(c.args[i].value, scope, ft.params[i])
+        require_argument(c.args[i].value, ft.params[i])
+    c.callee = callee
+    c.call_kind = CValue
+    c.ty = ft.ret
+    order_as_written(c)
+
+# A call through a C function pointer whose callee is already checked.
+fn check_cfn_call(c: *CallExpr, callee: *Expr, has_cargs: bool, scope: *Scope)
+    let ft = callee.ty as *FnTy
+    if has_cargs: fail(callee.pos, "a C function takes no compile-time arguments")
+    if not plain_args_only(c): fail(c.pos, "a C function takes plain arguments")
+    if c.args.len != ft.params.len
+        fail(c.pos, cat(["this ", ty_name(callee.ty), " takes ", int_text(ft.params.len), " argument(s), found ",
+            int_text(c.args.len)]))
+    for i in 0..c.args.len
+        check_expr(c.args[i].value, scope, ft.params[i])
+        require_argument(c.args[i].value, ft.params[i])
+    c.callee = callee
+    c.call_kind = CCValue
+    c.ty = ft.ret
+    order_as_written(c)
+
+# Whether target[...] in callee position passes compile-time arguments rather than indexing: true
+# when target names a method, or a function or built-in that no local, field, constant or global
+# shadows.
+fn is_function_like(target: *Expr, scope: *Scope) -> bool
+    if target.kind == EName
+        let n = target as *NameExpr
+        if scope.find(n.name) != null: return false
+        if scope.fn_sym != null and scope.fn_sym.owner != null and scope.fn_sym.owner.methods.has(n.name)
+            return true
+        let st = owner_struct(scope)
+        if st != null and st.find(n.name) != null: return false
+        if ck.consts.has(n.name) or ck.globals.has(n.name): return false
+        return ck.functions.has(n.name) or is_builtin_function(n.name)
+    if target.kind == EMember
+        let m = target as *MemberExpr
+        check_expr(m.target, scope, null)
+        var t = m.target.ty
+        if t.kind == KMeta: t = meta_type(t)
+        elif t.kind == KPtr: t = (t as *PtrTy).elem
+        return is_named(t) and (t as *NamedTy).methods.has(m.name)
+    return false
+
+# Binds a call with no arguments to a method of m's target, for a method read as a field or a
+# value printed through @display.
+fn check_method_call(call: *CallExpr, m: *MemberExpr, method: *FnSym, cargs: *void, scope: *Scope, expected: *Ty)
+    var none: []*Expr
+    bind_call(call, method, m.target, none, false, scope)
+
+# Binds a call to a function or method: checks the receiver and compile-time arguments, matches
+# positional and named arguments to parameters, and fills in defaults. c.ordered receives the
+# arguments in parameter order.
+fn bind_call(c: *CallExpr, f: *FnSym, receiver: *Expr, cargs: []*Expr, has_cargs: bool, scope: *Scope)
+    c.fn_sym = f
+    c.receiver = receiver
+    c.call_kind = receiver != null ? CMethod : CFunction
+    refer_fn(c.pos, f, f.display())
+    if is_kernel(f)
+        fail(c.pos, cat(["'", f.name, "' is a @kernel, which runs on the GPU: launch it with lib/cuda's launch(&module, blocks, threads, 0, gpu_args(",
+            f.name, ", ...)) rather than calling it"]))
+
+    if f.self != null
+        if receiver == null: fail(c.pos, cat(["'", f.display(), "' needs a receiver"]))
+        let owner = f.owner as *Ty
+        if owner.kind == KStruct
+            # A struct method takes its receiver by pointer, so it accepts a value or a pointer. A
+            # value that is not a variable, such as (a - b).length, is held in a temporary.
+            let ok = receiver.ty.kind == KPtr and (receiver.ty as *PtrTy).elem == owner or receiver.ty == owner
+            if not ok
+                fail(receiver.pos, cat(["'", f.display(), "' needs a ", f.owner.type_name, " value or pointer, not ",
+                    ty_name(receiver.ty)]))
+        elif receiver.ty != owner
+            fail(receiver.pos, cat(["'", f.display(), "' needs a ", f.owner.type_name, ", not ", ty_name(receiver.ty)]))
+
+    c.cargs.clear()
+    if has_cargs
+        if cargs.len != f.cparams.len
+            fail(c.pos, cat(["'", f.display(), "' takes ", int_text(f.cparams.len), " compile-time argument(s), found ",
+                int_text(cargs.len)]))
+        for i in 0..cargs.len
+            check_expr(cargs[i], scope, f.cparams[i].ty)
+            require_assignable(cargs[i], f.cparams[i].ty)
+            c.cargs.push(cargs[i])
+    else
+        # Without explicit compile-time arguments, each compile-time parameter is passed from the
+        # compile-time local of the same name and type in scope, so a function generic over `n`
+        # calls others generic over `n` without repeating it.
+        for cp in f.cparams
+            let local = scope.find(cp.name)
+            if local == null or not local.is_const or local.ty != cp.ty
+                fail(c.pos, cat(["'", f.display(), "' needs compile-time argument '", cp.name, ": ", ty_name(cp.ty),
+                    "'; write ", f.name, "[...](...) or have a '", cp.name, "' in scope"]))
+            let n = new_name(cp.name, c.pos)
+            n.name_kind = NLocal
+            n.target = local
+            n.ty = local.ty
+            c.cargs.push(n as *Expr)
+
+    # c.written[i] is the source position of parameter i's argument. The emitter evaluates
+    # arguments in that order; a default keeps 0x7FFFFFFF and so comes after all written ones.
+    let count = f.params.len
+    let ordered = take(count * 8 + 8) as **Expr
+    let refs = take(count + 8) as *bool
+    c.written.clear()
+    for i in 0..count
+        c.written.push(0x7FFFFFFF)
+    var position = 0
+    var place = 0
+    var saw_named = false
+    for arg in c.args
+        var index = 0
+        if not is_null(arg.name)
+            saw_named = true
+            index = -1
+            for i in 0..count
+                if f.params[i].name == arg.name
+                    index = i as int
+                    break
+            if index < 0
+                fail(arg.value.pos, cat(["'", f.display(), "' has no parameter '", arg.name, "'"]))
+        else
+            if saw_named: fail(arg.value.pos, "positional arguments must come before named ones")
+            index = position
+            position += 1
+        if index >= count: fail(arg.value.pos, cat(["too many arguments to '", f.display(), "'"]))
+        if ordered[index] != null
+            fail(arg.value.pos, cat(["argument '", f.params[index].name, "' is given twice"]))
+        ordered[index] = arg.value
+        refs[index] = arg.is_ref
+        c.written[index] = place
+        place += 1
+
+    c.ordered.clear()
+    for i in 0..count
+        let param = f.params[i]
+        let arg = ordered[i]
+        if arg == null
+            let d = f.defaults[i]
+            if d == null
+                fail(c.pos, cat(["missing argument '", param.name, "' to '", f.display(), "'"]))
+            c.ordered.push(d)
+            continue
+
+        check_expr(arg, scope, param.ty)
+        if param.is_ref
+            if not refs[i]
+                fail(arg.pos, cat(["'", param.name, "' is passed by reference: write 'ref ", expr_text(arg), "'"]))
+            require_lvalue(arg, scope)
+            if arg.kind == EMember and (arg as *MemberExpr).member_kind == MPackedField
+                fail(arg.pos, "a packed field has no address to pass by 'ref'; copy it into a variable and store it back")
+            if arg.ty != param.ty
+                fail(arg.pos, cat(["a 'ref ", ty_name(param.ty), "' needs exactly a ", ty_name(param.ty),
+                    " variable, not ", ty_name(arg.ty)]))
+        else
+            if refs[i]: fail(arg.pos, cat(["'", param.name, "' is not a 'ref' parameter"]))
+            require_argument(arg, param.ty)
+        c.ordered.push(arg)
+    c.ty = f.ret
+
+# The source text of a name or member path, for error messages; anything else is "...".
+fn expr_text(e: *Expr) -> str
+    if e.kind == EName: return (e as *NameExpr).name
+    if e.kind == EMember
+        return cat([expr_text((e as *MemberExpr).target), ".", (e as *MemberExpr).name])
+    return "..."
+
+# Whether the emitter can pass a method receiver by its own address; any other receiver is held
+# in a temporary. A slice (a range index) has no address of its own.
+fn is_addressable(e: *Expr) -> bool
+    match e.kind
+        EName
+            let k = (e as *NameExpr).name_kind
+            return k == NLocal or k == NGlobal or k == NSelfField
+        EMember: return (e as *MemberExpr).member_kind == MField
+        EIndex: return (e as *IndexExpr).indices[0].kind != ERange
+        EDeref: return true
+        else: return false

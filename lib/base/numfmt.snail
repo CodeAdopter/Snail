@@ -1,0 +1,243 @@
+# Shortest round-trip formatting of doubles.
+#
+# Produces the fewest significant digits that parse back to the same double, written positionally
+# with up to max(17, digit count) integer digits and down to 1E-04, and in exponent form beyond
+# that (1E+17, 1E-05). Float constants in the generated C are written this way, so the output is
+# exact and stable.
+
+use base/mem
+
+extern fn snprintf(buffer: *u8, size: u64, format: cstr, precision: int, value: f64) -> int
+
+var digit_buffer: [64]u8
+
+# Writes the shortest significant digits of d (positive, finite, nonzero) to digits and returns
+# their count and the position of the decimal point: d = 0.DIGITS x 10^scale.
+fn shortest_digits(d: f64, digits: *[32]u8) -> (int, int)
+    # For a normal d, any decimal of at most 15 significant digits that reads back as d equals d
+    # rounded to 15 digits, because such decimals are spaced further apart than normal doubles. So
+    # one test at 15 digits, with trailing zeros dropped, finds every such d, and when it fails no
+    # shorter decimal reads back either. Subnormal doubles are spaced further apart, so their
+    # search starts at 1 digit.
+    var p = 1
+    if d >= 2.2250738585072014e-308
+        let (fast_count, fast_scale) = fast_digits15(d, digits)
+        if fast_count > 0: return fast_count, fast_scale
+        let (count15, exponent15) = rounded_digits(d, 15, digits)
+        if reads_back(digits, count15, exponent15, d)
+            return trim_zeros(digits, count15), exponent15 + 1
+        p = 16
+    while p <= 17
+        let (count, exponent) = rounded_digits(d, p, digits)
+        if reads_back(digits, count, exponent, d)
+            return trim_zeros(digits, count), exponent + 1
+        # The rounded digits may fail to read back while a neighbor one unit away in the last place
+        # succeeds, as happens where the spacing of doubles changes at a power of two. When both
+        # neighbors read back, the one closer to d wins, and up wins a tie.
+        var up: [32]u8
+        var down: [32]u8
+        copy(&up[0], &digits[0], 32)
+        copy(&down[0], &digits[0], 32)
+        let (up_count, up_exponent) = bump(&up, count, exponent, 1)
+        let (down_count, down_exponent) = bump(&down, count, exponent, -1)
+        let up_ok = up_count > 0 and reads_back(&up, up_count, up_exponent, d)
+        let down_ok = down_count > 0 and reads_back(&down, down_count, down_exponent, d)
+        if up_ok or down_ok
+            let use_up = up_ok and (not down_ok or
+                distance(&up, up_count, up_exponent, d) <= distance(&down, down_count, down_exponent, d))
+            if use_up
+                copy(&digits[0], &up[0], 32)
+                return trim_zeros(digits, up_count), up_exponent + 1
+            copy(&digits[0], &down[0], 32)
+            return trim_zeros(digits, down_count), down_exponent + 1
+        p += 1
+    # Not reached: 17 significant digits always read back.
+    return 0, 0
+
+const Pow10 = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
+
+# The 15-digit test of shortest_digits without snprintf and strtod, for normal d between about 1e-8
+# and 1e36. Powers of ten up to 10^22 are exact doubles, and d scaled by one of them lands within
+# 0.22 of the 15-digit decimal that reads back, when there is one. Converting such a decimal back
+# is a single correctly rounded division or multiplication by an exact power of ten, which gives
+# the same result as strtod, so each candidate is checked exactly. Returns a count of 0 when no
+# candidate reads back, and the caller falls back to the slower test.
+fn fast_digits15(d: f64, digits: *[32]u8) -> (int, int)
+    let binary = ((d.bits >> 52) & 0x7FF) as int - 1023
+    # Estimate the decimal exponent as binary * log10(2), then correct it until the scaled value
+    # has 15 integer digits.
+    var e = (binary as f64 * 0.30102999566398120) as int
+    if binary < 0
+        e -= 1
+    var tries = 0
+    while tries < 3
+        tries += 1
+        let k = 14 - e
+        if k < -22 or k > 22: return 0, 0
+        let m = k >= 0 ? d * Pow10[k] : d / Pow10[-k]
+        if m < 99999999999999.5
+            e -= 1
+            continue
+        if m >= 999999999999999.5
+            e += 1
+            continue
+        # Try the nearest integer first, then its neighbors below and above.
+        let n = (m + 0.5) as i64
+        for step in 0..3
+            let candidate = step == 0 ? n : step == 1 ? n - 1 : n + 1
+            if candidate < 100000000000000 or candidate > 999999999999999: continue
+            let back = k >= 0 ? candidate as f64 / Pow10[k] : candidate as f64 * Pow10[-k]
+            if back == d
+                var c = candidate
+                var i = 14
+                while i >= 0
+                    digits[i] = ('0' + c % 10) as u8
+                    c /= 10
+                    i -= 1
+                return trim_zeros(digits, 15), e + 1
+        return 0, 0
+    return 0, 0
+
+fn set_digits(digits: *[32]u8, text: str) -> int
+    copy(&digits[0], text.ptr, text.len)
+    return text.len as int
+
+# Rounds d to p significant digits with snprintf. Returns the digit count and the decimal exponent
+# of the first digit: d is about D.DDD x 10^exponent.
+fn rounded_digits(d: f64, p: int, digits: *[32]u8) -> (int, int)
+    let n = snprintf(&digit_buffer[0], 64, "%.*e", p - 1, d)
+    var count = 0
+    var k = 0
+    while k < n and digit_buffer[k] != 'e'
+        let c = digit_buffer[k]
+        if c >= '0' and c <= '9'
+            digits[count] = c
+            count += 1
+        k += 1
+    return count, parse_exponent(digit_buffer[k + 1..n] as str)
+
+fn parse_exponent(s: str) -> int
+    var i: i64 = 0
+    var negative = false
+    if i < s.len and (s[i] == '-' or s[i] == '+')
+        negative = s[i] == '-'
+        i += 1
+    var e = 0
+    while i < s.len
+        e = e * 10 + (s[i] - '0')
+        i += 1
+    return negative ? -e : e
+
+# The digit count without trailing zeros, keeping at least one digit.
+fn trim_zeros(digits: *[32]u8, count: int) -> int
+    var n = count
+    while n > 1 and digits[n - 1] == '0'
+        n -= 1
+    return n
+
+# Parses D.DDDeEXP back with strtod.
+fn digits_value(digits: *[32]u8, count: int, exponent: int) -> f64
+    var text: [48]u8
+    var n = 0
+    text[n] = digits[0]
+    n += 1
+    text[n] = '.'
+    n += 1
+    for i in 1..count
+        text[n] = digits[i]
+        n += 1
+    text[n] = 'e'
+    n += 1
+    let e = format(&scratch, "{exponent}")
+    for i in 0..e.len
+        text[n] = e[i]
+        n += 1
+    text[n] = 0
+    return strtod(&text[0], null)
+
+fn reads_back(digits: *[32]u8, count: int, exponent: int, d: f64) -> bool
+    return digits_value(digits, count, exponent) == d
+
+fn distance(digits: *[32]u8, count: int, exponent: int, d: f64) -> f64
+    let v = digits_value(digits, count, exponent)
+    return v > d ? v - d : d - v
+
+# Adds step (1 or -1) in the last digit place, in place. Returns a count of 0 when the result
+# would need a different number of digits: a carry out of the first digit, or a leading 1 that
+# would become 0.
+fn bump(digits: *[32]u8, count: int, exponent: int, step: int) -> (int, int)
+    var i = count - 1
+    if step > 0
+        while i >= 0 and digits[i] == '9'
+            digits[i] = '0'
+            i -= 1
+        if i < 0: return 0, 0
+        digits[i] += 1
+        return count, exponent
+    while i >= 0 and digits[i] == '0'
+        digits[i] = '9'
+        i -= 1
+    if i < 0 or i == 0 and digits[0] == '1' and count > 1: return 0, 0
+    digits[i] -= 1
+    return count, exponent
+
+# The shortest decimal text that reads back as exactly d, as C#'s "R" format writes it: positional
+# up to 17 integer digits and down to 1E-04, scientific (1E+17, 1.5E-07) beyond; NaN, Infinity and
+# -Infinity by name.
+fn shortest_double_text(d: f64) -> str
+    if d != d: return "NaN"
+    if d == 1.0 / 0.0: return "Infinity"
+    if d == -1.0 / 0.0: return "-Infinity"
+    var t: Text
+    let negative = d.bits >> 63 != 0
+    if negative
+        t.ch('-')
+    if d == 0.0
+        t.ch('0')
+        let r0 = t.done()
+        t.free_all()
+        return r0
+    var digits: [32]u8
+    let (count, scale) = shortest_digits(negative ? -d : d, &digits)
+    # Positional notation needs at most max(count, 17) integer digits, 17 being the most a double
+    # needs to round-trip: 1E+16 is written 10000000000000000, 1E+17 is not. Below 1E-04 the
+    # exponent form is used too.
+    let max_digits = max(count, 17)
+    var place = scale
+    var scientific = false
+    if place > max_digits or place < -3
+        place = 1
+        scientific = true
+    var at = 0
+    if place > 0
+        loop
+            if at < count
+                t.ch(digits[at])
+                at += 1
+            else
+                t.ch('0')
+            place -= 1
+            if place <= 0: break
+    else
+        t.ch('0')
+    if at < count or place < 0
+        t.ch('.')
+        while place < 0
+            t.ch('0')
+            place += 1
+        while at < count
+            t.ch(digits[at])
+            at += 1
+    if scientific
+        # The exponent has a sign and at least two digits.
+        let e = scale - 1
+        t.ch('E')
+        t.ch(e < 0 ? '-' : '+')
+        let magnitude = e < 0 ? -e : e
+        if magnitude < 10
+            t.ch('0')
+        t.add_int(magnitude)
+    let r = t.done()
+    t.free_all()
+    return r

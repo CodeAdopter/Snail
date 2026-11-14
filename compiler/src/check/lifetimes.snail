@@ -1,0 +1,94 @@
+# Rules for values that must not outlive what they refer to: function values that capture
+# variables, and arrays returned by calls, which last only until the end of their statement.
+
+use base/error
+use check/types
+use check/symbols
+use syntax/ast_exprs
+
+# Rejects a function type where a value could carry a lambda past the variables it captures: a
+# return type or a tuple element.
+fn not_fn_value(t: *Ty, pos: Pos) -> *Ty
+    if t.kind == KFn
+        fail(pos, "a function value cannot be returned or be a tuple item, as it may reach the variables of the function that made it; keep it in a field, global, array, list or var")
+    return t
+
+# A function value cannot return an array: a named function returns one wrapped in a struct of its
+# own, and a function value's C type has no such wrapper.
+fn not_array_result(t: *Ty, pos: Pos) -> *Ty
+    if t.kind == KArray
+        fail(pos, "a function value cannot give an array; give a struct holding it, or call a named function that returns it")
+    return t
+
+# Whether a function value captures no variables, so it may outlive the function that created it:
+# a function name, null, a lambda without captures, or any value read from a field, global,
+# element or var, since only such values are ever stored there.
+fn keepable(e: *Expr) -> bool
+    match e.kind
+        ENull: return true
+        EName
+            let n = e as *NameExpr
+            if n.name_kind == NFunctionValue or n.name_kind == NGlobal or n.name_kind == NSelfField
+                return true
+            if n.name_kind == NLocal: return (n.target as *LocalSym).free_fn
+            return false
+        ELambda: return (e as *LambdaExpr).captures.len == 0
+        EMember: return (e as *MemberExpr).member_kind == MField
+        EIndex: return true
+        ETernary
+            let t = e as *TernaryExpr
+            return keepable(t.then) and keepable(t.otherwise)
+        EMatch
+            let me = e as *MatchExpr
+            for a in me.arms
+                if not keepable(a.value): return false
+            return me.else_value == null or keepable(me.else_value)
+        else: return false
+
+# A function value stored into a parameter needs no check, as a parameter may already capture
+# variables. A ref parameter or any other target takes only keepable values.
+fn require_kept(target: *Expr, value: *Expr)
+    if target.ty.kind != KFn: return
+    if target.kind == EName
+        let n = target as *NameExpr
+        if n.name_kind == NLocal
+            let l = n.target as *LocalSym
+            if not l.free_fn and not l.is_ref: return
+    require_keepable(value)
+
+fn require_keepable(e: *Expr)
+    if not keepable(e)
+        fail(e.pos, "a function value kept in a field, global, array, list or var must reach no variables, as it may outlive them: give a function's name or a lambda that uses only its parameters")
+
+# Whether an array literal can be emitted as a nested C brace list. A row that is not itself a
+# literal, as in [a, b] with arrays a and b, is copied in instead, since C cannot initialize an
+# array from another array.
+fn is_plain_array_lit(al: *ListExpr) -> bool
+    if al.ty.kind != KArray or (al.ty as *ArrayTy).elem.kind != KArray: return true
+    for i in al.items
+        if i.kind != EArray or not is_plain_array_lit(i as *ListExpr): return false
+    return true
+
+# Whether e is an array that lives only until the end of its statement: one returned by a call or
+# an operator function, or a literal whose rows are copied in. Nothing may point into it after
+# that statement.
+fn is_temporary_array(e: *Expr) -> bool
+    if e.ty.kind != KArray: return false
+    match e.kind
+        ECall
+            let c = e as *CallExpr
+            if c.call_kind == CFunction or c.call_kind == CMethod: return true
+            return c.call_kind == CBuiltin and (c.builtin == "list.pop" or c.builtin == "list.remove")
+        EMember: return (e as *MemberExpr).member_kind == MMethod
+        EBinary: return (e as *BinaryExpr).op_call != null
+        EUnary: return (e as *UnaryExpr).op_call != null
+        EArray: return not is_plain_array_lit(e as *ListExpr)
+        ETernary
+            let t = e as *TernaryExpr
+            return is_temporary_array(t.then) or is_temporary_array(t.otherwise)
+        EMatch
+            let m = e as *MatchExpr
+            for a in m.arms
+                if is_temporary_array(a.value): return true
+            return m.else_value != null and is_temporary_array(m.else_value)
+        else: return false

@@ -1,0 +1,100 @@
+# Vectors of f16 and bf16: each lane of an operation has the bits the scalar operation gives,
+# since both compute in f32 and round once. Lanes cover subnormals, normals, values that round
+# to infinity, signed zeros and NaN.
+const Values = [1.5, -2.25, 0.1, 65504.0, 70000.0, 1.0e-6, -0.0, 3.0e-8]
+
+fn same_f16(v: f16x8, want: [8]f16) -> int
+    var n = 0
+    for i in 0..8
+        if v[i].bits == want[i].bits: n += 1
+    return n
+
+fn same_bf16(v: bf16x8, want: [8]bf16) -> int
+    var n = 0
+    for i in 0..8
+        if v[i].bits == want[i].bits: n += 1
+    return n
+
+fn main()
+    var x: [8]f16
+    var y: [8]f16
+    var b: [8]bf16
+    for i in 0..8
+        x[i] = Values[i]
+        y[i] = Values[7 - i] * 0.5 + 1.0
+        b[i] = Values[i]
+    let v = f16x8.load(&x[0])
+    let w = f16x8.load(&y[0])
+    let s: f32 = 0.75
+
+    var sum: [8]f16
+    var product: [8]f16
+    var scaled: [8]f16
+    var quotient: [8]f16
+    var negated: [8]f16
+    var root: [8]f16
+    var low: [8]f16
+    var bounded: [8]f16
+    for i in 0..8
+        sum[i] = x[i] + y[i]
+        product[i] = x[i] * y[i]
+        scaled[i] = x[i] * s - 2.5
+        quotient[i] = y[i] / x[i]
+        negated[i] = -x[i]
+        root[i] = sqrt(abs(x[i]))
+        low[i] = min(x[i], y[i])
+        bounded[i] = clamp(x[i], -1.0, 2.0)
+    var n = same_f16(v + w, sum) + same_f16(v * w, product) + same_f16(v * s - 2.5, scaled)
+    n += same_f16(w / v, quotient) + same_f16(-v, negated) + same_f16(sqrt(abs(v)), root)
+    n += same_f16(min(v, w), low) + same_f16(clamp(v, f16x8.splat(-1.0), f16x8.splat(2.0)), bounded)
+    print("f16 lanes: {n} of 64")
+
+    let c = f16x8.splat(1.0)
+    let greater = (v > c).bits
+    print("v > 1: {greater:b}, any {(v > c).any}, all {(v == v).all}, nonzero {v.bits:b}")
+    print("sum {v.sum}, min {v.min}, max {w.max}")
+
+    # Lanes are read and written one at a time, and whole vectors update in place.
+    var u = w
+    u[2] = 8.0
+    u[3] += 0.5
+    u *= 2.0
+    u -= w
+    print("lanes {u[0]} {u[1]} {u[2]} {u[3]}")
+
+    # Conversions: lane by lane between lane types, and bit for bit between equal sizes.
+    let wide = v as f32x8
+    let back = wide as f16x8
+    let as_bf = v as bf16x8
+    let ints = v as i32x8
+    let from_ints = (ints * 3) as f16x8
+    var bf_want: [8]bf16
+    var int_want: [8]f16
+    for i in 0..8
+        bf_want[i] = x[i] as bf16
+        int_want[i] = ((x[i] as i32) * 3) as f16
+    print("round trip {same_f16(back, x)}, to bf16 {same_bf16(as_bf, bf_want)}, from ints {same_f16(from_ints, int_want)}")
+    let raw = v as u32x4
+    print("bits {raw[0]:x} {wide[3]} {ints[1]}")
+
+    # bf16 vectors.
+    let bv = bf16x8.load(&b[0])
+    var bsum: [8]bf16
+    for i in 0..8
+        bsum[i] = b[i] * b[i] + 1.0
+    print("bf16 lanes: {same_bf16(bv * bv + 1.0, bsum)} of 8, sum {bv.sum}")
+    var stored: [8]bf16
+    (bv * 2.0).store(&stored[0])
+    print("stored {stored[0]} {stored[1]}")
+
+    # Atomics on f16 and bf16 move or compare the bits; atomic_add adds as + does.
+    var h: f16 = 1.5
+    let before = atomic_add(&h, 0.25)
+    atomic_add(&h, 0.25)
+    let swapped = atomic_swap(&h, 10.0)
+    let replaced = atomic_cas(&h, 10.0, -3.0)
+    let kept = atomic_cas(&h, 10.0, 4.0)
+    var g: bf16 = 2.0
+    atomic_store(&g, 6.0)
+    atomic_add(&g, 0.5)
+    print("atomics {before} {swapped} {replaced} {kept} {atomic_load(&h)} {atomic_load(&g)}")

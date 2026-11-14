@@ -1,0 +1,455 @@
+# Converts UTF-8 source text into tokens.
+#
+# Blocks are delimited by indentation: the lexer emits Indent and Dedent tokens when a line is
+# indented deeper or shallower than the previous one. Inside brackets, line breaks and indentation
+# are ignored so expressions may span lines. Blank lines and comment-only lines produce no tokens.
+#
+# Columns are counted in UTF-16 code units, matching how editors such as VS Code report positions.
+# A token's text is the source slice it was read from, except that underscores are removed from
+# decimal integer and floating-point literals.
+
+use base/mem
+use base/text
+use base/error
+use syntax/tokens
+
+# Decodes the UTF-8 sequence at i into its code point and length in bytes. The input is not
+# validated, and no byte past the end of s is read.
+fn decode_utf8(s: []u8, i: i64) -> (u32, int)
+    let b = s[i] as u32
+    if b < 0x80 or i + 1 >= s.len: return b, 1
+    if b < 0xE0: return (b & 0x1F) << 6 | s[i + 1] & 0x3F, 2
+    if b < 0xF0 or i + 3 >= s.len
+        if i + 2 >= s.len: return b, 1
+        return (b & 0x0F) << 12 | (s[i + 1] & 0x3F) << 6 | s[i + 2] & 0x3F, 3
+    return (b & 0x07) << 18 | (s[i + 1] & 0x3F) << 12 | (s[i + 2] & 0x3F) << 6 | s[i + 3] & 0x3F, 4
+
+# Whether a code point is a letter in identifiers. Beyond ASCII this approximates the Unicode
+# letter categories for Latin (Latin-1 Supplement, Latin Extended-A and -B), Greek, Cyrillic, CJK
+# unified ideographs and Hangul syllables. Punctuation, symbols and arrows are not letters.
+fn is_letter_code(cp: u32) -> bool
+    if cp < 0x80: return is_ascii_letter(cp as u8)
+    if cp == 0xAA or cp == 0xB5 or cp == 0xBA: return true
+    if cp >= 0xC0 and cp <= 0x24F: return cp != 0xD7 and cp != 0xF7
+    if cp >= 0x370 and cp <= 0x3FF
+        return cp != 0x375 and cp != 0x37E and cp != 0x384 and cp != 0x385 and cp != 0x387
+    if cp >= 0x400 and cp <= 0x52F: return not (cp >= 0x482 and cp <= 0x489)
+    if cp >= 0x4E00 and cp <= 0x9FFF: return true
+    if cp >= 0xAC00 and cp <= 0xD7A3: return true
+    return false
+
+fn is_letter_at(s: []u8, i: i64) -> bool
+    let c = s[i]
+    if c < 0x80: return is_ascii_letter(c)
+    let (cp, _) = decode_utf8(s, i)
+    return is_letter_code(cp)
+
+struct Lexer
+    src: []u8
+    file: i32
+    tokens: *[..]Token
+    indents: [..]int    # widths of the open indentation levels, outermost (0) first
+    i: i64              # byte offset of the next character
+    line: int
+    line_start: i64     # byte offset of the current line's first character
+    depth: int          # bracket nesting; line breaks inside brackets are not tokens
+    scan: i64           # byte offset up to which col_at has counted on this line
+    extra: i64          # UTF-8 bytes minus UTF-16 code units in [line_start, scan)
+
+    fn new_line(at: i64)
+        line_start = at
+        scan = at
+        extra = 0
+
+    # The 1-based column of byte offset at on the current line, in UTF-16 code units. Counting
+    # resumes where the previous call stopped, so offsets on a line must not decrease. Each
+    # continuation byte adds one to extra, and a four-byte lead byte subtracts one, since its code
+    # point takes two UTF-16 units.
+    fn col_at(at: i64) -> int
+        while scan < at
+            let b = src[scan]
+            if b >= 0x80
+                if b & 0xC0 == 0x80: extra += 1
+                elif b >= 0xF0: extra -= 1
+            scan += 1
+        return (at - line_start + 1 - extra) as int
+
+    fn here() -> Pos
+        return Pos(file, line, col_at(i))
+
+    fn add(kind: Tok, text: str, at: Pos) -> *Token
+        let t = tokens.add()
+        t.kind = kind
+        t.line = at.line
+        t.col = at.col
+        t.text = text
+        return t
+
+    fn lex()
+        indents.push(0)
+        line = 1
+        new_line(0)
+        var at_line_start = true
+        let n = src.len
+        loop
+            # Indentation is measured only at bracket depth zero, but the flag is cleared inside
+            # brackets as well. If it stayed set until the bracket closed, handle_indentation would
+            # run mid-line, read the rest of the line as blank and drop its Newline.
+            if at_line_start
+                if depth == 0 and not handle_indentation(): break
+                at_line_start = false
+
+            if i >= n: break
+            let c = src[i]
+
+            if c == ' ' or c == '\t'
+                i += 1
+                continue
+            if c == '#'
+                while i < n and src[i] != '\n'
+                    i += 1
+                continue
+            # A backslash directly before a line break joins the next line to this one.
+            if c == '\\' and i + 1 < n and src[i + 1] == '\n'
+                i += 2
+                line += 1
+                new_line(i)
+                continue
+            if c == '\n'
+                if depth == 0
+                    add(Newline, src[i..i + 1] as str, here())
+                i += 1
+                line += 1
+                new_line(i)
+                at_line_start = true
+                continue
+
+            if c == '_' or is_letter_at(src, i)
+                lex_ident()
+                continue
+            if is_digit(c)
+                lex_number()
+                continue
+            if c == '"'
+                lex_string()
+                continue
+            if c == '\''
+                lex_char()
+                continue
+            lex_punct()
+
+        # End the last line, then close the blocks still open.
+        if tokens.len > 0 and tokens[tokens.len - 1].kind != Newline
+            add(Newline, "\n", here())
+        while indents.len > 1
+            indents.pop()
+            add(Dedent, "", here())
+        add(Eof, "", here())
+        indents.free()
+
+    # Measures the indentation of the next line that is neither blank nor a comment, and emits the
+    # Indent or Dedent tokens it implies. Returns false at the end of input.
+    fn handle_indentation() -> bool
+        let n = src.len
+        loop
+            var width = 0
+            while i < n and (src[i] == ' ' or src[i] == '\t')
+                if src[i] == '\t': fail(here(), "tabs are not allowed for indentation; use spaces")
+                width += 1
+                i += 1
+
+            if i >= n: return false
+            if src[i] == '\n'
+                i += 1
+                line += 1
+                new_line(i)
+                continue
+            if src[i] == '#'
+                while i < n and src[i] != '\n'
+                    i += 1
+                continue
+
+            # A deeper line opens one block. A shallower line closes blocks and must land exactly
+            # on an enclosing level.
+            let current = indents[indents.len - 1]
+            if width > current
+                indents.push(width)
+                add(Indent, "", here())
+            else
+                while width < indents[indents.len - 1]
+                    indents.pop()
+                    add(Dedent, "", here())
+                if width != indents[indents.len - 1]
+                    fail(here(), "indentation does not match any outer block")
+            return true
+        return false
+
+    fn lex_ident()
+        let at = here()
+        let start = i
+        let n = src.len
+        while i < n
+            let c = src[i]
+            if c < 0x80
+                if not (is_ascii_letter(c) or is_digit(c) or c == '_'): break
+                i += 1
+            else
+                let (cp, size) = decode_utf8(src, i)
+                if not is_letter_code(cp): break
+                i += size
+        let text = src[start..i] as str
+        add(keyword(text), text, at)
+
+    # Reads an integer or floating-point literal. Hexadecimal (0x) and binary (0b) literals are
+    # integers. Digits may be separated by '_'. An integer that does not fit in u64 is an error.
+    fn lex_number()
+        let at = here()
+        let start = i
+        let n = src.len
+        var value: u64 = 0
+        if src[i] == '0' and i + 1 < n and (
+            src[i + 1] == 'x' or src[i + 1] == 'X' or src[i + 1] == 'b' or src[i + 1] == 'B')
+            let radix: u64 = src[i + 1] == 'x' or src[i + 1] == 'X' ? 16 : 2
+            i += 2
+            # Both radixes scan hexadecimal digits; the radix check rejects 2-9 and a-f in a binary
+            # literal.
+            while i < n and (is_hex_digit(src[i]) or src[i] == '_')
+                if src[i] != '_'
+                    let ch = src[i]
+                    let d: u64 = ch <= '9' ? ch - '0' : (ch | 0x20) - 'a' + 10
+                    if d >= radix: fail(here(), "bad digit in number")
+                    if value > (0xFFFFFFFFFFFFFFFF - d) / radix
+                        fail(at, "integer literal too large")
+                    value = value * radix + d
+                i += 1
+            let t = add(Int, src[start..i] as str, at)
+            t.value = value
+            return
+
+        while i < n and (is_digit(src[i]) or src[i] == '_')
+            i += 1
+        var is_float = false
+        # A '.' starts a fraction only when a digit follows, so 0..n lexes as a range.
+        if i + 1 < n and src[i] == '.' and is_digit(src[i + 1])
+            is_float = true
+            i += 1
+            while i < n and (is_digit(src[i]) or src[i] == '_')
+                i += 1
+        # An exponent needs a digit or a sign after the 'e'; its digits take no '_'.
+        if i < n and (src[i] == 'e' or src[i] == 'E') and i + 1 < n and (
+            is_digit(src[i + 1]) or src[i + 1] == '-' or src[i + 1] == '+')
+            is_float = true
+            i += 2
+            while i < n and is_digit(src[i])
+                i += 1
+
+        var text = src[start..i] as str
+        if contains_char(text, '_')
+            text = without_underscores(text)
+        if is_float
+            # strtod needs a NUL-terminated copy, on the stack for the usual short literal.
+            var buffer: [128]u8
+            var copied = &buffer[0]
+            if text.len >= 128
+                copied = alloc[u8](text.len + 1)
+            copy(copied, text.ptr, text.len)
+            copied[text.len] = 0
+            let t = add(Float, text, at)
+            t.value = strtod(copied, null).bits
+            if copied != &buffer[0]
+                free(copied)
+        else
+            var v: u64 = 0
+            for k in 0..text.len
+                let d = (text[k] - '0') as u64
+                if v > (0xFFFFFFFFFFFFFFFF - d) / 10: fail(at, "integer literal too large")
+                v = v * 10 + d
+            let t = add(Int, text, at)
+            t.value = v
+
+    # Reads a string literal, which must end on the line it starts. Escapes are left undecoded so
+    # the parser can tell an escaped \{ from an interpolation. The token's text is the source
+    # between the quotes; a string literal inside an interpolated expression does not end the
+    # outer literal.
+    fn lex_string()
+        let at = here()
+        i += 1
+        let start = i
+        let n = src.len
+        loop
+            if i >= n or src[i] == '\n': fail(at, "unterminated string")
+            let c = src[i]
+            if c == '"'
+                add(String, src[start..i] as str, at)
+                i += 1
+                return
+            if c == '\\'
+                i += 2
+                continue
+            if c == '{' and i + 1 < n and src[i + 1] == '{'
+                i += 2
+                continue
+            if c == '{'
+                # Skip to the matching '}'. String literals inside the interpolated expression are
+                # stepped over, so their quotes do not end this literal.
+                var nest = 0
+                while i < n and src[i] != '\n'
+                    let d = src[i]
+                    if d == '"'
+                        i += 1
+                        while i < n and src[i] != '"' and src[i] != '\n'
+                            if src[i] == '\\'
+                                i += 1
+                            i += 1
+                        if i < n and src[i] == '"'
+                            i += 1
+                        continue
+                    i += 1
+                    if d == '{'
+                        nest += 1
+                    elif d == '}'
+                        nest -= 1
+                        if nest == 0: break
+                continue
+            i += 1
+
+    # Reads a character literal: one character or one escape. Its value is the code point.
+    fn lex_char()
+        let at = here()
+        let start = i
+        i += 1
+        let c = src[i]
+        var value: u64 = 0
+        if c == '\\'
+            match src[i + 1]
+                'n': value = '\n'
+                't': value = '\t'
+                'r': value = '\r'
+                '0': value = 0
+                '\\': value = '\\'
+                '\'': value = '\''
+                '"': value = '"'
+                else: fail(at, "unknown escape in character literal")
+            i += 2
+        elif c == '\n' or c == '\r'
+            fail(at, "a character literal cannot hold a line break; write '\\n'")
+        else
+            let (cp, size) = decode_utf8(src, i)
+            # A character literal holds one UTF-16 code unit. A code point beyond the BMP needs a
+            # surrogate pair, so the literal is reported as unterminated.
+            if cp > 0xFFFF: fail(at, "unterminated character literal")
+            value = cp
+            i += size
+        if i >= src.len or src[i] != '\'': fail(at, "unterminated character literal")
+        i += 1
+        let t = add(Char, src[start..i] as str, at)
+        t.value = value
+
+    # Reads an operator or punctuation token, taking the longest match: <<= and >>=, then the
+    # two-character operators, then single characters.
+    fn lex_punct()
+        let at = here()
+        let n = src.len
+        let c = src[i]
+        let c1: u8 = i + 1 < n ? src[i + 1] : 0
+        if i + 3 <= n and src[i + 2] == '='
+            if c == '<' and c1 == '<'
+                add(ShlEq, src[i..i + 3] as str, at)
+                i += 3
+                return
+            if c == '>' and c1 == '>'
+                add(ShrEq, src[i..i + 3] as str, at)
+                i += 3
+                return
+        var kind = Ident
+        var length = 2
+        if c == '.' and c1 == '.': kind = DotDot
+        elif c == '-' and c1 == '>': kind = Arrow
+        elif c == '<' and c1 == '<': kind = Shl
+        elif c == '>' and c1 == '>': kind = Shr
+        elif c1 == '='
+            match c
+                '=': kind = EqEq
+                '!': kind = NotEq
+                '<': kind = Le
+                '>': kind = Ge
+                '+': kind = PlusEq
+                '-': kind = MinusEq
+                '*': kind = StarEq
+                '/': kind = SlashEq
+                '%': kind = PercentEq
+                '&': kind = AmpEq
+                '|': kind = PipeEq
+                '^': kind = CaretEq
+                else: length = 1
+        else
+            length = 1
+        if length == 1
+            match c
+                '(': kind = LParen
+                ')': kind = RParen
+                '[': kind = LBracket
+                ']': kind = RBracket
+                ',': kind = Comma
+                ':': kind = Colon
+                '.': kind = Dot
+                '@': kind = At
+                '?': kind = Question
+                '+': kind = Plus
+                '-': kind = Minus
+                '*': kind = Star
+                '/': kind = Slash
+                '%': kind = Percent
+                '&': kind = Amp
+                '|': kind = Pipe
+                '^': kind = Caret
+                '~': kind = Tilde
+                '=': kind = Assign
+                '<': kind = Lt
+                '>': kind = Gt
+                else
+                    let (_, size) = decode_utf8(src, i)
+                    fail(at, cat(["unexpected character '", src[i..i + size] as str, "'"]))
+
+        # Bracket depth decides whether line breaks are tokens. An unmatched closer leaves it at
+        # zero, and the parser rejects the stray token.
+        if kind == LParen or kind == LBracket
+            depth += 1
+        if kind == RParen or kind == RBracket
+            depth = max(0, depth - 1)
+        add(kind, src[i..i + length] as str, at)
+        i += length
+
+fn without_underscores(s: str) -> str
+    var t: Text
+    for k in 0..s.len
+        if s[k] != '_'
+            t.ch(s[k])
+    let r = t.done()
+    t.free_all()
+    return r
+
+# Converts "\r\n" and lone '\r' line endings to '\n'. Returns data itself when it has no '\r'.
+fn normalize_newlines(data: []u8) -> []u8
+    if memchr(data.ptr, '\r', data.len as u64) == null: return data
+    let p = take(data.len + 1)
+    var n: i64 = 0
+    var k: i64 = 0
+    while k < data.len
+        let c = data[k]
+        if c == '\r'
+            p[n] = '\n'
+            n += 1
+            k += k + 1 < data.len and data[k + 1] == '\n' ? 2 : 1
+            continue
+        p[n] = c
+        n += 1
+        k += 1
+    return p[0..n]
+
+# Lexes src, the text of file number file, appending its tokens to tokens. If any tokens were
+# produced, the last line ends with a Newline; a Dedent then closes each open block, and Eof ends
+# the stream. Token text mostly points into src, which must outlive the tokens.
+fn lex(file: i32, src: []u8, tokens: *[..]Token)
+    var lexer = Lexer(src: src, file: file, tokens: tokens)
+    lexer.lex()

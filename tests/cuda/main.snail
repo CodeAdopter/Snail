@@ -1,0 +1,90 @@
+# lib/cuda on a real GPU: memory, copies, launches with 32- and 64-bit arguments, a stream, pinned
+# memory, a timer and an atomic reduction. tools/test compiles kernels.c to kernels.ptx beside a
+# copy of this file and builds it with --lib lib/cuda; without an NVIDIA GPU it prints "no GPU".
+# On a GPU older than the architectures its kernels are built for, it prints "GPU too old".
+
+use cuda/driver
+
+const N = 1000000
+
+fn main()
+    let (gpu, ok) = gpu_open(0)
+    if not ok
+        print("no GPU")
+        return
+    if not can_load(embed("kernels.ptx"))
+        print("GPU too old")
+        return
+    var module = load_module(embed("kernels.ptx"))
+    let add = kernel(&module, "add")
+    let scale = kernel(&module, "scale")
+    let sum = kernel(&module, "sum")
+    let bytes: i64 = N * 4
+
+    let a = alloc[f32](N)
+    let b = alloc[f32](N)
+    for i in 0..N
+        a[i] = i as f32
+        b[i] = (2 * i) as f32
+    let da = device_alloc(bytes)
+    let db = device_alloc(bytes)
+    var dout = device_alloc(bytes)
+    upload(da, a, bytes)
+    upload(db, b, bytes)
+    var args: Args
+    args.i32(N)
+    args.memory(da)
+    args.memory(db)
+    args.memory(dout)
+    launch_kernel(add, (N + 255) / 256, 256, 0, &args)
+    let out = alloc[f32](N)
+    download(out, dout, bytes)
+    var wrong = 0
+    for i in 0..N
+        if out[i] != (3 * i) as f32
+            wrong += 1
+    print("add: {wrong} wrong")
+
+    var stream = stream_create()
+    var timer = gpu_timer()
+    timer.start(stream)
+    var scale_args: Args
+    scale_args.i64(N)
+    scale_args.f32(0.5)
+    scale_args.memory(dout)
+    launch_kernel_on(scale, stream, (N + 255) / 256, 1, 1, 256, 1, 1, 0, &scale_args)
+    let ms = timer.stop(stream)
+    let pinned = pinned_alloc(bytes) as *f32
+    download_async(pinned, dout, bytes, stream)
+    stream_sync(stream)
+    wrong = 0
+    for i in 0..N
+        if pinned[i] != (3 * i) as f32 * 0.5
+            wrong += 1
+    print("scale: {wrong} wrong, timed {ms >= 0.0}")
+
+    var ones = device_alloc(bytes)
+    device_fill32(ones, 0x3F800000, N)
+    var total = device_alloc(4)
+    var sum_args: Args
+    sum_args.i32(N)
+    sum_args.memory(ones)
+    sum_args.memory(total)
+    launch_kernel(sum, (N + 255) / 256, 256, 0, &sum_args)
+    var result: f32 = 0.0
+    download(&result, total, 4)
+    print("sum: {result:.0}")
+
+    let (free_bytes, total_bytes) = gpu_memory()
+    print("memory: {free_bytes > 0 and free_bytes <= total_bytes and total_bytes <= gpu.memory}")
+    let compute = gpu.major * 10 + gpu.minor
+    print("gpu: compute {compute >= 75}, {gpu.multiprocessors > 0}, {gpu.name.len > 0}, {gpu.arch.len >= 5}")
+
+    pinned_free(pinned as *u8)
+    timer.destroy()
+    stream_destroy(&stream)
+    device_free(&ones)
+    device_free(&total)
+    device_free(&dout)
+    gpu_sync()
+    print("done")

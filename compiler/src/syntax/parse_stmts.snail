@@ -1,0 +1,299 @@
+# Parsing of blocks and statements.
+
+use base/mem
+use base/error
+use syntax/tokens
+use syntax/ast_stmts
+use syntax/ast_exprs
+
+extend Parser
+    # Parses a loop variable, or a parenthesized list of names when each element is a tuple to
+    # unpack. The list form sets var_name to the placeholder "(each)".
+    fn parse_loop_variable(f: *ForStmt)
+        if not accept(LParen)
+            f.var_name = expect_local_name("loop variable")
+            return
+        var names: [..]str
+        loop
+            names.push(expect_local_name("loop variable"))
+            if not accept(Comma): break
+        expect(RParen, "')'")
+        let q = take(names.len * sizeof(str)) as *str
+        copy(q, &names[0], names.len)
+        f.names = q[0..names.len]
+        f.has_names = true
+        names.free()
+        f.var_name = "(each)"
+
+    # A block is either ': stmt' on the same line or an indented block on the following lines.
+    fn parse_block() -> *Block
+        let b = new_block(here())
+        let mark = stack.mark()
+        if accept(Colon)
+            stack.push(parse_stmt())
+            let (q, n) = stack.pop_to(mark)
+            b.stmts = (q as **Stmt)[0..n]
+            return b
+
+        expect(Newline, "':' or a new line before the block")
+        skip_newlines()
+        expect(Indent, "an indented block")
+        while not at(Dedent) and not at(Eof)
+            stack.push(parse_stmt())
+            skip_newlines()
+        expect(Dedent, "end of block")
+        let (q, n) = stack.pop_to(mark)
+        b.stmts = (q as **Stmt)[0..n]
+        return b
+
+    # Ends a simple statement. It needs a Newline unless a block or the file ends here, or a match
+    # expression's arms have already ended it.
+    fn end_simple()
+        if closed_by_arms
+            closed_by_arms = false
+            return
+        if at(Dedent) or at(Eof): return
+        expect(Newline, "end of line")
+
+    # match subject, then indented arms of the form 'labels: value', one per line. The Dedent
+    # after the arms also ends the statement holding the match, which closed_by_arms records.
+    fn parse_match_expr() -> *Expr
+        let pos = here()
+        expect(Match, "'match'")
+        let m = new_expr(EMatch, sizeof(MatchExpr), pos) as *MatchExpr
+        m.subject = parse_expr()
+        expect(Newline, "a new line after the match subject")
+        skip_newlines()
+        expect(Indent, "indented match arms")
+        let arms = stack.mark()
+        while not at(Dedent) and not at(Eof)
+            if accept(Else)
+                expect(Colon, "':' after else")
+                m.else_value = parse_expr()
+            else
+                let mark = stack.mark()
+                stack.push(parse_expr())
+                while accept(Comma)
+                    stack.push(parse_expr())
+                expect(Colon, "':' after the arm's labels")
+                let arm = take(sizeof(MatchExprArm)) as *MatchExprArm
+                arm.labels = exprs(mark)
+                arm.value = parse_expr()
+                stack.push(arm)
+            expect(Newline, "end of the arm")
+            skip_newlines()
+        expect(Dedent, "end of match")
+        let (q, n) = stack.pop_to(arms)
+        m.arms = (q as **MatchExprArm)[0..n]
+        closed_by_arms = true
+        return m as *Expr
+
+    # A statement's position is that of its first token.
+    fn parse_stmt() -> *Stmt
+        let pos = here()
+        var stmt: *Stmt = null
+        match peek().kind
+            Let, Var, Const
+                stmt = parse_let() as *Stmt
+                end_simple()
+
+            If
+                stmt = parse_if() as *Stmt
+
+            For
+                # for x in xs, or for i, x in xs with the index first.
+                next()
+                let f = new_stmt(SFor, sizeof(ForStmt), pos) as *ForStmt
+                parse_loop_variable(f)
+                if accept(Comma)
+                    if f.has_names: fail(here(), "the index comes first, as in for i, (a, b) in xs")
+                    f.index_var = f.var_name
+                    parse_loop_variable(f)
+                expect(In, "'in'")
+                f.iter = parse_expr_or_range()
+                f.body = parse_block()
+                stmt = f as *Stmt
+
+            While
+                next()
+                let w = new_stmt(SWhile, sizeof(WhileStmt), pos) as *WhileStmt
+                w.cond = parse_expr()
+                w.body = parse_block()
+                stmt = w as *Stmt
+
+            Loop
+                next()
+                let l = new_stmt(SLoop, sizeof(LoopStmt), pos) as *LoopStmt
+                l.body = parse_block()
+                stmt = l as *Stmt
+
+            Match
+                stmt = parse_match() as *Stmt
+
+            Return
+                next()
+                let r = new_stmt(SReturn, sizeof(ReturnStmt), pos) as *ReturnStmt
+                if not at(Newline) and not at(Dedent) and not at(Eof)
+                    r.value = parse_expr_or_tuple()
+                stmt = r as *Stmt
+                end_simple()
+
+            Break
+                next()
+                stmt = new_stmt(SBreak, sizeof(Stmt), pos)
+                end_simple()
+
+            Defer
+                # defer followed by ':' or a line break defers a block; otherwise one statement.
+                next()
+                let d = new_stmt(SDefer, sizeof(DeferStmt), pos) as *DeferStmt
+                if at(Colon) or at(Newline)
+                    let b = new_stmt(SBlock, sizeof(BlockStmt), here()) as *BlockStmt
+                    b.body = parse_block()
+                    d.inner = b as *Stmt
+                else
+                    d.inner = parse_stmt()
+                stmt = d as *Stmt
+
+            With
+                # with name = value names the value; with value leaves it unnamed.
+                next()
+                let w = new_stmt(SWith, sizeof(WithStmt), pos) as *WithStmt
+                if at(Ident) and peek_at(1).kind == Assign
+                    w.name = next().text
+                    next()
+                w.value = parse_expr()
+                w.body = parse_block()
+                stmt = w as *Stmt
+
+            Continue
+                next()
+                stmt = new_stmt(SContinue, sizeof(Stmt), pos)
+                end_simple()
+
+            else
+                # An expression statement, or an assignment when an assignment operator follows.
+                let e = parse_expr()
+                let op = peek().kind
+                if is_assign_op(op)
+                    next()
+                    let a = new_stmt(SAssign, sizeof(AssignStmt), pos) as *AssignStmt
+                    a.target = e
+                    a.op = op
+                    a.value = parse_expr_or_tuple()
+                    stmt = a as *Stmt
+                else
+                    let x = new_stmt(SExpr, sizeof(ExprStmt), pos) as *ExprStmt
+                    x.expr = e
+                    stmt = x as *Stmt
+                end_simple()
+        stmt.pos = pos
+        return stmt
+
+    # let, var or const, with one name or a parenthesized list of names to unpack a tuple into.
+    fn parse_let() -> *LetStmt
+        let kind = next().kind
+        let l = new_stmt(SLet, sizeof(LetStmt), here()) as *LetStmt
+        l.bind = kind == Let ? Let : kind == Var ? Var : Const
+        var names: [..]str
+        if accept(LParen)
+            loop
+                names.push(expect_local_name("variable name"))
+                if not accept(Comma): break
+            expect(RParen, "')'")
+        else
+            names.push(expect_local_name("variable name"))
+        let q = take(names.len * sizeof(str)) as *str
+        copy(q, &names[0], names.len)
+        l.names = q[0..names.len]
+        names.free()
+        if accept(Colon)
+            l.type = parse_type()
+        if accept(Assign)
+            # undefined is special only as the entire initializer, so it remains usable as a name.
+            let after = peek_at(1).kind
+            if at(Ident) and peek().text == "undefined" and (after == Newline or after == Dedent or after == Eof)
+                let at_pos = next().pos(file)
+                if l.bind != Var: fail(at_pos, "only a 'var' can start undefined")
+                if l.type == null
+                    fail(at_pos, "an undefined variable needs a type: var name: T = undefined")
+                if l.names.len > 1: fail(at_pos, "give each undefined variable its own 'var'")
+                l.undefined = true
+            else
+                l.init = parse_expr_or_tuple()
+        if l.init == null and l.type == null: fail(here(), "a variable needs a type or a value")
+        if l.bind != Var and l.init == null: fail(here(), "'let' and 'const' need a value")
+        return l
+
+    # else if is parsed as an else block holding a nested if.
+    fn parse_if() -> *IfStmt
+        expect(If, "'if'")
+        let s = new_stmt(SIf, sizeof(IfStmt), here()) as *IfStmt
+        let arms = stack.mark()
+        let first = take(sizeof(IfArm)) as *IfArm
+        first.cond = parse_expr()
+        first.body = parse_block()
+        stack.push(first)
+        skip_newlines_before(Elif, Else)
+        while accept(Elif)
+            let arm = take(sizeof(IfArm)) as *IfArm
+            arm.cond = parse_expr()
+            arm.body = parse_block()
+            stack.push(arm)
+            skip_newlines_before(Elif, Else)
+        let (q, n) = stack.pop_to(arms)
+        s.arms = (q as **IfArm)[0..n]
+        if accept(Else)
+            if at(If)
+                let b = new_block(here())
+                let one = take(8) as **Stmt
+                one[0] = parse_if_as_stmt()
+                b.stmts = one[0..1]
+                s.else_body = b
+            else
+                s.else_body = parse_block()
+        return s
+
+    # The if of an else if, positioned at its if keyword as parse_stmt positions statements.
+    fn parse_if_as_stmt() -> *Stmt
+        let pos = here()
+        let s = parse_if()
+        s.pos = pos
+        return s as *Stmt
+
+    # Lets an elif or else follow Newline tokens after an if: the Newlines are skipped only when
+    # a or b comes next, and are otherwise left to end the statement.
+    fn skip_newlines_before(a: Tok, b: Tok)
+        var q = p
+        while tokens[q].kind == Newline
+            q += 1
+        if tokens[q].kind == a or tokens[q].kind == b
+            p = q
+
+    # match subject, then indented arms, each a list of labels followed by a block. An else arm
+    # handles the values no label names.
+    fn parse_match() -> *MatchStmt
+        expect(Match, "'match'")
+        let s = new_stmt(SMatch, sizeof(MatchStmt), here()) as *MatchStmt
+        s.subject = parse_expr()
+        expect(Newline, "a new line after the match subject")
+        skip_newlines()
+        expect(Indent, "indented match arms")
+        let arms = stack.mark()
+        while not at(Dedent) and not at(Eof)
+            if accept(Else)
+                s.else_body = parse_block()
+            else
+                let mark = stack.mark()
+                stack.push(parse_expr())
+                while accept(Comma)
+                    stack.push(parse_expr())
+                let arm = take(sizeof(MatchArm)) as *MatchArm
+                arm.labels = exprs(mark)
+                arm.body = parse_block()
+                stack.push(arm)
+            skip_newlines()
+        expect(Dedent, "end of match")
+        let (q, n) = stack.pop_to(arms)
+        s.arms = (q as **MatchArm)[0..n]
+        return s

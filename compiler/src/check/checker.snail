@@ -1,0 +1,290 @@
+# Checker state and the top-level pass over a program.
+#
+# The checker resolves names and types across the whole program and annotates the syntax tree for
+# the emitter. Declarations are processed in phases so they may refer to each other in any order.
+# A function with compile-time parameters is checked once, treating those parameters as typed
+# constants of unknown value; the emitter instantiates it once per argument set used.
+
+use base/mem
+use base/map
+use base/error
+use check/types
+use check/builtin_types
+use check/type_interning
+use check/symbols
+use syntax/ast_decls
+use driver/options
+use gpu/shader_keys
+
+struct Checker
+    files: [..]*SourceFile
+    types: Map                  # name -> *NamedTy
+    functions: Map              # name -> *FnSym
+    globals: Map                # name -> *GlobalSym
+    consts: Map                 # name -> *ConstSym
+    inits: [..]*FnSym           # init blocks, in declaration order
+    global_order: [..]*GlobalSym
+    const_order: [..]*ConstSym
+    all_functions: [..]*FnSym   # every non-extern function, method and init block
+    operators: Map              # operator text -> *OperatorList
+    file_refs: Map              # Key(from file, to file) -> the first name one refers to in the other
+    file_ref_order: [..]FileRef # the same references in the order first seen, for `snailc uses`
+    options: *Options
+    with_defaults: Map          # *Ty -> num 1 if a value starts with field defaults, else 0
+    with_count: int             # numbers the hidden locals of unnamed `with` statements
+    comptime_params: Map        # *LocalSym set: parameters body_is_comptime treats as known
+    comptime_bodies: Map        # *FnSym set: functions body_is_comptime is examining
+    shader_code: *StructTy      # the built-in ShaderCode type, made on first use
+    dim3: *StructTy             # the built-in Dim3 type, made on first use (check/gpu_calls.snail)
+    gpu_args: *StructTy         # the built-in GpuArgs type, made on first use
+    shared_order: [..]*GlobalSym    # @shared globals, in declaration order
+    enums_final: bool           # every enum's members are known
+    builtin_functions: Map      # name set
+    float_functions: Map        # name -> arity (num)
+    extern_sizes: [..]*Ty       # types with C parts that a constant measured (note_extern_size)
+    extern_size_at: [..]Pos     # where each was first measured
+    extern_size_set: Map        # *Ty set of the same
+
+struct FileRef
+    from: i32
+    to: i32
+    name: str
+
+struct OperatorList
+    fns: [..]*FnSym
+
+var ck: Checker
+
+# Records, for `snailc uses`, that the file of `at` refers to a declaration in another file. Only
+# the first name per pair of files is kept. File 0 is no file, as in a synthesized position.
+fn refer(at: Pos, declared: Pos, has_declared: bool, name: str)
+    if not has_declared or at.file == 0 or declared.file == 0 or at.file == declared.file: return
+    var k: Key
+    k.add(at.file as u64)
+    k.add(declared.file as u64)
+    let (s, added) = ck.file_refs.put(k.text())
+    if added
+        s.key = keep(k.text())
+        s.text = name
+        ck.file_ref_order.push(FileRef(at.file, declared.file, name))
+
+fn refer_ty(at: Pos, t: *NamedTy, name: str)
+    if t != null and t.decl != null
+        refer(at, t.decl.pos, true, name)
+
+fn refer_fn(at: Pos, f: *FnSym, name: str)
+    if f.decl != null
+        refer(at, f.decl.pos, true, name)
+
+fn new_checker(files: [..]*SourceFile, options: *Options)
+    ck.files = files
+    ck.options = options != null ? options : new_options()
+    for name in ["print", "write", "min", "max", "abs", "clamp", "now_ms", "now_ns", "prefetch", "alloc",
+            "free", "assert", "panic", "exit",
+            "copy", "zero", "parse_int", "parse_float", "read_line", "arg_count", "arg", "flush",
+            "spawn", "join", "lock", "unlock", "parse_hex", "pin", "alloc_large", "free_large",
+            "large_pages", "atomic_load", "atomic_store", "atomic_add", "atomic_or", "atomic_and",
+            "atomic_xor", "atomic_swap", "atomic_cas", "sleep_ms", "cpu_count", "pext", "pdep", "has_pext",
+            "cpu_variant", "build_date", "version",
+            "tune_count", "tune_name", "tune_default", "tune_integer", "tune_get", "tune_set",
+            "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "exp",
+            "exp2", "log", "log2", "log10", "pow", "floor", "ceil", "round", "trunc", "fma", "copysign",
+            "hypot", "fmod", "erf", "rsqrt",
+            "embed", "shader", "format", "dot4", "mul_high",
+            "atomic_min", "atomic_max", "atomic_load_acquire", "atomic_store_release", "atomic_fence",
+            "likely", "unlikely", "unreachable", "cycles", "static_assert",
+            "wrapping_add", "wrapping_sub", "wrapping_mul", "checked_add", "checked_sub", "checked_mul"]
+        ck.builtin_functions.add(name)
+    # GPU built-ins (docs/gpu.md): those that only GPU code (a @kernel and the functions it calls)
+    # may use, the fast approximate math functions, gpu_code and gpu_args, which CPU code uses to
+    # load and launch kernels, and gpu_arch, which both may use.
+    for name in GpuOnlyBuiltins
+        ck.builtin_functions.add(name)
+    for name in FastMath
+        ck.builtin_functions.add(name)
+    ck.builtin_functions.add("gpu_code")
+    ck.builtin_functions.add("gpu_args")
+    ck.builtin_functions.add("gpu_arch")
+    for (name, arity) in [("sqrt", 1), ("sin", 1), ("cos", 1), ("tan", 1), ("asin", 1), ("acos", 1),
+            ("atan", 1), ("atan2", 2), ("sinh", 1), ("cosh", 1), ("tanh", 1), ("exp", 1), ("exp2", 1),
+            ("log", 1), ("log2", 1), ("log10", 1), ("pow", 2), ("floor", 1), ("ceil", 1), ("round", 1),
+            ("trunc", 1), ("fma", 3), ("copysign", 2), ("hypot", 2), ("fmod", 2), ("erf", 1), ("rsqrt", 1)]
+        let (s, _) = ck.float_functions.put(name)
+        s.num = arity
+    for name in FastMath
+        let (s, _) = ck.float_functions.put(name)
+        s.num = 1
+
+fn is_builtin_function(name: str) -> bool
+    return ck.builtin_functions.has(name)
+
+fn float_arity(name: str) -> int
+    let s = ck.float_functions.find(name)
+    return s == null ? 0 : s.num as int
+
+fn named_type(name: str) -> *NamedTy
+    return ck.types.get(name) as *NamedTy
+
+fn check_program()
+    # 1. Every type name, so declarations may refer to each other in any order.
+    for file in ck.files
+        for decl in file.decls
+            if not decl.is_type(): continue
+            if ck.types.has(decl.name) or prim_by_name.has(decl.name)
+                fail(decl.pos, cat(["type '", decl.name, "' is declared twice"]))
+            var t: *NamedTy = null
+            match decl.kind
+                DStruct
+                    let st = take(sizeof(StructTy)) as *StructTy
+                    st.kind = KStruct
+                    t = st as *NamedTy
+                DEnum
+                    let et = take(sizeof(EnumTy)) as *EnumTy
+                    et.kind = KEnum
+                    et.base = ty_u8
+                    t = et as *NamedTy
+                DPacked
+                    let pt = take(sizeof(PackedTy)) as *PackedTy
+                    pt.kind = KPacked
+                    pt.base = ty_u64
+                    t = pt as *NamedTy
+                else
+                    let dt = take(sizeof(DistinctTy)) as *DistinctTy
+                    dt.kind = KDistinct
+                    dt.base = ty_u64
+                    t = dt as *NamedTy
+            t.type_name = decl.name
+            t.decl = decl
+            (decl as *TypeDecl).ty = t
+            ck.types.set(decl.name, t)
+
+    # 2. Constant names. Values are resolved on demand, so a constant may use one declared later.
+    for file in ck.files
+        for decl in file.decls
+            if decl.kind != DConst: continue
+            let c = decl as *ConstDecl
+            check_free_name(c.name, c.pos)
+            let sym = take(sizeof(ConstSym)) as *ConstSym
+            sym.name = c.name
+            sym.decl = c
+            sym.cname = c.is_extern ? c.name : cname_global(c.name)
+            c.sym = sym
+            ck.consts.set(c.name, sym)
+            ck.const_order.push(sym)
+
+    # 3. Type bodies, by kind. Enums come first because array lengths and packed field widths
+    # depend on their members and bases; distinct types precede packed types for the same reason.
+    for kind in [KEnum, KDistinct, KPacked, KStruct]
+        let n = ck.types.entries.len
+        for i in 0..n
+            let s = &ck.types.entries[i]
+            if not s.live(): continue
+            let t = s.ptr as *NamedTy
+            if t.kind == kind
+                resolve_type_body(t)
+    # Type attributes may name any type, so they are read once every base type is known.
+    for i in 0..ck.types.entries.len
+        let s = &ck.types.entries[i]
+        if not s.live(): continue
+        let t = s.ptr as *NamedTy
+        if t.kind == KDistinct and t.decl != null and t.decl.kind == DDistinct
+            resolve_distinct_attrs(t as *DistinctTy)
+
+    # 4. Function signatures (free functions, methods, externs) and globals. Every enum body is
+    # resolved, so enum members may now be indexed by name.
+    ck.enums_final = true
+    for file in ck.files
+        for decl in file.decls
+            match decl.kind
+                DFn
+                    let f = decl as *FnDecl
+                    if f.is_operator
+                        declare_operator(f)
+                        continue
+                    if is_builtin_function(f.name) and not f.is_extern
+                        fail(f.pos, cat(["'", f.name, "' is a built-in, a function of that name would hide it everywhere; name it something else"]))
+                    check_free_name(f.name, f.pos)
+                    f.sym = declare_fn(f, null)
+                    ck.functions.set(f.name, f.sym)
+                DStruct, DEnum, DPacked, DDistinct
+                    let td = decl as *TypeDecl
+                    declare_methods(td.methods, td.ty)
+                DExtend
+                    let ed = decl as *ExtendDecl
+                    let extended = named_type(ed.name)
+                    if extended == null or extended.decl == null
+                        fail(ed.pos, cat(["cannot extend '", ed.name, "': it is not a type declared in this program"]))
+                    refer(ed.pos, extended.decl.pos, true, ed.name)
+                    declare_methods(ed.methods, extended)
+                DGlobal
+                    let g = decl as *GlobalDecl
+                    check_free_name(g.name, g.pos)
+                    let t = g.type != null ? resolve_type(g.type) : ty_void
+                    let sym = take(sizeof(GlobalSym)) as *GlobalSym
+                    sym.name = g.name
+                    sym.ty = t
+                    sym.decl = g
+                    sym.cname = cname_global(g.name)
+                    sym.is_tuned = ck.options.tune and find_attr(g.attrs, "tune") != null
+                    sym.is_shared = find_attr(g.attrs, "shared") != null
+                    if sym.is_shared and g.init != null
+                        fail(g.pos, "a @shared global starts undefined in every block; give it no value and fill it in the kernel")
+                    g.sym = sym
+                    ck.globals.set(g.name, sym)
+                    # A @shared global exists only in the GPU C, so it is kept out of the program's
+                    # own globals.
+                    if sym.is_shared
+                        ck.shared_order.push(sym)
+                    else
+                        ck.global_order.push(sym)
+                DInit
+                    let init = decl as *InitDecl
+                    let n = ck.inits.len
+                    let sym = new_fn_sym(cat2("init", int_text(n)))
+                    sym.init = init
+                    sym.body = init.body
+                    sym.cname = cat2("sn_init_", int_text(n))
+                    init.sym = sym
+                    ck.inits.push(sym)
+                    ck.all_functions.push(sym)
+                else: continue
+
+    # 5. Constant values, global initializers, field defaults, then every body.
+    for c in ck.const_order
+        resolve_const(c)
+    # Top-level static_asserts, once every constant has its value.
+    for file in ck.files
+        for decl in file.decls
+            if decl.kind == DAssert
+                check_expr((decl as *AssertDecl).call, new_scope(null, null), null)
+    phase_end("check: declarations and constants")
+    # Shaders include the HLSL headers, so they are written before any shader() call is compiled.
+    write_gpu_headers()
+    phase_end("check: HLSL headers")
+    precompute_shader_keys(&ck.files, ck.options.dxc, &ck.options.libraries)
+    phase_end("check: shader keys, on every core")
+
+    for g in ck.global_order
+        if g.decl.init == null: continue
+        let scope = new_scope(null, null)
+        check_expr(g.decl.init, scope, g.decl.type == null ? null : g.ty)
+        if g.decl.type == null
+            g.ty = landed(g.decl.init)
+        else
+            require_assignable(g.decl.init, g.ty)
+        if g.ty.kind == KFn
+            require_keepable(g.decl.init)
+
+    let n = ck.types.entries.len
+    for i in 0..n
+        let s = &ck.types.entries[i]
+        if not s.live() or (s.ptr as *Ty).kind != KStruct: continue
+        let st = s.ptr as *StructTy
+        for f in st.fields
+            if f.default != null
+                check_field_default(f, f.default)
+
+    var k: i64 = 0
+    while k < ck.all_functions.len
+        check_body(ck.all_functions[k])
+        k += 1

@@ -1,0 +1,222 @@
+# Path manipulation: joining, normalizing, and splitting into folder, name and extension.
+#
+# On Windows both '\' and '/' are separators, a path may start with a drive or a UNC share, names
+# compare ignoring case, and joined and normalized paths use '\'. On Linux only '/' separates, the
+# only root is a leading '/', and names compare byte for byte. Paths appear in the generated C
+# (#line directives, embedded files) and in error messages, so the results must be stable across
+# runs and machines for a given input.
+
+use base/mem
+use base/text
+use base/sys
+
+fn is_sep(c: u8) -> bool
+    return c == '/' or c == '\\' and on_windows()
+
+# Whether file names compare ignoring case, as on Windows; on Linux they compare byte for byte. A
+# Map keyed by paths sets its fold to this.
+fn paths_ignore_case() -> bool
+    return on_windows()
+
+# Whether path starts with the folder or prefix, compared as same_path compares.
+fn path_starts_with(path: str, prefix: str) -> bool
+    return path.len >= prefix.len and same_path(path[0..prefix.len], prefix)
+
+# The separator that joined and normalized paths use: '\' on Windows, '/' on Linux.
+fn sep_char() -> u8
+    return on_windows() ? '\\' : '/'
+
+fn sep_text() -> str
+    return on_windows() ? "\\" : "/"
+
+# The length of the root prefix: "C:\" 3, "C:" (drive-relative) 2, "\" or "/" 1, a UNC
+# "\\server\share\" through the separator after the share, and 0 for a relative path. Device paths
+# ("\\?\X\", "\\.\X\") keep their first component in the root, and "\\?\UNC\server\share\" is a
+# UNC root. On Linux the only root is a leading '/', of length 1.
+fn root_length(path: str) -> i64
+    let n = path.len
+    if n == 0: return 0
+    if not on_windows(): return path[0] == '/' ? 1 : 0
+    if n >= 2 and is_sep(path[0]) and is_sep(path[1])
+        if n >= 4 and (path[2] == '?' or path[2] == '.') and is_sep(path[3])
+            if n >= 8 and upper_ascii(path[4]) == 'U' and upper_ascii(path[5]) == 'N' and upper_ascii(path[6]) == 'C' and is_sep(path[7])
+                return unc_root(path, 8)
+            var i: i64 = 4
+            while i < n and not is_sep(path[i])
+                i += 1
+            return min(i + 1, n)
+        return unc_root(path, 2)
+    if is_sep(path[0]): return 1
+    if n >= 2 and path[1] == ':' and is_ascii_letter(path[0])
+        return n >= 3 and is_sep(path[2]) ? 3 : 2
+    return 0
+
+# The length of a UNC root whose server name starts at start: through the separator after the
+# share name, or the whole path when it has none.
+fn unc_root(path: str, start: i64) -> i64
+    var i = start
+    var parts = 0
+    while i < path.len
+        if is_sep(path[i])
+            parts += 1
+            if parts == 2: return i + 1
+        i += 1
+    return path.len
+
+fn file_name_of(path: str) -> str
+    let root = root_length(path)
+    var i = path.len - 1
+    while i >= 0 and not is_sep(path[i])
+        i -= 1
+    return path[i < root ? root : i + 1..path.len]
+
+fn file_name_without_extension(path: str) -> str
+    let name = file_name_of(path)
+    let dot = last_index_of(name, '.')
+    return dot < 0 ? name : name[0..dot]
+
+# The extension including its dot, or "" when the name has no dot or ends with one.
+fn extension_of(path: str) -> str
+    let name = file_name_of(path)
+    let dot = last_index_of(name, '.')
+    return dot < 0 or dot == name.len - 1 ? "" : name[dot..name.len]
+
+# Converts '/' to '\' on Windows and collapses each run of separators to one, except that the
+# first two characters are kept so a leading "\\" (UNC or device prefix) survives. Returns path
+# itself when it is already in this form.
+fn normalize_separators(path: str) -> str
+    let windows = on_windows()
+    var clean = true
+    for i in 0..path.len
+        if windows and path[i] == '/' or i > 1 and is_sep(path[i]) and is_sep(path[i - 1])
+            clean = false
+            break
+    if clean: return path
+    var t: Text
+    for i in 0..path.len
+        let c = path[i]
+        if is_sep(c)
+            if i > 1 and is_sep(path[i - 1]): continue
+            t.ch(sep_char())
+        else
+            t.ch(c)
+    let r = t.done()
+    t.free_all()
+    return r
+
+# The folder part of path: everything before the last run of separators (the root's own separator
+# is kept), with separators normalized. Returns null_text() for an empty path or a path that is
+# only a root.
+fn directory_name(path: str) -> str
+    if path.len == 0: return null_text()
+    let root = root_length(path)
+    var end = path.len
+    if end <= root: return null_text()
+    while end > root and not is_sep(path[end - 1])
+        end -= 1
+    # Drop the whole separator run before the last component, but never the root's separator.
+    while end > root and is_sep(path[end - 1])
+        end -= 1
+    return normalize_separators(path[0..end])
+
+# Joins two path parts. A rooted b (including drive-relative "C:x" and "\x") replaces a, an empty
+# part yields the other, and a separator is inserted only when a does not already end with one.
+fn combine(a: str, b: str) -> str
+    if b.len == 0: return a
+    if a.len == 0 or is_rooted(b): return b
+    if is_sep(a[a.len - 1]): return cat2(a, b)
+    return cat([a, sep_text(), b])
+
+fn combine3(a: str, b: str, c: str) -> str
+    return combine(combine(a, b), c)
+
+# Whether path starts with a separator or, on Windows, a drive letter; true also for drive-relative
+# "C:x".
+fn is_rooted(path: str) -> bool
+    if path.len > 0 and is_sep(path[0]): return true
+    return on_windows() and path.len >= 2 and path[1] == ':' and is_ascii_letter(path[0])
+
+# The absolute form of path, with . and .. resolved against the current folder and links not
+# followed: GetFullPathNameW on Windows, which also converts '/' to '\', and the same rules in
+# c/sys_posix.h on Linux.
+fn full_path(path: str) -> str
+    return os_full_path(path)
+
+# Replaces the extension of the last component, or appends one when it has none. ext may include
+# its leading dot; a null ext removes the extension and an empty ext leaves a trailing dot. An
+# empty path stays empty.
+fn change_extension(path: str, ext: str) -> str
+    var end = path.len
+    var i = path.len - 1
+    while i >= 0
+        let c = path[i]
+        if c == '.'
+            end = i
+            break
+        if is_sep(c): break
+        i -= 1
+    if path.len == 0: return ""
+    let stem = path[0..end]
+    if ext.ptr == null: return stem
+    if ext.len == 0: return cat2(stem, ".")
+    if ext[0] == '.': return cat2(stem, ext)
+    return cat([stem, ".", ext])
+
+fn trim_end_seps(path: str) -> str
+    var n = path.len
+    while n > 0 and is_sep(path[n - 1])
+        n -= 1
+    return path[0..n]
+
+# Whether two paths are spelled as the same path: ignoring ASCII case on Windows, byte for byte on
+# Linux. Neither is made absolute or normalized.
+fn same_path(a: str, b: str) -> bool
+    return on_windows() ? equals_ignore_case(a, b) : a == b
+
+# The path from folder relative_to to path, both made absolute first. Components compare ignoring
+# ASCII case on Windows, as its paths do, and byte for byte on Linux. Returns the absolute target
+# when the roots differ or nothing is shared, and "." when both name the same folder.
+fn relative_path(relative_to: str, path: str) -> str
+    let from = full_path(relative_to)
+    let to = full_path(path)
+    let root_a = root_length(from)
+    let root_b = root_length(to)
+    let windows = on_windows()
+    if root_a != root_b or not same_path(from[0..root_a], to[0..root_b]): return to
+    var common: i64 = 0
+    while common < from.len and common < to.len and (from[common] == to[common] or windows and upper_ascii(from[common]) == upper_ascii(to[common]))
+        common += 1
+    # A common prefix that ends inside a name, as with C:\Foodie and C:\Foobar, is cut back to the
+    # last separator.
+    let whole = common == from.len and (common == to.len or is_sep(to[common])) or common == to.len and is_sep(from[common])
+    if common != 0 and not whole
+        while common > 0 and not is_sep(from[common - 1])
+            common -= 1
+    if common == 0: return to
+    var from_len = from.len
+    if from_len > 0 and is_sep(from[from_len - 1])
+        from_len -= 1
+    let to_ends = to.len > 0 and is_sep(to[to.len - 1])
+    var to_len = to.len
+    if to_ends
+        to_len -= 1
+    if from_len == to_len and common >= from_len: return "."
+    var t: Text
+    if common < from_len
+        t.add("..")
+        for i in common + 1..from_len
+            if is_sep(from[i])
+                t.ch(sep_char())
+                t.add("..")
+    elif is_sep(to[common])
+        common += 1
+    var difference = to_len - common
+    if to_ends
+        difference += 1
+    if difference > 0
+        if t.len > 0
+            t.ch(sep_char())
+        t.add(to[common..common + difference])
+    let r = t.done()
+    t.free_all()
+    return r

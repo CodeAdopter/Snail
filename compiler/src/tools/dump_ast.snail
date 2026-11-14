@@ -1,0 +1,541 @@
+# snailc ast: the syntax tree of each named file as the parser produces it, one node per line with
+# children indented beneath. A debugging aid for the parser.
+#
+# Each file starts with a "== path" line. A node line is "label: Kind @line:col fields", indented
+# two spaces per depth; a file that does not parse shows its error.
+
+use base/mem
+use base/text
+use base/sys
+use base/error
+use base/paths
+use syntax/lexer
+use syntax/ast_types
+use syntax/ast_decls
+use syntax/ast_stmts
+use syntax/ast_exprs
+use syntax/parser
+use tools/dump_tokens
+
+struct TreeWriter
+    out: Text
+    depth: int
+
+    fn line(label: str, kind: str, pos: Pos, has_pos: bool, fields: str)
+        for k in 0..depth * 2
+            out.ch(' ')
+        out.add(label)
+        out.add(": ")
+        out.add(kind)
+        if has_pos
+            out.add(" @")
+            out.add_int(pos.line)
+            out.ch(':')
+            out.add_int(pos.col)
+        if fields.len > 0
+            out.ch(' ')
+            out.add(fields)
+        out.ch('\n')
+
+    # A node line with its source position.
+    fn at(label: str, kind: str, pos: Pos, fields: str)
+        line(label, kind, pos, true, fields)
+
+    # A node line without a position.
+    fn bare(label: str, kind: str, fields: str)
+        var none: Pos
+        line(label, kind, none, false, fields)
+
+    fn file(sf: *SourceFile)
+        bare("file", "SourceFile", cat2("module=", q(sf.module_name)))
+        depth += 1
+        for i in 0..sf.uses.len
+            at(indexed("use", i), "Use", sf.use_positions[i], cat2("path=", q(sf.uses[i])))
+        for i, d in sf.decls
+            decl(indexed("decl", i), d)
+        depth -= 1
+
+    fn attrs(list: []*Attr)
+        for i, a in list
+            bare(indexed("attr", i), "Attr", cat2("name=", q(a.name)))
+            depth += 1
+            exprs("arg", a.args)
+            depth -= 1
+
+    fn exprs(label: str, list: []*Expr)
+        for i, e in list
+            expr(indexed(label, i), e)
+
+    fn types(label: str, list: []*TypeExpr)
+        for i, t in list
+            type(indexed(label, i), t)
+
+    fn names(label: str, list: []str)
+        for i, n in list
+            bare(indexed(label, i), "Name", cat2("name=", q(n)))
+
+    fn params(label: str, list: []*Param)
+        for i, p in list
+            at(indexed(label, i), "Param", p.pos, cat(["name=", q(p.name), " ref=", b(p.is_ref)]))
+            depth += 1
+            type("type", p.type)
+            if p.default != null
+                expr("default", p.default)
+            depth -= 1
+
+    fn fields(list: []*FieldDecl)
+        for i, f in list
+            at(indexed("field", i), "FieldDecl", f.pos, cat2("name=", q(f.name)))
+            depth += 1
+            type("type", f.type)
+            if f.width != null
+                expr("width", f.width)
+            if f.default != null
+                expr("default", f.default)
+            attrs(f.attrs)
+            depth -= 1
+
+    fn methods(list: []*FnDecl)
+        for i, m in list
+            decl(indexed("method", i), m as *Decl)
+
+    fn decl(label: str, d: *Decl)
+        let common = cat2("name=", q(d.name))
+        match d.kind
+            DFn
+                let f = d as *FnDecl
+                at(label, "FnDecl", f.pos, cat([common, " static=", b(f.is_static), " extern=", b(f.is_extern),
+                    " cname=", f.is_extern ? q(f.extern_name) : "null", " operator=", b(f.is_operator),
+                    " owner=", f.owner == null ? "null" : q(f.owner.name)]))
+                depth += 1
+                attrs(f.attrs)
+                params("cparam", f.cparams)
+                params("param", f.params)
+                if f.ret != null
+                    type("ret", f.ret)
+                if f.body != null
+                    block("body", f.body)
+                depth -= 1
+            DStruct
+                let s = d as *StructDecl
+                at(label, "StructDecl", s.pos, cat([common, " union=", b(s.is_union), " opaque=", b(s.is_opaque),
+                    " extern=", b(s.is_extern)]))
+                depth += 1
+                attrs(s.attrs)
+                fields(s.fields)
+                methods(s.methods)
+                depth -= 1
+            DEnum
+                let e = d as *EnumDecl
+                at(label, "EnumDecl", e.pos, cat([common, " extern=", b(e.is_extern)]))
+                depth += 1
+                attrs(e.attrs)
+                if e.base != null
+                    type("base", e.base)
+                for i, m in e.members
+                    at(indexed("member", i), "Member", m.pos, cat2("name=", q(m.name)))
+                    if m.value != null
+                        depth += 1
+                        expr("value", m.value)
+                        depth -= 1
+                methods(e.methods)
+                depth -= 1
+            DPacked
+                let p = d as *PackedDecl
+                at(label, "PackedDecl", p.pos, common)
+                depth += 1
+                attrs(p.attrs)
+                type("base", p.base)
+                fields(p.fields)
+                methods(p.methods)
+                depth -= 1
+            DDistinct
+                let t = d as *DistinctDecl
+                at(label, "DistinctDecl", t.pos, cat([common, " extern=", b(t.is_extern)]))
+                depth += 1
+                attrs(t.attrs)
+                type("base", t.base)
+                methods(t.methods)
+                depth -= 1
+            DExtend
+                let x = d as *ExtendDecl
+                at(label, "ExtendDecl", x.pos, common)
+                depth += 1
+                attrs(x.attrs)
+                methods(x.methods)
+                depth -= 1
+            DConst
+                let c = d as *ConstDecl
+                at(label, "ConstDecl", c.pos, cat([common, " extern=", b(c.is_extern)]))
+                depth += 1
+                attrs(c.attrs)
+                if c.type != null
+                    type("type", c.type)
+                if c.value != null
+                    expr("value", c.value)
+                depth -= 1
+            DInclude
+                let inc = d as *ExternIncludeDecl
+                at(label, "ExternIncludeDecl", inc.pos, cat([common, " header=", q(inc.header)]))
+                depth += 1
+                attrs(inc.attrs)
+                depth -= 1
+            DGlobal
+                let g = d as *GlobalDecl
+                at(label, "GlobalDecl", g.pos, common)
+                depth += 1
+                attrs(g.attrs)
+                if g.type != null
+                    type("type", g.type)
+                if g.init != null
+                    expr("init", g.init)
+                depth -= 1
+            DInit
+                let n = d as *InitDecl
+                at(label, "InitDecl", n.pos, common)
+                depth += 1
+                attrs(n.attrs)
+                block("body", n.body)
+                depth -= 1
+            DAssert
+                let n = d as *AssertDecl
+                at(label, "AssertDecl", n.pos, common)
+                depth += 1
+                expr("call", n.call)
+                depth -= 1
+
+    fn type(label: str, t: *TypeExpr)
+        match t.kind
+            TNamed: at(label, "NamedType", t.pos, cat2("name=", q((t as *NamedTypeExpr).name)))
+            TArray
+                let a = t as *ArrayTypeExpr
+                at(label, "ArrayType", a.pos, "")
+                depth += 1
+                expr("length", a.length)
+                type("elem", a.elem)
+                depth -= 1
+            TSlice: elem_type(label, "SliceType", t)
+            TList: elem_type(label, "ListType", t)
+            TPointer: elem_type(label, "PointerType", t)
+            TFn
+                let f = t as *FnTypeExpr
+                at(label, "FnType", f.pos, cat2("c=", b(f.is_c)))
+                depth += 1
+                types("param", f.params)
+                if f.ret != null
+                    type("ret", f.ret)
+                depth -= 1
+            TTuple
+                at(label, "TupleType", t.pos, "")
+                depth += 1
+                types("elem", (t as *TupleTypeExpr).elems)
+                depth -= 1
+
+    fn elem_type(label: str, kind: str, t: *TypeExpr)
+        at(label, kind, t.pos, "")
+        depth += 1
+        type("elem", (t as *ElemTypeExpr).elem)
+        depth -= 1
+
+    fn block(label: str, bl: *Block)
+        at(label, "Block", bl.pos, "")
+        depth += 1
+        for i, s in bl.stmts
+            stmt(indexed("stmt", i), s)
+        depth -= 1
+
+    fn stmt(label: str, s: *Stmt)
+        match s.kind
+            SLet
+                let l = s as *LetStmt
+                at(label, "Let", l.pos, cat(["kind=", BindNames[l.bind as int], " undefined=", b(l.undefined)]))
+                depth += 1
+                names("name", l.names)
+                if l.type != null
+                    type("type", l.type)
+                if l.init != null
+                    expr("init", l.init)
+                depth -= 1
+            SAssign: assign(label, s as *AssignStmt)
+            SExpr
+                at(label, "ExprStmt", s.pos, "")
+                depth += 1
+                expr("expr", (s as *ExprStmt).expr)
+                depth -= 1
+            SIf
+                let i = s as *IfStmt
+                at(label, "If", i.pos, "")
+                depth += 1
+                for k, arm in i.arms
+                    expr(indexed("cond", k), arm.cond)
+                    block(indexed("then", k), arm.body)
+                if i.else_body != null
+                    block("else", i.else_body)
+                depth -= 1
+            SFor
+                let f = s as *ForStmt
+                at(label, "For", f.pos, cat(["var=", q(f.var_name), " index=", q(f.index_var)]))
+                depth += 1
+                if f.has_names
+                    names("name", f.names)
+                expr("iter", f.iter)
+                block("body", f.body)
+                depth -= 1
+            SWhile
+                let w = s as *WhileStmt
+                at(label, "While", w.pos, "")
+                depth += 1
+                expr("cond", w.cond)
+                block("body", w.body)
+                depth -= 1
+            SLoop
+                at(label, "Loop", s.pos, "")
+                depth += 1
+                block("body", (s as *LoopStmt).body)
+                depth -= 1
+            SBreak: at(label, "Break", s.pos, "")
+            SContinue: at(label, "Continue", s.pos, "")
+            SReturn
+                let r = s as *ReturnStmt
+                at(label, "Return", r.pos, "")
+                if r.value != null
+                    depth += 1
+                    expr("value", r.value)
+                    depth -= 1
+            SDefer
+                at(label, "Defer", s.pos, "")
+                depth += 1
+                stmt("inner", (s as *DeferStmt).inner)
+                depth -= 1
+            SBlock
+                at(label, "BlockStmt", s.pos, "")
+                depth += 1
+                block("body", (s as *BlockStmt).body)
+                depth -= 1
+            SWith
+                let w = s as *WithStmt
+                at(label, "With", w.pos, cat2("name=", q(w.name)))
+                depth += 1
+                expr("value", w.value)
+                block("body", w.body)
+                depth -= 1
+            SMatch
+                let m = s as *MatchStmt
+                at(label, "Match", m.pos, "")
+                depth += 1
+                expr("subject", m.subject)
+                for k, arm in m.arms
+                    exprs(indexed("label", k), arm.labels)
+                    block(indexed("arm", k), arm.body)
+                if m.else_body != null
+                    block("else", m.else_body)
+                depth -= 1
+
+    fn assign(label: str, a: *AssignStmt)
+        at(label, "Assign", a.pos, cat2("op=", TokNames[a.op as int]))
+        depth += 1
+        expr("target", a.target)
+        expr("value", a.value)
+        depth -= 1
+
+    fn expr(label: str, e: *Expr)
+        match e.kind
+            EInt
+                let i = e as *IntLit
+                at(label, "Int", i.pos, cat(["value=", uint_text(i.value), " char=", b(i.is_char)]))
+            EFloat
+                let bits = (e as *FloatLit).value.bits
+                at(label, "Float", e.pos, keep(format(&scratch, "bits={bits:016X}")))
+            EBool: at(label, "Bool", e.pos, cat2("value=", b((e as *BoolLit).value)))
+            ENull: at(label, "Null", e.pos, "")
+            EMatch
+                let m = e as *MatchExpr
+                at(label, "MatchExpr", m.pos, "")
+                depth += 1
+                expr("subject", m.subject)
+                for k, arm in m.arms
+                    exprs(indexed("label", k), arm.labels)
+                    expr(indexed("value", k), arm.value)
+                if m.else_value != null
+                    expr("else", m.else_value)
+                depth -= 1
+            ELambda
+                let l = e as *LambdaExpr
+                at(label, "Lambda", l.pos, "")
+                depth += 1
+                for k, name in l.params
+                    bare(indexed("param", k), "Name", cat2("name=", q(name)))
+                    if k < l.param_types.len and l.param_types[k] != null
+                        depth += 1
+                        type("type", l.param_types[k])
+                        depth -= 1
+                expr("body", l.body)
+                if l.assign != null
+                    assign("assign", l.assign)
+                depth -= 1
+            EStr
+                let s = e as *StrLit
+                at(label, "Str", s.pos, cat2("raw=", q(s.raw)))
+                depth += 1
+                for k, part in s.parts
+                    if part.is_interp
+                        bare(indexed("part", k), "Interp", cat2("format=", q(part.format)))
+                        depth += 1
+                        expr("expr", part.expr)
+                        depth -= 1
+                    else
+                        bare(indexed("part", k), "Text", cat2("text=", q(part.text)))
+                depth -= 1
+            EName: at(label, "Name", e.pos, cat2("name=", q((e as *NameExpr).name)))
+            EMember
+                let m = e as *MemberExpr
+                at(label, "Member", m.pos, cat2("name=", q(m.name)))
+                depth += 1
+                expr("target", m.target)
+                depth -= 1
+            EIndex
+                let x = e as *IndexExpr
+                at(label, "Index", x.pos, "")
+                depth += 1
+                expr("target", x.target)
+                exprs("index", x.indices)
+                depth -= 1
+            ECall
+                let c = e as *CallExpr
+                at(label, "Call", c.pos, "")
+                depth += 1
+                expr("callee", c.callee)
+                for k, a in c.args
+                    bare(indexed("arg", k), "Arg", cat(["name=", q(a.name), " ref=", b(a.is_ref),
+                        " base=", b(a.is_base)]))
+                    depth += 1
+                    expr("value", a.value)
+                    depth -= 1
+                depth -= 1
+            EUnary
+                let u = e as *UnaryExpr
+                at(label, "Unary", u.pos, cat2("op=", TokNames[u.op as int]))
+                depth += 1
+                expr("operand", u.operand)
+                depth -= 1
+            EBinary
+                let x = e as *BinaryExpr
+                at(label, "Binary", x.pos, cat2("op=", TokNames[x.op as int]))
+                depth += 1
+                expr("left", x.left)
+                expr("right", x.right)
+                depth -= 1
+            ETernary
+                let t = e as *TernaryExpr
+                at(label, "Ternary", t.pos, "")
+                depth += 1
+                expr("cond", t.cond)
+                expr("then", t.then)
+                expr("else", t.otherwise)
+                depth -= 1
+            ECast
+                let c = e as *CastExpr
+                at(label, "Cast", c.pos, "")
+                depth += 1
+                expr("value", c.value)
+                type("type", c.type)
+                depth -= 1
+            ERange
+                let r = e as *RangeExpr
+                at(label, "Range", r.pos, "")
+                depth += 1
+                expr("lo", r.lo)
+                expr("hi", r.hi)
+                depth -= 1
+            ETuple: list_expr(label, "Tuple", e)
+            EArray: list_expr(label, "Array", e)
+            ENew: type_op(label, "New", e)
+            EAddrOf: operand(label, "AddrOf", e)
+            EDeref: operand(label, "Deref", e)
+            ESizeOf
+                let m = (e as *TypeOpExpr).measure
+                if m == MeasureOffset
+                    at(label, "OffsetOf", e.pos, (e as *TypeOpExpr).field)
+                    depth += 1
+                    type("type", (e as *TypeOpExpr).type)
+                    depth -= 1
+                else
+                    type_op(label, m == MeasureAlign ? "AlignOf" : "SizeOf", e)
+            ETypeArg: type_op(label, "TypeArg", e)
+
+    fn list_expr(label: str, kind: str, e: *Expr)
+        at(label, kind, e.pos, "")
+        depth += 1
+        exprs("item", (e as *ListExpr).items)
+        depth -= 1
+
+    fn type_op(label: str, kind: str, e: *Expr)
+        at(label, kind, e.pos, "")
+        depth += 1
+        type("type", (e as *TypeOpExpr).type)
+        depth -= 1
+
+    fn operand(label: str, kind: str, e: *Expr)
+        at(label, kind, e.pos, "")
+        depth += 1
+        expr("operand", (e as *OperandExpr).operand)
+        depth -= 1
+
+# The names of LetStmt.bind's values.
+const BindNames = ["Let", "Var", "Const"]
+
+fn indexed(label: str, i: i64) -> str
+    return keep(format(&scratch, "{label}[{i}]"))
+
+# A text field: null, or the text quoted and escaped.
+fn q(s: str) -> str
+    if is_null(s): return "null"
+    var t: Text
+    t.ch('"')
+    add_escaped(&t, s)
+    t.ch('"')
+    let r = t.done()
+    t.free_all()
+    return r
+
+# A bool field: 1 or 0.
+fn b(v: bool) -> str
+    return v ? "1" : "0"
+
+# try_call passes one pointer, so the parser's arguments travel in a ParseJob.
+struct ParseJob
+    sf: *SourceFile
+    src: []u8
+
+fn parse_job(env: *void)
+    let job = env as *ParseJob
+    parse_file(job.sf, job.src)
+
+fn dump_ast() -> int
+    var output = ""
+    let files = named_files(2, &output)
+    var w: TreeWriter
+    for path in files
+        w.out.add("== ")
+        w.out.add(path)
+        w.out.ch('\n')
+        let (data, _) = read_file(path)
+        let sf = take(sizeof(SourceFile)) as *SourceFile
+        sf.path = path
+        sf.file = file_id(path)
+        sf.module_name = file_name_without_extension(path)
+        var job = ParseJob(sf: sf, src: normalize_newlines(data))
+        # A failed parse can leave entries on the parser's stack.
+        parse_stack.items.clear()
+        if not try_call(parse_job, &job)
+            w.out.add(format(&scratch, "error {error_pos.line}:{error_pos.col} "))
+            add_escaped(&w.out, error_message)
+            w.out.ch('\n')
+            continue
+        w.depth = 0
+        w.file(sf)
+    if output.len > 0
+        write_text(output, w.out.view())
+    else
+        write_stdout(w.out.view())
+    return 0

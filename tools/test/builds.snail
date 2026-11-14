@@ -1,0 +1,94 @@
+# Build modes: universal builds, profile-guided builds fed through stdin, and debug bounds checks.
+
+use base/mem
+use base/text
+use base/sys
+use base/paths
+use harness
+
+fn run_build_suites()
+    universal_embed()
+    pgo_input()
+    debug_bounds()
+    windows_header()
+
+# A universal build holds the program once per CPU variant but each embedded file only once. The
+# program reads the bytes at a run-time index, so the linker cannot drop them.
+fn universal_embed()
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+
+    var blob: [4096]u8
+    var state = (now_ns() as u64) | 1
+    for i in 0..blob.len
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        blob[i] = state as u8
+    write_file(combine(dir, "blob.bin"), blob[0..blob.len])
+    write_text(combine(dir, "main.snail"), "fn main()\n    let data = embed(\"blob.bin\")\n    let at = (arg_count() * 7) % data.len\n    print(\"{{data.len} {{data[at]} {{cpu_variant().len > 0}\")\n")
+
+    let exe = combine(dir, "blob.exe")
+    let built = snailc(["build", combine(dir, "main.snail"), "--universal", "-o", exe])
+    if built.code != 0
+        record("embed/ universal", cat2("build ", exit_problem(built)))
+        return
+    let r = run(exe, [])
+    if r.code != 0
+        record("embed/ universal", exit_problem(r))
+        return
+    let problem = check_contains(r.out, [cat(["4096 ", int_text(blob[7]), " true"])])
+    if not is_null(problem)
+        record("embed/ universal", problem)
+        return
+    let copies = count_text(read_raw(exe), blob[0..blob.len] as str)
+    record("embed/ universal", copies == 1 ? passed() : cat2(int_text(copies), " copies of the embedded file"))
+
+# pgo_input: the training run reads its commands from stdin, which must be closed after them or
+# the program waits forever.
+fn pgo_input()
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+    write_text(combine(dir, "snail.toml"), "main = \"main.snail\"\noutput = \"build/sum.exe\"\npgo_input = [\"3\", \"4\"]\n")
+    write_text(combine(dir, "main.snail"), "fn main()\n    var total = 0\n    loop\n        let (line, ok) = read_line()\n        if not ok: break\n        total += parse_int(line) as int\n    print(\"sum {{total}\")\n")
+
+    # Only release builds are profile-guided, and a plain build is a debug build.
+    let built = snailc(["build", "-c", "release", dir])
+    if built.code != 0
+        record("pgo_input", cat2("build ", exit_problem(built)))
+        return
+    # output = "build/sum.exe" names build/sum on Linux.
+    if not contains_text(built.err, cat3("training run: ", exe_name("sum"), " < 3 / 4"))
+        record("pgo_input", cat2("no training run: ", built.err))
+        return
+    let r = run_with_input(combine3(dir, "build", exe_name("sum")), [], "1\n2\n", true)
+    record("pgo_input", r.code != 0 ? exit_problem(r) : check_contains(r.out, ["sum 3"]))
+
+# A debug build checks every index and reports the Snail line of a bad one.
+fn debug_bounds()
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+    let exe = combine(dir, "bounds.exe")
+    let built = snailc(["build", test_path("debug/bounds.snail"), "--debug", "-o", exe])
+    if built.code != 0
+        record("debug/bounds.snail", cat(["build failed: ", built.err, built.out]))
+        return
+    let r = run(exe, [])
+    if r.code == 0
+        record("debug/bounds.snail", "ran past the end without a panic")
+        return
+    record("debug/bounds.snail", check_contains(r.err, ["panic: index 3 out of range 0..3 at ", "bounds.snail:7"]))
+
+# On Windows, a program can include windows.h before the runtime, which then takes its Win32
+# functions from it (tests/windows_header).
+fn windows_header()
+    if not on_windows(): return
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+    let exe = combine(dir, "windows.exe")
+    let built = snailc(["build", test_path("windows_header/main.snail"), "-o", exe])
+    if built.code != 0
+        record("windows_header/", cat3(exit_problem(built), built.out, built.err))
+        return
+    let r = run(exe, [])
+    record("windows_header/", r.code != 0 ? exit_problem(r) : check_contains(r.out, ["ticks true, cpus true, work 42, big true"]))

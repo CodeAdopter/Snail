@@ -1,0 +1,405 @@
+# Parsing of expressions, one function per precedence level, loosest first.
+#
+# Precedence follows Python rather than C: bitwise operators bind tighter than comparisons, so
+# `x & mask == 0` means `(x & mask) == 0`. From loosest to tightest:
+#
+#   ? :                             right-associative
+#   or
+#   and
+#   not
+#   == != < <= > >= in, not in      non-associative: a < b < c is an error
+#   |
+#   ^
+#   &
+#   << >>
+#   + -
+#   * / %
+#   as
+#   - ~ & *                         prefix
+#   calls, indexing, member access
+
+use base/mem
+use base/text
+use base/error
+use syntax/tokens
+use syntax/ast_types
+use syntax/ast_stmts
+use syntax/ast_exprs
+
+extend Parser
+    # An expression, or lo..hi where a range is allowed: a for loop's iterable and an index.
+    fn parse_expr_or_range() -> *Expr
+        let e = parse_expr()
+        if at(DotDot)
+            let pos = next().pos(file)
+            let r = new_expr(ERange, sizeof(RangeExpr), pos) as *RangeExpr
+            r.lo = e
+            r.hi = parse_expr()
+            return r as *Expr
+        return e
+
+    # An expression, or a tuple written without parentheses (return a, b) where one is allowed:
+    # a return value, an assigned value or a variable's initializer.
+    fn parse_expr_or_tuple() -> *Expr
+        let pos = here()
+        let e = parse_expr()
+        if not at(Comma): return e
+        let mark = stack.mark()
+        stack.push(e)
+        while accept(Comma)
+            stack.push(parse_expr())
+        let t = new_expr(ETuple, sizeof(ListExpr), pos) as *ListExpr
+        t.items = exprs(mark)
+        return t as *Expr
+
+    fn parse_expr() -> *Expr
+        return parse_ternary()
+
+    fn parse_ternary() -> *Expr
+        let cond = parse_or()
+        if not at(Question): return cond
+        let pos = next().pos(file)
+        let then = parse_ternary()
+        expect(Colon, "':' in conditional expression")
+        let otherwise = parse_ternary()
+        let t = new_expr(ETernary, sizeof(TernaryExpr), pos) as *TernaryExpr
+        t.cond = cond
+        t.then = then
+        t.otherwise = otherwise
+        return t as *Expr
+
+    fn binary(op: Tok, left: *Expr, right: *Expr, pos: Pos) -> *Expr
+        let b = new_expr(EBinary, sizeof(BinaryExpr), pos) as *BinaryExpr
+        b.op = op
+        b.left = left
+        b.right = right
+        return b as *Expr
+
+    fn unary(op: Tok, operand: *Expr, pos: Pos) -> *Expr
+        let u = new_expr(EUnary, sizeof(UnaryExpr), pos) as *UnaryExpr
+        u.op = op
+        u.operand = operand
+        return u as *Expr
+
+    fn parse_or() -> *Expr
+        var left = parse_and()
+        while at(Or)
+            let pos = next().pos(file)
+            left = binary(Or, left, parse_and(), pos)
+        return left
+
+    fn parse_and() -> *Expr
+        var left = parse_not()
+        while at(And)
+            let pos = next().pos(file)
+            left = binary(And, left, parse_not(), pos)
+        return left
+
+    fn parse_not() -> *Expr
+        if at(Not)
+            let pos = next().pos(file)
+            return unary(Not, parse_not(), pos)
+        return parse_comparison()
+
+    # a not in b is parsed as not (a in b), positioned at the not.
+    fn parse_comparison() -> *Expr
+        let left = parse_bit_or()
+        let k = peek().kind
+        if k == EqEq or k == NotEq or k == Lt or k == Le or k == Gt or k == Ge or k == In
+            let op = next()
+            let right = parse_bit_or()
+            return binary(op.kind, left, right, op.pos(file))
+        if at(Not) and peek_at(1).kind == In
+            let pos = next().pos(file)
+            next()
+            let right = parse_bit_or()
+            return unary(Not, binary(In, left, right, pos), pos)
+        return left
+
+    fn parse_bit_or() -> *Expr
+        var left = parse_bit_xor()
+        while at(Pipe)
+            let op = next()
+            left = binary(op.kind, left, parse_bit_xor(), op.pos(file))
+        return left
+
+    fn parse_bit_xor() -> *Expr
+        var left = parse_bit_and()
+        while at(Caret)
+            let op = next()
+            left = binary(op.kind, left, parse_bit_and(), op.pos(file))
+        return left
+
+    fn parse_bit_and() -> *Expr
+        var left = parse_shift()
+        while at(Amp)
+            let op = next()
+            left = binary(op.kind, left, parse_shift(), op.pos(file))
+        return left
+
+    fn parse_shift() -> *Expr
+        var left = parse_add()
+        while at(Shl) or at(Shr)
+            let op = next()
+            left = binary(op.kind, left, parse_add(), op.pos(file))
+        return left
+
+    fn parse_add() -> *Expr
+        var left = parse_mul()
+        while at(Plus) or at(Minus)
+            let op = next()
+            left = binary(op.kind, left, parse_mul(), op.pos(file))
+        return left
+
+    fn parse_mul() -> *Expr
+        var left = parse_cast()
+        while at(Star) or at(Slash) or at(Percent)
+            let op = next()
+            left = binary(op.kind, left, parse_cast(), op.pos(file))
+        return left
+
+    fn parse_cast() -> *Expr
+        var e = parse_unary()
+        while at(As)
+            let pos = next().pos(file)
+            let c = new_expr(ECast, sizeof(CastExpr), pos) as *CastExpr
+            c.value = e
+            c.type = parse_type()
+            e = c as *Expr
+        return e
+
+    fn parse_unary() -> *Expr
+        let pos = here()
+        match peek().kind
+            Minus
+                next()
+                return unary(Minus, parse_unary(), pos)
+            Tilde
+                next()
+                return unary(Tilde, parse_unary(), pos)
+            Amp
+                next()
+                let a = new_expr(EAddrOf, sizeof(OperandExpr), pos) as *OperandExpr
+                a.operand = parse_unary()
+                return a as *Expr
+            Star
+                next()
+                let d = new_expr(EDeref, sizeof(OperandExpr), pos) as *OperandExpr
+                d.operand = parse_unary()
+                return d as *Expr
+        return parse_postfix()
+
+    fn parse_postfix() -> *Expr
+        var e = parse_primary()
+        loop
+            let pos = here()
+            if accept(LParen)
+                # Arguments are positional or named (name: value), and may be passed by
+                # reference (ref x). In a struct literal, ..value supplies the fields not given.
+                let mark = stack.mark()
+                if not at(RParen)
+                    loop
+                        var name = null_text()
+                        if is_name(peek()) and peek_at(1).kind == Colon
+                            name = next().text
+                            next()
+                        if is_null(name) and accept(DotDot)
+                            let a = take(sizeof(Arg)) as *Arg
+                            a.value = parse_expr()
+                            a.is_base = true
+                            stack.push(a)
+                            if not accept(Comma): break
+                            continue
+                        let is_ref = accept(Ref)
+                        let a = take(sizeof(Arg)) as *Arg
+                        a.name = name
+                        a.value = parse_expr()
+                        a.is_ref = is_ref
+                        stack.push(a)
+                        if not accept(Comma): break
+                expect(RParen, "')'")
+                let c = new_expr(ECall, sizeof(CallExpr), pos) as *CallExpr
+                c.callee = e
+                let (q, n) = stack.pop_to(mark)
+                c.args = (q as **Arg)[0..n]
+                e = c as *Expr
+            elif accept(LBracket)
+                let mark = stack.mark()
+                stack.push(parse_expr_or_range())
+                while accept(Comma)
+                    stack.push(parse_expr_or_range())
+                expect(RBracket, "']'")
+                let x = new_expr(EIndex, sizeof(IndexExpr), pos) as *IndexExpr
+                x.target = e
+                x.indices = exprs(mark)
+                e = x as *Expr
+            elif accept(Dot)
+                # A member name may be a keyword, or an integer for a tuple element (t.0). In t.0.1
+                # the lexer reads 0.1 as a float, which names element 0, then element 1 of it.
+                let name = next()
+                if name.kind == Float and is_element_path(name.text)
+                    let dot = index_of(name.text, '.')
+                    e = member_of(e, name.text[0..dot], pos)
+                    e = member_of(e, name.text[dot + 1..name.text.len], pos)
+                    continue
+                if not is_name(name) and name.kind != Int
+                    fail(name.pos(file), "expected a member name after '.'")
+                if name.kind == Int and not is_element_number(name.text)
+                    fail(name.pos(file), "a tuple element is numbered in decimal without leading zeros, as in t.1")
+                e = member_of(e, name.text, pos)
+            else
+                return e
+        return e
+
+    fn parse_primary() -> *Expr
+        let t = peek()
+        let pos = t.pos(file)
+        let k = t.kind
+        # A keyword used as a name: a soft keyword anywhere, such as a parameter called type, or
+        # another keyword directly before '(', such as a method called init that another method
+        # calls without its receiver. For match the '(' must touch it, as in match(x), since
+        # match (x) with a space starts a match expression on (x).
+        let call = peek_at(1).kind == LParen and (k != Match or peek_at(1).line == t.line and peek_at(1).col == t.col + t.text.len)
+        if is_soft_keyword(k) or not (k == Ident or k == True or k == False or k == Null or
+            k == Not or k == And or k == Or or k == New) and is_name(t) and call
+            next()
+            return new_name(t.text, pos) as *Expr
+        match k
+            Int
+                next()
+                let i = new_expr(EInt, sizeof(IntLit), pos) as *IntLit
+                i.value = t.value
+                return i as *Expr
+            Char
+                next()
+                let i = new_expr(EInt, sizeof(IntLit), pos) as *IntLit
+                i.value = t.value
+                i.is_char = true
+                return i as *Expr
+            Float
+                next()
+                let f = new_expr(EFloat, sizeof(FloatLit), pos) as *FloatLit
+                f.value = t.float_value()
+                return f as *Expr
+            True, False
+                next()
+                let b = new_expr(EBool, sizeof(BoolLit), pos) as *BoolLit
+                b.value = k == True
+                return b as *Expr
+            Null
+                next()
+                return new_expr(ENull, sizeof(Expr), pos)
+            Match
+                return parse_match_expr()
+            Pipe
+                # |params| body. A body followed by an assignment operator makes the lambda an
+                # assignment, as in |i| total += i.
+                next()
+                var names: [..]str
+                var types: [..]*TypeExpr
+                if not at(Pipe)
+                    loop
+                        names.push(expect_local_name("lambda parameter"))
+                        types.push(accept(Colon) ? parse_type() : null)
+                        if not accept(Comma): break
+                expect(Pipe, "'|'")
+                let l = new_expr(ELambda, sizeof(LambdaExpr), pos) as *LambdaExpr
+                let q = take(names.len * sizeof(str)) as *str
+                if names.len > 0
+                    copy(q, &names[0], names.len)
+                l.params = q[0..names.len]
+                l.param_types = (arena_copy(&types as *[..]*void) as **TypeExpr)[0..types.len]
+                names.free()
+                types.free()
+                l.body = parse_expr()
+                if not is_assign_op(peek().kind): return l as *Expr
+                let op = next().kind
+                let a = new_stmt(SAssign, sizeof(AssignStmt), l.body.pos) as *AssignStmt
+                a.target = l.body
+                a.op = op
+                a.value = parse_expr()
+                l.assign = a
+                return l as *Expr
+            String
+                next()
+                return parse_string_literal(t)
+            Ident
+                # sizeof(T), alignof(T), offsetof(T, field), alloc[T] and alloc_large[T] take a
+                # type, which the expression grammar cannot parse. alloc[T] becomes the name alloc
+                # indexed by an ETypeArg node.
+                next()
+                if (t.text == "sizeof" or t.text == "alignof" or t.text == "offsetof") and at(LParen)
+                    next()
+                    let s = new_expr(ESizeOf, sizeof(TypeOpExpr), pos) as *TypeOpExpr
+                    s.measure = t.text == "sizeof" ? MeasureSize : t.text == "alignof" ? MeasureAlign : MeasureOffset
+                    s.type = parse_type()
+                    if s.measure == MeasureOffset
+                        expect(Comma, "',' and the field's name")
+                        s.field = expect_local_name("the field's name")
+                    expect(RParen, "')'")
+                    return s as *Expr
+                if (t.text == "alloc" or t.text == "alloc_large") and at(LBracket)
+                    next()
+                    let ta = new_expr(ETypeArg, sizeof(TypeOpExpr), pos) as *TypeOpExpr
+                    ta.type = parse_type()
+                    expect(RBracket, "']'")
+                    let x = new_expr(EIndex, sizeof(IndexExpr), pos) as *IndexExpr
+                    x.target = new_name(t.text, pos) as *Expr
+                    let one = take(8) as **Expr
+                    one[0] = ta as *Expr
+                    x.indices = one[0..1]
+                    return x as *Expr
+                return new_name(t.text, pos) as *Expr
+            New
+                next()
+                let n = new_expr(ENew, sizeof(TypeOpExpr), pos) as *TypeOpExpr
+                n.type = parse_type()
+                return n as *Expr
+            LParen
+                # A parenthesized expression, or a tuple when a comma follows the first item.
+                next()
+                let e = parse_expr()
+                if at(Comma)
+                    let mark = stack.mark()
+                    stack.push(e)
+                    while accept(Comma)
+                        stack.push(parse_expr())
+                    expect(RParen, "')'")
+                    let tu = new_expr(ETuple, sizeof(ListExpr), pos) as *ListExpr
+                    tu.items = exprs(mark)
+                    return tu as *Expr
+                expect(RParen, "')'")
+                return e
+            LBracket
+                # An array literal; a trailing comma is allowed.
+                next()
+                let mark = stack.mark()
+                if not at(RBracket)
+                    loop
+                        stack.push(parse_expr())
+                        if not accept(Comma) or at(RBracket): break
+                expect(RBracket, "']'")
+                let a = new_expr(EArray, sizeof(ListExpr), pos) as *ListExpr
+                a.items = exprs(mark)
+                return a as *Expr
+        fail(pos, cat(["expected an expression, found ", token_display(t)]))
+        return null
+
+# The member access target.name, for a field, a method or a tuple element.
+fn member_of(target: *Expr, name: str, pos: Pos) -> *Expr
+    let m = new_expr(EMember, sizeof(MemberExpr), pos) as *MemberExpr
+    m.target = target
+    m.name = name
+    return m as *Expr
+
+# Whether text numbers a tuple element: decimal digits without a leading zero, or 0.
+fn is_element_number(text: str) -> bool
+    if text.len == 0 or text.len > 1 and text[0] == '0': return false
+    for i in 0..text.len
+        if text[i] < '0' or text[i] > '9': return false
+    return true
+
+# Whether text, a float literal after '.', is two element numbers, as 0.1 is in t.0.1.
+fn is_element_path(text: str) -> bool
+    let dot = index_of(text, '.')
+    return dot > 0 and is_element_number(text[0..dot]) and is_element_number(text[dot + 1..text.len])

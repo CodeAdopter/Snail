@@ -1,0 +1,377 @@
+# Statement checking, including the lowering of `with` statements.
+
+use base/mem
+use base/text
+use base/map
+use base/error
+use syntax/tokens
+use check/types
+use check/builtin_types
+use check/type_interning
+use check/symbols
+use syntax/ast_types
+use syntax/ast_stmts
+use syntax/ast_exprs
+use check/checker
+use check/scopes
+use check/relations
+use check/declarations
+use check/lifetimes
+use check/operators
+use check/control_flow
+
+fn check_block(block: *Block, scope: *Scope)
+    for stmt in block.stmts
+        check_stmt(stmt, scope)
+
+# Only the innermost scope is searched for a clash, so a local may shadow a name of an outer block.
+fn declare(scope: *Scope, sym: *LocalSym, pos: Pos)
+    if scope.has(sym.name): fail(pos, cat(["'", sym.name, "' is already declared in this block"]))
+    sym.cname = cname_local(sym.name)
+    scope.set(sym.name, sym)
+
+fn compound_op(op: Tok) -> Tok
+    match op
+        PlusEq: return Plus
+        MinusEq: return Minus
+        StarEq: return Star
+        SlashEq: return Slash
+        PercentEq: return Percent
+        AmpEq: return Amp
+        PipeEq: return Pipe
+        CaretEq: return Caret
+        ShlEq: return Shl
+        else: return Shr
+
+fn check_stmt(stmt: *Stmt, scope: *Scope)
+    match stmt.kind
+        SLet
+            let l = stmt as *LetStmt
+            let declared = l.type == null ? null : resolve_type(l.type)
+            if l.init != null
+                check_expr(l.init, scope, declared)
+                if declared != null
+                    require_assignable(l.init, declared)
+            let t = declared != null ? declared : landed(l.init)
+            if t == ty_void: fail(l.pos, "this expression has no value")
+            # A var counts as keepable (free_fn), so its initializer must be keepable.
+            if t.kind == KFn and l.bind == Var and l.init != null
+                require_keepable(l.init)
+            if l.names.len > 1
+                if t.kind != KTuple or (t as *TupleTy).elems.len != l.names.len
+                    fail(l.pos, cat(["cannot unpack ", ty_name(t), " into ", int_text(l.names.len), " names"]))
+                let tt = t as *TupleTy
+                for i in 0..l.names.len
+                    let sym = new_local(l.names[i], tt.elems[i])
+                    sym.mutable = l.bind == Var
+                    l.syms.push(sym)
+                    if l.names[i] != "_"
+                        declare(scope, sym, l.pos)
+            else
+                let sym = new_local(l.names[0], t)
+                sym.mutable = l.bind == Var
+                sym.free_fn = l.bind == Var or l.init != null and keepable(l.init)
+                if l.bind == Const
+                    if not is_comptime(l.init)
+                        fail(l.init.pos, "a 'const' needs a value known at compile time")
+                    sym.is_const = true
+                    sym.const_init = l.init
+                l.syms.push(sym)
+                declare(scope, sym, l.pos)
+
+        SAssign
+            let a = stmt as *AssignStmt
+            check_expr(a.target, scope, null)
+            require_lvalue(a.target, scope)
+            if a.target.ty.kind == KTuple and a.op == Assign and a.value.kind == ETuple
+                # A tuple literal is checked against the target's item types.
+                check_expr(a.value, scope, a.target.ty)
+                require_assignable(a.value, a.target.ty)
+                if a.target.kind == ETuple
+                    let targets = (a.target as *ListExpr).items
+                    let values = (a.value as *ListExpr).items
+                    for i in 0..targets.len
+                        require_kept(targets[i], values[i])
+                return
+            check_expr(a.value, scope, a.target.ty)
+            if a.op == Assign
+                require_assignable(a.value, a.target.ty)
+                require_kept(a.target, a.value)
+            else
+                let bin_op = compound_op(a.op)
+                if a.target.ty.kind == KStruct or a.value.ty.kind == KStruct
+                    # Calls the operator function. A target containing a call is evaluated once,
+                    # into a pointer, so the call runs only once.
+                    var left = a.target
+                    if has_call(a.target)
+                        a.target_pointer = new_local("target", ptr_of(a.target.ty))
+                        let n = new_name("target", a.pos)
+                        n.name_kind = NLocal
+                        n.target = a.target_pointer
+                        n.ty = a.target_pointer.ty
+                        let d = new_expr(EDeref, sizeof(OperandExpr), a.pos) as *OperandExpr
+                        d.operand = n as *Expr
+                        d.ty = a.target.ty
+                        left = d as *Expr
+                    a.op_call = operator_call(op_text(bin_op), two(left, a.value), a.pos)
+                    if not assignable(a.op_call.ty, a.target.ty, a.op_call as *Expr)
+                        fail(a.pos, cat(["operator ", op_text(bin_op), " gives ", ty_name(a.op_call.ty),
+                            ", which cannot be stored in ", ty_name(a.target.ty)]))
+                    return
+                let result = binary_result(bin_op, a.target, a.value, a.pos)
+                if not assignable(result, a.target.ty, a.value)
+                    fail(a.pos, cat(["cannot store ", ty_name(result), " in ", ty_name(a.target.ty)]))
+
+        SExpr
+            let e = stmt as *ExprStmt
+            check_expr(e.expr, scope, null)
+            if e.expr.kind != ECall
+                fail(e.pos, "this expression does nothing; only calls can stand alone")
+
+        SIf
+            let i = stmt as *IfStmt
+            for arm in i.arms
+                check_condition(arm.cond, scope)
+                check_block(arm.body, new_scope(scope, null))
+            if i.else_body != null
+                check_block(i.else_body, new_scope(scope, null))
+
+        SFor: check_for(stmt as *ForStmt, scope)
+
+        SWhile
+            let w = stmt as *WhileStmt
+            check_condition(w.cond, scope)
+            let inner = new_scope(scope, null)
+            inner.loop_depth += 1
+            check_block(w.body, inner)
+
+        SLoop
+            let inner = new_scope(scope, null)
+            inner.loop_depth += 1
+            check_block((stmt as *LoopStmt).body, inner)
+
+        SBreak, SContinue
+            if scope.loop_depth == 0: fail(stmt.pos, "'break' and 'continue' must be inside a loop")
+
+        SReturn
+            let r = stmt as *ReturnStmt
+            let ret = scope.fn_sym.ret
+            if r.value == null
+                if ret != ty_void: fail(r.pos, cat(["this function must return a ", ty_name(ret)]))
+            else
+                if ret == ty_void: fail(r.pos, "this function returns nothing")
+                check_expr(r.value, scope, ret)
+                require_assignable(r.value, ret)
+
+        SBlock: check_block((stmt as *BlockStmt).body, new_scope(scope, null))
+
+        SDefer
+            let d = stmt as *DeferStmt
+            if d.inner.kind == SLet
+                fail(d.pos, "a deferred statement cannot declare a name, as nothing after it could see one")
+            if defer_forbidden(d.inner, false)
+                fail(d.pos, "a deferred statement cannot return, break, continue or defer, as it runs while the block is being left")
+            check_stmt(d.inner, new_scope(scope, null))
+
+        SWith
+            # Lowered before checking into a block of `let held = value`, `defer held.end()` and
+            # the body, so end() runs however the block is left. An unnamed `with` holds the value
+            # in a hidden local, _with<n>.
+            let w = stmt as *WithStmt
+            var held = w.name
+            if is_null(held)
+                ck.with_count += 1
+                held = cat2("_with", int_text(ck.with_count))
+            let l = new_stmt(SLet, sizeof(LetStmt), w.pos) as *LetStmt
+            l.bind = Let
+            l.init = w.value
+            let names = take(sizeof(str)) as *str
+            names[0] = held
+            l.names = names[0..1]
+            let target = new_name(held, w.pos)
+            let member = new_expr(EMember, sizeof(MemberExpr), w.pos) as *MemberExpr
+            member.target = target as *Expr
+            member.name = "end"
+            let end = new_expr(ECall, sizeof(CallExpr), w.pos) as *CallExpr
+            end.callee = member as *Expr
+            let lowered = new_block(w.pos)
+            let n = w.body.stmts.len + 2
+            let stmts = take(n * sizeof(*Stmt)) as **Stmt
+            stmts[0] = l as *Stmt
+            let x = new_stmt(SExpr, sizeof(ExprStmt), w.pos) as *ExprStmt
+            x.expr = end as *Expr
+            let d = new_stmt(SDefer, sizeof(DeferStmt), w.pos) as *DeferStmt
+            d.inner = x as *Stmt
+            stmts[1] = d as *Stmt
+            for i, s in w.body.stmts
+                stmts[i + 2] = s
+            lowered.stmts = stmts[0..n]
+            let b = new_stmt(SBlock, sizeof(BlockStmt), w.pos) as *BlockStmt
+            b.body = lowered
+            w.lowered = b
+
+            # The let is checked first, so a value with no end method is reported as such before
+            # the deferred end() call is checked.
+            let inner = new_scope(scope, null)
+            check_stmt(l as *Stmt, inner)
+            let held_ty = l.syms[0].ty
+            let st = concrete(held_ty.kind == KPtr ? (held_ty as *PtrTy).elem : held_ty)
+            if st.kind != KStruct
+                fail(w.value.pos, cat(["with needs a value with an end method, not ", ty_name(held_ty)]))
+            for i in 1..n
+                check_stmt(stmts[i], inner)
+
+        SMatch
+            let m = stmt as *MatchStmt
+            check_expr(m.subject, scope, null)
+            let subject = m.subject.ty
+            if not is_integer_like(subject)
+                fail(m.subject.pos, "match needs an integer or enum value")
+            var seen: Map
+            for arm in m.arms
+                for label in arm.labels
+                    check_expr(label, scope, subject)
+                    require_assignable(label, subject)
+                    let v = eval_required(label, scope).bits
+                    if not seen.add_id(v as u64): fail(label.pos, "this case is already covered")
+                check_block(arm.body, new_scope(scope, null))
+            # Without an else, a match on an enum is exhaustive when its labels cover every member.
+            if m.else_body != null
+                check_block(m.else_body, new_scope(scope, null))
+            elif subject.kind == KEnum
+                var all = true
+                for e in (subject as *EnumTy).members
+                    if not seen.has_id(e.value as u64)
+                        all = false
+                        break
+                m.exhaustive = all
+            free_map(&seen)
+
+fn free_map(m: *Map)
+    if m.buckets != null
+        free(m.buckets)
+    m.entries.free()
+
+fn two(a: *Expr, b: *Expr) -> []*Expr
+    let p = take(16) as **Expr
+    p[0] = a
+    p[1] = b
+    return p[0..2]
+
+fn one(a: *Expr) -> []*Expr
+    let p = take(8) as **Expr
+    p[0] = a
+    return p[0..1]
+
+fn check_for(f: *ForStmt, scope: *Scope)
+    let inner = new_scope(scope, null)
+    inner.loop_depth += 1
+    if f.iter.kind == ERange
+        let range = f.iter as *RangeExpr
+        check_expr(range.lo, scope, null)
+        check_expr(range.hi, scope, null)
+        var t = integer_union(range.lo.ty, range.hi.ty, range.pos)
+        if t.kind == KEnum: fail(range.pos, "use integers for a range")
+        f.for_kind = ForRange
+        # A range of untyped constants counts in an int, or an i64 when a bound does not fit.
+        if t == ty_untyped_int
+            t = fits_int(range.lo) and fits_int(range.hi) ? ty_i32 : ty_i64
+        f.sym = new_local(f.var_name, concrete(t))
+    else
+        check_expr(f.iter, scope, null)
+        var it = f.iter.ty
+        # A pointer to an array, slice or list is iterated through an inserted dereference.
+        if it.kind == KPtr
+            let elem = (it as *PtrTy).elem
+            if elem.kind == KArray or elem.kind == KSlice or elem.kind == KList
+                let d = new_expr(EDeref, sizeof(OperandExpr), f.iter.pos) as *OperandExpr
+                d.operand = f.iter
+                d.ty = elem
+                f.iter = d as *Expr
+                it = elem
+        if is_unsigned_int(it) or it.kind == KDistinct and is_unsigned_int((it as *DistinctTy).base)
+            # The positions of the set bits, lowest first: of type T for a @bits(T) set, else int.
+            let index = bit_index_of(it)
+            f.for_kind = ForBits
+            f.sym = new_local(f.var_name, index != null ? index : ty_i32)
+        elif it.kind == KArray
+            # Elements are keepable: only keepable function values are stored in arrays, slices
+            # and lists.
+            f.for_kind = ForArray
+            f.sym = new_local(f.var_name, (it as *ArrayTy).elem)
+            f.sym.free_fn = true
+        elif it.kind == KSlice
+            f.for_kind = ForSlice
+            f.sym = new_local(f.var_name, (it as *SliceTy).elem)
+            f.sym.free_fn = true
+        elif it.kind == KList
+            # A list begins with the fields of a slice, so it is iterated as one.
+            f.for_kind = ForSlice
+            f.sym = new_local(f.var_name, (it as *ListTy).elem)
+            f.sym.free_fn = true
+        else
+            fail(f.iter.pos, cat(["cannot loop over ", ty_name(it), "; loop over a range (0..n), the set bits of an unsigned integer, an array, a slice or a list"]))
+
+    if not is_null(f.index_var)
+        if f.for_kind == ForRange or f.for_kind == ForBits
+            fail(f.pos, "an index variable needs an array or slice loop")
+        f.index_sym = new_local(f.index_var, ty_i64)
+        declare(inner, f.index_sym, f.pos)
+    if f.has_names
+        if f.for_kind == ForRange or f.for_kind == ForBits or f.sym.ty.kind != KTuple
+            var t: Text
+            for i, n in f.names
+                if i > 0
+                    t.add(", ")
+                t.add(n)
+            fail(f.pos, cat(["only tuples unpack into (", t.done(), "), and these are ", ty_name(f.sym.ty)]))
+        let tt = f.sym.ty as *TupleTy
+        if tt.elems.len != f.names.len
+            fail(f.pos, cat(["cannot unpack ", ty_name(tt as *Ty), " into ", int_text(f.names.len), " names"]))
+        for i in 0..f.names.len
+            let part = new_local(f.names[i], tt.elems[i])
+            f.name_syms.push(part)
+            if f.names[i] != "_"
+                declare(inner, part, f.pos)
+    else
+        declare(inner, f.sym, f.pos)
+    check_block(f.body, inner)
+
+fn check_condition(cond: *Expr, scope: *Scope)
+    check_expr(cond, scope, ty_bool)
+    if not is_condition_type(cond.ty)
+        fail(cond.pos, cat(["a condition must be a bool, an integer or a pointer, not ", ty_name(cond.ty)]))
+
+fn require_lvalue(e: *Expr, scope: *Scope)
+    match e.kind
+        EName
+            let n = e as *NameExpr
+            if n.name_kind == NLocal
+                let l = n.target as *LocalSym
+                if not l.mutable and not l.is_ref
+                    fail(e.pos, cat(["'", l.name, "' cannot be changed; declare it with 'var'"]))
+                return
+            if n.name_kind == NGlobal or n.name_kind == NSelfField: return
+        EMember
+            let m = e as *MemberExpr
+            # A field reached through a pointer is assignable wherever the pointer is held.
+            if m.member_kind == MField or m.member_kind == MTupleField
+                if not m.through_pointer
+                    require_lvalue(m.target, scope)
+                return
+            if m.member_kind == MPackedField
+                require_lvalue(m.target, scope)
+                return
+        EIndex
+            # An array element is assignable only when the array is; slice, list and pointer
+            # elements always are.
+            let ix = e as *IndexExpr
+            if ix.target.ty.kind == KArray
+                require_lvalue(ix.target, scope)
+            return
+        EDeref: return
+        ETuple
+            for item in (e as *ListExpr).items
+                require_lvalue(item, scope)
+            return
+    fail(e.pos, "cannot assign to this expression")

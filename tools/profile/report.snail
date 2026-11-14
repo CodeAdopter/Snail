@@ -1,0 +1,158 @@
+# Names sampled addresses with llvm-symbolizer and prints the profile: time spent in each function
+# itself, time in DLLs charged to the snailc function that called them, and inclusive time.
+
+use base/mem
+use base/text
+use base/map
+use base/sort
+use base/sys
+use base/paths
+use base/process
+
+const SampleMs = 0.5
+
+fn report(exe: str, stacks: *[..][..]str, top: int, callers: []str)
+    let names = symbolize(exe, stacks)
+    var own: Map
+    var charged: Map
+    var inclusive: Map
+    var paths: [..]Map
+    paths.resize(callers.len)
+
+    for stack in stacks
+        var frames: [..]str
+        for depth, frame in stack
+            let k = frame_key(frame, depth)
+            if starts_with(k, "@")
+                frames.push(k)
+                continue
+            let inlined = names.get(k) as *[..]str
+            if inlined == null
+                frames.push(k)
+            else
+                for name in inlined
+                    frames.push(name)
+        if frames.len == 0
+            continue
+        for c, name in callers
+            let at = index_in(&frames, name)
+            if at >= 0
+                let last = min(at + 4, frames.len)
+                count(&paths[c], join_texts(" <- ", frames.ptr[at..last]))
+        count(&own, frames[0])
+        # Time in a DLL is charged to the innermost snailc function on the stack.
+        var first = frames[0]
+        if starts_with(first, "@")
+            for f in frames
+                if not starts_with(f, "@")
+                    first = f
+                    break
+        count(&charged, first)
+        var seen: Map
+        for f in frames
+            if seen.add(f)
+                count(&inclusive, f)
+
+    let total = stacks.len
+    print("{total} samples ({SampleMs:.1} ms each, {total as f64 * SampleMs:.0} ms)")
+    table("own (innermost; a DLL by name)", &own, total, top)
+    table("own, a DLL's time charged to the snailc function calling it", &charged, total, top)
+    table("inclusive (anywhere on the stack)", &inclusive, total, top)
+    for c, name in callers
+        table(cat2("reaching ", name), &paths[c], total, 12)
+
+# A return address points just after its call, so the frames above the innermost one are moved
+# back one byte to name the line of the call itself.
+fn frame_key(frame: str, depth: i64) -> str
+    if starts_with(frame, "@")
+        return frame
+    var value: u64 = 0
+    for i in 2..frame.len
+        let c = frame[i]
+        let digit = c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10
+        value = value * 16 + digit as u64
+    if depth > 0
+        value -= 1
+    return keep(format(&key_buffer, "0x{value:x}"))
+
+var key_buffer: [32]u8
+
+# Address -> its function names, innermost (inlined) first.
+fn symbolize(exe: str, stacks: *[..][..]str) -> Map
+    var names: Map
+    var unique: [..]str
+    var listed: Map
+    for stack in stacks
+        for depth, frame in stack
+            let k = frame_key(frame, depth)
+            if not starts_with(k, "@") and listed.add(k)
+                unique.push(k)
+    sort_ordinal(&unique)
+
+    var input: Text
+    for k in unique
+        input.add(k)
+        input.ch('\n')
+    let args = [cat2("--obj=", exe), "--relative-address", "--inlines", "--functions=linkage"]
+    let r = run_command(command_line(symbolizer(), args), 2, input.done(), true)
+    let blocks = split_blocks(replace_text(r.out, "\r\n", "\n"))
+    for i in 0..min(unique.len, blocks.len)
+        let lines = split_char(blocks[i], '\n')
+        let functions = take(sizeof([..]str)) as *[..]str
+        var k: i64 = 0
+        while k < lines.len
+            functions.push(lines[k])
+            k += 2
+        names.set(unique[i], functions)
+    return names
+
+# llvm-symbolizer separates the answer for each address with a blank line.
+fn split_blocks(text: str) -> [..]str
+    var blocks: [..]str
+    var start: i64 = 0
+    var i: i64 = 0
+    while i + 1 < text.len
+        if text[i] == '\n' and text[i + 1] == '\n'
+            blocks.push(text[start..i])
+            start = i + 2
+            i += 2
+            continue
+        i += 1
+    if start < text.len
+        blocks.push(trim(text[start..text.len]))
+    return blocks
+
+fn symbolizer() -> str
+    let (path, found) = env_var("PATH")
+    if found
+        for dir in split_char(path, ';')
+            let candidate = combine(dir, "llvm-symbolizer.exe")
+            if dir.len > 0 and file_exists(candidate)
+                return candidate
+    return "C:\\Program Files\\LLVM\\bin\\llvm-symbolizer.exe"
+
+fn count(m: *Map, key: str)
+    let (s, added) = m.put(key)
+    if added
+        s.key = keep(key)
+    s.num += 1
+
+fn index_in(list: *[..]str, item: str) -> i64
+    for i in 0..list.len
+        if list[i] == item
+            return i
+    return -1
+
+# The rows of a counter, most samples first; ties keep the order the names were first seen.
+fn table(title: str, m: *Map, total: i64, top: int)
+    print("--- {title}")
+    var rows: [..]SortItem
+    for i in 0..m.entries.len
+        let s = &m.entries[i]
+        if s.live()
+            rows.push(SortItem(key: "", a: 0 - s.num, b: i, key2: "", ptr: s))
+    sort_items(&rows)
+    for k in 0..min(rows.len, top as i64)
+        let s = rows[k].ptr as *Slot
+        let percent = 100.0 * s.num as f64 / max(total, 1) as f64
+        print("{percent:5.1}%  {s.num as f64 * SampleMs:7.1} ms  {s.key}")

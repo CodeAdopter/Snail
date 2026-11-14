@@ -1,0 +1,88 @@
+# Checking of shader() calls, the built-in ShaderCode type they produce, and resolution of the file
+# names that shader() and embed() take.
+
+use base/mem
+use base/text
+use base/sys
+use base/error
+use base/paths
+use check/types
+use check/builtin_types
+use check/type_interning
+use syntax/ast_types
+use syntax/ast_exprs
+use gpu/shaders
+use check/checker
+use check/constants
+
+# Resolves a file name given in the source, as to shader() or embed(). The name is relative to the
+# folder of the Snail file that contains it or, when its first component names a mounted
+# library, to that library's root, as in a use line. A name that could mean two different files
+# is an error.
+fn named_file(name: *StrLit, pos: Pos) -> str
+    let named = name.parts[0].text
+    let (path, other) = locate_named_file(named, pos, &ck.options.libraries)
+    if not is_null(other)
+        let library = named[0..index_of(named, '/')]
+        fail(pos, cat(["'", named, "' could mean ", other, " or the library '", library, "'; rename one of them"]))
+    if not file_exists(path): fail(pos, cat(["cannot find '", path, "'"]))
+    return path
+
+# shader("sprite.hlsl", vertex: "vs_main") compiles the shader with DXC during the build, so a
+# shader error is a build error. It gives a ShaderCode: the compiled code and the resource counts
+# SDL GPU needs to create the shader.
+fn check_shader(c: *CallExpr)
+    var ok = c.args.len == 2 and is_null(c.args[0].name)
+    if ok
+        let stage = c.args[1].name
+        ok = not is_null(stage) and (stage == "vertex" or stage == "fragment" or stage == "compute") and is_plain_str(c.args[0].value) and is_plain_str(c.args[1].value)
+    if not ok
+        fail(c.pos, "write shader(\"file.hlsl\", vertex: \"main\"), or fragment: or compute: for the other stages")
+    let dxc = ck.options.dxc
+    if is_null(dxc) or not file_exists(dxc)
+        if is_null(dxc)
+            fail(c.pos, "shader() needs dxc = \"path/to/dxc.exe\" in snail.toml or a library's library.toml")
+        fail(c.pos, cat(["cannot find dxc at ", dxc]))
+    let file = c.args[0].value as *StrLit
+    let entry = c.args[1].value as *StrLit
+    file.ty = ty_str
+    entry.ty = ty_str
+    let stage_name = c.args[1].name
+    let stage = stage_name == "vertex" ? 0 : stage_name == "fragment" ? 1 : 2
+    c.builtin_data = shaders_compile(dxc, named_file(file, c.pos), stage, entry.parts[0].text, c.pos,
+        &ck.options.libraries)
+    c.ordered.clear()
+    c.ty = shader_code_type() as *Ty
+
+fn add_field(st: *StructTy, name: str, t: *Ty)
+    let f = take(sizeof(FieldInfo)) as *FieldInfo
+    f.name = name
+    f.cname = name
+    f.ty = t
+    st.fields.push(f)
+
+# The built-in struct that shader() returns, created the first time a program names it. A
+# program-declared type of the same name is an error.
+fn shader_code_type() -> *StructTy
+    if ck.shader_code != null: return ck.shader_code
+    let taken = named_type("ShaderCode")
+    if taken != null
+        var none = Pos(file_id("?"), 0, 0)
+        if taken.decl != null
+            none = taken.decl.pos
+        fail(none, "ShaderCode is a built-in type; give this one another name")
+    let st = take(sizeof(StructTy)) as *StructTy
+    st.kind = KStruct
+    st.type_name = "ShaderCode"
+    st.resolved = true
+    add_field(st, "dxil", slice_of(ty_u8))
+    add_field(st, "entry", ty_cstr)
+    add_field(st, "source", ty_cstr)
+    add_field(st, "compiler", ty_cstr)
+    add_field(st, "includes", ty_cstr)
+    for name in ["stage", "samplers", "storage_textures", "storage_buffers", "uniform_buffers",
+            "rw_storage_textures", "rw_storage_buffers", "threads_x", "threads_y", "threads_z"]
+        add_field(st, name, ty_u32)
+    ck.types.set("ShaderCode", st)
+    ck.shader_code = st
+    return st

@@ -1,0 +1,230 @@
+# Hash maps keyed by text or by a 64-bit number (typically a pointer), each entry holding a
+# pointer and a number.
+#
+# Iteration order is deterministic and the generated C depends on it: entries live in an array in
+# insertion order, a removed entry's slot is reused by the next insertion (most recently freed
+# first), and iteration walks that array. Hash values never affect the order.
+
+use base/mem
+use base/text
+
+struct Slot
+    hash: u64
+    key: str
+    id: u64
+    ptr: *void
+    num: i64
+    text: str
+    # Live entry: the next entry in the same bucket, or -1 at the end of the chain. Free entry:
+    # -3 - (index of the next free entry), or -2 for the last one.
+    next: i32
+
+    fn live() -> bool
+        return next >= -1
+
+struct Map
+    buckets: *i32       # per bucket: index of its first entry plus one, or 0 when empty
+    mask: i64
+    entries: [..]Slot
+    free_list: i32      # most recently freed entry; meaningful only while free_count > 0
+    free_count: i32
+    fold: bool          # text keys compare equal ignoring ASCII case
+
+    fn size() -> i64
+        return entries.len - free_count
+
+    fn find(key: str) -> *Slot
+        if buckets == null: return null
+        let h = fold ? hash_folded(key) : hash_text(key)
+        var i = buckets[h & mask as u64] - 1
+        while i >= 0
+            let s = &entries[i]
+            if s.hash == h and s.key.len == key.len and (fold ? equals_ignore_case(s.key, key)
+                : memcmp(s.key.ptr, key.ptr, key.len as u64) == 0)
+                return s
+            i = s.next
+        return null
+
+    fn find_id(id: u64) -> *Slot
+        if buckets == null: return null
+        let h = hash_id(id)
+        var i = buckets[h & mask as u64] - 1
+        while i >= 0
+            let s = &entries[i]
+            if s.id == id: return s
+            i = s.next
+        return null
+
+    fn has(key: str) -> bool
+        return find(key) != null
+
+    fn has_id(id: u64) -> bool
+        return find_id(id) != null
+
+    # Returns the entry for key and whether it was just added. A new entry is zeroed except for its
+    # key. The pointer is valid only until the next insertion, which may grow the entry array.
+    fn put(key: str) -> (*Slot, bool)
+        let found = find(key)
+        if found != null: return found, false
+        let s = place(fold ? hash_folded(key) : hash_text(key))
+        s.key = key
+        return s, true
+
+    fn put_id(id: u64) -> (*Slot, bool)
+        let found = find_id(id)
+        if found != null: return found, false
+        let s = place(hash_id(id))
+        s.id = id
+        return s, true
+
+    fn get(key: str) -> *void
+        let s = find(key)
+        return s == null ? null : s.ptr
+
+    fn get_id(id: u64) -> *void
+        let s = find_id(id)
+        return s == null ? null : s.ptr
+
+    fn set(key: str, value: *void)
+        let (s, _) = put(key)
+        s.ptr = value
+
+    fn set_id(id: u64, value: *void)
+        let (s, _) = put_id(id)
+        s.ptr = value
+
+    # Set insertion: adds key and returns true when it was not already present.
+    fn add(key: str) -> bool
+        let (_, added) = put(key)
+        return added
+
+    fn add_id(id: u64) -> bool
+        let (_, added) = put_id(id)
+        return added
+
+    fn remove(key: str) -> bool
+        if buckets == null: return false
+        let h = fold ? hash_folded(key) : hash_text(key)
+        let b = h & mask as u64
+        var last: i32 = -1
+        var i = buckets[b] - 1
+        while i >= 0
+            let s = &entries[i]
+            if s.hash == h and s.key.len == key.len and (fold ? equals_ignore_case(s.key, key)
+                : memcmp(s.key.ptr, key.ptr, key.len as u64) == 0)
+                unlink(b, last, i)
+                return true
+            last = i
+            i = s.next
+        return false
+
+    fn remove_id(id: u64) -> bool
+        if buckets == null: return false
+        let b = hash_id(id) & mask as u64
+        var last: i32 = -1
+        var i = buckets[b] - 1
+        while i >= 0
+            let s = &entries[i]
+            if s.id == id
+                unlink(b, last, i)
+                return true
+            last = i
+            i = s.next
+        return false
+
+    fn clear()
+        if buckets != null
+            zero(buckets, mask + 1)
+        entries.clear()
+        free_list = 0
+        free_count = 0
+
+    # Removes entry i, whose predecessor in bucket b is last (-1 when it is first), zeroes it and
+    # pushes it on the free list.
+    fn unlink(b: u64, last: i32, i: i32)
+        let s = &entries[i]
+        if last < 0
+            buckets[b] = s.next + 1
+        else
+            entries[last].next = s.next
+        let keep_next = free_count > 0 ? -3 - free_list : -2
+        zero(s)
+        s.next = keep_next
+        free_list = i
+        free_count += 1
+
+    # Takes the most recently freed entry, or appends one, and links it at the head of h's bucket.
+    fn place(h: u64) -> *Slot
+        var i: i32 = 0
+        if free_count > 0
+            i = free_list
+            let n = entries[i].next
+            free_list = n == -2 ? 0 : -3 - n
+            free_count -= 1
+        else
+            # Grow at a load factor of 3/4.
+            if buckets == null or entries.len + 1 > (mask + 1) * 3 / 4
+                grow()
+            i = entries.len as i32
+            entries.add()
+        let s = &entries[i]
+        let b = h & mask as u64
+        s.hash = h
+        s.next = buckets[b] - 1
+        buckets[b] = i + 1
+        return s
+
+    # Doubles the bucket count (16 initially) and relinks the live entries; entry indices, and so
+    # iteration order, do not change.
+    fn grow()
+        let n: i64 = buckets == null ? 16 : (mask + 1) * 2
+        if buckets != null
+            free(buckets)
+        buckets = alloc[i32](n)
+        mask = n - 1
+        for i in 0..entries.len
+            let s = &entries[i]
+            if not s.live(): continue
+            let b = s.hash & mask as u64
+            s.next = buckets[b] - 1
+            buckets[b] = (i + 1) as i32
+
+fn hash_text(s: str) -> u64
+    return hash_bytes(s.ptr, s.len)
+
+# FNV-1a over the ASCII-uppercased bytes, then mixed; consistent with equals_ignore_case.
+fn hash_folded(s: str) -> u64
+    var h: u64 = 0xCBF29CE484222325
+    for i in 0..s.len
+        h = (h ^ upper_ascii(s[i])) * 0x100000001B3
+    return mix(h)
+
+fn hash_id(id: u64) -> u64
+    return mix(id)
+
+# The 64-bit finalizer of MurmurHash3.
+fn mix(x: u64) -> u64
+    var h = x
+    h ^= h >> 33
+    h *= 0xFF51AFD7ED558CCD
+    h ^= h >> 33
+    h *= 0xC4CEB9FE1A85EC53
+    h ^= h >> 33
+    return h
+
+# Hashes eight bytes per step, then the remaining bytes zero-padded into one word. The length is
+# part of the seed, so texts that differ only by trailing zero bytes hash differently.
+fn hash_bytes(p: *u8, n: i64) -> u64
+    var h: u64 = 0x9E3779B97F4A7C15 ^ n as u64
+    var i: i64 = 0
+    while i + 8 <= n
+        var w: u64 = 0
+        copy(&w as *u8, p + i, 8)
+        h = (h ^ w) * 0xFF51AFD7ED558CCD
+        h ^= h >> 29
+        i += 8
+    if i < n
+        var w: u64 = 0
+        copy(&w as *u8, p + i, n - i)
+        h = (h ^ w) * 0xC4CEB9FE1A85EC53
+    return mix(h)

@@ -1,0 +1,194 @@
+# Operator functions on structs: declaration, overload resolution and calls.
+
+use base/mem
+use base/text
+use base/error
+use check/types
+use check/builtin_types
+use check/symbols
+use syntax/ast_decls
+use syntax/ast_exprs
+use check/checker
+use check/relations
+use check/declarations
+
+# The word for an operator in its function's C name. The only operator left at the end is '~'.
+fn operator_name(op: str, arity: int) -> str
+    if op == "+": return "add"
+    if op == "-": return arity == 1 ? "neg" : "sub"
+    if op == "*": return "mul"
+    if op == "/": return "div"
+    if op == "%": return "mod"
+    if op == "&": return "and"
+    if op == "|": return "or"
+    if op == "^": return "xor"
+    if op == "<<": return "shl"
+    if op == ">>": return "shr"
+    if op == "==": return "eq"
+    if op == "!=": return "ne"
+    if op == "<": return "lt"
+    if op == "<=": return "le"
+    if op == ">": return "gt"
+    if op == ">=": return "ge"
+    return "not"
+
+# A type's name made usable in a C identifier: '*' becomes 'p', '[' becomes 'a', ']' is dropped,
+# and any other byte that is not an ASCII letter, a digit or non-ASCII becomes '_'.
+fn type_key(t: *Ty) -> str
+    let name = replace_text(replace_text(replace_text(ty_name(t), "*", "p"), "[", "a"), "]", "")
+    let r = keep(name)
+    let p = r.ptr
+    for i in 0..r.len
+        let c = p[i]
+        if not (is_ascii_letter(c) or is_digit(c) or c >= 0x80)
+            p[i] = '_'
+    return r
+
+# Declares an operator function, named op_<word>_<operand type keys> in C. At least one operand
+# must be a struct, so the operators on numbers can never be redefined, and operands are taken by
+# value, never by ref.
+fn declare_operator(f: *FnDecl)
+    let unary = f.name == "-" or f.name == "~"
+    let n = f.params.len
+    if n != 1 and n != 2 or n == 1 and not unary or f.name == "~" and n != 1
+        if unary
+            fail(f.pos, cat(["operator ", f.name, " takes one value", f.name == "-" ? ", or two for subtraction" : ""]))
+        fail(f.pos, cat(["operator ", f.name, " takes two values: fn ", f.name, "(a: T, b: T)"]))
+    let sym = declare_fn(f, null)
+    f.sym = sym
+    var any_struct = false
+    var any_ref = false
+    for p in sym.params
+        if p.ty.kind == KStruct
+            any_struct = true
+        if p.is_ref
+            any_ref = true
+    if not any_struct
+        fail(f.pos, "an operator function needs a struct on at least one side; numbers keep their own operators")
+    if any_ref: fail(f.pos, "operator functions take their values as they are, not by 'ref'")
+    if sym.ret == ty_void: fail(f.pos, cat(["operator ", f.name, " must give a value"]))
+
+    var t: Text
+    t.add("op_")
+    t.add(operator_name(f.name, sym.params.len as int))
+    for p in sym.params
+        t.ch('_')
+        t.add(type_key(p.ty))
+    sym.cname = cname_global(t.done())
+    t.free_all()
+
+    var list = ck.operators.get(f.name) as *OperatorList
+    if list == null
+        list = take(sizeof(OperatorList)) as *OperatorList
+        ck.operators.set(f.name, list)
+    for o in list.fns
+        if same_param_types(o, sym)
+            fail(f.pos, cat(["operator ", f.name, " for these types is declared twice"]))
+    list.fns.push(sym)
+
+fn same_param_types(a: *FnSym, b: *FnSym) -> bool
+    if a.params.len != b.params.len: return false
+    for i in 0..a.params.len
+        if a.params[i].ty != b.params[i].ty: return false
+    return true
+
+fn types_text(operands: []*Expr, sep: str) -> str
+    var t: Text
+    for i, o in operands
+        if i > 0
+            t.add(sep)
+        t.add(ty_name(o.ty))
+    let r = t.done()
+    t.free_all()
+    return r
+
+# The operator function that best matches the operands, or null when none does. An operand of
+# exactly the parameter's type scores 2, and one that converts implicitly to a non-struct
+# parameter scores 1. The highest total wins; a tie is an error.
+fn find_operator(op: str, operands: []*Expr, pos: Pos) -> *FnSym
+    let list = ck.operators.get(op) as *OperatorList
+    if list == null: return null
+    var best: *FnSym = null
+    var best_score = -1
+    var tie = false
+    for f in list.fns
+        if f.params.len != operands.len: continue
+        var score = 0
+        var ok = true
+        var i: i64 = 0
+        while i < operands.len and ok
+            let want = f.params[i].ty
+            let have = operands[i].ty
+            if have == want
+                score += 2
+            elif want.kind != KStruct and assignable(have, want, operands[i])
+                score += 1
+            else
+                ok = false
+            i += 1
+        if not ok: continue
+        if score > best_score
+            best = f
+            best_score = score
+            tie = false
+        elif score == best_score
+            tie = true
+    if tie
+        fail(pos, cat(["operator ", op, " for ", types_text(operands, " and "),
+            " matches more than one operator function; convert a value with 'as'"]))
+    return best
+
+# Whether evaluating an expression calls anything, so evaluating it twice could repeat work or side
+# effects.
+fn has_call(e: *Expr) -> bool
+    match e.kind
+        ECall: return true
+        EMember
+            let m = e as *MemberExpr
+            return m.member_kind == MMethod or has_call(m.target)
+        EIndex
+            let ix = e as *IndexExpr
+            if has_call(ix.target): return true
+            for i in ix.indices
+                if has_call(i): return true
+            return false
+        EDeref: return has_call((e as *OperandExpr).operand)
+        EUnary: return has_call((e as *UnaryExpr).operand)
+        EBinary
+            let b = e as *BinaryExpr
+            return b.op_call != null or has_call(b.left) or has_call(b.right)
+        ECast: return has_call((e as *CastExpr).value)
+        ETernary
+            let t = e as *TernaryExpr
+            return has_call(t.cond) or has_call(t.then) or has_call(t.otherwise)
+        else: return false
+
+# A call to the operator function for the operands. With none declared, the error suggests the
+# declaration that would match.
+fn operator_call(op: str, operands: []*Expr, pos: Pos) -> *CallExpr
+    let f = find_operator(op, operands, pos)
+    if f == null
+        var t: Text
+        for i, o in operands
+            if i > 0
+                t.add(", ")
+            t.ch('a' + i as u8)
+            t.add(": ")
+            t.add(ty_name(o.ty))
+        fail(pos, cat(["no operator ", op, " for ", types_text(operands, " and "), "; declare fn ", op, "(", t.done(),
+            ") -> ..."]))
+    refer_fn(pos, f, cat2("operator ", op))
+
+    let c = new_expr(ECall, sizeof(CallExpr), pos) as *CallExpr
+    c.callee = new_name(op, pos) as *Expr
+    let args = take(operands.len * sizeof(*Arg)) as **Arg
+    for i, o in operands
+        let a = take(sizeof(Arg)) as *Arg
+        a.value = o
+        args[i] = a
+        c.ordered.push(o)
+    c.args = args[0..operands.len]
+    c.call_kind = CFunction
+    c.fn_sym = f
+    c.ty = f.ret
+    return c

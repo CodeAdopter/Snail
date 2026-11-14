@@ -1,0 +1,138 @@
+# Interning of composite types: array, slice, list, pointer, function, tuple and vector types are
+# created once per distinct shape, so type equality is pointer equality.
+
+use base/mem
+use base/text
+use base/map
+use check/types
+use check/builtin_types
+
+# Keyed by the addresses of component types. These maps are only looked up, never iterated, so
+# address-based keys cannot affect the order of anything emitted.
+var array_types: Map
+var slice_types: Map
+var list_types: Map
+var ptr_types: Map
+var fn_types: Map
+var cfn_types: Map
+var tuple_types: Map
+var vec_types: Map
+
+# A map key of up to eight 64-bit words. text() views the words in place, so a key a map keeps
+# must be copied with keep().
+struct Key
+    words: [8]u64
+    n: int
+
+    fn add(w: u64)
+        words[n] = w
+        n += 1
+
+    fn text() -> str
+        return (&words[0] as *u8)[0..n * 8] as str
+
+fn array_of(elem: *Ty, length: i64, by: *EnumTy) -> *Ty
+    var k: Key
+    k.add(elem as u64)
+    k.add(length as u64)
+    k.add(by as u64)
+    let (s, added) = array_types.put(k.text())
+    if added
+        s.key = keep(k.text())
+        let t = take(sizeof(ArrayTy)) as *ArrayTy
+        t.kind = KArray
+        t.elem = elem
+        t.length = length
+        t.by = by
+        s.ptr = t
+    return s.ptr as *Ty
+
+fn slice_of(elem: *Ty) -> *Ty
+    let (s, added) = slice_types.put_id(elem as u64)
+    if added
+        let t = take(sizeof(SliceTy)) as *SliceTy
+        t.kind = KSlice
+        t.elem = elem
+        s.ptr = t
+    return s.ptr as *Ty
+
+fn list_of(elem: *Ty) -> *Ty
+    let (s, added) = list_types.put_id(elem as u64)
+    if added
+        let t = take(sizeof(ListTy)) as *ListTy
+        t.kind = KList
+        t.elem = elem
+        s.ptr = t
+    return s.ptr as *Ty
+
+fn ptr_of(elem: *Ty) -> *Ty
+    let (s, added) = ptr_types.put_id(elem as u64)
+    if added
+        let t = take(sizeof(PtrTy)) as *PtrTy
+        t.kind = KPtr
+        t.elem = elem
+        s.ptr = t
+    return s.ptr as *Ty
+
+# The addresses of first and of every type in list, as a key. It is allocated with take(), so a
+# map may keep it as is.
+fn types_key(first: *Ty, list: []*Ty) -> str
+    let p = take((list.len + 1) * 8) as *u64
+    p[0] = first as u64
+    for i, t in list
+        p[i + 1] = t as u64
+    return (p as *u8)[0..(list.len + 1) * 8] as str
+
+fn fn_ty_of(params: []*Ty, ret: *Ty, c: bool) -> *Ty
+    let key = types_key(ret, params)
+    let (s, added) = c ? cfn_types.put(key) : fn_types.put(key)
+    if added
+        let t = take(sizeof(FnTy)) as *FnTy
+        t.kind = c ? KCFn : KFn
+        t.params = params
+        t.ret = ret
+        s.ptr = t
+    return s.ptr as *Ty
+
+fn tuple_of(elems: []*Ty) -> *Ty
+    let key = types_key(null, elems)
+    let (s, added) = tuple_types.put(key)
+    if added
+        let t = take(sizeof(TupleTy)) as *TupleTy
+        t.kind = KTuple
+        t.elems = elems
+        s.ptr = t
+    return s.ptr as *Ty
+
+fn vec_of(elem: *Ty, lanes: int) -> *Ty
+    var k: Key
+    k.add(elem as u64)
+    k.add(lanes as u64)
+    let (s, added) = vec_types.put(k.text())
+    if added
+        s.key = keep(k.text())
+        let t = take(sizeof(VecTy)) as *VecTy
+        t.kind = KVec
+        t.elem = elem as *PrimTy
+        t.lanes = lanes
+        s.ptr = t
+    return s.ptr as *Ty
+
+# Parses a vector type name such as u16x16, f32x8 or bf16x8: an integer or float primitive (i32,
+# not int), 'x', and a power-of-two lane count from 2 to 64. Null when the name is not a vector
+# type.
+fn parse_vec(name: str) -> *Ty
+    let x = index_of(name, 'x')
+    if x <= 0: return null
+    let elem = prim_by_name.get(name[0..x]) as *Ty
+    if elem == null or not (is_prim_int(elem) or is_prim_float(elem)) or elem == ty_i32 and name[0..x] == "int"
+        return null
+    let digits = name[x + 1..name.len]
+    if digits.len == 0 or digits.len > 9: return null
+    var lanes = 0
+    for k in 0..digits.len
+        let c = digits[k]
+        if c < '0' or c > '9': return null
+        lanes = lanes * 10 + (c - '0')
+    if lanes < 2 or lanes > 64 or lanes & (lanes - 1) != 0: return null
+    return vec_of(elem, lanes)

@@ -1,0 +1,117 @@
+# Up-to-date checks for whole builds.
+#
+# A successful build records every folder and file the compile read (base/sys.snail watch lines)
+# and the stamps of the build steps after it. The next run of the same command checks those
+# first: if every folder lists the same names, every file has the same size and write time, the
+# environment is unchanged and every stamp still holds, the existing executable is current and
+# nothing is compiled.
+
+use base/mem
+use base/sys
+use base/paths
+use driver/build_stamps
+use check/eval
+use emit/emitter
+use emit/embeds
+
+struct StampUse
+    key: str
+    path: str
+
+var stamps_used: [..]StampUse
+
+# Records a build step's stamp, for the manifest to check.
+fn note_stamp(path: str, key: str)
+    stamps_used.push(StampUse(key, path))
+
+fn manifest_path(dir: str, command: str, exe: str) -> str
+    return combine(dir, cat4(command, "-", split_hash(exe), ".manifest"))
+
+# What a manifest is valid for: this snailc (its path, size and write time), the folder it runs in
+# and its command line.
+fn manifest_header(args: *[..]str) -> str
+    var parts: [..]str
+    parts.push("manifest 1")
+    parts.push(tool_identity(self_path()))
+    parts.push(current_dir())
+    for a in args
+        parts.push(a)
+    let r = sha_of(parts.ptr[0..parts.len])
+    parts.free()
+    return r
+
+fn manifest_holds(path: str, header: str) -> bool
+    let was = watching
+    watching = false
+    let r = check_manifest(path, header)
+    watching = was
+    # The compile that follows must list each folder again while watching, or its manifest would
+    # leave out the folders this check listed.
+    if not r
+        forget_listings()
+    return r
+
+# Each line is a tag and tab-separated fields: H header, F size ticks path, D listing-hash path,
+# K kind path, E found name value, S key stamp-path. Sizes and ticks are -1 for a missing file. A
+# line with an unknown tag or the wrong field count fails the check.
+fn check_manifest(path: str, header: str) -> bool
+    let (data, ok) = read_file(path)
+    if not ok: return false
+    let text = data as str
+    var start: i64 = 0
+    var first = true
+    while start < text.len
+        var end = start
+        while end < text.len and text[end] != '\n'
+            end += 1
+        let line = text[start..end]
+        start = end + 1
+        if line.len < 2: continue
+        let f = fields(line)
+        if first
+            if line[0] != 'H' or f.len != 2 or f[1] != header: return false
+            first = false
+            continue
+        let tag = line[0]
+        if tag == 'F' and f.len == 4
+            let (size, ticks, there) = file_stamp(f[3])
+            if (there ? int_text(size) : "-1") != f[1] or (there ? int_text(ticks) : "-1") != f[2]
+                return false
+        elif tag == 'D' and f.len == 3
+            if listing_of(f[2]).hash != f[1]: return false
+        elif tag == 'K' and f.len == 3
+            if int_text(path_kind(f[2])) != f[1]: return false
+        elif tag == 'E' and f.len >= 3
+            let (value, found) = env_var(f[2])
+            if (found ? "1" : "0") != f[1] or (f.len == 4 ? f[3] : "") != value
+                return false
+        elif tag == 'S' and f.len == 3
+            if not stamp_holds(f[2], f[1]): return false
+        else
+            return false
+    return not first
+
+# Splits line at tabs into at most the number of fields its tag has (H 2, F and E 4, others 3).
+# The last field is the rest of the line, so a path or value in it is never split.
+fn fields(line: str) -> [..]str
+    var r: [..]str
+    let wanted = line[0] == 'F' ? 4 : line[0] == 'E' ? 4 : line[0] == 'H' ? 2 : 3
+    var s: i64 = 0
+    for i in 0..line.len
+        if r.len == wanted - 1: break
+        if line[i] == '\t'
+            r.push(line[s..i])
+            s = i + 1
+    r.push(line[s..line.len])
+    return r
+
+fn write_manifest(path: str, header: str)
+    var t: Text
+    t.add("H\t")
+    t.add(header)
+    t.ch('\n')
+    t.add(watch_lines.view())
+    for s in stamps_used
+        t.add(cat5("S\t", s.key, "\t", s.path, "\n"))
+    write_text(path, t.view())
+    t.free_all()

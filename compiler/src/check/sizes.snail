@@ -1,0 +1,95 @@
+# Type sizes and alignments as C lays the types out, for folding sizeof and wherever the compiler
+# needs a type's size.
+
+use check/types
+use check/relations
+
+# Whether a value of type t contains an extern C type, whose layout only the C header knows. A
+# sizeof of such a type is not folded; C computes it.
+fn has_extern(t: *Ty) -> bool
+    match t.kind
+        KStruct
+            if ty_is_extern(t): return true
+            for f in (t as *StructTy).fields
+                if has_extern(f.ty): return true
+            return false
+        KEnum, KPacked, KDistinct: return ty_is_extern(t)
+        KArray: return has_extern((t as *ArrayTy).elem)
+        KTuple
+            for e in (t as *TupleTy).elems
+                if has_extern(e): return true
+            return false
+        else: return false
+
+# The offset in bytes of the field called name in st, under the same layout as size_of: each field
+# starts at the next multiple of its alignment, and every field of a union starts at 0.
+fn field_offset(st: *StructTy, name: str) -> i64
+    if struct_is_union(st): return 0
+    var offset: i64 = 0
+    for f in st.fields
+        let (s, a0) = size_of(f.ty)
+        let a = max(a0, f.align as i64)
+        offset = (offset + a - 1) / a * a
+        if f.name == name: return offset
+        offset += s
+    return 0
+
+# The size and alignment of t in bytes under the x64 C layout of the generated code. For a type
+# that contains an extern C type, the result follows the Snail declaration and may not match the C
+# header (see has_extern).
+fn size_of(t: *Ty) -> (i64, i64)
+    match t.kind
+        KPrim
+            let p = t as *PrimTy
+            match p.prim
+                Str: return 16, 8
+                CStr: return 8, 8
+                Bool: return 1, 1
+                Void: return 0, 1
+                else: return p.bits() / 8, p.bits() / 8
+        KEnum: return size_of((t as *EnumTy).base)
+        KDistinct: return size_of((t as *DistinctTy).base)
+        KPacked: return size_of((t as *PackedTy).base)
+        KPtr: return 8, 8
+        KSlice: return 16, 8
+        KList: return 24, 8
+        KVec
+            let v = t as *VecTy
+            let size = (v.lanes * (v.elem.bits() / 8)) as i64
+            return size, min(size, 64)
+        KArray
+            let a = t as *ArrayTy
+            let (s, al) = size_of(a.elem)
+            return s * a.length, al
+        KStruct
+            let st = t as *StructTy
+            if struct_is_union(st) and not ty_is_extern(t)
+                var size: i64 = 0
+                var align: i64 = 1
+                for f in st.fields
+                    let (s, a) = size_of(f.ty)
+                    size = max(size, s)
+                    align = max(align, max(a, f.align as i64))
+                return (size + align - 1) / align * align, align
+            var offset: i64 = 0
+            var max_align: i64 = 1
+            for f in st.fields
+                let (s, a0) = size_of(f.ty)
+                let a = max(a0, f.align as i64)
+                offset = (offset + a - 1) / a * a
+                offset += s
+                max_align = max(max_align, a)
+            offset = (offset + max_align - 1) / max_align * max_align
+            return offset, max_align
+        KFn: return 16, 8
+        KTuple
+            var offset: i64 = 0
+            var max_align: i64 = 1
+            for e in (t as *TupleTy).elems
+                let (s, a) = size_of(e)
+                offset = (offset + a - 1) / a * a
+                offset += s
+                max_align = max(max_align, a)
+            offset = (offset + max_align - 1) / max_align * max_align
+            return offset, max_align
+        else: return 8, 8

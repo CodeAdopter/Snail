@@ -1,0 +1,179 @@
+# print, write and format: interpolated strings lowered to a printf format and its arguments.
+
+use base/mem
+use base/text
+use check/types
+use check/builtin_types
+use syntax/ast_types
+use syntax/ast_exprs
+use check/relations
+use check/statements
+use check/eval
+use emit/emitter
+use emit/expressions
+use emit/evaluation_order
+
+# A printf format string, its arguments, and the declarations of the values held before the call.
+struct PrintfParts
+    format: str
+    args: [..]str
+    held: [..]str
+
+# print and write: one sn_print call; print appends a newline to the format.
+fn em_print(c: *CallExpr, newline: bool) -> str
+    if c.ordered.len == 0: return newline ? "sn_print(\"\\n\")" : "((void)0)"
+    var p = printf_parts(c.ordered[0])
+    var b: Text
+    b.add("sn_print(")
+    b.add(c_string(newline ? cat2(p.format, "\n") : p.format))
+    for x in p.args
+        b.add(", ")
+        b.add(x)
+    b.ch(')')
+    let call = b.done()
+    b.free_all()
+    if p.held.len == 0: return call
+    return cat5("({{ ", join_list(" ", &p.held), " ", call, "; })")
+
+# The printf parts for an interpolated string, or for a single value. Interpolated values are
+# evaluated left to right, as written, which C does not guarantee for call arguments (see
+# evaluation_order). So when two or more values are evaluated at run time and one calls
+# something, every value up to and including the last call is held first, in order; later values
+# are evaluated after the held ones in any case.
+fn printf_parts(arg: *Expr) -> PrintfParts
+    var r: PrintfParts
+    var format: Text
+    var one: [1]StrPart
+    var parts: []*StrPart
+    var only: [1]*StrPart
+    if arg.kind == EStr
+        parts = (arg as *StrLit).parts
+    else
+        one[0].is_interp = true
+        one[0].expr = arg
+        only[0] = &one[0]
+        parts = only[0..1]
+    var runtime = 0
+    var last_call = -1
+    var count = 0
+    for part in parts
+        if not part.is_interp: continue
+        if not is_comptime(part.expr)
+            runtime += 1
+        if calls_something(part.expr)
+            last_call = count
+        count += 1
+    let in_order = runtime >= 2 ? last_call + 1 : 0
+    var k = 0
+    for part in parts
+        if not part.is_interp
+            format.add(replace_text(part.text, "%", "%%"))
+        else
+            format_value(part, k < in_order, &format, &r.args, &r.held)
+            k += 1
+    r.format = format.done()
+    format.free_all()
+    return r
+
+# format(buffer, text): snprintf into the buffer, which always ends with a zero byte. The
+# resulting str covers the characters that fit, without the zero byte.
+fn em_format(c: *CallExpr) -> str
+    let buffer = c.ordered[0]
+    var p = printf_parts(c.ordered[1])
+    var target = em_expr(buffer, null)
+    # The buffer comes first, so a buffer expression that calls something is evaluated before the
+    # values, into a temporary held first.
+    if calls_something(buffer)
+        let t = temp()
+        need_type(buffer.ty)
+        p.held.push("")
+        var k = p.held.len - 1
+        while k > 0
+            p.held[k] = p.held[k - 1]
+            k -= 1
+        p.held[0] = cat4(c_decl(buffer.ty, t), " = ", target, ";")
+        target = t
+    let start = buffer.ty.kind == KSlice ? cat2(paren(target), ".ptr") : cat3("(*", paren(target), ")")
+    let capacity = buffer.ty.kind == KSlice ? cat2(paren(target), ".len") : int_text(
+        ((buffer.ty as *PtrTy).elem as *ArrayTy).length)
+    var args: Text
+    for x in p.args
+        args.add(", ")
+        args.add(x)
+    let held = p.held.len > 0 ? cat2(join_list(" ", &p.held), " ") : ""
+    let r = cat12("({{ ", held, "u8 *sn_b_ = (u8 *)", start, "; i64 sn_c_ = ", capacity,
+        "; int sn_n_ = snprintf((char *)sn_b_, (size_t)sn_c_, ", c_string(p.format), args.done(),
+        "); (str){{ sn_b_, sn_n_ < 0 ? 0 : sn_n_ < sn_c_ ? sn_n_ : sn_c_ - 1 }; })", "", "")
+    args.free_all()
+    return r
+
+# Appends one interpolated value's printf conversion to format and its arguments to args, holding
+# the value first when in_order is set. The spec is [flags][width][.precision][kind]; a float
+# defaults to three decimals.
+fn format_value(part: *StrPart, in_order: bool, format: *Text, args: *[..]str, held_values: *[..]str)
+    let e = part.expr
+    let t = e.ty
+    let spec = is_null(part.format) ? "" : part.format
+    var i: i64 = 0
+    while i < spec.len and (spec[i] == '-' or spec[i] == '0' or spec[i] == '+' or spec[i] == ' ')
+        i += 1
+    let flags = spec[0..i]
+    let w = i
+    while i < spec.len and spec[i] >= '0' and spec[i] <= '9'
+        i += 1
+    let width = spec[w..i]
+    var precision = ""
+    if i < spec.len and spec[i] == '.'
+        let p = i
+        i += 1
+        while i < spec.len and spec[i] >= '0' and spec[i] <= '9'
+            i += 1
+        precision = spec[p..i]
+    let kind = spec[i..spec.len]
+    let head = cat3("%", flags, width)
+
+    var value = em_expr(e, null)
+    # A str is passed as two arguments, its length and its bytes, so a str that calls something is
+    # held; otherwise the call would run twice.
+    if in_order and not is_comptime(e) or t == ty_str and calls_something(e)
+        let held = temp()
+        held_values.push(cat5("__auto_type ", held, " = ", value, ";"))
+        value = held
+    if t == ty_str
+        format.add(head)
+        format.add(".*s")
+        args.push(cat3("(int)", paren(value), ".len"))
+        args.push(cat2(paren(value), ".ptr"))
+    elif t == ty_cstr
+        format.add(head)
+        format.add("s")
+        args.push(value)
+    elif t == ty_bool
+        format.add(head)
+        format.add("s")
+        args.push(cat3("(", paren(value), " ? \"true\" : \"false\")"))
+    elif is_prim_float(t)
+        format.add(head)
+        format.add(precision.len == 0 ? ".3" : precision)
+        format.add(kind == "e" or kind == "g" ? kind : "f")
+        args.push(is_half(t) ? cat5("(double)sn_", half_name(t), "_f32(", value, ")") : cat2("(double)", paren(value)))
+    # An enum prints its member name unless a conversion kind is given.
+    elif t.kind == KEnum and kind.len == 0
+        format.add(head)
+        format.add("s")
+        args.push(cat4((t as *EnumTy).type_name, "_name(", value, ")"))
+        em.enum_names_used.add_id(t as u64)
+    else
+        let signed = repr(t).is_signed()
+        var conv = signed ? "lld" : "llu"
+        if kind == "x": conv = "llx"
+        elif kind == "X": conv = "llX"
+        elif kind == "c": conv = "c"
+        format.add(head)
+        format.add(conv)
+        if conv == "c"
+            args.push(cat2("(int)", paren(value)))
+        elif signed and not (kind == "x" or kind == "X")
+            args.push(cat2("(long long)", paren(value)))
+        else
+            args.push(cat2("(unsigned long long)", paren(value)))

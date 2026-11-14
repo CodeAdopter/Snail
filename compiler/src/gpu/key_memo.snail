@@ -1,0 +1,178 @@
+# Shader keys memoized between builds.
+#
+# Hashing a key reads every file that feeds it. The memo maps a cheap description of those inputs
+# (each file's path, length and write time instead of its text) to the key, so an unchanged
+# shader's key is found without reading any file. Include lists are memoized the same way. The
+# memo, %LOCALAPPDATA%\snailc\shaders\keys.memo, is a text file of tab-separated lines:
+#
+#   K <description> <key>
+#   I <length:write time> <path> <name>...
+
+use base/mem
+use base/text
+use base/map
+use base/sys
+use base/paths
+use driver/build_stamps
+
+# A file's include names, valid while the file's stamp matches.
+struct MemoIncludes
+    stamp: str
+    names: [..]str
+
+var memo_loaded: bool
+var memo_dirty: bool
+var memo_keys: Map          # description -> key, in text
+var memo_files: Map         # path, ignoring case -> *MemoIncludes
+
+const MemoMostKeys = 60000
+
+fn memo_path() -> str
+    let local = local_data_dir()
+    return combine(combine(combine(local, "snailc"), "shaders"), "keys.memo")
+
+fn memo_load()
+    if memo_loaded: return
+    memo_loaded = true
+    memo_files.fold = paths_ignore_case()
+    # The memo is a cache, not a build input. Reading it unwatched keeps its rewrite at the end of
+    # this build from marking the next build as changed.
+    let was = watching
+    watching = false
+    let (data, ok) = read_file(memo_path())
+    watching = was
+    if not ok: return
+    let text = data as str
+    var start: i64 = 0
+    while start < text.len
+        var end = start
+        while end < text.len and text[end] != '\n'
+            end += 1
+        let line = text[start..end]
+        start = end + 1
+        var fields: [..]str
+        var s: i64 = 0
+        for i in 0..line.len + 1
+            if i == line.len or line[i] == '\t'
+                fields.push(line[s..i])
+                s = i + 1
+        if fields.len == 3 and fields[0] == "K"
+            let (slot, _) = memo_keys.put(fields[1])
+            slot.text = fields[2]
+        elif fields.len >= 3 and fields[0] == "I"
+            let m = take(sizeof(MemoIncludes)) as *MemoIncludes
+            m.stamp = fields[1]
+            for k in 3..fields.len
+                m.names.push(fields[k])
+            memo_files.set(fields[2], m)
+        fields.free()
+
+# The key memoized for a description, or null.
+fn memo_key(description: str) -> str
+    memo_load()
+    let s = memo_keys.find(description)
+    return s == null ? null_text() : s.text
+
+fn memo_note_key(description: str, key: str)
+    memo_load()
+    let (s, _) = memo_keys.put(description)
+    s.text = key
+    memo_dirty = true
+
+# The include names memoized for a file, or null when the memo has no entry for the file or its
+# stamp differs.
+fn memo_includes(path: str, stamp: str) -> *[..]str
+    memo_load()
+    let m = memo_files.get(path) as *MemoIncludes
+    if m == null or m.stamp != stamp: return null
+    return &m.names
+
+fn memo_note_includes(path: str, stamp: str, names: *[..]str)
+    memo_load()
+    let m = take(sizeof(MemoIncludes)) as *MemoIncludes
+    m.stamp = stamp
+    for x in names
+        m.names.push(x)
+    memo_files.set(keep(path), m)
+    memo_dirty = true
+
+# Writes the memo if anything was added, keeping at most MemoMostKeys keys by dropping the oldest.
+# The text is written to a per-process file and then moved into place. Another build may save at
+# the same time; one of the two files is kept, and the other build's new keys are computed again
+# by a later build.
+fn memo_save()
+    if not memo_dirty: return
+    memo_dirty = false
+    var t: Text
+    var live: i64 = 0
+    for i in 0..memo_keys.entries.len
+        if memo_keys.entries[i].live()
+            live += 1
+    var skip = live > MemoMostKeys ? live - MemoMostKeys : 0
+    for i in 0..memo_keys.entries.len
+        let s = &memo_keys.entries[i]
+        if not s.live(): continue
+        if skip > 0
+            skip -= 1
+            continue
+        t.add(cat5("K\t", s.key, "\t", s.text, "\n"))
+    for i in 0..memo_files.entries.len
+        let s = &memo_files.entries[i]
+        if not s.live(): continue
+        let m = s.ptr as *MemoIncludes
+        t.add(cat4("I\t", m.stamp, "\t", s.key))
+        for x in m.names
+            t.ch('\t')
+            t.add(x)
+        t.ch('\n')
+    let path = memo_path()
+    let part = cat3(path, ".", cat2(int_text(process_id()), ".part"))
+    if write_text(part, t.view())
+        delete_file(path)
+        if not move_file(part, path)
+            delete_file(part)
+    t.free_all()
+
+var stamp_texts: Map        # path, ignoring case -> its stamp, in text
+
+# A file's length and write time as "length:ticks", or "missing", computed once per compile, since
+# every key description for a shader in the file's folder includes it. The file is watched as
+# read_file would watch it: the memo spares reading the file, but the build still depends on it.
+fn file_stamp_text(path: str) -> str
+    stamp_texts.fold = paths_ignore_case()
+    let known = stamp_texts.find(path)
+    if known != null: return known.text
+    watch_file(path)
+    let (size, ticks, ok) = file_stamp(path)
+    let text = ok ? cat3(int_text(size), ":", int_text(ticks)) : "missing"
+    let (s, _) = stamp_texts.put(keep(path))
+    s.text = text
+    return text
+
+# The memo's description of a shader key, hashed: the inputs of shader_key_parts with each file's
+# text replaced by its stamp. Equal descriptions imply equal keys as long as a file's length or
+# write time changes whenever its content does.
+fn key_description(dxc: str, path: str, stage: int, entry: str, libraries: *Map) -> str
+    var parts: [..]str
+    # A version tag: change it when the description's layout changes, so old entries stop matching.
+    parts.push("shader key memo 1")
+    let folder = directory_name(path)
+    if dxc != stat_dxc
+        let (size, ticks, _) = file_stat(dxc)
+        stat_dxc = dxc
+        stat_dxc_size = size
+        stat_dxc_ticks = ticks
+    parts.push(cat([ShaderProfiles[stage], "|", entry, "|", int_text(stat_dxc_size), "|",
+        int_text(stat_dxc_ticks), "|"]))
+    parts.push(file_stamp_text(path))
+    for n in hlsl_neighbours(folder)
+        parts.push(file_name_of(n))
+        parts.push(file_stamp_text(n))
+    var includes = shader_includes(path, libraries)
+    for inc in includes
+        parts.push(inc)
+        parts.push(file_stamp_text(inc))
+    let r = sha_of(parts.ptr[0..parts.len])
+    parts.free()
+    includes.free()
+    return r

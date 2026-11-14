@@ -1,0 +1,154 @@
+# Build-cache keys and stamps.
+#
+# A key is the SHA-256 of a build step's inputs. A stamp file holds the key followed by the size
+# and write time of every file the step read, so the step reruns when any of them changes.
+
+use base/mem
+use base/text
+use base/map
+use base/sys
+use base/paths
+use base/sha256
+use driver/options
+
+# Each part is followed by a separator, so the same text split differently gives a different key.
+fn sha_of(parts: []str) -> str
+    var s: Sha256
+    s.start()
+    for p in parts
+        s.update(p)
+        s.update("\n|\n")
+    return s.hex()
+
+# A tool's identity for a key: its path, size and write time, so a different clang rebuilds
+# everything.
+fn tool_identity(path: str) -> str
+    let (size, ticks, _) = file_stat(path)
+    return cat5(path, "|", int_text(size), "|", int_text(ticks))
+
+# Whether stamp exists, starts with key, and every file it lists still has the recorded size and
+# write time.
+fn stamp_holds(stamp: str, key: str) -> bool
+    let (data, ok) = read_file(stamp)
+    if not ok: return false
+    let text = data as str
+    var start: i64 = 0
+    var first = true
+    while start < text.len
+        var end = start
+        while end < text.len and text[end] != '\n'
+            end += 1
+        let line = text[start..end]
+        start = end + 1
+        if first
+            if line != key: return false
+            first = false
+            continue
+        if line.len == 0: continue
+        # size \t ticks \t path
+        let a = index_of(line, '\t')
+        if a < 0: return false
+        let b = a + 1 + index_of(line[a + 1..line.len], '\t')
+        if b <= a: return false
+        let (size, ticks, there) = file_stat(line[b + 1..line.len])
+        if not there or int_text(size) != line[0..a] or int_text(ticks) != line[a + 1..b]
+            return false
+    return not first
+
+# The file paths a stamp's text lists.
+fn stamp_files(text: str) -> [..]str
+    var files: [..]str
+    var start: i64 = 0
+    var first = true
+    while start < text.len
+        var end = start
+        while end < text.len and text[end] != '\n'
+            end += 1
+        let line = text[start..end]
+        start = end + 1
+        if first
+            first = false
+            continue
+        var tabs = 0
+        for i in 0..line.len
+            if line[i] == '\t'
+                tabs += 1
+                if tabs == 2
+                    files.push(line[i + 1..line.len])
+                    break
+    return files
+
+# Writes key, then the current size and write time of each file in files that exists.
+fn write_stamp(stamp: str, key: str, files: *[..]str)
+    var t: Text
+    t.add(key)
+    t.ch('\n')
+    for f in files
+        let (size, ticks, there) = file_stat(f)
+        if not there: continue
+        t.add(cat5(int_text(size), "\t", int_text(ticks), "\t", f))
+        t.ch('\n')
+    write_text(stamp, t.view())
+    t.free_all()
+
+# The files a clang -MD dependency file lists after its target, except those under own (the build
+# folder) and those in skip, such as the precompiled header's inputs, which its own stamp covers.
+fn read_deps(d_file: str, own: str, skip: *Map) -> [..]str
+    var files: [..]str
+    let (data, ok) = read_file(d_file)
+    if not ok: return files
+    let text = data as str
+    var word: Text
+    var i: i64 = 0
+    # Skip past the target, which -MT names "sn".
+    while i < text.len and text[i] != ':'
+        i += 1
+    i += 1
+    # In make syntax a backslash escapes a following space or '#', and a backslash before a line
+    # break continues the line.
+    while i <= text.len
+        let c = i < text.len ? text[i] : ' '
+        if c == '\\' and i + 1 < text.len and (text[i + 1] == ' ' or text[i + 1] == '#')
+            word.ch(text[i + 1])
+            i += 2
+            continue
+        if c == '\\' and i + 1 < text.len and (text[i + 1] == '\n' or text[i + 1] == '\r')
+            i += 2
+            continue
+        if c == ' ' or c == '\n' or c == '\r' or c == '\t'
+            if word.len > 0
+                let path = word.done()
+                if not path_starts_with(path, own) and not skip.has(path)
+                    files.push(path)
+                word.clear()
+            i += 1
+            continue
+        word.ch(c)
+        i += 1
+    word.free_all()
+    return files
+
+# The libraries a link reads, each found in the first library folder that holds it, so that a
+# changed library relinks: name.lib (an import library) on Windows, libname.so or else libname.a
+# on Linux.
+fn library_files(o: *Options) -> [..]str
+    var files: [..]str
+    var names: [..]str
+    for l in o.links
+        names.clear()
+        if on_windows()
+            names.push(cat2(l, ".lib"))
+        else
+            names.push(cat3("lib", l, ".so"))
+            names.push(cat3("lib", l, ".a"))
+        var found = false
+        for d in o.lib_dirs
+            for file in names
+                let path = combine(d, file)
+                if file_exists(path)
+                    files.push(path)
+                    found = true
+                    break
+            if found: break
+    names.free()
+    return files

@@ -1,0 +1,354 @@
+# Release builds: clang invocation, profile-guided optimization and universal (multi-CPU) builds.
+
+use base/mem
+use base/text
+use base/map
+use base/sys
+use base/error
+use base/paths
+use base/process
+use syntax/ast_types
+use driver/options
+use driver/build_stamps
+use emit/embeds
+
+# The path of a tool: explicit when given, else the program name (name.exe on Windows) from the
+# first PATH folder that has it, else, on Windows, %ProgramFiles%\LLVM\bin. Fails when none is
+# found.
+fn find_tool(name: str, explicit: str) -> str
+    if not is_null(explicit): return explicit
+    let exe = exe_name(name)
+    let (path, _) = env_var("PATH")
+    let sep = path_list_sep()
+    var start: i64 = 0
+    for i in 0..path.len + 1
+        if i == path.len or path[i] == sep
+            let dir = path[start..i]
+            start = i + 1
+            let candidate = combine(dir, exe)
+            if file_exists(candidate): return candidate
+    if on_windows()
+        let (program_files, _) = env_var("ProgramFiles")
+        let llvm = combine(combine(combine(program_files, "LLVM"), "bin"), exe)
+        if file_exists(llvm): return llvm
+        fail(Pos(file_id("snailc"), 0, 0), cat(["cannot find ", name, "; install LLVM (winget install LLVM.LLVM)"]))
+    fail(Pos(file_id("snailc"), 0, 0), cat(["cannot find ", name, " on PATH; install LLVM 19 or later (https://apt.llvm.org)"]))
+    return ""
+
+const Warnings = ["-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-value",
+    "-Wno-parentheses-equality", "-Wno-constant-logical-operand", "-Wno-unused-but-set-variable",
+    "-Wno-tautological-constant-out-of-range-compare", "-Wno-shift-count-overflow", "-Wno-unused-parameter",
+    "-Wno-gnu-statement-expression", "-Wno-self-assign", "-Wno-tautological-compare",
+    "-Wno-unknown-warning-option", "-Wno-gnu-folding-constant", "-Wno-unused-label",
+    "-Wno-implicit-int-conversion", "-Wno-sign-compare", "-Wno-pointer-sign",
+    "-Wno-incompatible-pointer-types-discards-qualifiers", "-Wno-deprecated-declarations", "-Wno-c23-extensions",
+    "-Wno-bitwise-op-parentheses", "-Wno-shift-op-parentheses", "-Wno-logical-op-parentheses"]
+
+# The flags that start every clang command for the generated C: the language, no exceptions, the
+# unwind tables when unwind is set, and the warnings.
+# -ffp-contract=off keeps each floating-point operation rounded as written. Otherwise clang fuses
+# a * b + c into one FMA on CPUs that have it, which rounds once instead of twice. Results then
+# differ in the last bit from implementations that round each operation, such as JavaScript, and
+# a later rounding near a halfway point, such as floor(x + 0.5), can go the other way
+# (tests/cases/float_rounding).
+fn base_flags(unwind: bool) -> [..]str
+    var flags: [..]str
+    flags.push("-std=gnu17")
+    flags.push("-fno-exceptions")
+    flags.push(unwind ? "-fasynchronous-unwind-tables" : "-fno-asynchronous-unwind-tables")
+    flags.push("-ffp-contract=off")
+    for w in Warnings
+        flags.push(w)
+    return flags
+
+# The folders of the headers that extern include lines name, as -I flags.
+fn add_include_flags(o: *Options, flags: *[..]str)
+    for dir in o.include_dirs
+        flags.push(cat2("-I", dir))
+
+# The clang flags for the generated C (language, warnings, optimization, CPU), used by release
+# builds, snailc check and snailc size; debug builds use debug_flags. Unwind tables pad some calls
+# with int3 or nop and can reorder a block, so only builds made for debugging have them.
+fn clang_flags(o: *Options) -> [..]str
+    var flags = base_flags(o.debug or o.debug_info)
+    if o.debug
+        flags.push("-O1")
+        flags.push("-g")
+    else
+        flags.push(cat2("-O", o.opt))
+        flags.push(cat2("-march=", o.march))
+        flags.push("-DNDEBUG")
+    add_include_flags(o, &flags)
+    return flags
+
+# The flags that link the C libraries the program and its libraries ask for. On Linux the math
+# functions are in libm; on Windows the C runtime includes them.
+fn link_flags(o: *Options) -> [..]str
+    var flags: [..]str
+    for d in o.lib_dirs
+        flags.push(cat2("-L", d))
+    for l in o.links
+        flags.push(cat2("-l", l))
+    if not on_windows()
+        flags.push("-lm")
+    return flags
+
+# Copies the files the project lists (such as DLLs) next to the executable. A copy that is already
+# there with the same size and write time is left alone, since a running instance of the program
+# may hold it open.
+fn copy_files(o: *Options, exe: str)
+    let dir = directory_name(exe)
+    for file in o.copies
+        if not file_exists(file)
+            fail(Pos(file_id("snailc"), 0, 0), cat(["cannot find '", file, "' to copy next to the executable"]))
+        let target = combine(dir, file_name_of(file))
+        let (size, ticks, _) = file_stat(file)
+        let (old_size, old_ticks, exists) = file_stat(target)
+        if exists and old_size == size and old_ticks == ticks: continue
+        copy_file(file, target)
+
+fn concat_lists(a: *[..]str, b: []str) -> [..]str
+    var r: [..]str
+    for x in a
+        r.push(x)
+    for x in b
+        r.push(x)
+    return r
+
+fn args_of(list: *[..]str) -> []str
+    return list.ptr[0..list.len]
+
+fn try_delete(path: str)
+    delete_file(path)
+
+# Compiles the generated C into exe. Leaves exe as it is when its stamp shows nothing changed, runs
+# a profile-guided training round when one is configured, and builds a universal executable when
+# asked. Prints clang's errors and returns whether the build succeeded.
+fn build_c(c: str, exe: str, o: *Options) -> bool
+    make_dirs_for(directory_name(exe))
+    copy_files(o, exe)
+    let c_file = change_extension(exe, ".c")
+    let clang = find_tool("clang", o.cc)
+
+    var flags = clang_flags(o)
+    if (o.symbols or o.debug_info) and not o.debug
+        flags.push("-g")
+        if on_windows()
+            flags.push("-gcodeview")
+    var link = link_flags(o)
+    # With -g the Windows link uses /DEBUG, which keeps every unreferenced function unless /OPT:REF
+    # is given. /OPT:NOICF keeps identical functions apart, so each stack frame names its own. On
+    # Linux the linker does neither by default.
+    if o.debug_info and not o.debug and on_windows()
+        link.push("-Wl,/OPT:REF")
+        link.push("-Wl,/OPT:NOICF")
+
+    # The executable is kept when the C, the flags, clang, the PGO settings and the link flags are
+    # unchanged (the key), and so are every header the last build read, the C libraries it linked
+    # and the executable itself (the stamp).
+    let stamp = is_null(o.build_dir) ? null_text() : combine(o.build_dir,
+        cat3("release-", split_hash(exe), ".key"))
+    var key = ""
+    if not is_null(stamp)
+        make_dirs_for(o.build_dir)
+        var parts: [..]str
+        for x in ["release", tool_identity(clang), exe, o.universal ? "universal" : "",
+            is_null(o.pgo_args) ? "" : o.pgo_args]
+            parts.push(x)
+        for x in o.pgo_input
+            parts.push(x)
+        for x in flags
+            parts.push(x)
+        parts.push("link")
+        for x in link
+            parts.push(x)
+        parts.push(c)
+        key = sha_of(args_of(&parts))
+        parts.free()
+        note_stamp(stamp, key)
+        if file_exists(exe) and stamp_holds(stamp, key): return true
+    write_text(c_file, c)
+    # clang writes the files the compile read to a dependency file, for the stamp.
+    var deps_args: [..]str
+    let deps_file = is_null(stamp) ? null_text() : combine(o.build_dir, "release.d")
+    if not is_null(stamp)
+        for a in ["-MD", "-MF", deps_file, "-MT", "sn"]
+            deps_args.push(a)
+
+    # Profile-guided optimization: an instrumented build runs the training command, and the final
+    # build is optimized with the profile that run recorded.
+    var profile_flags: [..]str
+    let profdata = change_extension(exe, ".profdata")
+    if (not is_null(o.pgo_args) or o.has_pgo_input) and not o.debug
+        let profraw = change_extension(exe, ".profraw")
+        delete_file(profraw)
+        var args: [..]str
+        for f in flags
+            args.push(f)
+        args.push("-fprofile-instr-generate")
+        args.push("-o")
+        args.push(exe)
+        args.push(c_file)
+        for l in link
+            args.push(l)
+        if not run_tool(clang, args_of(&args)): return false
+        let pgo_text = is_null(o.pgo_args) ? "" : cat2(" ", o.pgo_args)
+        let given = o.has_pgo_input ? cat2(" < ", join_list(" / ", &o.pgo_input)) : ""
+        write_stderr(cat(["snailc: training run: ", file_name_of(exe), pgo_text, given, "\n"]))
+        # The training arguments are pgo_args split at spaces, without quoting.
+        var run_args: [..]str
+        if not is_null(o.pgo_args)
+            var s: i64 = 0
+            let text = o.pgo_args
+            for i in 0..text.len + 1
+                if i == text.len or text[i] == ' '
+                    if i > s
+                        run_args.push(text[s..i])
+                    s = i + 1
+        set_env_var("LLVM_PROFILE_FILE", profraw)
+        var input = ""
+        if o.has_pgo_input
+            var t: Text
+            for l in o.pgo_input
+                t.add(l)
+                t.add("\r\n")
+            input = t.done()
+            t.free_all()
+        # Capture mode 2 reads and discards stdout; the input lines are written to stdin from a
+        # thread of their own.
+        run_command(command_line(exe, args_of(&run_args)), 2, input, o.has_pgo_input)
+        var merge: [..]str
+        for a in ["merge", "-o", profdata, profraw]
+            merge.push(a)
+        if not run_tool(find_tool("llvm-profdata", null_text()), args_of(&merge)): return false
+        profile_flags.push(cat2("-fprofile-instr-use=", profdata))
+        profile_flags.push("-Wno-profile-instr-out-of-date")
+        profile_flags.push("-Wno-profile-instr-unprofiled")
+        profile_flags.push("-Wno-backend-plugin")
+
+    var ok = false
+    if o.universal and not o.debug
+        ok = build_universal(clang, &flags, &profile_flags, &link, c_file, exe, args_of(&deps_args))
+    else
+        var args: [..]str
+        for f in flags
+            args.push(f)
+        for f in profile_flags
+            args.push(f)
+        for f in deps_args
+            args.push(f)
+        args.push("-o")
+        args.push(exe)
+        args.push(c_file)
+        for l in link
+            args.push(l)
+        ok = run_tool(clang, args_of(&args))
+    if ok and not is_null(stamp)
+        var skip: Map
+        skip.fold = paths_ignore_case()
+        skip.add(c_file)
+        var files = read_deps(deps_file, cat2(o.build_dir, "\\"), &skip)
+        files.push(exe)
+        for x in library_files(o)
+            files.push(x)
+        write_stamp(stamp, key, &files)
+
+    if not o.keep_c and ok
+        try_delete(c_file)
+    for leftover in [".profraw", ".profdata", ".lib", ".exp"]
+        try_delete(change_extension(exe, leftover))
+    return ok
+
+# Creates dir and any missing parent folders.
+fn make_dirs_for(dir: str)
+    if is_null(dir) or dir_exists(dir): return
+    make_dirs_for(directory_name(dir))
+    make_dir(dir)
+
+# A universal build compiles the program once per CPU level, each copy with its main renamed to
+# sn_main_<name>. Everything else snailc writes is static, except embedded files, which the copies
+# share as one definition (SN_EMBEDDED in runtime/snail.h), so the copies never clash. A small
+# dispatcher picks the best copy at startup.
+struct Variant
+    name: str
+    flags: str
+    description: str
+
+const Variants = [
+    Variant("v4icl", "-march=x86-64-v4 -mavx512vnni -mavx512vbmi -mavx512vbmi2 -mavx512bitalg",
+        "AVX-512 + VNNI + VBMI/VBMI2/BITALG: Ice Lake, Sapphire Rapids, Zen 4-5"),
+    Variant("v4vnni", "-march=x86-64-v4 -mavx512vnni", "AVX-512 + VNNI: Cascade Lake, Cooper Lake"),
+    Variant("v4", "-march=x86-64-v4", "AVX-512"),
+    Variant("v3vnni", "-march=x86-64-v3 -mavxvnni", "AVX2 + BMI2 + AVX-VNNI: Intel from Alder Lake without AVX-512"),
+    Variant("v3", "-march=x86-64-v3", "AVX2 + BMI2 (PEXT)"),
+    Variant("v3m", "-march=x86-64-v3 -mno-bmi2",
+        "AVX2 without BMI2: for CPUs whose PEXT and PDEP are microcoded and slow, such as AMD Zen 1-2"),
+    Variant("v2", "-march=x86-64-v2", "SSE4.2 + POPCNT, any x86-64 CPU since about 2009")]
+
+# Compiles c_file once per entry of Variants and links the objects with the dispatcher into exe.
+# deps, the dependency-file flags, go to the first variant's compile alone.
+fn build_universal(clang: str, flags: *[..]str, profile_flags: *[..]str, link: *[..]str, c_file: str, exe: str,
+    deps: []str) -> bool
+    var objects: [..]str
+    for v in Variants
+        let obj = change_extension(exe, cat3(".", v.name, ".o"))
+        var args: [..]str
+        for f in flags
+            if not starts_with(f, "-march=")
+                args.push(f)
+        var s: i64 = 0
+        for i in 0..v.flags.len + 1
+            if i == v.flags.len or v.flags[i] == ' '
+                args.push(v.flags[s..i])
+                s = i + 1
+        for f in profile_flags
+            args.push(f)
+        args.push(cat2("-Dmain=sn_main_", v.name))
+        args.push("-DSN_UNIVERSAL")
+        args.push(cat3("-DSN_VARIANT=\"", v.name, "\""))
+        # Embedded files are weak symbols outside Windows (SN_EMBEDDED in runtime/snail.h). The
+        # link keeps one definition of each, and with each in a section of its own, --gc-sections
+        # then drops the other copies' bytes.
+        if not on_windows()
+            args.push("-fdata-sections")
+        if objects.len == 0
+            for a in deps
+                args.push(a)
+        for a in ["-c", "-o", obj, c_file]
+            args.push(a)
+        if not run_tool(clang, args_of(&args)): return false
+        objects.push(obj)
+
+    let dispatch = change_extension(exe, ".dispatch.c")
+    write_text(dispatch, dispatcher_source())
+    var args: [..]str
+    for a in ["-O2", "-std=gnu17", "-o", exe, dispatch]
+        args.push(a)
+    for o in objects
+        args.push(o)
+    for l in link
+        args.push(l)
+    if not on_windows()
+        args.push("-Wl,--gc-sections")
+    let ok = run_tool(clang, args_of(&args))
+    delete_file(dispatch)
+    for o in objects
+        delete_file(o)
+    return ok
+
+# The C source of a universal build's main: it detects the CPU and calls the best variant's main,
+# or the one SNAIL_CPU names when this CPU can run it.
+fn dispatcher_source() -> str
+    var t: Text
+    t.add("// snailc universal-build dispatcher: picks the fastest copy of the program this CPU runs.\n#define _CRT_SECURE_NO_WARNINGS\n#include <cpuid.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n")
+    for v in Variants
+        t.add(cat5("int sn_main_", v.name, "(int argc, char **argv); // ", v.description, "\n"))
+    t.add(DispatcherBody)
+    for v in Variants
+        t.add(cat5("    if (strcmp(variant, \"", v.name, "\") == 0) return sn_main_", v.name, "(argc, argv);\n"))
+    t.add("    return sn_main_v2(argc, argv);\n}\n")
+    let r = t.done()
+    t.free_all()
+    return r
+
+const DispatcherBody = "\nstatic unsigned long long xcr0(void)\n{{\n    unsigned int lo, hi;\n    __asm__ volatile(\"xgetbv\" : \"=a\"(lo), \"=d\"(hi) : \"c\"(0));\n    return ((unsigned long long)hi << 32) | lo;\n}\n\n// What this CPU and the operating system support.\nstruct sn_cpu {{ int v3, v4, vnni512, icl, avxvnni, slow_pext; };\n\nstatic struct sn_cpu sn_detect(void)\n{{\n    struct sn_cpu f = {{ 0, 0, 0, 0, 0, 0 };\n    unsigned int a, b, c, d;\n    if (!__get_cpuid(1, &a, &b, &c, &d)) return f;\n    unsigned int family = ((a >> 8) & 15) + (((a >> 8) & 15) == 15 ? ((a >> 20) & 255) : 0);\n    int osxsave = (c >> 27) & 1, avx = (c >> 28) & 1, fma = (c >> 12) & 1, movbe = (c >> 22) & 1, f16c = (c >> 29) & 1;\n    unsigned long long xcr = osxsave ? xcr0() : 0;\n    if (!(avx && fma && movbe && f16c && (xcr & 6) == 6)) return f;\n    unsigned int b7 = 0, c7 = 0, d7 = 0, a7 = 0;\n    __get_cpuid_count(7, 0, &a7, &b7, &c7, &d7);\n    unsigned int a71 = 0, b71 = 0, c71 = 0, d71 = 0;\n    if (a7 >= 1) __get_cpuid_count(7, 1, &a71, &b71, &c71, &d71);\n    unsigned int ae = 0, be = 0, ce = 0, de = 0;\n    __get_cpuid(0x80000001, &ae, &be, &ce, &de);\n    int avx2 = (b7 >> 5) & 1, bmi1 = (b7 >> 3) & 1, bmi2 = (b7 >> 8) & 1, lzcnt = (ce >> 5) & 1;\n    if (!(avx2 && bmi1 && bmi2 && lzcnt)) return f;\n    f.v3 = 1;\n    f.avxvnni = (a71 >> 4) & 1;\n    int avx512 = (b7 >> 16) & (b7 >> 17) & (b7 >> 28) & (b7 >> 30) & (b7 >> 31) & 1;\n    if (avx512 && (xcr & 0xE6) == 0xE6)\n    {{\n        f.v4 = 1;\n        f.vnni512 = (c7 >> 11) & 1;\n        f.icl = f.vnni512 && ((c7 >> 1) & 1) && ((c7 >> 6) & 1) && ((c7 >> 12) & 1);   // VBMI, VBMI2, BITALG\n    }\n    // AMD before Zen 3 (family 0x19) implements PEXT and PDEP in microcode, which is slow.\n    unsigned int v0, v1, v2, v3;\n    __get_cpuid(0, &v0, &v1, &v2, &v3);\n    int amd = v1 == 0x68747541 && v3 == 0x69746E65 && v2 == 0x444D4163;\n    f.slow_pext = amd && family < 0x19;\n    return f;\n}\n\nstatic int sn_can_run(struct sn_cpu f, const char *v)\n{{\n    if (strcmp(v, \"v2\") == 0) return 1;\n    if (strcmp(v, \"v3\") == 0 || strcmp(v, \"v3m\") == 0) return f.v3;\n    if (strcmp(v, \"v3vnni\") == 0) return f.v3 && f.avxvnni;\n    if (strcmp(v, \"v4\") == 0) return f.v4;\n    if (strcmp(v, \"v4vnni\") == 0) return f.vnni512;\n    if (strcmp(v, \"v4icl\") == 0) return f.icl;\n    return 0;\n}\n\nstatic const char *sn_best_variant(struct sn_cpu f)\n{{\n    if (f.icl) return \"v4icl\";\n    if (f.vnni512) return \"v4vnni\";\n    if (f.v4) return \"v4\";\n    if (!f.v3) return \"v2\";\n    if (f.slow_pext) return \"v3m\";\n    return f.avxvnni ? \"v3vnni\" : \"v3\";\n}\n\nint main(int argc, char **argv)\n{{\n    struct sn_cpu f = sn_detect();\n    const char *variant = sn_best_variant(f);\n    const char *forced = getenv(\"SNAIL_CPU\");\n    if (forced && *forced)\n    {{\n        // Only a copy this CPU can run: another one would stop at its first unknown instruction.\n        if (sn_can_run(f, forced)) variant = forced;\n        else fprintf(stderr, \"SNAIL_CPU=%s: not a version this CPU runs, using %s\\n\", forced, variant);\n    }\n"

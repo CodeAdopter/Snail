@@ -1,0 +1,242 @@
+# Program loading: reading and parsing each file reachable from the main file through `use`
+# lines, dependencies first, then checking and emitting the program.
+
+use base/mem
+use base/text
+use base/map
+use base/sys
+use base/error
+use base/paths
+use syntax/lexer
+use syntax/ast_types
+use syntax/ast_decls
+use syntax/parser
+use driver/options
+use driver/read_ahead
+use gpu/shaders
+use gpu/shader_compile
+use check/checker
+use check/names
+use emit/emitter
+use driver/phases
+
+struct Loader
+    files: [..]*SourceFile
+    loaded: Map         # full path (ignoring case on Windows) -> *SourceFile, or null while it is loading
+    libraries: *Map
+
+# Loads a file after the files it uses, so dependencies come first (and their init blocks run
+# first). Reaching a file that is still loading means a cycle of uses.
+fn load_file(l: *Loader, path: str, root: str, library: str, from: Pos, has_from: bool)
+    let existing = l.loaded.find(path)
+    if existing != null
+        if existing.ptr == null and has_from
+            fail(from, cat(["'", file_name_of(path), "' uses itself through a cycle of 'use'"]))
+        return
+    if not file_exists(path)
+        var at = from
+        if not has_from
+            at = Pos(file_id(path), 1, 1)
+        fail(at, cat(["cannot find '", path, "'"]))
+    let (s, _) = l.loaded.put(path)
+    s.ptr = null
+    let sf = take(sizeof(SourceFile)) as *SourceFile
+    sf.path = path
+    sf.file = file_id(path)
+    sf.module_name = file_name_without_extension(path)
+    let (data, _) = ahead_read(path)
+    parse_file(sf, normalize_newlines(data))
+    sf.root = root
+    sf.library = library
+
+    # Every use is resolved first, so the files not loaded yet can be read ahead while the first
+    # ones load. A use that could mean two files still fails in source order, after the uses
+    # before it have loaded.
+    let n = sf.uses.len
+    let targets = take(n * sizeof(UseTarget) + 8) as *UseTarget
+    let unread = take(n * sizeof(str) + 8) as *str
+    var unread_count = 0
+    for i in 0..n
+        targets[i] = use_target(sf, sf.uses[i], l.libraries)
+        if l.loaded.find(targets[i].path) == null
+            unread[unread_count] = targets[i].path
+            unread_count += 1
+    ahead_queue(unread[0..unread_count])
+    for i in 0..n
+        let t = &targets[i]
+        if not is_null(t.clash)
+            fail(sf.use_positions[i], cat(["'use ", sf.uses[i], "' could mean ", t.clash, " or the library '",
+                t.library, "'; rename one of them"]))
+        sf.used_files.push(t.path)
+        load_file(l, t.path, t.root, t.library, sf.use_positions[i], true)
+
+    # Loading the uses may have grown the map and moved its entries, so the slot is found again.
+    let done = l.loaded.find(path)
+    done.ptr = sf
+    l.files.push(sf)
+
+# Where a use leads: the file it reads, the root that file's own uses resolve under, and the
+# library it is in. clash names the local file the use could also mean, when there is one.
+struct UseTarget
+    path: str
+    root: str
+    library: str
+    clash: str
+
+# use a/b reads a/b.snail under the root of the file it is written in. When the first name is a
+# library, the rest of the path is read under that library's root instead.
+fn use_target(sf: *SourceFile, use_path: str, libraries: *Map) -> UseTarget
+    let file = cat2(use_path, ".snail")
+    let local = contains_char(use_path, '/') ? full_path(combine(sf.root, file)) : combine(sf.root, file)
+    let slash = index_of(use_path, '/')
+    if slash > 0
+        let lib = libraries.find(use_path[0..slash])
+        if lib != null
+            let name = use_path[0..slash]
+            let in_library = full_path(combine(lib.text, cat2(use_path[slash + 1..use_path.len], ".snail")))
+            let clash = file_exists(local) and not same_path(local, in_library) ? local : null_text()
+            return UseTarget(in_library, lib.text, name, clash)
+    # A file reached by climbing out of the root is a root of its own: its uses resolve beside it.
+    if starts_with(use_path, "../")
+        return UseTarget(local, directory_name(local), sf.library, null_text())
+    return UseTarget(local, sf.root, sf.library, null_text())
+
+# Loads, parses and checks the program without writing any C. Returns the files with dependencies
+# first.
+fn load_and_check(entry: str, options: *Options) -> [..]*SourceFile
+    var l: Loader
+    l.loaded.fold = paths_ignore_case()
+    l.libraries = &options.libraries
+    var none: Pos
+    phase_start()
+    ahead_start()
+    load_file(&l, entry, directory_name(entry), null_text(), none, false)
+    ahead_stop()
+    if phases_on == 1
+        write_stderr(keep(format(&scratch, "snailc:   {l.files.len} files\n")))
+    phase_end("load and parse")
+    new_checker(l.files, options)
+    check_program()
+    phase_end("check")
+    if phases_on == 1
+        write_stderr(keep(format(&scratch, "snailc:   of which shaders {shader_ms:.1} ms: {shader_keys_made} keys, {shader_bytes_hashed / 1048576} MB hashed\n")))
+    return l.files
+
+# The C runtime included in every program, and the parts only some programs need.
+fn runtime_text() -> str
+    return embed("../../../runtime/snail.h") as str
+
+fn list_runtime_text() -> str
+    return embed("../../../runtime/snail_lists.h") as str
+
+fn simd_runtime_text() -> str
+    return embed("../../../runtime/snail_simd.h") as str
+
+# f16 and bf16, for the programs that use them (emit/halves.snail).
+fn half_runtime_text() -> str
+    return embed("../../../runtime/snail_half.h") as str
+
+# sort(), for the programs that sort.
+fn sort_runtime_text() -> str
+    return embed("../../../runtime/snail_sort.h") as str
+
+# The prelude of the GPU C (emit/device.snail), and the f64 math functions that follow it.
+fn gpu_runtime_text() -> str
+    return embed("../../../runtime/snail_gpu.h") as str
+
+fn gpu_f64_runtime_text() -> str
+    return embed("../../../runtime/snail_gpu_f64.h") as str
+
+# Parses the entry file and everything it uses, checks the program and returns it as C. With a
+# line file, function bodies carry #line directives so clang and debug info refer to Snail lines,
+# and the directives that return to the C text name the line file, so the C is meant to be saved
+# there.
+fn compile_program(entry: str, debug: bool, line_file: str, options: *Options) -> str
+    load_and_check(entry, options)
+    new_emitter(debug, line_file)
+    em.split = options.split
+    em.embed_base = options.embed_base
+    let c = emit_program(runtime_text(), list_runtime_text(), simd_runtime_text())
+    phase_end("emit")
+    return c
+
+# compile_program's arguments and result, for running it under try_call.
+struct CompileJob
+    entry: str
+    debug: bool
+    line_file: str
+    options: *Options
+    c: str
+
+fn compile_job(env: *void)
+    let job = env as *CompileJob
+    job.c = compile_program(job.entry, job.debug, job.line_file, job.options)
+
+# Clears the checker and emitter state a compile leaves behind, so the program can be compiled
+# again.
+fn reset_compile_state()
+    var fresh_checker: Checker
+    ck = fresh_checker
+    var fresh_emitter: Emitter
+    em = fresh_emitter
+    gpu_ptx = null_text()
+    # Interned types are kept and stay valid. The enum index referred to the previous program's
+    # members, so it is invalidated.
+    enum_index_types = -1
+
+# Writes a program to the temp folder that uses every Snail file under a library's folder, and
+# returns its path.
+fn library_program(root: str) -> str
+    let name = file_name_of(root)
+    var rels: [..]str
+    collect_snail_files(root, root, &rels)
+    # Stable ordinal sort, so the program does not depend on the order the OS lists files in.
+    for i in 1..rels.len
+        let item = rels[i]
+        var j = i - 1
+        while j >= 0 and compare_ordinal(rels[j], item) > 0
+            rels[j + 1] = rels[j]
+            j -= 1
+        rels[j + 1] = item
+    var t: Text
+    for r in rels
+        t.add(cat4("use ", name, "/", r))
+        t.ch('\n')
+    t.add("\nfn main()\n    return\n")
+    let dir = make_dirs(combine(temp_dir(), "snailc-uses"))
+    let path = combine(dir, cat2(name, "_all.snail"))
+    write_text(path, t.view())
+    t.free_all()
+    return path
+
+# Appends every .snail file under dir to out, as a path relative to root with '/' separators and
+# no extension. A folder holding a build's output is left out (is_build_output).
+fn collect_snail_files(root: str, dir: str, out: *[..]str)
+    let (entries, ok) = list_dir(dir)
+    if not ok: return
+    for k in 0..entries.len
+        let e = &entries[k]
+        let path = combine(dir, e.name)
+        if e.is_dir
+            if not is_build_output(e.name, path)
+                collect_snail_files(root, path, out)
+            continue
+        if not ends_with_ignore_case(e.name, ".snail"): continue
+        out.push(replace_char(change_extension(relative_path(root, path), null_text()), '\\', '/'))
+
+# Whether a folder called name is where snailc put a build: a folder named build that holds a
+# debug build's folder or an executable, C or debug-info file. A source folder that happens to be
+# named build holds none of them, so its files still count.
+fn is_build_output(name: str, path: str) -> bool
+    if name != "build": return false
+    let (entries, ok) = list_dir(path)
+    if not ok: return false
+    for k in 0..entries.len
+        let e = &entries[k]
+        if e.is_dir
+            if e.name == "debug": return true
+            continue
+        for ext in [".exe", ".c", ".pdb", ".o", ".obj"]
+            if ends_with_ignore_case(e.name, ext): return true
+        if index_of(e.name, '.') < 0: return true
+    return false

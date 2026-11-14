@@ -1,0 +1,115 @@
+# Field defaults. A struct field may declare a default value (bounce: f64 = 1.0), and every value
+# the language would otherwise zero-initialize starts at the defaults instead: a field a
+# constructor omits, a variable or global without an initializer, memory from new and alloc, and
+# the items a list adds.
+
+use base/mem
+use base/text
+use base/paths
+use check/types
+use check/type_interning
+use syntax/ast_types
+use syntax/ast_exprs
+use check/constants
+use emit/emitter
+use emit/globals
+
+# The C initializer of t's default value when some field within it has a default; null when that
+# value is all zeros. Results are cached in em.default_inits, with num 1 marking null.
+fn default_init(t: *Ty) -> str
+    if not has_defaults(t): return null_text()
+    let known = em.default_inits.find_id(t as u64)
+    if known != null: return known.num == 1 ? null_text() : known.text
+    var init = null_text()
+    match t.kind
+        KArray
+            let a = t as *ArrayTy
+            let item = default_init(a.elem)
+            if not is_null(item)
+                init = cat5("{{ [0 ... ", int_text(a.length - 1), "] = ", item, " }")
+        KTuple
+            var given: [..]str
+            for i, e in (t as *TupleTy).elems
+                let v = default_init(e)
+                if not is_null(v)
+                    given.push(cat4("._", int_text(i), " = ", v))
+            if given.len > 0
+                init = cat3("{{ ", join_list(", ", &given), " }")
+            given.free()
+        KStruct
+            var given: [..]str
+            for f in (t as *StructTy).fields
+                let v = field_start(f)
+                if not is_null(v)
+                    given.push(cat4(".", f.cname, " = ", v))
+            if given.len > 0
+                init = cat3("{{ ", join_list(", ", &given), " }")
+            given.free()
+    let (s, _) = em.default_inits.put_id(t as u64)
+    s.text = init
+    s.num = is_null(init) ? 1 : 0
+    return init
+
+# The C initializer of a field not given a value: its declared default, or the default value of
+# its type; null for zero.
+fn field_start(f: *FieldInfo) -> str
+    if f.default != null: return static_init(f.default, f.ty)
+    return default_init(f.ty)
+
+# The innermost element type of a possibly nested array type; t itself if it is not an array.
+fn inner_ty(t: *Ty) -> *Ty
+    return t.kind == KArray ? inner_ty((t as *ArrayTy).elem) : t
+
+# A statement that sets place to the default value of t (for an array, a loop over all its
+# items), or null when that value is all zeros.
+fn default_fill(place: str, t: *Ty) -> str
+    if not has_defaults(t): return null_text()
+    if t.kind != KArray: return cat6(place, " = ((", c_type(t), ")", default_init(t), ");")
+    let item = inner_ty(t)
+    var count: i64 = 1
+    var x = t
+    while x.kind == KArray
+        count *= (x as *ArrayTy).length
+        x = (x as *ArrayTy).elem
+    let k = temp()
+    need_type(item)
+    return cat12("for (i64 ", k, " = 0; ", k, " < ", int_text(count), "; ", k, "++) ((",
+        trim_end_text(c_decl(ptr_of(item), "")), ")", cat2(place, cat7(")[", k, "] = ((",
+        c_type(item), ")", default_init(item), ");")))
+
+# new T and alloc[T](n) for a type with field defaults: the allocator returns zeroed memory, which
+# is then filled with the default value. A null count means new T. The count is evaluated once.
+fn defaulted_memory(allocate: str, item: *Ty, count: str) -> str
+    let p = temp()
+    let pointer = c_decl(ptr_of(item), p)
+    let type = trim_end_text(c_decl(ptr_of(item), ""))
+    if is_null(count)
+        let size_type = c_type(item)
+        let fill = default_fill(cat3("(*", p, ")"), item)
+        return cat12("({{ ", pointer, " = (", type, ")", allocate, "(sizeof(", size_type, ")); ",
+            fill, " ", cat2(p, "; })"))
+    let n = temp()
+    let k = temp()
+    let head = cat12("({{ u64 ", n, " = (u64)(", count, "); ", pointer, " = (", type, ")", allocate,
+        "(", cat2(n, " * sizeof("))
+    let size_type = c_type(item)
+    let fill = default_fill(cat5(p, "[", k, "]", ""), item)
+    return cat12(head, size_type, ")); for (u64 ", k, " = 0; ", k, " < ", n, "; ", k, "++) ",
+        cat5(fill, " ", p, "; })", ""))
+
+# list.add and list.resize for an item type with field defaults: the new items (the one add
+# returns, and those resize creates past the old length) are filled with the default value.
+fn defaulted_list_call(c: *CallExpr, list: str, item: *Ty) -> str
+    if c.builtin == "list.add"
+        let p = temp()
+        let decl = c_decl(ptr_of(item), p)
+        let fill = default_fill(cat3("(*", p, ")"), item)
+        return cat9("({{ ", decl, " = sn_list_add(", list, "); ", fill, " ", p, "; })")
+    let l = temp()
+    let old = temp()
+    let k = temp()
+    let count = em_expr(c.ordered[0], null)
+    let fill = default_fill(cat4(l, "->ptr[", k, "]"), item)
+    return cat12("({{ __auto_type ", l, " = ", list, "; i64 ", old, " = ", l,
+        "->len; sn_list_resize(", l, ", ", cat2(count, cat12("); for (i64 ", k, " = ", old, "; ", k,
+        " < ", l, "->len; ", k, "++) ", cat2(fill, " (void)0; })"))))

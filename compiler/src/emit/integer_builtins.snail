@@ -1,0 +1,47 @@
+# C for the integer built-ins (check/integer_builtins.snail). Each evaluates its operands once, left
+# to right, into locals, since C evaluates a call's arguments in unspecified order.
+#
+# Wrapping arithmetic computes in u32 or u64, where C defines overflow as wrapping, then converts
+# back to the result type. Narrower types use u32, so a u16 product is not promoted to a signed int
+# that could overflow.
+
+use base/mem
+use base/text
+use check/types
+use check/builtin_types
+use check/relations
+use check/integer_builtins
+use syntax/ast_exprs
+use emit/emitter
+use emit/c_types
+use emit/expressions
+
+fn integer_builtin_call(c: *CallExpr, a: []*Expr, name: str) -> str
+    let op = name[index_of(name, '_') + 1..name.len]
+    if is_wrapping(name)
+        let t = c.ty
+        let ct = c_type(t)
+        let wide = repr(t).bits() <= 32 ? "u32" : "u64"
+        let x = em_expr(a[0], t)
+        let y = em_expr(a[1], t)
+        let sign = op == "add" ? " + " : op == "sub" ? " - " : " * "
+        return cat(["({{ ", ct, " sn_wa_ = ", x, "; ", ct, " sn_wb_ = ", y, "; (", ct, ")((", wide, ")sn_wa_", sign,
+            "(", wide, ")sn_wb_); })"])
+    if is_checked(name)
+        # __builtin_add_overflow and its siblings compute the exact result and report whether it
+        # fits the type of their third argument.
+        need_type(c.ty)
+        let t = (c.ty as *TupleTy).elems[0]
+        let ct = c_type(t)
+        let x = em_expr(a[0], t)
+        let y = em_expr(a[1], t)
+        return cat(["({{ ", ct, " sn_ca_ = ", x, "; ", ct, " sn_cb_ = ", y, "; ", ct, " sn_cr_; bool sn_co_ = __builtin_",
+            op, "_overflow(sn_ca_, sn_cb_, &sn_cr_); (", c_type(c.ty), "){{ sn_cr_, !sn_co_ }; })"])
+    # rotl and rotr: clang's rotate builtins take the count modulo the width.
+    let t = c.ty
+    let bits = int_text(repr(t).bits())
+    let u = cat2("u", bits)
+    let x = em_expr(a[0], null)
+    let n = em_expr(a[1], null)
+    return cat(["({{ ", u, " sn_rx_ = (", u, ")(", x, "); ", u, " sn_rn_ = (", u, ")(", n, "); (", c_type(t),
+        ")__builtin_rotate", name == "rotl" ? "left" : "right", bits, "(sn_rx_, sn_rn_); })"])

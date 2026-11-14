@@ -1,0 +1,139 @@
+# HLSL #include resolution: beside the including file first, then inside a mounted library. Each
+# file's text and include list is read once per compile, and include lists are also memoized
+# between builds (gpu/key_memo.snail).
+
+use base/mem
+use base/text
+use base/map
+use base/sort
+use base/sys
+use base/paths
+use syntax/ast_types
+use gpu/key_memo
+
+# A shader file's text, read once per compile.
+fn shader_text(path: str) -> str
+    let (s, added) = shader_texts.put(path)
+    if added
+        s.key = keep(path)
+        let (data, _) = read_file(path)
+        s.text = data as str
+    return s.text
+
+# The full path an #include name resolves to, or null. The name is looked for beside the file
+# that includes it, then, when its first path segment names a mounted library, inside that
+# library, so a program's shader can include "mylib/shaders/x.hlsli". DXC finds library includes
+# through the -I folders from include_folders, which resolve them the same way only when the
+# library's folder has the library's name.
+fn resolve_include(file: str, name: str, libraries: *Map) -> str
+    let beside = full_path(combine(directory_name(file), name))
+    if file_exists(beside): return beside
+    let slash = index_of(name, '/')
+    if slash > 0
+        let lib = libraries.find(name[0..slash])
+        if lib != null
+            let in_library = full_path(combine(lib.text, name[slash + 1..name.len]))
+            if file_exists(in_library): return in_library
+    return null_text()
+
+# DXC's -I folders: the folder that contains each library, once each, sorted ignoring case so the
+# order does not depend on the order libraries were mounted in.
+fn include_folders(libraries: *Map) -> [..]str
+    var folders: [..]str
+    for i in 0..libraries.entries.len
+        let s = &libraries.entries[i]
+        if not s.live(): continue
+        add_once(&folders, directory_name(trim_end_seps(s.text)))
+    sort_ignore_case(&folders)
+    return folders
+
+# The quoted names of the text's #include directives, in order. A directive begins at the start of
+# a line: optional white space, '#', optional white space, "include", optional white space, then a
+# non-empty name in double quotes. White space here includes newlines, and <...> includes are not
+# listed. Matches do not overlap: scanning resumes after the closing quote.
+fn include_names(text: str) -> [..]str
+    var names: [..]str
+    var p: i64 = 0
+    while p <= text.len
+        if p > 0 and text[p - 1] != '\n'
+            p += 1
+            continue
+        var i = p
+        while i < text.len and is_space(text[i])
+            i += 1
+        if i < text.len and text[i] == '#'
+            i += 1
+            while i < text.len and is_space(text[i])
+                i += 1
+            if i + 7 <= text.len and text[i..i + 7] == "include"
+                i += 7
+                while i < text.len and is_space(text[i])
+                    i += 1
+                if i < text.len and text[i] == '"'
+                    var j = i + 1
+                    while j < text.len and text[j] != '"'
+                        j += 1
+                    if j < text.len and j > i + 1
+                        names.push(text[i + 1..j])
+                        p = j + 1
+                        continue
+        p += 1
+    return names
+
+var include_lists: Map      # file as spelled (case-sensitive) -> *[..]str, its #include names
+var include_paths: Map      # "file|name" (case-sensitive) -> resolved path in text; num 1 when none
+
+# A file's #include names, cached per compile. While the file's stamp is unchanged the memo
+# supplies them, so the file is not read.
+fn includes_of(file: str) -> *[..]str
+    let known = include_lists.get(file) as *[..]str
+    if known != null: return known
+    let list = take(sizeof([..]str)) as *[..]str
+    let stamp = file_stamp_text(file)
+    let remembered = memo_includes(file, stamp)
+    if remembered != null
+        for x in remembered
+            list.push(x)
+    else
+        var names = include_names(shader_text(file))
+        for k in 0..names.len
+            list.push(names[k])
+        names.free()
+        memo_note_includes(file, stamp, list)
+    include_lists.set(keep(file), list)
+    return list
+
+# resolve_include, cached per compile, failures included.
+fn resolve_include_once(file: str, name: str, libraries: *Map) -> str
+    let key = cat3(file, "|", name)
+    let known = include_paths.find(key)
+    if known != null: return known.num == 1 ? null_text() : known.text
+    let path = resolve_include(file, name, libraries)
+    let (s, _) = include_paths.put(key)
+    s.text = path
+    s.num = is_null(path) ? 1 : 0
+    return path
+
+# Every file the shader includes, directly or transitively and from any folder, in breadth-first
+# order without duplicates, so a change to any of them compiles the shader again. A name that does
+# not resolve is skipped and left for DXC to report.
+fn shader_includes(path: str, libraries: *Map) -> [..]str
+    var found: [..]str
+    var seen: Map
+    seen.fold = paths_ignore_case()
+    let first = full_path(path)
+    seen.add(first)
+    var queue: [..]str
+    queue.push(first)
+    var head: i64 = 0
+    while head < queue.len
+        let file = queue[head]
+        head += 1
+        for name in includes_of(file)
+            let next = resolve_include_once(file, name, libraries)
+            if is_null(next) or not seen.add(next): continue
+            found.push(next)
+            queue.push(next)
+    queue.free()
+    free_map(&seen)
+    return found

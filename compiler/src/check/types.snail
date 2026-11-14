@@ -1,0 +1,216 @@
+# Semantic types.
+#
+# Every type struct begins with the fields of Ty, so a *Ty can be cast to the struct its kind
+# names. Composite types are interned (check/type_interning.snail): two types are equal exactly
+# when their pointers are equal.
+
+use base/mem
+use base/map
+
+enum TyKind: u8
+    KPrim
+    KEnum
+    KStruct
+    KPacked
+    KDistinct
+    KArray
+    KSlice
+    KList
+    KFn
+    KCFn
+    KPtr
+    KTuple
+    KVec
+    KMeta
+
+struct Ty
+    kind: TyKind
+    named: str          # the display name: set for primitives, cached by ty_name for composites
+
+# The integer kinds come first: PrimTy.is_int relies on I8..U64 being the lowest values.
+enum PrimKind: u8
+    I8
+    I16
+    I32
+    I64
+    U8
+    U16
+    U32
+    U64
+    Bool
+    F32
+    F64
+    Void
+    Str
+    UntypedInt
+    UntypedFloat
+    Null
+    CStr
+    # The 16-bit floats, IEEE binary16 and bfloat16. Arithmetic on them is computed in f32, and
+    # each result is rounded back to the type.
+    F16
+    BF16
+
+struct PrimTy
+    kind: TyKind
+    named: str
+    prim: PrimKind
+
+    fn is_int() -> bool
+        return prim <= U64 or prim == UntypedInt
+
+    fn is_float() -> bool
+        return prim == F32 or prim == F64 or prim == UntypedFloat or prim == F16 or prim == BF16
+
+    fn is_signed() -> bool
+        return prim == I8 or prim == I16 or prim == I32 or prim == I64 or prim == UntypedInt
+
+    fn bits() -> int
+        match prim
+            I8, U8, Bool: return 8
+            I16, U16, F16, BF16: return 16
+            I32, U32, F32: return 32
+            I64, U64, F64, UntypedInt, UntypedFloat: return 64
+            else: return 0
+
+# The fields every named type (enum, struct, packed, distinct) starts with.
+struct NamedTy
+    kind: TyKind
+    named: str
+    type_name: str
+    decl: *Decl         # its TypeDecl; null for a built-in type
+    methods: Map        # name -> *FnSym
+
+struct EnumMember
+    owner: *EnumTy
+    name: str
+    value: i64
+
+struct EnumTy
+    kind: TyKind
+    named: str
+    type_name: str
+    decl: *Decl
+    methods: Map
+    base: *Ty
+    members: [..]*EnumMember
+
+    fn find(name: str) -> *EnumMember
+        for m in members
+            if m.name == name: return m
+        return null
+
+struct FieldInfo
+    name: str
+    cname: str
+    ty: *Ty
+    align: int          # from @align; 0 for natural alignment
+    is_volatile: bool
+    default: *Expr      # a constant the field starts at instead of zero
+
+struct StructTy
+    kind: TyKind
+    named: str
+    type_name: str
+    decl: *Decl
+    methods: Map
+    fields: [..]*FieldInfo
+    resolved: bool      # its fields are known
+
+    fn find(name: str) -> *FieldInfo
+        for f in fields
+            if f.name == name: return f
+        return null
+
+struct PackedFieldInfo
+    name: str
+    ty: *Ty
+    offset: int         # in bits, from the least significant bit
+    width: int          # in bits
+
+struct PackedTy
+    kind: TyKind
+    named: str
+    type_name: str
+    decl: *Decl
+    methods: Map
+    base: *Ty
+    fields: [..]*PackedFieldInfo
+
+    fn find(name: str) -> *PackedFieldInfo
+        for f in fields
+            if f.name == name: return f
+        return null
+
+# A new name for an existing type, with its own methods.
+#
+# bit_index is set by @bits(T): the value is a set of bit positions of type T, so bit loops,
+# .first, .last and .pop() yield T, and integer operators keep the set's type. is_ordinal is set
+# by @ordinal: adding or subtracting an integer gives the same type, and the difference of two
+# values is a plain integer.
+struct DistinctTy
+    kind: TyKind
+    named: str
+    type_name: str
+    decl: *Decl
+    methods: Map
+    base: *Ty
+    bit_index: *Ty
+    is_ordinal: bool
+
+struct ArrayTy
+    kind: TyKind
+    named: str
+    elem: *Ty
+    length: i64
+    by: *EnumTy         # set for [E]T: one element per member of the enum E, indexed by E
+
+struct SliceTy
+    kind: TyKind
+    named: str
+    elem: *Ty
+
+# A growable list, laid out as a slice followed by its capacity.
+struct ListTy
+    kind: TyKind
+    named: str
+    elem: *Ty
+
+struct PtrTy
+    kind: TyKind
+    named: str
+    elem: *Ty
+
+# A function value (KFn) or a C function pointer (KCFn); both kinds use this struct.
+struct FnTy
+    kind: TyKind
+    named: str
+    params: []*Ty
+    ret: *Ty
+
+struct TupleTy
+    kind: TyKind
+    named: str
+    elems: []*Ty
+
+struct VecTy
+    kind: TyKind
+    named: str
+    elem: *PrimTy
+    lanes: int
+
+# A type used where a value is expected, such as 'Color' in 'Color.Red' or 'u64' in 'u64(x)'. Not
+# interned: each use makes a new one.
+struct MetaTy
+    kind: TyKind
+    named: str
+    type: *Ty
+
+fn meta_of(t: *Ty) -> *Ty
+    let m = take(sizeof(MetaTy)) as *MetaTy
+    m.kind = KMeta
+    m.type = t
+    return m as *Ty
+
+fn meta_type(t: *Ty) -> *Ty
+    return (t as *MetaTy).type

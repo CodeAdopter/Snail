@@ -1,0 +1,423 @@
+# Measures the GPU's math functions (runtime/snail_gpu.h) against the CPU's C library. Each function
+# runs on the GPU over many inputs, special values included, and is compared with the CPU's result
+# computed in f64 and rounded to the function's type. Errors are in ulp; a function fails when its
+# largest error exceeds its bound. The fast_ forms are measured by relative error. tools/test
+# builds this with --lib lib/cuda; without an NVIDIA GPU it prints "no GPU".
+# On a GPU older than the architectures its kernels are built for, it prints "GPU too old".
+
+use cuda/driver
+
+const Count = 200000
+
+const UnaryNames = ["sqrt", "exp", "exp2", "log", "log2", "log10", "sin", "cos", "tan", "asin", "acos", "atan",
+    "sinh", "cosh", "tanh", "erf", "floor", "ceil", "round", "trunc", "rsqrt", "abs"]
+# The largest error each may have, in ulp.
+const UnaryBounds = [0, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 3, 3, 3, 2, 2, 0, 0, 0, 0, 1, 0]
+
+const BinaryNames = ["atan2", "pow", "hypot", "fmod", "copysign", "min", "max"]
+const BinaryBounds = [3, 1, 1, 0, 0, 0, 0]
+
+const DoubleNames = ["exp", "exp2", "log", "log2", "log10", "sqrt", "floor", "fmod", "sin", "cos", "tan", "asin",
+    "acos", "atan", "sinh", "cosh", "tanh", "erf", "atan2", "pow", "hypot", "rsqrt"]
+# The CPU's own f64 erf is up to 2.5 ulp from the exact value (checked with mpmath), so its bound
+# allows for the reference's error.
+const DoubleBounds = [2, 2, 2, 2, 3, 0, 0, 0, 2, 2, 2, 2, 2, 2, 3, 2, 3, 4, 2, 2, 2, 1]
+
+const FastNames = ["fast_exp", "fast_exp2", "fast_log", "fast_log2", "fast_sin", "fast_cos", "fast_tanh", "fast_rsqrt"]
+# The largest relative error each may have, absolute for results below 1. PTX bounds ex2.approx at
+# 2^-22 and tanh.approx at 2^-11; fast_exp adds the rounding of x * log2(e), which grows with |x|.
+const FastBounds = [1.0e-5, 1.0e-6, 1.0e-6, 1.0e-6, 1.0e-6, 1.0e-6, 5.0e-4, 1.0e-6]
+
+@kernel
+fn unary(which: int, n: int, x: *f32, out: *f32)
+    let i = block_index().x * block_size().x + thread_index().x
+    if i >= n: return
+    let v = x[i]
+    var r: f32 = 0.0
+    if which == 0: r = sqrt(v)
+    elif which == 1: r = exp(v)
+    elif which == 2: r = exp2(v)
+    elif which == 3: r = log(v)
+    elif which == 4: r = log2(v)
+    elif which == 5: r = log10(v)
+    elif which == 6: r = sin(v)
+    elif which == 7: r = cos(v)
+    elif which == 8: r = tan(v)
+    elif which == 9: r = asin(v)
+    elif which == 10: r = acos(v)
+    elif which == 11: r = atan(v)
+    elif which == 12: r = sinh(v)
+    elif which == 13: r = cosh(v)
+    elif which == 14: r = tanh(v)
+    elif which == 15: r = erf(v)
+    elif which == 16: r = floor(v)
+    elif which == 17: r = ceil(v)
+    elif which == 18: r = round(v)
+    elif which == 19: r = trunc(v)
+    elif which == 20: r = rsqrt(v)
+    else: r = abs(v)
+    out[i] = r
+
+@kernel
+fn binary(which: int, n: int, x: *f32, y: *f32, out: *f32)
+    let i = block_index().x * block_size().x + thread_index().x
+    if i >= n: return
+    let a = x[i]
+    let b = y[i]
+    var r: f32 = 0.0
+    if which == 0: r = atan2(a, b)
+    elif which == 1: r = pow(a, b)
+    elif which == 2: r = hypot(a, b)
+    elif which == 3: r = fmod(a, b)
+    elif which == 4: r = copysign(a, b)
+    elif which == 5: r = min(a, b)
+    else: r = max(a, b)
+    out[i] = r
+
+@kernel
+fn double(which: int, n: int, x: *f64, y: *f64, out: *f64)
+    let i = block_index().x * block_size().x + thread_index().x
+    if i >= n: return
+    let v = x[i]
+    var r: f64 = 0.0
+    if which == 0: r = exp(v)
+    elif which == 1: r = exp2(v)
+    elif which == 2: r = log(v)
+    elif which == 3: r = log2(v)
+    elif which == 4: r = log10(v)
+    elif which == 5: r = sqrt(v)
+    elif which == 6: r = floor(v)
+    elif which == 7: r = fmod(v, y[i])
+    elif which == 8: r = sin(v)
+    elif which == 9: r = cos(v)
+    elif which == 10: r = tan(v)
+    elif which == 11: r = asin(v)
+    elif which == 12: r = acos(v)
+    elif which == 13: r = atan(v)
+    elif which == 14: r = sinh(v)
+    elif which == 15: r = cosh(v)
+    elif which == 16: r = tanh(v)
+    elif which == 17: r = erf(v)
+    elif which == 18: r = atan2(v, y[i])
+    elif which == 19: r = pow(v, y[i])
+    elif which == 20: r = hypot(v, y[i])
+    else: r = rsqrt(v)
+    out[i] = r
+
+@kernel
+fn fast(which: int, n: int, x: *f32, out: *f32)
+    let i = block_index().x * block_size().x + thread_index().x
+    if i >= n: return
+    let v = x[i]
+    var r: f32 = 0.0
+    if which == 0: r = fast_exp(v)
+    elif which == 1: r = fast_exp2(v)
+    elif which == 2: r = fast_log(v)
+    elif which == 3: r = fast_log2(v)
+    elif which == 4: r = fast_sin(v)
+    elif which == 5: r = fast_cos(v)
+    elif which == 6: r = fast_tanh(v)
+    else: r = fast_rsqrt(v)
+    out[i] = r
+
+# ---- the CPU's answers ---------------------------------------------------------------------
+
+fn unary_reference(which: int, v: f32) -> f32
+    let d = v as f64
+    if which == 0: return sqrt(d) as f32
+    if which == 1: return exp(d) as f32
+    if which == 2: return exp2(d) as f32
+    if which == 3: return log(d) as f32
+    if which == 4: return log2(d) as f32
+    if which == 5: return log10(d) as f32
+    if which == 6: return sin(d) as f32
+    if which == 7: return cos(d) as f32
+    if which == 8: return tan(d) as f32
+    if which == 9: return asin(d) as f32
+    if which == 10: return acos(d) as f32
+    if which == 11: return atan(d) as f32
+    if which == 12: return sinh(d) as f32
+    if which == 13: return cosh(d) as f32
+    if which == 14: return tanh(d) as f32
+    if which == 15: return erf(d) as f32
+    if which == 16: return floor(v)
+    if which == 17: return ceil(v)
+    if which == 18: return round(v)
+    if which == 19: return trunc(v)
+    if which == 20: return (1.0 / sqrt(d)) as f32
+    return abs(v)
+
+fn binary_reference(which: int, a: f32, b: f32) -> f32
+    if which == 0: return atan2(a as f64, b as f64) as f32
+    if which == 1: return pow(a as f64, b as f64) as f32
+    if which == 2: return hypot(a as f64, b as f64) as f32
+    if which == 3: return fmod(a, b)
+    if which == 4: return copysign(a, b)
+    if which == 5: return min(a, b)
+    return max(a, b)
+
+fn double_reference(which: int, v: f64, w: f64) -> f64
+    if which == 0: return exp(v)
+    if which == 1: return exp2(v)
+    if which == 2: return log(v)
+    if which == 3: return log2(v)
+    if which == 4: return log10(v)
+    if which == 5: return sqrt(v)
+    if which == 6: return floor(v)
+    if which == 7: return fmod(v, w)
+    if which == 8: return sin(v)
+    if which == 9: return cos(v)
+    if which == 10: return tan(v)
+    if which == 11: return asin(v)
+    if which == 12: return acos(v)
+    if which == 13: return atan(v)
+    if which == 14: return sinh(v)
+    if which == 15: return cosh(v)
+    if which == 16: return tanh(v)
+    if which == 17: return erf(v)
+    if which == 18: return atan2(v, w)
+    if which == 19: return pow(v, w)
+    if which == 20: return hypot(v, w)
+    return 1.0 / sqrt(v)
+
+fn fast_reference(which: int, v: f32) -> f64
+    let d = v as f64
+    if which == 0: return exp(d)
+    if which == 1: return exp2(d)
+    if which == 2: return log(d)
+    if which == 3: return log2(d)
+    if which == 4: return sin(d)
+    if which == 5: return cos(d)
+    if which == 6: return tanh(d)
+    return 1.0 / sqrt(d)
+
+# ---- inputs ----------------------------------------------------------------------------------
+
+var seed: u64 = 0x9E3779B97F4A7C15
+
+fn next() -> u64
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    return seed
+
+# Uniform in [lo, hi).
+fn uniform(lo: f64, hi: f64) -> f64
+    return lo + (hi - lo) * ((next() >> 11) as f64 / 9007199254740992.0)
+
+# A positive number spread evenly over the powers of two from 2^lo to 2^hi.
+fn spread(lo: f64, hi: f64) -> f64
+    return exp2(uniform(lo, hi))
+
+const Special = [0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 2.0, -2.0, 0.25, 1e-30, -1e-30, 1e30, -1e30, 3.0, -3.0, 10.0]
+
+fn special_f32(i: int) -> f32
+    if i < Special.len: return Special[i] as f32
+    if i == Special.len: return f32.from_bits(0x7F800000)
+    if i == Special.len + 1: return f32.from_bits(0xFF800000)
+    if i == Special.len + 2: return f32.from_bits(0x7FC00000)
+    if i == Special.len + 3: return f32.from_bits(1)            # the smallest subnormal
+    if i == Special.len + 4: return f32.from_bits(0x007FFFFF)   # the largest subnormal
+    return f32.from_bits(0x7F7FFFFF)                            # the largest finite
+
+const SpecialCount = 22
+
+fn unary_input(which: int, i: int) -> f32
+    if i < SpecialCount: return special_f32(i)
+    let k = i % 4
+    if which == 0 or which == 20: return spread(-149.0, 127.0) as f32
+    if which == 1: return uniform(-104.0, 89.0) as f32
+    if which == 2: return uniform(-151.0, 129.0) as f32
+    if which >= 3 and which <= 5: return spread(-149.0, 128.0) as f32
+    if which >= 6 and which <= 8
+        if k == 0: return uniform(-1.0, 1.0) as f32
+        if k == 1: return uniform(-8192.0, 8192.0) as f32
+        return uniform(-1048576.0, 1048576.0) as f32
+    if which == 9 or which == 10: return uniform(-1.0, 1.0) as f32
+    if which == 11: return (k < 2 ? spread(-30.0, 30.0) : 0.0 - spread(-30.0, 30.0)) as f32
+    if which == 12 or which == 13: return uniform(-90.0, 90.0) as f32
+    if which == 14: return uniform(-12.0, 12.0) as f32
+    if which == 15: return uniform(-5.0, 5.0) as f32
+    return uniform(-1000.0, 1000.0) as f32
+
+fn binary_inputs(which: int, i: int) -> (f32, f32)
+    if i < SpecialCount * SpecialCount / 2
+        return special_f32(i % SpecialCount), special_f32(i / SpecialCount % SpecialCount)
+    let sign = next() & 1 == 0 ? 1.0 : -1.0
+    if which == 1
+        if i % 3 == 0: return (sign * uniform(0.0, 8.0)) as f32, ((next() % 41) as f64 - 20.0) as f32
+        return spread(-20.0, 20.0) as f32, uniform(-30.0, 30.0) as f32
+    if which == 3: return (sign * spread(-40.0, 40.0)) as f32, spread(-40.0, 40.0) as f32
+    return (sign * spread(-60.0, 60.0)) as f32, (0.0 - sign * spread(-60.0, 60.0)) as f32
+
+fn double_inputs(which: int, i: int) -> (f64, f64)
+    if which == 0: return uniform(-745.0, 709.0), 0.0
+    if which == 1: return uniform(-1075.0, 1023.0), 0.0
+    if which >= 2 and which <= 5: return spread(-1074.0, 1023.0), 0.0
+    if which == 6: return uniform(-1.0e15, 1.0e15), 0.0
+    if which == 7: return uniform(-1.0e12, 1.0e12), spread(-30.0, 30.0)
+    let two = which >= 18 and which <= 20
+    # Special values first, alone or paired, as for f32.
+    if not two and i < SpecialCount: return special_f32(i) as f64, 0.0
+    if two and i < SpecialCount * SpecialCount
+        return special_f32(i % SpecialCount) as f64, special_f32(i / SpecialCount) as f64
+    let k = i % 4
+    let sign = next() & 1 == 0 ? 1.0 : -1.0
+    # sin, cos and tan: small arguments, then the three reductions (Cody and Waite with one or more
+    # parts, and Payne and Hanek beyond 2^20 pi/2).
+    if which >= 8 and which <= 10
+        if k == 0: return uniform(-1.0, 1.0), 0.0
+        if k == 1: return uniform(-1.0e6, 1.0e6), 0.0
+        if k == 2: return uniform(-1.0e15, 1.0e15), 0.0
+        return sign * spread(20.0, 1023.0), 0.0
+    if which == 11 or which == 12: return k == 0 ? sign * spread(-60.0, 0.0) : uniform(-1.0, 1.0), 0.0
+    if which == 13: return sign * spread(-60.0, 80.0), 0.0
+    if which == 14 or which == 15
+        if k == 0: return uniform(-1.0, 1.0), 0.0
+        if k == 1: return sign * spread(-60.0, 0.0), 0.0
+        return uniform(-712.0, 712.0), 0.0
+    if which == 16: return k == 0 ? sign * spread(-60.0, 0.0) : uniform(-25.0, 25.0), 0.0
+    if which == 17: return k == 0 ? sign * spread(-60.0, 0.0) : uniform(-7.0, 7.0), 0.0
+    if which == 18: return sign * spread(-80.0, 80.0), (0.0 - sign) * spread(-80.0, 80.0)
+    if which == 19
+        # Integer and fractional powers, and x near 1 with large y, where y log2 x needs every bit.
+        if k == 0: return sign * uniform(0.0, 8.0), ((next() % 61) as f64 - 30.0)
+        if k == 1: return 1.0 + uniform(-1.0e-3, 1.0e-3), uniform(-6.0e5, 6.0e5)
+        if k == 2: return spread(-1000.0, 1000.0), uniform(-1.0, 1.0)
+        return spread(-20.0, 20.0), uniform(-30.0, 30.0)
+    if which == 20: return sign * spread(-600.0, 600.0), spread(-600.0, 600.0)
+    return spread(-1074.0, 1023.0), 0.0
+
+fn fast_input(which: int) -> f32
+    if which == 0: return uniform(-80.0, 80.0) as f32
+    if which == 1: return uniform(-120.0, 120.0) as f32
+    if which == 2 or which == 3 or which == 7: return spread(-120.0, 120.0) as f32
+    if which == 4 or which == 5: return uniform(-3.14159265, 3.14159265) as f32
+    return uniform(-10.0, 10.0) as f32
+
+# ---- ulp distance ----------------------------------------------------------------------------
+
+# A float's position among all floats, so adjacent floats are one apart; -0 and +0 are both 0.
+fn place(x: f32) -> i64
+    let b = x.bits as i64
+    return b >= 0x80000000 ? 0x80000000 - b : b
+
+fn place64(x: f64) -> i64
+    let b = x.bits as i64
+    return b < 0 ? (0 - 0x7FFFFFFFFFFFFFFF - 1) - b : b
+
+# How many floats apart a and b are: 0 when equal or both NaN, a huge number when only one is NaN.
+fn ulps(a: f32, b: f32) -> i64
+    if a != a or b != b: return a != a and b != b ? 0 : 1000000000
+    if a == b: return 0
+    return abs(place(a) - place(b))
+
+fn ulps64(a: f64, b: f64) -> i64
+    if a != a or b != b: return a != a and b != b ? 0 : 1000000000
+    if a == b: return 0
+    return abs(place64(a) - place64(b))
+
+fn main()
+    let (gpu, ok) = gpu_open(0)
+    if not ok
+        print("no GPU")
+        return
+    if not can_load(gpu_code())
+        print("GPU too old")
+        return
+    var code = load_module(gpu_code())
+    let x = alloc[f32](Count)
+    let y = alloc[f32](Count)
+    let out = alloc[f32](Count)
+    var dx = device_alloc(Count * 4)
+    var dy = device_alloc(Count * 4)
+    var dout = device_alloc(Count * 4)
+    let blocks = (Count + 255) / 256
+
+    for which in 0..UnaryNames.len
+        for i in 0..Count
+            x[i] = unary_input(which, i)
+        upload(dx, x, Count * 4)
+        launch(&code, blocks, 256, 0, gpu_args(unary, which, Count, dx, dout))
+        download(out, dout, Count * 4)
+        var worst: i64 = 0
+        var at = 0
+        for i in 0..Count
+            let e = ulps(out[i], unary_reference(which, x[i]))
+            if e > worst
+                worst = e
+                at = i
+        let name = UnaryNames[which]
+        if worst <= UnaryBounds[which]
+            print("{name}: ok, at most {worst} ulp")
+        else
+            print("{name}: {worst} ulp at {x[at]:.9e}: gpu {out[at]:.9e}, cpu {unary_reference(which, x[at]):.9e}")
+
+    for which in 0..BinaryNames.len
+        for i in 0..Count
+            let (a, b) = binary_inputs(which, i)
+            x[i] = a
+            y[i] = b
+        upload(dx, x, Count * 4)
+        upload(dy, y, Count * 4)
+        launch(&code, blocks, 256, 0, gpu_args(binary, which, Count, dx, dy, dout))
+        download(out, dout, Count * 4)
+        var worst: i64 = 0
+        var at = 0
+        for i in 0..Count
+            let e = ulps(out[i], binary_reference(which, x[i], y[i]))
+            if e > worst
+                worst = e
+                at = i
+        let name = BinaryNames[which]
+        if worst <= BinaryBounds[which]
+            print("{name}: ok, at most {worst} ulp")
+        else
+            print("{name}: {worst} ulp at ({x[at]:.9e}, {y[at]:.9e}): gpu {out[at]:.9e}, cpu {binary_reference(which, x[at], y[at]):.9e}")
+
+    let dxs = alloc[f64](Count)
+    let dys = alloc[f64](Count)
+    let douts = alloc[f64](Count)
+    var ddx = device_alloc(Count * 8)
+    var ddy = device_alloc(Count * 8)
+    var ddout = device_alloc(Count * 8)
+    for which in 0..DoubleNames.len
+        for i in 0..Count
+            let (a, b) = double_inputs(which, i)
+            dxs[i] = a
+            dys[i] = b
+        upload(ddx, dxs, Count * 8)
+        upload(ddy, dys, Count * 8)
+        launch(&code, blocks, 256, 0, gpu_args(double, which, Count, ddx, ddy, ddout))
+        download(douts, ddout, Count * 8)
+        var worst: i64 = 0
+        var at = 0
+        for i in 0..Count
+            let e = ulps64(douts[i], double_reference(which, dxs[i], dys[i]))
+            if e > worst
+                worst = e
+                at = i
+        let name = DoubleNames[which]
+        if worst <= DoubleBounds[which]
+            print("f64 {name}: ok, at most {worst} ulp")
+        else
+            print("f64 {name}: {worst} ulp at ({dxs[at]:.17e}, {dys[at]:.17e}): gpu {douts[at]:.17e}, cpu {double_reference(which, dxs[at], dys[at]):.17e}")
+
+    for which in 0..FastNames.len
+        for i in 0..Count
+            x[i] = fast_input(which)
+        upload(dx, x, Count * 4)
+        launch(&code, blocks, 256, 0, gpu_args(fast, which, Count, dx, dout))
+        download(out, dout, Count * 4)
+        # Relative error, or absolute error where the result is below 1 in magnitude.
+        var worst: f64 = 0.0
+        for i in 0..Count
+            let want = fast_reference(which, x[i])
+            let scale = max(abs(want), 1.0)
+            worst = max(worst, abs(out[i] as f64 - want) / scale)
+        if worst <= FastBounds[which]
+            print("{FastNames[which]}: ok, largest error {worst:.1e}")
+        else
+            print("{FastNames[which]}: largest error {worst:.1e}, above {FastBounds[which]:.1e}")
+    gpu_sync()
+    print("done")

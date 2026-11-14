@@ -1,0 +1,216 @@
+# Compiler internals
+
+This document describes how `snailc` turns Snail source into an executable: its stages, the data
+structures they share, and the rules the generated C follows. It is for people changing the
+compiler. The source is in `compiler/src`, organized by subsystem as listed in
+[CONTRIBUTING.md](../CONTRIBUTING.md), and each file starts with a comment describing its part.
+
+```
+use graph ──► lex and parse ──► check ──► emit C ──► clang ──► executable
+ driver/        syntax/          check/     emit/      driver/
+```
+
+## Stages
+
+### Command line and configuration
+
+`main.snail` reads the command, the target and the options, and loads the project's `snail.toml`
+and any `library.toml` files (`driver/project.snail`, `driver/options.snail`). Without `-c`,
+`serve`, a release-only option (`--pgo`, `--universal`, `--opt`, `--symbols`) or a tune build
+selects a release build; `run` and `build` otherwise make a debug build.
+
+### Loading
+
+`driver/program.snail` loads the main file and, recursively, every file its `use` lines name.
+A file is loaded after the files it uses, so the file list is in dependency order and `init`
+blocks run dependencies first. Reaching a file that is still being loaded is a `use` cycle, which
+is an error. `use_target` resolves a path against the using file's root or, when its first
+segment names a mounted library, inside that library; a file reached through a path starting with
+`../` becomes a root of its own. Opening a file costs much more than reading it, so
+`driver/read_ahead.snail` opens and reads upcoming files on worker threads while the loader
+parses.
+
+### Lexing and parsing
+
+The lexer (`syntax/lexer.snail`) turns indentation into `Indent` and `Dedent` tokens and ignores
+line breaks inside brackets. Positions are 1-based lines and columns, with columns counted in
+UTF-16 code units as editors report them. String escapes are left undecoded for the parser, so it
+can tell an escaped `\{` from an interpolation.
+
+The parser is recursive descent, split by grammar area through `extend Parser`
+(`syntax/parse_*.snail`). Operator precedence follows Python: bitwise operators bind tighter than
+comparisons. The result is a syntax tree per file (`SourceFile`), allocated zeroed in the arena.
+
+### Checking
+
+`check_program` (`check/checker.snail`) processes declarations in phases, so declarations may
+refer to each other in any order:
+
+1. Every type name.
+2. Constant names. Constant values are resolved on demand, so a constant may use one declared
+   later.
+3. Type bodies: enums, then distinct types, then packed types, then structs, since array lengths
+   and packed field widths depend on enum members and base types. Type attributes come after.
+4. Function signatures (free functions, methods, externs), globals and `init` blocks.
+5. Constant values, then the HLSL headers that `@hlsl` declarations write and the shader cache
+   keys (computed on every core, see below), then global initializers, field defaults and every
+   function body.
+
+The checker resolves every name and type and records the results in the syntax tree, which the
+emitter reads. It also folds constants and runs functions whose body is a single `return` when
+their arguments are constant (`check/eval.snail`).
+
+A function with compile-time parameters is checked once, with those parameters treated as typed
+constants of unknown value. Errors that only one instantiation has can therefore surface first in
+clang; `snailc check` runs clang over the generated C for this reason (see Diagnostics).
+
+### Emission
+
+`emit_program` (`emit/emitter.snail`) writes the whole program as C. Only code reachable from
+`main` and the `init` blocks is emitted:
+
+1. `require` (`emit/functions.snail`) creates the instance of `main` and of each `init` block
+   and queues it.
+2. Global initializers and struct and array constant initializers are built.
+3. The queue is drained: emitting a body calls `require` for each function it calls, which queues
+   new instances.
+4. The program text is assembled (see Layout of the generated C).
+
+Composite types are recorded with `need_type` as the code that uses them is written.
+`emit_types` (`emit/c_types.snail`) then defines every declared named type, used or not, and every
+recorded type, each after the types it contains. The GPU C defines only the types its code uses.
+
+Debug builds take a different final step: `split_program` (`emit/split.snail`) writes the same
+program as one shared header and many C files, grouped by source file, so each compiles on its own
+core and unchanged files are not recompiled.
+
+### Building
+
+A release build (`driver/builder.snail`) compiles the C as one file with clang (`-O2` by default)
+and links it. `--pgo` builds an instrumented executable, runs it with the training arguments and
+rebuilds with the profile. `--universal` compiles the program once per CPU level, each copy with
+its `main` renamed `sn_main_<name>`, and adds a dispatcher that picks a copy at startup; the copies
+share embedded files.
+
+A debug build (`driver/debug_build.snail`) compiles the shared header into a precompiled header,
+compiles the C files at `-O0` in parallel, and links with lld. Bounds checks report the Snail
+line through `#line` directives.
+
+## Caching
+
+Build steps are skipped when their inputs are unchanged (`driver/build_stamps.snail`). A step's key
+is the SHA-256 of its inputs, such as the C text, the flags and the clang executable's identity.
+Its stamp file holds the key followed by the size and write time of every file the step read, so
+the step reruns when any of them changes.
+
+A whole build is skipped before anything is compiled when its manifest still holds
+(`driver/manifest.snail`): every folder the compile listed has the same names, every file it read
+has the same size and write time, the environment is unchanged, and every step's stamp holds.
+`lib/base/sys.snail` records these inputs as the compiler reads them.
+
+PTX for GPU code and DXIL for shaders are cached in the local data folder, keyed in the same way
+(see GPU code and Shaders).
+
+## Core data structures
+
+| Structure | Defined in | Notes |
+|---|---|---|
+| `Pos` | `lib/base/error.snail` | File index, line and column. File id 0 means no file. |
+| Syntax tree nodes | `syntax/ast_*.snail` | Node families share a common prefix of fields, so a family pointer can be cast to the node type its `kind` names. The checker fills in each expression's type and resolution. |
+| `Ty` and its kinds | `check/types.snail` | Every type struct begins with the fields of `Ty`. Composite types (arrays, slices, lists, pointers, functions, tuples, vectors) are interned (`check/type_interning.snail`), so type equality is pointer equality. Untyped integer and float constants have their own types until they take a concrete one. |
+| Symbols | `check/symbols.snail` | `FnSym`, `LocalSym`, `GlobalSym` and `ConstSym`, each with the C name the emitter uses. |
+| `Value` | `check/symbols.snail` | A compile-time value: 64 raw bits for integers and bools, an `f64` for floats. A null `ty` means the value is not known at compile time. |
+| `Checker` (`ck`) | `check/checker.snail` | The checker's global state: the files, the maps from names to types, functions, globals and constants, and their declaration order. |
+| `Emitter` (`em`) | `emit/emitter.snail` | The emitter's global state, including the instance table and the queue of instances to emit. |
+| `Instance` | `emit/emitter.snail` | One C function: a Snail function with one set of compile-time argument values, keyed by the function's C name and those values. |
+
+Memory comes from a bump arena that is never freed (`lib/base/mem.snail`): a compile is one
+short-lived run, so allocation is a pointer increment. Text built in the arena carries a trailing
+zero byte, so any result can be passed to C. `[..]T` lists grow where a size is not known in
+advance. `base/map` iterates in insertion order, which the determinism rules below depend on.
+
+## Compile-time parameters
+
+A function such as `fn step[along: Axis](mask: u64)` gets one instance per set of compile-time
+argument values used. The instance's C name appends each value to the function's name
+(`step__Horizontal`; an integer is written with `m` for a minus sign), and the values are
+substituted as constants, so the checker's folding and the emitter remove branches that cannot
+run. Compile-time parameters may be integers, bools or enums.
+
+A compile-time argument known only at run time must be a bool or an enum. The call becomes a `?:`
+chain comparing the argument with each possible value, and an argument that contains a call is
+held in a temporary first, so it is evaluated once (`dispatch` in `emit/calls.snail`).
+
+## Layout of the generated C
+
+A release build's C file contains, in order:
+
+1. The C headers named by `extern include`, each once, in first-seen order. They come before the
+   runtime so its short type names (`i64`, `u8`, `str`) do not affect how the headers parse.
+2. The runtime prelude: `runtime/snail.h`, plus `snail_lists.h`, `snail_simd.h` and
+   `snail_sort.h` when the program uses lists, the SIMD built-ins or `sort`.
+3. Type definitions, preceded by `runtime/snail_half.h` when the program uses `f16` or `bf16`, then
+   a `_Static_assert` for each value that Snail declares for a C constant.
+4. Globals, string, array and struct constants, and embedded files and shaders.
+5. Prototypes of every instance, then lambdas, then the function bodies.
+6. Startup code: `sn_init`, which runs the global initializers that are not constant and then the
+   `init` blocks, and the C `main`, which calls `sn_start`, `sn_init` and the program's `main`, then
+   flushes buffered output.
+
+Other properties of the generated C:
+
+- **Names.** Functions, methods, globals and constants are named `snl_` and their Snail name
+  (`snl_search`, `snl_Board_moves`), since any other name may be declared by some C header on some
+  platform; the runtime's own names start with `sn_`. Locals, parameters and fields keep their
+  Snail names unless they collide with a C keyword or a macro from the standard headers, in which
+  case `_` is appended (`emit/c_names.snail`).
+- **Evaluation order.** C leaves the order of call arguments, compound literal fields and operator
+  operands unspecified, so values that precede a call with side effects are held in temporaries,
+  in source order (`emit/evaluation_order.snail`).
+- **Arrays as values.** C cannot return or assign an array, so an array-valued result is wrapped
+  in a single-field struct (`emit/array_values.snail`).
+- **Function values.** A function value is a C function and an environment pointer; a lambda
+  becomes a static C function that receives its captured variables through an environment struct
+  on the stack (`emit/lambdas.snail`).
+- **`defer` and `with`.** Deferred code is written out at every exit from its block
+  (`emit/statements.snail`).
+
+### Determinism
+
+The generated C must be identical for identical input. Temporaries (`_z1`, `_z2`, ...) are
+numbered per function in the order the C text is produced, and types are recorded in that order
+too. Code that builds C from several pieces that produce temporaries must therefore produce them
+in a fixed order: pass them as separate arguments to `cat3`..`cat12`, which Snail evaluates left
+to right, not as items of an array literal passed to `cat`. Never iterate a container in an order
+that depends on addresses or hashing.
+
+## GPU code
+
+GPU C comes from a second pass of the emitter over the same checked program, with `em.device` set
+and the emitter state of the CPU program saved and restored around it (`emit/device.snail`). The
+pass starts from the `@kernel` functions, uses `runtime/snail_gpu.h` as its prelude, and reports
+anything that needs the operating system or the CPU's C library as an error at its Snail line.
+Which functions run on the GPU is known only at this point, so these rules are enforced here
+rather than in the checker. clang compiles the GPU C to PTX, which `gpu_code()` embeds. See
+[gpu.md](gpu.md).
+
+## Shaders
+
+Before function bodies are checked, the `shader()` calls whose arguments are literals are
+collected from the syntax tree and their cache keys computed on every core
+(`gpu/shader_keys.snail`). A key covers the shader's text, every HLSL file in its folder and every
+file it includes, the entry point, the stage and the DXC binary. A shader missing from the cache
+is compiled with DXC when the checker reaches its call, and its resource counts are read from
+DXC's listing (`gpu/shader_compile.snail`). See [shaders.md](shaders.md).
+
+## Diagnostics
+
+`fail` (`lib/base/error.snail`) reports an error at a Snail position and exits, so a compile stops
+at the first error. Inside `try_call`, `fail` instead returns to the caller of `try_call`;
+`snailc check`, the auxiliary commands and one step of the checker use it to recover. Its state is
+process-wide, so only one thread at a time may use it.
+
+`snailc check` (`driver/check_command.snail`) runs the front end and then clang over the generated
+C, syntax and types only, with `#line` directives so clang's errors name Snail lines. When clang
+rejects a build, the program is compiled again with `#line` directives and checked, so the errors
+are also shown at their Snail lines.

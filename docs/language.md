@@ -1,0 +1,536 @@
+# The Snail language
+
+This is the reference for the language as implemented by `snailc` 0.1. For commands, project
+files and build options, see [tooling.md](tooling.md). For calling C libraries, see
+[c-interop.md](c-interop.md); for embedded files and shaders, see [shaders.md](shaders.md).
+
+- [Source layout](#source-layout)
+- [Values and variables](#values-and-variables)
+- [Types](#types)
+- [Operators](#operators)
+- [Evaluation order](#evaluation-order)
+- [Statements](#statements)
+- [Functions](#functions)
+- [Compile-time code](#compile-time-code)
+- [Strings and printing](#strings-and-printing)
+- [SIMD vectors](#simd-vectors)
+- [Threads and atomics](#threads-and-atomics)
+- [Attributes](#attributes)
+- [Built-in functions](#built-in-functions)
+- [Tune builds](#tune-builds)
+
+## Source layout
+
+- Blocks are delimited by indentation, using spaces only. There are no braces and no semicolons.
+- A block holding one simple statement may follow its header after a colon:
+  `if count == 0: return`.
+- `#` starts a comment that runs to the end of the line.
+- Inside parentheses or brackets an expression may continue on the next line.
+- Each file lists the files it depends on with `use`: `use geometry/vector`. Dependencies are
+  loaded first. All files share one namespace, so names must be unique across a program
+  (`snailc names` reports clashes; see [tooling.md](tooling.md)).
+- A `use` path is resolved from the root of the file it is written in: the main file's folder, or
+  the root folder of the library the file belongs to. `use math/vec3` reads `math/vec3.snail`
+  from that root, wherever the using file sits. When the first segment names a mounted library,
+  the path continues inside that library: `use engine/gpu/device`. A leading `..` steps above the
+  root (`use ../shared/config`), and a file reached that way resolves its own `use` paths from
+  its own folder.
+
+## Values and variables
+
+```snail
+let x = 5                  # immutable binding
+var n: u64 = 0             # mutable variable
+const limit = table_size() # known at compile time and folded wherever it is used
+```
+
+Every variable starts zeroed: numbers, structs, tuples and arrays of any size. A buffer that hot
+code fills before reading can skip the initialization:
+
+```snail
+var scratch: [4096]u8 = undefined   # contents are unspecified until written
+```
+
+An integer constant written without a type becomes `int` when it fits, else `i64` (`u64` above
+that range), so `let big = 0x123456789A` keeps every bit. A float constant on its own becomes
+`f64`; next to a float of another type it takes that type (see [Operators](#operators)).
+
+A struct built entirely from constants is itself a constant: `const Up = Vec3(0.0, 1.0, 0.0)`. It
+becomes a C `static const`, and its fields may be other constants, struct constants, text, arrays
+of constants and slices of constant arrays. Array and tuple constants may hold the same, so a
+table such as `const Steps = [(1, 2.5), (3, 4.5)]` is initialized data in the executable rather
+than something built at startup.
+
+## Types
+
+### Primitive types
+
+`i8 i16 int (= i32) i64 u8 u16 u32 u64 bool f32 f64 f16 bf16 str cstr`.
+
+Integers convert implicitly among themselves, truncating as in C. Converting to an enum or a
+packed type requires `as`. A byte slice and a `str` have the same representation (pointer and
+length), so `buf[0..n] as str` reads bytes as text and `name as []u8` gives the bytes of a text.
+
+`f16` (IEEE half precision) and `bf16` (bfloat16, the upper 16 bits of an f32) are 16-bit
+floating-point types for storage and for GPU code. Arithmetic on them is done in f32: each
+operation converts its operands, computes in f32 (in f64 when an operand is `f64`) and rounds the
+result back to the 16-bit type, to nearest with ties to even, so the CPU and the GPU produce the
+same bits. An operation that mixes `f16` and `bf16` gives an `f32`. An untyped constant next to
+either type takes that type. Both convert to and from the other number types implicitly or with
+`as`, and a conversion from `f64` rounds directly rather than through `f32`. `x.bits` gives the
+bits as a `u16` and `f16.from_bits(n)` converts them back; printing shows the value. The math
+built-ins, `abs`, `min`, `max` and `clamp` accept them, and so do the atomics: `atomic_load`,
+`atomic_store`, `atomic_swap` and `atomic_cas` move and compare the bits, and `atomic_add`
+rounds as `+` does. Vectors of them, such as `f16x8`, are described under SIMD vectors.
+
+### Enums
+
+```snail
+enum Axis: u8
+    Horizontal
+    Vertical
+
+    fn other() -> Axis
+        return (self ^ 1) as Axis
+```
+
+Members are numbered from 0 unless given values (`Capture = 4`). A member may be written without
+its enum's name wherever the type is clear from context (`axis == Vertical`, `match` arms,
+arguments), and anywhere its name is unique among all enums. Printing an enum prints its member's
+name. `E.count` is the number of members.
+
+### Structs and unions
+
+```snail
+struct Particle
+    position: Vec3
+    velocity: Vec3
+    bounce: f64 = 1.0          # a default, used wherever a Particle is created without it
+    alive: bool
+
+    fn speed() -> f64
+        return velocity.length  # fields need no 'self.'
+```
+
+- A struct literal takes fields by position or by name: `Point(1, 2)`, `Point(y: 2, x: 1)`. A
+  literal ending in `..value` copies the fields it does not name from `value`:
+  `Style(width: 3, ..base)`. The value after `..` is evaluated first.
+- A field default is a constant used by constructors that omit the field, by variables and
+  globals without an initializer, by `new`, `alloc`, and by a list's new items, so a forgotten
+  field never silently becomes 0.
+- `union` declares a type whose fields share storage, as large as its largest field. It is meant
+  to sit beside an enum recording which field is live. `Shape(circle: c)` builds one from one
+  field; reading another field reinterprets the same bytes, as in C.
+
+### Packed types
+
+A packed type stores several fields in one integer, with the shifting and masking generated by the
+compiler:
+
+```snail
+packed Cell: u16
+    x: u8 : 6        # bits 0-5
+    y: u8 : 6        # bits 6-11
+    shape: Shape : 4 # bits 12-15
+```
+
+`Cell(3, 4, Dot)` builds one and `cell.y` reads a field. Signed fields are sign-extended when
+read.
+
+### Distinct types
+
+`type Name = Base` creates a new type with the representation of `Base` and its own methods:
+
+```snail
+type Port = u16
+    static fn default() -> Port
+        return 8080
+```
+
+Integers convert implicitly to and from a distinct integer type. Arithmetic between two values of
+the same distinct type, or with an untyped constant, keeps the type.
+
+Three attributes refine how a distinct type behaves. They cost nothing at run time.
+
+**`@bits(T)`** makes an unsigned distinct type a set of bit positions of type `T` (an integer,
+enum or distinct integer type). Loops over its set bits, `.first`, `.last` and `.pop()` yield `T`,
+and operators combining it with plain integers keep the set type:
+
+```snail
+enum Permission: u8
+    Read
+    Write
+    Execute
+
+@bits(Permission)
+type Permissions = u8
+
+for p in granted          # p is a Permission
+    print("{p}")
+```
+
+**`@ordinal`** makes a distinct integer type a position: adding or subtracting an integer gives
+the same type, and subtracting two values gives a plain integer (a distance):
+
+```snail
+@ordinal
+type Line = i32
+
+let next = start + 3      # a Line
+let span = next - start   # an int
+```
+
+**`@display`** on a method with no arguments that returns `str` makes `print`, `write`, `format`
+and string interpolation show values of the type through that method. A format spec naming a
+conversion (`{value:x}`) prints the underlying number instead:
+
+```snail
+type Celsius = i32
+    @display
+    fn reading() -> str
+        return self < 0 ? "freezing" : "above freezing"
+```
+
+### Arrays, slices and lists
+
+- `[N]T` is a fixed-size array; `[E]T`, where `E` is an enum, has one element per member and is
+  indexed by `E`. Arrays copy by value: `let b = a`. A function may return an array; the result
+  lasts until the end of its statement, so it may be stored, indexed, iterated or passed, but not
+  sliced or pointed into.
+- `[]T` is a slice (pointer and length).
+- `[..]T` is a list that grows as items are pushed. A zeroed list is empty, so lists need no setup
+  as locals or fields. Methods: `push(v)`, `pop()`, `add()` (a pointer to a new zeroed item),
+  `remove(i)` (preserves order, returns the item), `resize(n)`, `reserve(n)`, `clear()` (keeps
+  capacity), `free()` and `sort()`. Lists index, slice and iterate like slices, expose `len`,
+  `cap` and `ptr`, and pass wherever a slice of their items is expected. Copying a list copies its
+  handle, not its items. A pointer from `add()` is valid until the list next grows.
+- An index expression or assigned value that calls a function is evaluated before the list's
+  storage is located, so a call that grows the list is safe there.
+- An array literal takes the element type expected where it is used (`total([0.5, 1.0])` passes
+  `f32` values to a `[]f32` parameter), otherwise its first item's type. Literals nest:
+  `[[1, 2], [3, 4]]`.
+
+### Pointers
+
+`*T` is a pointer. Pointers dereference automatically on `.` and in `for`, and a list or slice
+reached through a pointer indexes and measures like the list itself. `new T` allocates a zeroed,
+cache-line-aligned `T`.
+
+### Tuples
+
+`fn divide(a: int, b: int) -> (int, int)`, `return q, r`, `let (q, r) = divide(7, 2)`. Elements are
+read by number, `t.0` and `t.1`, and `t.0.1` reads element 1 of element 0. A tuple type has two or
+more elements; a single type in parentheses, `(int)`, is that type.
+
+### Function values
+
+A parameter of type `fn(int) -> bool` accepts a function's name or a lambda: `|i| i < limit`. A
+lambda's parameter types come from the function type it is passed to, or are written out:
+`|u: f64, v: f64| origin + right * u + up * v`. Its body is one expression, or one assignment when
+it returns nothing (`|i| total += i`), and it captures surrounding variables by reference,
+including the fields of `self`.
+
+A function value may be stored in a field, global, array item, list item or `var` only when it
+captures no variables, so it can never outlive what it refers to: a function's name, `null`, a
+lambda using only its parameters, or a value read from another such place. A struct constant may
+hold function names. Inside a method, a field holding a function value is called directly. Function
+values cannot be returned or placed in tuples. A parameter may default to `null` and be compared
+with it.
+
+## Operators
+
+Operators bind as in Python, not C: bitwise operators bind tighter than comparisons, so
+`x & mask == 0` means `(x & mask) == 0`. Logical operators are written `and`, `or`, `not`.
+Conditions accept bools, integers (non-zero is true) and pointers.
+
+| Precedence, tightest first | Notes |
+|---|---|
+| `f(x)` `a[i]` `a.b` | calls, indexing, members |
+| `-x` `~x` `&x` `*p` | unary |
+| `x as T` | conversion: `a * b as u64` converts only `b` |
+| `*` `/` `%` | |
+| `+` `-` | |
+| `<<` `>>` | as in C: `1 + 2 << 1` is `6` |
+| `&`, then `^`, then `\|` | above the comparisons, unlike C |
+| `==` `!=` `<` `<=` `>` `>=` `in` `not in` | one per expression: `a < b < c` is an error |
+| `not` | `not x == 6` is `not (x == 6)` |
+| `and`, then `or` | |
+| `c ? a : b` | |
+
+The generated C is always fully parenthesized.
+
+- An untyped constant shifted by a run-time amount is 64 bits wide, so `1 << n` does not overflow.
+- `i in bits` tests whether bit `i` of an integer is set.
+- A float constant takes the type of the float it meets, so `f32` code stays `f32`: with `a: f32`,
+  `a * 2.0` and `clamp(a, 0.0, 1.0)` are `f32` and written as `2.0f` in the C. Mixed with an
+  integer, a float constant is `f64`.
+
+### Operator functions
+
+A top-level function named after an operator defines that operator for a struct. Either operand
+may be the struct:
+
+```snail
+fn +(a: Vec3, b: Vec3) -> Vec3
+    return Vec3(a.x + b.x, a.y + b.y, a.z + b.z)
+
+fn *(s: f32, v: Vec3) -> Vec3
+    return Vec3(v.x * s, v.y * s, v.z * s)
+
+fn -(v: Vec3) -> Vec3                   # one parameter: unary minus
+    return Vec3(-v.x, -v.y, -v.z)
+```
+
+At least one operand must be a struct, so numbers keep their own operators. The function whose
+parameter types match exactly is chosen; constants convert as for any call. `!=` without its own
+function is `not ==`, and `a += b` evaluates `a` once. Methods also apply to values that are not
+variables: `(a - b).length`.
+
+## Evaluation order
+
+Snail evaluates left to right as written: a call's arguments, a struct literal's fields and an
+operator's operands. C leaves this order unspecified and clang evaluates arguments right to left,
+so the compiler holds values in temporaries where needed: `Vec3(rng.next(), rng.next(),
+rng.next())` draws x first. Named arguments and fields are evaluated where they are written and
+then passed in parameter order.
+
+## Statements
+
+`if` / `elif` / `else`, `while`, `loop`, `break`, `continue`, `return`, `defer`, `with`, `match`.
+
+### Loops
+
+- `for i in 0..n` iterates a range.
+- `for bit in mask` iterates the set bits of an unsigned integer, lowest first, as `int` (or the
+  position type of a `@bits` set).
+- `for x in array`, `for i, x in array` iterate arrays, slices and lists, with an optional index.
+- `for (x, y, size) in [(24.0, 70.0, 1.4), (34.0, 58.0, 0.8)]` unpacks tuples.
+
+### match
+
+```snail
+match shape
+    Dot: return 0
+    Line, Box: return 4
+    else: return -1
+```
+
+A `match` becomes a C `switch`, or an `if` chain when an arm breaks out of an enclosing loop. A
+`match` that names every member of its enum and returns from every arm can end a function
+without a final `return`; a value outside the enum takes the last arm. As an expression, each arm
+gives a value:
+`let h = match kind` with arms `Pine: 16.0` and `Birch, Cedar: 13.0`. Only the chosen arm is
+evaluated, and an `else` is required unless every enum member is named.
+
+### defer and with
+
+`defer stmt` runs `stmt` however its block is left (falling off the end, `return`, `break` or
+`continue`), later defers first. A `return` evaluates its value before deferred statements run. A
+`defer` followed by an indented block defers the whole block. A deferred statement may not
+return, break, continue or declare a name.
+
+`with value` opens a block and calls `value.end()` however the block is left, for resources that
+must be closed: `with ui.row(gap: 8)` with the row's contents indented beneath. `with name = value`
+binds the value inside the block. Neither has a run-time cost: the deferred code is emitted at
+each exit.
+
+### init
+
+`init` blocks run once at startup, dependencies first, typically to build tables.
+
+## Functions
+
+- Parameters may have defaults: `fn noise(duration: f32, q: f32 = 1.0, gain: f32 = 0.5)`. Calls
+  omit them or name the ones they set: `noise(0.1, gain: 0.2)`.
+- `ref` parameters pass by reference: `fn bump(ref x: int)`, called as `bump(ref count)`.
+- Methods without arguments may be read like fields: `axis.other`. Static methods without
+  arguments may be read like constants: `Port.default`.
+- `extend Type` adds methods to a type declared in another file, so a large type can be split by
+  topic. Extension methods are identical to methods in the type's body and compile to the same C.
+- A built-in function's name cannot be reused, since the new function would hide the built-in for
+  the whole program.
+
+## Compile-time code
+
+```snail
+fn step[along: Axis](mask: u64) -> u64
+    return along == Horizontal ? mask << 1 : mask << 8   # becomes `mask << 1` in step__Horizontal
+
+fn walk[along: Axis](grid: *Grid, depth: int) -> int
+    ...
+    total += walk[along.other](grid, depth - 1)          # recursion switches the copy
+
+walk[grid.axis](grid, 8)                                 # a run-time value dispatches to a copy
+```
+
+- Compile-time parameters (in brackets) may be enums, bools or integers. Each value used produces
+  one copy of the function, with the parameter a constant, so branches on it are resolved before
+  clang sees the code.
+- Compile-time parameters pass through by name: inside `walk`, calls to other functions with an
+  `along` parameter receive it without repeating it.
+- Passing a run-time value where a compile-time one is expected selects among the copies at run
+  time.
+- A function whose body is a single `return` runs at compile time when its arguments are constant.
+- `if`, `match` and `?:` on compile-time values keep only the live branch.
+- Only functions reachable from `main` and the `init` blocks are compiled.
+
+## Strings and printing
+
+`str` is a pointer and a length. Strings support slicing (`s[a..b]`), comparison (`s == "go"`) and
+indexing (`s[i]` is a `u8`), and convert with `parse_int(s)`, `parse_hex(s)` and `parse_float(s)`. A
+`cstr` passes wherever a `str` is expected and is measured there; `str(bytes)` reads a `[]u8`, such
+as a file's contents, as text without copying.
+
+```snail
+print("frame {frame} took {ms:8.1} ms, key {key:016X}")
+```
+
+`print` interpolates values, with optional printf-style widths and conversions, and ends the
+line; `write` does not. Interpolated values are evaluated left to right, each exactly once. Text
+beyond ASCII is stored as UTF-8 bytes, so `.len` counts bytes.
+
+`format(&buffer, "{fps:.0} fps")` writes the same text into a byte buffer (a `[N]u8` through a
+pointer, or a `[]u8`) and returns it as a `str`. Text that does not fit is truncated, and the
+buffer always ends with a zero byte, so `text.ptr as cstr` hands it to C.
+
+`read_line()` returns `(str, bool)`; `arg_count()` and `arg(i)` give the command line.
+
+## SIMD vectors
+
+Vector types are named `<lane type>x<lanes>`, such as `u16x16`, `i32x8` or `f32x4`. They map to
+clang vector types, so the same source compiles to SSE, AVX2 or AVX-512, depending on the target:
+
+```snail
+let target = u16x16.splat(code)
+let mask = (u16x16.load(codes + i) == target).bits    # one bit per matching lane
+if mask: return i + mask.first
+```
+
+Supported: arithmetic and bitwise operators (vector with vector, or vector with scalar),
+comparisons (giving lane masks), `.bits`, `.any`, `.all`, `.sum`, `.min`, `.max`,
+`T.load(pointer)` and `v.store(pointer)`. Float math functions, `min`, `max`, `abs` and `clamp`
+work lane by lane on float vectors.
+
+- Vectors of `f16` and `bf16` lanes (`f16x8`, `bf16x32`) compute each lane as the scalar does:
+  in f32, rounded back once, so a lane has the bits of the same scalar operation. A scalar
+  operand is converted to f32 (a constant takes the lane type first) and used in every lane.
+  Comparisons give lanes of all ones, `&`, `|` and `^` combine two such vectors' bits, `.sum`
+  adds the lanes in order in f32 and rounds once, and `-v` flips each sign bit. `as` converts
+  between them and f32 vectors with SIMD integer operations, and to and from other vectors with
+  equal lane counts lane by lane.
+
+- `as` converts vectors. With equal lane counts it converts each lane (`bytes as i16x32` widens an
+  `i8x32`); with equal total size it reinterprets the bits (`u8x32 as u32x8`).
+- `(v as i32x32).sum` adds `i16` lanes without overflow. For `i16x8` through `i16x64` this is
+  `pmaddwd` against ones, which widens and adds pairs in one instruction.
+- `v.compress_store(pointer, mask)` writes the lanes whose bit is set in `mask` contiguously and
+  in order, and returns how many were written. It may write up to a whole vector past them, so the
+  destination needs that room. For 32-bit lanes it uses AVX-512 `vpcompressd`, AVX2 `vpermd` with a
+  table, or SSSE3 `pshufb`, whichever the target has; other lane types use a loop.
+- `dot4(acc, a, b)` adds to each `i32` lane of `acc` (an `i32x4`, `i32x8` or `i32x16`) the four
+  products of the unsigned bytes of `a` and the signed bytes of `b` in that lane, exactly on
+  every target: VNNI `vpdpbusd` where available, otherwise the bytes widened to 16 bits and
+  `pmaddwd`. It is the core operation of quantized neural-network layers.
+- `mul_high(a, b)` is the upper 64 bits of the 128-bit product of two `u64`, for example to map a
+  hash onto a table of any size: `mul_high(hash, buckets)`.
+
+## Threads and atomics
+
+- `spawn(work, data)` runs `fn work(data: *T)` on a new thread and returns a handle for
+  `join(handle)`.
+- `lock(&flag)` / `unlock(&flag)` is a spin lock on an `int`.
+- `atomic_load`, `atomic_store`, `atomic_add`, `atomic_or`, `atomic_and`, `atomic_xor`,
+  `atomic_min` and `atomic_max` are relaxed atomics; the read-modify-write forms return the
+  previous value. `atomic_add` also adds floats.
+- `atomic_swap(&x, v)` stores `v` and returns the previous value. `atomic_cas(&x, expected,
+  desired)` stores `desired` only if `x` holds `expected` and reports whether it did; it works on
+  integers, bools and pointers. Both are full barriers.
+- `atomic_store_release(&x, v)` and `atomic_load_acquire(&x)` publish data between threads: once
+  an acquire load reads the value a release store wrote, every write the storing thread made
+  before the store is visible to the loading thread. `atomic_fence()` orders all of a thread's
+  memory accesses around it.
+- A struct field marked `@volatile` is re-read on every access, as needed for a flag that another
+  thread sets, such as a stop flag.
+
+## Attributes
+
+| Attribute | Applies to | Effect |
+|---|---|---|
+| `@inline`, `@noinline` | functions | always or never inline |
+| `@hot`, `@cold`, `@flatten` | functions | clang's attributes of the same names |
+| `@nosave` | functions | the function saves no registers on entry; callers save what they need around the call (see below) |
+| `@display` | methods | the method `print` and `format` use for the type |
+| `@bits(T)` | distinct unsigned types | a set of bit positions of type `T` |
+| `@ordinal` | distinct integer types | position arithmetic |
+| `@align(n)` | fields, globals | alignment in bytes |
+| `@volatile` | fields | re-read on every access |
+| `@hlsl("file.hlsli")` | structs, constants | shared with shaders (see [shaders.md](shaders.md)) |
+| `@tune` | constants, globals | per-thread tunable values (see [Tune builds](#tune-builds)) |
+| `@kernel` | functions | runs on NVIDIA GPUs (see [gpu.md](gpu.md)) |
+| `@shared` | globals | GPU memory each block of a kernel launch has its own copy of (see [gpu.md](gpu.md)) |
+
+Any other attribute name is an error, so a misspelled one does not go unnoticed.
+
+`@nosave` uses clang's `preserve_none` calling convention. It targets deeply recursive functions
+and the hot functions they call: on Windows every call otherwise saves and restores all eight
+callee-saved registers, even in calls that return immediately. In a recursive search it measured
+about 2% faster.
+
+Global arrays of 64 bytes or more are cache-line aligned automatically.
+
+## Built-in functions
+
+[builtins.md](builtins.md) describes every built-in in detail: its arguments, result, and whether
+it folds at compile time or runs in GPU code.
+
+| Area | Functions |
+|---|---|
+| Math | `min max abs clamp`; on floats `sqrt sin cos tan asin acos atan atan2 sinh cosh tanh exp exp2 log log2 log10 pow floor ceil round trunc fma copysign hypot fmod erf rsqrt`, and `fast_exp fast_exp2 fast_log fast_log2 fast_sin fast_cos fast_tanh fast_rsqrt` (approximate on the GPU) |
+| Bits | `x.count`, `x.first`, `x.last`, `x.many` (two or more bits), `x.any`, `x.none`, `x.pop()`, `x.swap_bytes`, `x.rotl(n)`, `x.rotr(n)` on unsigned integers; `pext(x, mask)`, `pdep(x, mask)`, `has_pext()`; `mul_high(a, b)` |
+| Integer arithmetic | `wrapping_add wrapping_sub wrapping_mul` (wrap at the type's width), `checked_add checked_sub checked_mul` (the wrapped result and whether the exact result fit) |
+| Floats | `x.bits` gives the IEEE bits as `u32`/`u64`; `f32.from_bits(n)` and `f64.from_bits(n)` read them back, NaN payloads included |
+| Memory | `alloc[T](count)` (zeroed, 64-byte aligned), `free`, `alloc_large[T](count)` / `free_large(p)` / `large_pages()`, `copy(dst, src, count)`, `zero(pointer[, count])`, `prefetch(pointer)`, `sizeof(T)`, `alignof(T)`, `offsetof(T, field)` |
+| Sorting | `list.sort()` and `list.sort(by)`, and the same on slices and arrays |
+| Time and system | `now_ms()`, `now_ns()`, `cycles()`, `sleep_ms(n)`, `cpu_count()`, `pin(cpu_mask)`, `pin(cpus)` |
+| Control | `assert`, `static_assert`, `panic`, `exit`, `unreachable`; the branch hints `likely(c)` and `unlikely(c)` |
+| Build information | `build_date()` (`"2026-11-09"`), `version()` (the `version` in `snail.toml`, `""` otherwise), `cpu_variant()` (the running copy of a `--universal` build, `""` otherwise) |
+| Files and shaders | `embed(path)`, `shader(path, ...)` (see [shaders.md](shaders.md)) |
+| GPU | `gpu_code()`, `gpu_args(kernel, ...)`, `gpu_arch()`; in GPU code `thread_index block_index block_size grid_size lane_index sync_threads sync_warp thread_fence warp_shuffle warp_shuffle_xor warp_shuffle_down warp_shuffle_up warp_any warp_all warp_ballot shared_memory[T] warp_mma` (see [gpu.md](gpu.md)) |
+
+Notes:
+
+- `pext` and `pdep` use BMI2 instructions when the target has them and a correct portable
+  fallback otherwise; `has_pext()` reports which.
+- `fmod` returns the remainder with the dividend's sign, like JavaScript's `%` on numbers. A call
+  on `f32` stays in single precision (`sinf`), a call mixing `f32` and `f64` computes in `f64`,
+  and calls with constant arguments fold at compile time: `const tau = 2.0 * acos(-1.0)`.
+- `x.swap_bytes` reverses the byte order of a `u16`, `u32` or `u64` (`bswap`).
+- `erf` is the error function and `rsqrt(x)` is `1 / sqrt(x)`. The `fast_` functions are the
+  accurate ones on the CPU and the GPU's approximate instructions in GPU code.
+- `alloc_large` allocates on 2 MB pages when the OS allows it, and falls back to ordinary pages
+  otherwise; `large_pages()` reports which was used. On Windows large pages need the "Lock pages
+  in memory" privilege, which the program enables for itself. On Linux the memory is 2 MB aligned
+  and advised for transparent huge pages, and `large_pages()` is true when the kernel has them
+  enabled; the kernel then backs the memory with huge pages where it can.
+
+## Tune builds
+
+`@tune` on a number constant or a global changes nothing in an ordinary build. In a tune build
+(`--tune`, or `tune = true` in `snail.toml`, always a release build), every thread has its own copy
+of each `@tune` constant, starting at its declared value and never folded, and its own copy of each
+`@tune` global. `tune_count()`, `tune_name(i)`, `tune_default(i)`, `tune_integer(i)`,
+`tune_get(i)` and `tune_set(i, value)` list and change the calling thread's copies, in declaration
+order; integers round to the nearest value. `tune_count()` is 0 outside a tune build. This lets a
+tuner run two configurations of a program against each other, each on its own threads:
+
+```snail
+@tune const Margin = 150
+@tune var cache: [CacheSlots]u64        # each configuration keeps its own cache
+
+for i in 0..tune_count()
+    if tune_name(i) == "Margin": tune_set(i, 172)
+```
+
+In a tune build a `@tune` constant cannot size an array or be folded into another constant, and a
+`@tune` global takes no initializer or a compile-time one: startup code, `init` blocks included,
+runs on the main thread only.

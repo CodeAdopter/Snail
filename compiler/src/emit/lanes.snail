@@ -1,0 +1,71 @@
+# Vector built-ins computed one lane at a time: the float math functions in GPU code, where the
+# GPU runs each lane as a scalar anyway, and those that clang has no lane-by-lane builtin for on
+# the CPU (erf and hypot). Lanes are read and written through lane_read and lane_write, which
+# also serve vectors of f16 and bf16 (emit/half_vectors.snail).
+
+use base/mem
+use base/text
+use check/types
+use check/builtin_types
+use syntax/ast_exprs
+use emit/emitter
+use emit/c_types
+use emit/expressions
+use emit/halves
+use emit/half_vectors
+
+# The C of lane i of the vector variable v, of type vt.
+fn lane_read(vt: *VecTy, v: str, i: str) -> str
+    if is_half(vt.elem as *Ty): return half_lane_read(vt, v, i)
+    return cat4(v, "[", i, "]")
+
+# The C that sets lane i of the vector variable v to value, the C of a lane value.
+fn lane_write(vt: *VecTy, v: str, i: str, value: str) -> str
+    if is_half(vt.elem as *Ty): return half_lane_write(vt, v, i, value)
+    return cat6(v, "[", i, "] = ", value, "")
+
+# The float built-in name on a vector, computed lane by lane: scalar writes the C of the function
+# on one lane's values (device_float_text in GPU code, cpu_float_text on the CPU). Each argument
+# is evaluated once, in order, and a scalar argument is the same in every lane.
+fn float_lanes(c: *CallExpr, a: []*Expr, name: str, scalar: fn(str, *Ty, *[..]str) -> str) -> str
+    let vt = c.ty as *VecTy
+    let elem = vt.elem as *Ty
+    need_type(c.ty)
+    let vn = ty_name(c.ty)
+    let i = temp()
+    var b: Text
+    b.add("({{ ")
+    var lanes: [..]str
+    for x in a
+        let t = temp()
+        if x.ty.kind == KVec
+            b.add(cat6(vn, " ", t, " = ", em_expr(x, c.ty), "; "))
+            lanes.push(lane_read(vt, t, i))
+        else
+            b.add(cat6(c_type(elem), " ", t, " = ", em_expr(x, elem), "; "))
+            lanes.push(t)
+    let r = temp()
+    let value = scalar(name, elem, &lanes)
+    b.add(cat([vn, " ", r, "; for (int ", i, " = 0; ", i, " < ", int_text(vt.lanes), "; ", i, "++) "]))
+    b.add(lane_write(vt, r, i, value))
+    b.add(cat3("; ", r, "; })"))
+    lanes.free()
+    let text = b.done()
+    b.free_all()
+    return text
+
+# name applied to args, the C of values of the scalar float type t, as CPU code computes it: a
+# clang builtin, which is a C library call or an instruction, with rsqrt as 1 / sqrt. f16 and bf16
+# compute in f32 and round back.
+fn cpu_float_text(name: str, t: *Ty, args: *[..]str) -> str
+    if is_half(t)
+        var wide: [..]str
+        for x in args
+            wide.push(convert_half(x, t, ty_f32))
+        let inner = cpu_float_text(name, ty_f32, &wide)
+        wide.free()
+        return convert_half(inner, ty_f32, t)
+    let list = join_list(", ", args)
+    let f = t == ty_f32 ? "f" : ""
+    if name == "rsqrt": return cat6("(", t == ty_f32 ? "1.0f" : "1.0", " / __builtin_sqrt", f, cat3("(", list, "))"), "")
+    return cat6("__builtin_", name, f, "(", list, ")")

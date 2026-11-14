@@ -1,0 +1,169 @@
+# shader(): HLSL shaders compiled with DXC while the program compiles.
+#
+# Calls are found in the syntax tree before function bodies are checked, so their cache keys can be
+# computed in parallel and are ready when the checker reaches each call; a shader missing from the
+# cache is compiled then.
+
+use base/mem
+use base/text
+use base/map
+use base/sys
+use base/error
+use base/paths
+use syntax/ast_types
+use syntax/ast_stmts
+use syntax/ast_exprs
+
+# The result of a shader() call: the compiled DXIL and the resource counts SDL GPU needs to create
+# a shader or compute pipeline.
+struct ShaderInfo
+    dxil_path: str
+    source: str
+    compiler: str
+    includes: str
+    entry: str
+    stage: int      # 0 vertex, 1 fragment, 2 compute
+    samplers: int
+    storage_textures: int
+    storage_buffers: int
+    uniform_buffers: int
+    read_write_textures: int
+    read_write_buffers: int
+    threads_x: int
+    threads_y: int
+    threads_z: int
+    dxil_size: i64  # -1 unless the key worker found it cached; embedding then stats the file
+
+const ShaderStages = ["vertex", "fragment", "compute"]
+const ShaderProfiles = ["vs_6_0", "ps_6_0", "cs_6_0"]
+
+var shaders_compiled: Map   # "key|source" -> *ShaderInfo
+var shader_calls: Map       # "dxc|path|stage|entry" -> *ShaderInfo, so each call is keyed once
+var shader_texts: Map       # path as spelled (case-sensitive) -> the file's text, read once
+
+# Statistics for the phase timing report.
+var shader_ms: f64
+var shader_bytes_hashed: i64
+var shader_keys_made: i64
+
+fn shaders_compile(dxc: str, path: str, stage: int, entry: str, pos: Pos, libraries: *Map) -> *ShaderInfo
+    let call_key = cat([dxc, "|", path, "|", int_text(stage), "|", entry])
+    let memo = shader_calls.get(call_key) as *ShaderInfo
+    if memo != null: return memo
+    let start = now_ms()
+    let info = compile_shader(dxc, path, stage, entry, pos, libraries)
+    shader_ms += now_ms() - start
+    shader_keys_made += 1
+    shader_calls.set(call_key, info)
+    return info
+
+fn stage_of(name: str) -> int
+    if name == "vertex": return 0
+    if name == "fragment": return 1
+    if name == "compute": return 2
+    return -1
+
+# Appends every two-argument call to shader in e, at any depth.
+fn find_shader_calls(e: *Expr, out: *[..]*CallExpr)
+    if e == null: return
+    match e.kind
+        ECall
+            let c = e as *CallExpr
+            if c.callee.kind == EName and (c.callee as *NameExpr).name == "shader" and c.args.len == 2
+                out.push(c)
+            find_shader_calls(c.callee, out)
+            for a in c.args
+                find_shader_calls(a.value, out)
+        EMember: find_shader_calls((e as *MemberExpr).target, out)
+        EIndex
+            let x = e as *IndexExpr
+            find_shader_calls(x.target, out)
+            for i in x.indices
+                find_shader_calls(i, out)
+        EUnary: find_shader_calls((e as *UnaryExpr).operand, out)
+        EBinary
+            let b = e as *BinaryExpr
+            find_shader_calls(b.left, out)
+            find_shader_calls(b.right, out)
+        ETernary
+            let t = e as *TernaryExpr
+            find_shader_calls(t.cond, out)
+            find_shader_calls(t.then, out)
+            find_shader_calls(t.otherwise, out)
+        ECast: find_shader_calls((e as *CastExpr).value, out)
+        ERange
+            find_shader_calls((e as *RangeExpr).lo, out)
+            find_shader_calls((e as *RangeExpr).hi, out)
+        ETuple, EArray
+            for i in (e as *ListExpr).items
+                find_shader_calls(i, out)
+        EAddrOf, EDeref: find_shader_calls((e as *OperandExpr).operand, out)
+        EMatch
+            let m = e as *MatchExpr
+            find_shader_calls(m.subject, out)
+            for a in m.arms
+                find_shader_calls(a.value, out)
+            find_shader_calls(m.else_value, out)
+        ELambda: find_shader_calls((e as *LambdaExpr).body, out)
+        else: return
+
+fn find_shader_calls_in_block(b: *Block, out: *[..]*CallExpr)
+    if b == null: return
+    for s in b.stmts
+        find_shader_calls_in_stmt(s, out)
+
+fn find_shader_calls_in_stmt(s: *Stmt, out: *[..]*CallExpr)
+    match s.kind
+        SLet: find_shader_calls((s as *LetStmt).init, out)
+        SAssign
+            find_shader_calls((s as *AssignStmt).target, out)
+            find_shader_calls((s as *AssignStmt).value, out)
+        SExpr: find_shader_calls((s as *ExprStmt).expr, out)
+        SIf
+            let i = s as *IfStmt
+            for arm in i.arms
+                find_shader_calls(arm.cond, out)
+                find_shader_calls_in_block(arm.body, out)
+            find_shader_calls_in_block(i.else_body, out)
+        SFor
+            find_shader_calls((s as *ForStmt).iter, out)
+            find_shader_calls_in_block((s as *ForStmt).body, out)
+        SWhile
+            find_shader_calls((s as *WhileStmt).cond, out)
+            find_shader_calls_in_block((s as *WhileStmt).body, out)
+        SLoop: find_shader_calls_in_block((s as *LoopStmt).body, out)
+        SReturn: find_shader_calls((s as *ReturnStmt).value, out)
+        SDefer: find_shader_calls_in_stmt((s as *DeferStmt).inner, out)
+        SBlock: find_shader_calls_in_block((s as *BlockStmt).body, out)
+        SWith
+            find_shader_calls((s as *WithStmt).value, out)
+            find_shader_calls_in_block((s as *WithStmt).body, out)
+        SMatch
+            let m = s as *MatchStmt
+            find_shader_calls(m.subject, out)
+            for arm in m.arms
+                find_shader_calls_in_block(arm.body, out)
+            find_shader_calls_in_block(m.else_body, out)
+        else: return
+
+# Where a file name given in the source points, as for shader() and embed(): relative to the
+# folder of the Snail file at pos or, when its first component names a mounted library, to that
+# library's root, as in a use line. Gives the path, and the other file the name could mean when
+# that one exists too, else null.
+fn locate_named_file(named: str, pos: Pos, libraries: *Map) -> (str, str)
+    let dir = directory_name(file_name(pos.file))
+    let path = full_path(combine(is_null(dir) ? "" : dir, named))
+    let slash = index_of(named, '/')
+    if slash > 0
+        let lib = libraries.find(named[0..slash])
+        if lib != null
+            let in_library = full_path(combine(lib.text, named[slash + 1..named.len]))
+            return in_library, file_exists(path) and not same_path(path, in_library) ? path : null_text()
+    return path, null_text()
+
+# The file a shader() call names, or null where named_file (check/shader_calls.snail) would fail.
+# Both use locate_named_file, so the shader key workers precompute the keys of the files the
+# checker then finds.
+fn shader_file(lit: *StrLit, pos: Pos, libraries: *Map) -> str
+    let (path, other) = locate_named_file(lit.parts[0].text, pos, libraries)
+    return is_null(other) and file_exists(path) ? path : null_text()

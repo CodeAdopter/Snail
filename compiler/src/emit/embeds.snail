@@ -1,0 +1,99 @@
+# Files embedded in the program by embed() and compiled shaders from shader(). Each file and each
+# shader is written once, however often it is used. SN_EMBEDDED (snail.h) is static, except in a
+# universal build, whose copies of the program share one definition.
+
+use base/mem
+use base/map
+use base/paths
+use base/sys
+use check/types
+use gpu/shaders
+use check/shader_calls
+use emit/emitter
+
+# The C name of the array holding the file's bytes.
+fn embed_file(path: str) -> str
+    return embed_sized(path, -1)
+
+# known_size is the file's length when the caller already knows it, saving a stat call; -1
+# otherwise. An empty file becomes a one-byte zero array, as C has no empty arrays.
+fn embed_sized(path: str, known_size: i64) -> str
+    let known = em.embedded.find(path)
+    if known != null: return known.text
+    if em.split: return embed_split(path, known_size)
+    let name = cat2("sn_embed_", int_text(em.embedded.size()))
+    let (s, _) = em.embedded.put(path)
+    s.text = name
+    let size = known_size >= 0 ? known_size : file_stat(path).0
+    if size == 0
+        em.static_data.add(cat3("SN_EMBEDDED const u8 ", name, "[1] = {{ 0 };\n"))
+    else
+        em.static_data.add(cat5("SN_EMBEDDED const u8 ", name, "[] __attribute__((aligned(16))) = {{\n#embed ",
+            c_string(embed_path(path)), "\n};\n"))
+    return name
+
+# The path an #embed directive names, with '/' separators. Relative to em.embed_base when it is
+# set and the file is on the same drive; clang resolves a quoted #embed path against the folder
+# of the file containing it first.
+fn embed_path(path: str) -> str
+    var shown = path
+    if not is_null(em.embed_base)
+        let relative = relative_path(em.embed_base, path)
+        if not is_rooted(relative)
+            shown = relative
+    return replace_char(shown, '\\', '/')
+
+# A split build's embedded file: named by a hash of its path, so adding another embed renames
+# none, and declared in the header with its length, so sizeof works in every C file.
+fn embed_split(path: str, known_size: i64) -> str
+    let name = cat2("sn_embed_", split_hash(path))
+    let (s, _) = em.embedded.put(path)
+    s.text = name
+    let size = known_size >= 0 ? known_size : file_stat(path).0
+    if size == 0
+        em.split_data.push(cat3("const u8 ", name, "[1] = {{ 0 };\n"))
+        em.split_data_decls.push(cat3("extern const u8 ", name, "[1];\n"))
+    else
+        em.split_data.push(cat5("const u8 ", name, "[] __attribute__((aligned(16))) = {{\n#embed ",
+            c_string(embed_path(path)), "\n};\n"))
+        em.split_data_decls.push(cat5("extern const u8 ", name, "[", int_text(size),
+            "] __attribute__((aligned(16)));\n"))
+    return name
+
+# A case-insensitive hash of text as hex digits, for names that depend only on the text.
+fn split_hash(text: str) -> str
+    let h = hash_folded(text)
+    return keep(format(&scratch, "{h:X}"))
+
+# The C name of the ShaderCode constant for a compiled shader, written once per DXIL path, source
+# and entry point.
+fn shader_data(s: *ShaderInfo) -> str
+    let key = cat5(s.dxil_path, "|", s.source, "|", s.entry)
+    let known = em.shaders_written.find(key)
+    if known != null: return known.text
+    let name = em.split ? cat2("sn_shader_", split_hash(key)) : cat2("sn_shader_", int_text(em.shaders_written.size()))
+    let (slot, _) = em.shaders_written.put(key)
+    slot.text = name
+    let code = embed_sized(s.dxil_path, s.dxil_size)
+    let type = shader_code_type()
+    need_type(type as *Ty)
+    em.uses_cstr = true
+    var b: Text
+    b.add(cat9(em.split ? "const ShaderCode " : "static const ShaderCode ", name,
+        " = {{ .dxil = {{ (u8 *)", code, ", sizeof(", code, ") }, .entry = ", c_string(s.entry),
+        ", .source = "))
+    b.add(cat6(c_string(s.source), ", .compiler = ", c_string(s.compiler), ", .includes = ",
+        c_string(s.includes), ", .stage = "))
+    b.add(cat12(int_text(s.stage), ", .samplers = ", int_text(s.samplers), ", .storage_textures = ",
+        int_text(s.storage_textures), ", .storage_buffers = ", int_text(s.storage_buffers),
+        ", .uniform_buffers = ", int_text(s.uniform_buffers), ", .rw_storage_textures = ",
+        int_text(s.read_write_textures), ", .rw_storage_buffers = "))
+    b.add(cat9(int_text(s.read_write_buffers), ", .threads_x = ", int_text(s.threads_x),
+        ", .threads_y = ", int_text(s.threads_y), ", .threads_z = ", int_text(s.threads_z), " };\n", ""))
+    if em.split
+        em.split_data.push(keep(b.view()))
+        em.split_data_decls.push(cat3("extern const ShaderCode ", name, ";\n"))
+    else
+        em.static_data.add(b.view())
+    b.free_all()
+    return name

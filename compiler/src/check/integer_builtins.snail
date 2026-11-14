@@ -1,0 +1,95 @@
+# Checking of the integer built-ins: arithmetic that wraps or reports overflow, and bit rotation.
+#
+# Signed overflow is undefined behavior in the generated C, so x + y on ints that overflows may be
+# compiled as if it cannot happen. wrapping_add and its siblings wrap at the type's width on every
+# path; checked_add and its siblings also report whether the exact result fit.
+
+use base/mem
+use base/text
+use base/error
+use syntax/tokens
+use syntax/ast_exprs
+use check/types
+use check/builtin_types
+use check/type_interning
+use check/relations
+use check/scopes
+use check/expressions
+
+const WrappingBuiltins = ["wrapping_add", "wrapping_sub", "wrapping_mul"]
+const CheckedBuiltins = ["checked_add", "checked_sub", "checked_mul"]
+
+fn is_wrapping(name: str) -> bool
+    for n in WrappingBuiltins
+        if n == name: return true
+    return false
+
+fn is_checked(name: str) -> bool
+    for n in CheckedBuiltins
+        if n == name: return true
+    return false
+
+# The operator a wrapping_ or checked_ built-in applies: the text after the prefix.
+fn arith_op(name: str) -> Tok
+    let op = name[index_of(name, '_') + 1..name.len]
+    return op == "add" ? Plus : op == "sub" ? Minus : Star
+
+# Checks an integer built-in and sets its type and ordered arguments, or gives false for any other
+# name. receiver is the integer that rotl and rotr are called on.
+fn check_integer_builtin(c: *CallExpr, name: str, receiver: *Expr, args: []*Expr, scope: *Scope,
+        expected: *Ty) -> bool
+    if is_wrapping(name) or is_checked(name)
+        arity(c, name, args, 2, 2)
+        let t = arith_type(c, name, args, scope, is_wrapping(name) ? expected : null)
+        if is_wrapping(name)
+            c.ty = t
+        else
+            let elems = take(16) as **Ty
+            elems[0] = t
+            elems[1] = ty_bool
+            c.ty = tuple_of(elems[0..2])
+    elif name == "rotl" or name == "rotr"
+        arity(c, name, args, 1, 1)
+        if receiver.ty.kind == KPtr
+            fail(c.pos, cat([name, " needs an unsigned integer, not a pointer to one"]))
+        let r = repr(receiver.ty)
+        if r.is_signed() or r.prim == UntypedInt
+            fail(c.pos, cat([name, " needs a typed unsigned integer, such as a u32 or u64, not ",
+                ty_name(receiver.ty)]))
+        check_expr(args[0], scope, ty_i32)
+        if not is_integer_like(args[0].ty) or args[0].ty.kind == KEnum
+            fail(args[0].pos, cat([name, " needs an integer count of bits, not ", ty_name(args[0].ty)]))
+        c.ty = receiver.ty
+    else
+        return false
+    c.ordered.clear()
+    if receiver != null
+        c.ordered.push(receiver)
+    for a in args
+        c.ordered.push(a)
+    return true
+
+# The integer type a wrapping_ or checked_ built-in computes in. Operands of one type, or one typed
+# operand and an untyped constant, give that type, so wrapping_add on two u8 values wraps at 8 bits
+# rather than being promoted to int as + is. Operands of two different types combine as the
+# operator would combine them. Two untyped constants have no width to wrap at, so they take an
+# expected integer type when there is one, and are an error otherwise.
+fn arith_type(c: *CallExpr, name: str, args: []*Expr, scope: *Scope, expected: *Ty) -> *Ty
+    let want = expected != null and (is_prim_int(expected) or distinct_over_int(expected)) ? expected : null
+    check_expr(args[0], scope, want)
+    check_expr(args[1], scope, args[0].ty == ty_untyped_int ? want : args[0].ty)
+    for a in args
+        if not (is_prim_int(a.ty) or distinct_over_int(a.ty) or a.ty == ty_untyped_int)
+            fail(a.pos, cat([name, " needs integers, not ", ty_name(a.ty)]))
+    let x = args[0].ty
+    let y = args[1].ty
+    var t = x == y ? x : x == ty_untyped_int ? y : y == ty_untyped_int ? x : binary_result(arith_op(name),
+        args[0], args[1], c.pos)
+    if t == ty_untyped_int
+        if want == null
+            fail(c.pos, cat([name, " needs a typed operand to know the width it works at, as in ", name,
+                "(x, 1) with x: u32, or 200 as u8"]))
+        t = want
+    for a in args
+        require_assignable(a, t)
+    return t

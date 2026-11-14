@@ -1,0 +1,202 @@
+# Globals and constants: static initializers, alignment, and per-thread copies in tune builds.
+
+use base/mem
+use base/text
+use base/map
+use base/paths
+use check/types
+use check/builtin_types
+use check/type_interning
+use check/symbols
+use syntax/ast_types
+use syntax/ast_exprs
+use check/checker
+use check/scopes
+use check/relations
+use check/declarations
+use check/constants
+use check/eval
+use check/sizes
+use emit/emitter
+
+# A global's definition, initialized by its static initializer or by its entry in global_starts
+# (the default value of a type with field defaults).
+fn write_global(output: *Text, g: *GlobalSym, global_starts: *Map)
+    let attr = global_align(g)
+    var init = ""
+    if g.decl.init != null and is_static_init(g.decl.init)
+        init = cat2(" = ", static_init(g.decl.init, g.ty))
+    else
+        let start = global_starts.find_id(g as u64)
+        if start != null
+            init = cat2(" = ", start.text)
+    # A split build defines its globals in sn_data.c, without static, and declares them extern in
+    # the header.
+    output.add(cat6(em.split ? "" : "static ", g.is_tuned ? "_Thread_local " : "",
+        c_decl(g.ty, g.cname), attr, init, ";\n"))
+
+# Startup code runs only on the main thread, so a per-thread global must start at a value written
+# as a C static initializer.
+const TunedStart = "a @tune global starts the same on every thread, so in a tune build it needs no value or one known at compile time"
+
+fn tuned_consts() -> [..]*ConstSym
+    var tuned: [..]*ConstSym
+    for c in ck.const_order
+        if c.is_tuned
+            tuned.push(c)
+    return tuned
+
+# A tune build's @tune constants, one copy per thread, then, if a tune_ built-in is used, the
+# registry those built-ins read. With no constants, the arrays hold one placeholder entry, as C has
+# no empty arrays.
+fn write_tuned(output: *Text)
+    var tuned = tuned_consts()
+    for c in tuned
+        output.add(cat5("static _Thread_local __attribute__((unused)) ", c_decl(c.ty, c.cname),
+            " = ", literal(c.value, c.ty), ";\n"))
+    if not em.uses_tune
+        tuned.free()
+        return
+    let n = int_text(tuned.len)
+    var names: Text
+    var defaults: Text
+    var integers: Text
+    var gets: Text
+    var sets: Text
+    for c in tuned
+        names.add(cat5("{{ (u8 *)", c_string(c.name), ", ", int_text(c.name.len), " }, "))
+        defaults.add(cat2(literal(c.value, c.ty), ", "))
+        integers.add(is_prim_int(c.ty) ? "true, " : "false, ")
+    for i, c in tuned
+        gets.add(cat5("    case ", int_text(i), ": return (double)", c.cname, ";\n"))
+        # An integer constant is set to v rounded to the nearest integer, halves away from zero.
+        let rounded = is_prim_int(c.ty) ? "(v < 0 ? v - 0.5 : v + 0.5)" : "v"
+        sets.add(cat9("    case ", int_text(i), ": ", c.cname, " = (", c_type(c.ty), ")", rounded, "; return;\n"))
+    if tuned.len == 0
+        names.add("{{ (u8 *)\"\", 0 }")
+        defaults.add("0")
+        integers.add("false")
+    output.add(cat3("static const __attribute__((unused)) str sn_tune_names[] = {{ ", names.view(), "};\n"))
+    output.add(cat3("static const __attribute__((unused)) double sn_tune_defaults[] = {{ ", defaults.view(), "};\n"))
+    output.add(cat3("static const __attribute__((unused)) bool sn_tune_integers[] = {{ ", integers.view(), "};\n"))
+    output.add(cat3("static __attribute__((unused)) str sn_tune_name(i32 i) {{ return i >= 0 && i < ",
+        n, " ? sn_tune_names[i] : (str){{ (u8 *)\"\", 0 }; }\n"))
+    output.add(cat3("static __attribute__((unused)) double sn_tune_default(i32 i) {{ return i >= 0 && i < ",
+        n, " ? sn_tune_defaults[i] : 0.0; }\n"))
+    output.add(cat3("static __attribute__((unused)) bool sn_tune_integer(i32 i) {{ return i >= 0 && i < ",
+        n, " && sn_tune_integers[i]; }\n"))
+    output.add(cat3("static __attribute__((unused)) double sn_tune_get(i32 i)\n{{\n    switch (i)\n    {{\n",
+        gets.view(), "    }\n    return 0.0;\n}\n"))
+    output.add(cat3("static __attribute__((unused)) void sn_tune_set(i32 i, double v)\n{{\n    switch (i)\n    {{\n",
+        sets.view(), "    }\n    (void)v;\n}\n"))
+    names.free_all()
+    defaults.free_all()
+    integers.free_all()
+    gets.free_all()
+    sets.free_all()
+    tuned.free()
+
+# The alignment attribute of a global: @align(n) when given, else 64 bytes for a global of 64
+# bytes or more.
+fn global_align(g: *GlobalSym) -> str
+    let (size, _) = size_of(g.ty)
+    let align_attr = find_attr(g.decl.attrs, "align")
+    var align: i64 = size >= 64 ? 64 : 0
+    if align_attr != null
+        align = eval_required(align_attr.args[0], new_scope(null, null)).bits
+    return align > 0 ? cat3(" __attribute__((aligned(", int_text(align), ")))") : ""
+
+# Whether e can be written as a C static initializer: an array literal of such items, or a
+# compile-time expression that folds. is_comptime alone is not enough: a call of a function whose
+# body is one expression counts as compile-time, but one that builds a struct does not fold.
+fn is_static_init(e: *Expr) -> bool
+    if e.kind == EArray
+        for item in (e as *ListExpr).items
+            if not is_static_init(item): return false
+        return true
+    return is_comptime(e) and eval(e, new_env(), 0).ty != null
+
+fn static_init(e: *Expr, t: *Ty) -> str
+    if e.kind == EArray
+        let elem = (t as *ArrayTy).elem
+        var b: Text
+        b.add("{{ ")
+        for i, item in (e as *ListExpr).items
+            if i > 0
+                b.add(", ")
+            b.add(static_init(item, elem))
+        b.add(" }")
+        let r = b.done()
+        b.free_all()
+        return r
+    let c = const_sym_of(e)
+    # The value of a const object is not a constant expression in C, so a struct constant used in
+    # a static initializer is written out again.
+    if c != null and c.is_aggregate: return static_init(c.decl.value, t)
+    # A slice points at the array constant itself: its address is a C address constant.
+    if c != null and c.is_array
+        if t.kind != KSlice: return static_init(c.decl.value, t)
+        let sl = t as *SliceTy
+        need_type(t)
+        em.sliced.add_id(c as u64)
+        return cat5("{{ (", trim_end_text(c_decl(ptr_of(sl.elem), "")), ")", c.cname,
+            cat3(", ", int_text((c.ty as *ArrayTy).length), " }"))
+    if c != null and c.is_string: return static_text((c.decl.value as *StrLit).parts[0].text, t)
+    if is_plain_str(e): return static_text((e as *StrLit).parts[0].text, t)
+    if e.kind == ETuple and t.kind == KTuple
+        let tt = t as *TupleTy
+        var b: Text
+        b.add("{{ ")
+        for i, item in (e as *ListExpr).items
+            if i > 0
+                b.add(", ")
+            b.add("._")
+            b.add_int(i)
+            b.add(" = ")
+            b.add(static_init(item, tt.elems[i]))
+        b.add(" }")
+        let r = b.done()
+        b.free_all()
+        return r
+    if e.kind == ENull: return t.kind == KFn ? "{{ 0 }" : "0"
+    # A function value refers to the function's thunk, declared before the globals.
+    if t.kind == KFn
+        if e.kind != EName or (e as *NameExpr).name_kind != NFunctionValue: return "{{ 0 }"
+        let f = (e as *NameExpr).target as *FnSym
+        var listed = false
+        for x in em.early_thunks
+            if x == f
+                listed = true
+        if not listed
+            em.early_thunks.push(f)
+        return cat3("{{ ", function_thunk(f), ", 0 }")
+    if e.kind == ECall and (e as *CallExpr).call_kind == CConstructor and t.kind == KStruct
+        let call = e as *CallExpr
+        let st = t as *StructTy
+        var fields: [..]str
+        var i: i64 = 0
+        while i < st.fields.len and i < call.ordered.len
+            let given = call.ordered[i]
+            var value = null_text()
+            if given != null: value = static_init(given, st.fields[i].ty)
+            elif not struct_is_union(st): value = field_start(st.fields[i])
+            if not is_null(value)
+                fields.push(cat4(".", st.fields[i].cname, " = ", value))
+            i += 1
+        let r = fields.len == 0 ? "{{ 0 }" : cat3("{{ ", join_list(", ", &fields), " }")
+        fields.free()
+        return r
+    let v = eval(e, new_env(), 0)
+    return literal(convert_value(v, t), t)
+
+fn trim_end_text(s: str) -> str
+    var n = s.len
+    while n > 0 and (s[n - 1] == ' ' or s[n - 1] == '\t' or s[n - 1] == '\n' or s[n - 1] == '\r')
+        n -= 1
+    return s[0..n]
+
+# A string in a static initializer: a str as its bytes and length, a cstr as a plain C string
+# literal.
+fn static_text(text: str, t: *Ty) -> str
+    if t == ty_cstr: return c_string(text)
+    return cat5("{{ (u8 *)", c_string(text), ", ", int_text(text.len), " }")

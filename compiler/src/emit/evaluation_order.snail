@@ -1,0 +1,153 @@
+# Left-to-right evaluation. C leaves unspecified the order in which call arguments, compound
+# literal fields and operator operands are evaluated, and clang evaluates call arguments right to
+# left when targeting the Microsoft ABI (Windows). Values that precede a call with side effects
+# are therefore held in temporaries, in source order.
+
+use base/mem
+use check/types
+use check/builtin_types
+use syntax/ast_exprs
+use check/checker
+use check/lifetimes
+use check/eval
+use emit/emitter
+use emit/array_values
+
+# Holds a call's arguments in the order they are written, then passes them in parameter order:
+# f(a, z: draw(), y: draw()) evaluates z before y. Arguments left to their defaults are evaluated
+# after all written ones. at gives each value's parameter index.
+fn hold_as_written(c: *CallExpr, at: *[..]int, values: *[..]*Expr, types: *[..]*Ty, texts: *[..]str, held: *[..]str)
+    let n = values.len
+    # hold_in_order holds nothing unless two or more values are evaluated at run time, so most
+    # calls return here, before sorting.
+    var runtime = 0
+    for v in values
+        if not is_comptime(v)
+            runtime += 1
+    if runtime < 2: return
+    var order: [..]int
+    var keys: [..]int
+    for k in 0..n
+        let key = at[k] < c.written.len ? c.written[at[k]] : 0x7FFFFFFF
+        var j = order.len
+        order.push(k as int)
+        keys.push(key)
+        while j > 0 and keys[j - 1] > key
+            order[j] = order[j - 1]
+            keys[j] = keys[j - 1]
+            j -= 1
+        order[j] = k as int
+        keys[j] = key
+    var v: [..]*Expr
+    var ty: [..]*Ty
+    var t: [..]str
+    for k in order
+        v.push(values[k])
+        ty.push(types[k])
+        t.push(texts[k])
+    hold_in_order(&v, &ty, &t, held)
+    for j in 0..order.len
+        texts[order[j]] = t[j]
+    order.free()
+    keys.free()
+    v.free()
+    ty.free()
+    t.free()
+
+# Makes values evaluate left to right, as written, where C does not guarantee it (see the file
+# header). When two or more values are evaluated at run time and one of them calls something,
+# each value before the last such call is held in a temporary, in order, and the last call is
+# held too when a run-time value follows it. A held value's text is replaced by the temporary's
+# name, and its declaration is appended to held.
+fn hold_in_order(values: *[..]*Expr, types: *[..]*Ty, texts: *[..]str, held: *[..]str)
+    var runtime = 0
+    for v in values
+        if not is_comptime(v)
+            runtime += 1
+    if runtime < 2: return
+    var last: i64 = -1
+    var k = values.len - 1
+    while k >= 0
+        if calls_something(values[k])
+            last = k
+            break
+        k -= 1
+    var after = false
+    if last >= 0
+        for j in last + 1..values.len
+            if not is_comptime(values[j])
+                after = true
+                break
+    let upto = last >= 0 and after ? last : last - 1
+    var i: i64 = 0
+    while i <= upto
+        let t = types[i]
+        let v = values[i]
+        # A temporary array lives only until the end of its statement, so holding it means
+        # copying it into a local.
+        if is_temporary_array(v) and v.ty.kind == KArray and (t.kind == KArray or t.kind == KSlice)
+            let made = v.ty as *ArrayTy
+            let copy = copy_temporary(v, made, held)
+            texts[i] = t.kind == KSlice ? cat7("((", c_type(t), "){{ ", copy, ", ", int_text(made.length), " })") : copy
+            i += 1
+            continue
+        if is_comptime(v) or t.kind == KArray or t == ty_untyped_int or t == ty_untyped_float or t == ty_null or t == ty_void
+            i += 1
+            continue
+        let name = temp()
+        need_type(t)
+        held.push(cat4(c_decl(t, name), " = ", texts[i], ";"))
+        texts[i] = name
+        i += 1
+
+# Whether evaluating e may run code that writes memory. Pure built-ins such as min do not, unless
+# their arguments do.
+fn calls_something(e: *Expr) -> bool
+    match e.kind
+        ECall
+            let c = e as *CallExpr
+            if c.call_kind == CBuiltin
+                let b = c.builtin
+                if b == "min" or b == "max" or b == "abs" or b == "clamp" or b == "float.from_bits" or float_arity(b) > 0
+                    for a in c.ordered
+                        if a != null and calls_something(a): return true
+                    return false
+            if c.call_kind == CCast: return calls_something(c.ordered[0])
+            return true
+        EMember
+            let m = e as *MemberExpr
+            return m.member_kind == MMethod or calls_something(m.target)
+        EIndex
+            let ix = e as *IndexExpr
+            if calls_something(ix.target): return true
+            for i in ix.indices
+                if calls_something(i): return true
+            return false
+        EDeref: return calls_something((e as *OperandExpr).operand)
+        EUnary
+            let u = e as *UnaryExpr
+            return u.op_call != null or calls_something(u.operand)
+        EBinary
+            let b = e as *BinaryExpr
+            return b.op_call != null or calls_something(b.left) or calls_something(b.right)
+        ECast: return calls_something((e as *CastExpr).value)
+        ETernary
+            let t = e as *TernaryExpr
+            return calls_something(t.cond) or calls_something(t.then) or calls_something(t.otherwise)
+        EMatch
+            let me = e as *MatchExpr
+            if calls_something(me.subject): return true
+            for a in me.arms
+                for l in a.labels
+                    if calls_something(l): return true
+                if calls_something(a.value): return true
+            return me.else_value != null and calls_something(me.else_value)
+        ERange
+            let r = e as *RangeExpr
+            return calls_something(r.lo) or calls_something(r.hi)
+        ETuple, EArray
+            for i in (e as *ListExpr).items
+                if calls_something(i): return true
+            return false
+        EAddrOf: return calls_something((e as *OperandExpr).operand)
+        else: return false

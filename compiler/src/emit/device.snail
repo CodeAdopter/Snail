@@ -1,0 +1,474 @@
+# GPU code: a program's @kernel functions and the functions they call, written as C for clang's
+# NVPTX target and compiled to PTX while the program compiles (docs/gpu.md). gpu_code() embeds the
+# PTX in the program, and gpu_args packs one launch's arguments.
+#
+# The GPU C comes from a second pass of the emitter over the same checked program, with em.device
+# set. The program's own emitter state is saved before the pass and restored after it. The GPU C's
+# prelude is runtime/snail_gpu.h instead of runtime/snail.h. Anything that needs the operating
+# system (printing, allocation, threads, files, strings) or the CPU's C library is an error
+# reported at its Snail line.
+#
+# The GPU C is compiled for each architecture in gpu_arch (gpu_ptx_path). The PTX is cached under
+# the local data folder (base/sys local_data_dir), keyed by the GPU C, the target architecture and
+# clang, so an unchanged program does not run clang again.
+
+use base/mem
+use base/text
+use base/map
+use base/sys
+use base/error
+use base/paths
+use base/process
+use check/types
+use check/builtin_types
+use check/type_interning
+use check/symbols
+use check/checker
+use check/gpu_calls
+use syntax/ast_types
+use syntax/ast_decls
+use syntax/ast_exprs
+use emit/emitter
+use emit/functions
+use emit/c_types
+use emit/globals
+use emit/embeds
+use emit/literals
+use emit/expressions
+use emit/halves
+use emit/lanes
+use gpu/shader_compile
+use driver/options
+use driver/builder
+use driver/build_stamps
+
+var gpu_ptx: str        # the program's compiled PTX file, once built
+var gpu_ptx_size: i64
+
+# Built-ins that the emitter writes the same way in GPU code as in CPU code.
+const DeviceSameBuiltins = ["min", "max", "abs", "clamp", "copy", "zero", "atomic_load", "atomic_store", "atomic_add",
+    "atomic_or", "atomic_and", "atomic_xor", "atomic_swap", "atomic_cas", "atomic_min", "atomic_max", "pext", "pdep",
+    "pop", "float.from_bits", "vec.splat", "vec.load", "vec.store", "atomic_load_acquire", "atomic_store_release",
+    "atomic_fence", "likely", "unlikely", "static_assert", "wrapping_add", "wrapping_sub", "wrapping_mul", "checked_add",
+    "checked_sub", "checked_mul", "rotl", "rotr"]
+
+# Float built-ins that clang compiles to a single correctly rounded NVPTX instruction, for both
+# f32 and f64.
+const DeviceNativeFloat = ["sqrt", "floor", "ceil", "round", "trunc", "fma", "copysign"]
+
+# The C of a built-in call in GPU code, or null_text() when it is written as on the CPU. A built-in
+# that needs the operating system is an error.
+fn device_builtin_call(c: *CallExpr, a: []*Expr, name: str) -> str
+    if float_arity(name) > 0: return device_float(c, a, name)
+    if name == "thread_index": return dim3(c, "tid")
+    if name == "block_index": return dim3(c, "ctaid")
+    if name == "block_size": return dim3(c, "ntid")
+    if name == "grid_size": return dim3(c, "nctaid")
+    if name == "lane_index": return "((i32)__nvvm_read_ptx_sreg_laneid())"
+    if name == "sync_threads": return "__nvvm_barrier_sync(0)"
+    if name == "sync_warp": return "__nvvm_bar_warp_sync(0xFFFFFFFFu)"
+    if name == "thread_fence": return "__nvvm_membar_gl()"
+    # Each architecture's copy of the GPU C defines SN_GPU_ARCH (gpu_ptx_path), so a branch on
+    # gpu_arch() is resolved per copy and only that copy's code reaches its PTX.
+    if name == "gpu_arch": return "SN_GPU_ARCH"
+    if starts_with(name, "warp_shuffle")
+        let kind = name == "warp_shuffle" ? "idx" : name[13..name.len]
+        let value = em_expr(a[0], c.ty)
+        let other = em_expr(a[1], ty_i32)
+        return cat8("sn_gpu_shuffle_", kind, "_", ty_name(c.ty), "(", value, ", ", cat2(other, ")"))
+    if name == "warp_any": return cat3("(__nvvm_vote_any_sync(0xFFFFFFFFu, ", em_cond(a[0]), ") != 0)")
+    if name == "warp_all": return cat3("(__nvvm_vote_all_sync(0xFFFFFFFFu, ", em_cond(a[0]), ") != 0)")
+    if name == "warp_ballot": return cat3("((u32)__nvvm_vote_ballot_sync(0xFFFFFFFFu, ", em_cond(a[0]), "))")
+    if name == "warp_mma"
+        let elem = ((a[1].ty as *PtrTy).elem as *ArrayTy).elem
+        let acc = em_expr(a[0], null)
+        let x = em_expr(a[1], null)
+        let y = em_expr(a[2], null)
+        return cat8("sn_gpu_mma_", half_name(elem), "((f32 *)(", acc, "), (const void *)(", x, "), (const void *)(", cat2(y, "))"))
+    if name == "shared_memory"
+        need_type(c.ty)
+        return cat3("((", c_type(c.ty), ")sn_gpu_dynamic_shared())")
+    # A failed assert or a panic prints its message through the GPU's printf and stops the kernel
+    # with a trap; the launch then reports an error at the next synchronization. GPU code has no
+    # strings, so a panic's message is a string literal.
+    if name == "assert"
+        let message = c_string(cat2(pos_text(c.pos), ": assertion failed"))
+        return cat5("((", em_cond(a[0]), ") ? (void)0 : sn_gpu_fail(", message, "))")
+    if name == "panic"
+        let m = a[0]
+        if m.kind != EStr or (m as *StrLit).is_interpolated()
+            fail(m.pos, "GPU code (a @kernel and the functions it calls) has no strings; a panic there takes a plain string literal")
+        return cat3("sn_gpu_fail(", c_string((m as *StrLit).parts[0].text), ")")
+    if name == "unreachable"
+        if em.debug: return cat3("sn_gpu_fail(", c_string(cat2(pos_text(c.pos), ": reached unreachable()")), ")")
+        return "__builtin_unreachable()"
+    # The GPU's cycle counter is per multiprocessor and counts the GPU's clock, not the CPU's.
+    if name == "cycles": return "((u64)__nvvm_read_ptx_sreg_clock64())"
+    if name == "mul_high"
+        let x = em_expr(a[0], ty_u64)
+        let y = em_expr(a[1], ty_u64)
+        return cat5("__nvvm_mulhi_ull((u64)", paren(x), ", (u64)", paren(y), ")")
+    if name == "prefetch": return cat3("((void)(", em_expr(a[0], null), "))")
+    for n in DeviceSameBuiltins
+        if n == name: return null_text()
+    if starts_with(name, "list.")
+        fail(c.pos, "GPU code (a @kernel and the functions it calls) has no lists; use pointers and counts")
+    fail(c.pos, cat(["'", name, "' is not available in GPU code (a @kernel and the functions it calls)"]))
+    return ""
+
+fn dim3(c: *CallExpr, register: str) -> str
+    need_type(c.ty)
+    return cat7("((Dim3){{ (i32)__nvvm_read_ptx_sreg_", register, "_x(), (i32)__nvvm_read_ptx_sreg_", register,
+        "_y(), (i32)__nvvm_read_ptx_sreg_", register, "_z() })")
+
+# A float built-in in GPU code. Functions that NVPTX implements as a single correctly rounded
+# instruction (DeviceNativeFloat) use clang's builtins, as on the CPU. The others, which on the
+# CPU are C library calls, use the functions of runtime/snail_gpu.h and runtime/snail_gpu_f64.h,
+# accurate to a few ulp: sn_gpu_expf for f32, sn_gpu_exp for f64, and sn_gpu_fast_expf and the
+# like for the fast_ forms on f32, which use the hardware's approximate instructions. On f64 a
+# fast_ form is the accurate function, as on the CPU, and rsqrt is 1 / sqrt. f16 and bf16 call
+# the f32 function and round its result back, and a vector computes each lane in turn.
+fn device_float(c: *CallExpr, a: []*Expr, name: str) -> str
+    if c.ty.kind == KVec: return float_lanes(c, a, name, device_float_text)
+    var args: [..]str
+    for x in a
+        args.push(em_expr(x, c.ty))
+    let r = device_float_text(name, c.ty, &args)
+    args.free()
+    return r
+
+# name applied to args, the C of values of the scalar float type t.
+fn device_float_text(name: str, t: *Ty, args: *[..]str) -> str
+    if is_half(t)
+        var wide: [..]str
+        for x in args
+            wide.push(convert_half(x, t, ty_f32))
+        let inner = device_float_text(name, ty_f32, &wide)
+        wide.free()
+        return convert_half(inner, ty_f32, t)
+    let f32 = t == ty_f32
+    let list = join_list(", ", args)
+    let base = not f32 and is_fast_math(name) ? name[5..name.len] : name
+    for n in DeviceNativeFloat
+        if n == base: return cat5("__builtin_", base, f32 ? "f(" : "(", list, ")")
+    if not f32 and base == "rsqrt": return cat3("(1.0 / __builtin_sqrt(", list, "))")
+    return cat5("sn_gpu_", base, f32 ? "f(" : "(", list, ")")
+
+# A global named in GPU code, or a @shared global named anywhere. GPU code can use only @shared
+# globals, and only GPU code can use them; any other global lives in the CPU's memory. A @shared
+# global is accessed through a generic pointer, so it can be used like any other variable and its
+# address can be taken and passed on.
+fn device_global(g: *GlobalSym, at: Pos) -> str
+    if not em.device
+        fail(at, cat(["'", g.name, "' is @shared: memory each block of a kernel launch has its own copy of, which only GPU code can use"]))
+    if not g.is_shared
+        fail(at, cat(["GPU code (a @kernel and the functions it calls) cannot use the global '", g.name,
+            "'; pass the value to the kernel, or mark the global @shared for memory a block shares"]))
+    if em.device_shared.add_id(g as u64)
+        em.device_shared_list.push(g)
+    let p = ptr_of(g.ty)
+    need_type(p)
+    return cat5("(*(", c_type(p), ")&", g.cname, ")")
+
+# A constant named in GPU code. Number constants are folded before they get here, and string and C
+# constants are errors, so this is an array or struct constant, which the GPU C defines too.
+fn device_const(c: *ConstSym, at: Pos) -> str
+    if c.is_string: fail(at, "GPU code (a @kernel and the functions it calls) has no strings")
+    if c.is_extern(): fail(at, cat(["GPU code cannot use the C constant '", c.name, "'"]))
+    if em.device_consts.add_id(c as u64)
+        em.device_const_list.push(c)
+    return c.cname
+
+# ---- The GPU program -------------------------------------------------------------------------
+
+# A []u8 of the program's PTX, embedded in the executable.
+fn gpu_code_slice(at: Pos) -> str
+    let path = gpu_ptx_path(at)
+    let slice = slice_of(ty_u8)
+    need_type(slice)
+    let data = embed_sized(path, gpu_ptx_size)
+    return cat7("((", c_type(slice), "){{ (u8 *)", data, ", sizeof(", data, ") })")
+
+# One architecture's PTX file in the GPU code: arch is its number, 75 for sm_75.
+struct GpuImage
+    arch: int
+    path: str
+
+# The file gpu_code() embeds, built the first time it is asked for. The GPU C of every @kernel is
+# compiled once per architecture in gpu_arch, each copy with SN_GPU_ARCH defined to that
+# architecture's number, so gpu_arch() and the runtime headers can choose code for it. PTX also
+# runs on newer GPUs, so a copy whose PTX matches the copy below it in everything but its target
+# adds nothing and is dropped; ordinary code then needs only the lowest copy. One remaining copy is
+# embedded as plain PTX, and several as a bundle that lib/cuda's load_module chooses from.
+fn gpu_ptx_path(at: Pos) -> str
+    if not is_null(gpu_ptx): return gpu_ptx
+    var kernels: [..]*FnSym
+    for file in ck.files
+        for d in file.decls
+            if d.kind != DFn or not d.has_attr("kernel"): continue
+            let f = ck.functions.get(d.name) as *FnSym
+            if f != null and is_kernel(f)
+                check_kernel_signature(f)
+                kernels.push(f)
+    if kernels.len == 0
+        fail(at, "gpu_code() gives the program's GPU code, but no function is marked @kernel")
+    let text = device_program(&kernels)
+    kernels.free()
+
+    var archs = gpu_arch_list(ck.options.gpu_arch)
+    if archs.len == 0
+        fail(at, cat3("gpu_arch names no NVIDIA architecture: '", ck.options.gpu_arch, "'"))
+    var kept: [..]GpuImage
+    var last_body = ""
+    for arch in archs
+        let number = gpu_arch_number(arch)
+        let ptx = compile_ptx(cat4("#define SN_GPU_ARCH ", int_text(number), "\n", text), arch, at)
+        let body = ptx_body(ptx)
+        if kept.len > 0 and body == last_body: continue
+        kept.push(GpuImage(number, ptx))
+        last_body = body
+    gpu_ptx = kept.len == 1 ? kept[0].path : gpu_bundle(&kept)
+    gpu_ptx_size = file_stat(gpu_ptx).0
+    archs.free()
+    kept.free()
+    return gpu_ptx
+
+# A PTX file's text without the lines that name its PTX version and target, and without comments,
+# for comparing the code of two architectures' copies.
+fn ptx_body(path: str) -> str
+    let (data, ok) = read_file(path)
+    if not ok: return ""
+    var body: Text
+    for line in split_char(str(data), '\n')
+        if starts_with(line, ".version") or starts_with(line, ".target") or starts_with(line, "//"): continue
+        body.add(line)
+        body.ch('\n')
+    let text = body.done()
+    body.free_all()
+    return text
+
+# Writes a bundle of the images to the GPU cache, unless it is there already, and returns its path.
+# The format, all little-endian: "SNAILGPU", the number of images as a u32, then each image's
+# architecture number, offset from the start of the file and size in bytes as u32s, in ascending
+# order of architecture, then the PTX of each. lib/cuda's load_module reads it.
+fn gpu_bundle(images: *[..]GpuImage) -> str
+    var parts: [..]str
+    parts.push("gpu bundle 1")
+    for image in images
+        parts.push(image.path)
+    let key = sha_of(parts.ptr[0..parts.len])
+    parts.free()
+    let dir = make_dirs(combine3(local_data_dir(), "snailc", "gpu"))
+    let path = combine(dir, cat2(key[0..32], ".bundle"))
+    if file_exists(path): return path
+
+    var ptx: [..]str
+    for image in images
+        let (data, ok) = read_file(image.path)
+        if not ok: fail(Pos(file_id("snailc"), 0, 0), cat2("cannot read the GPU code ", image.path))
+        ptx.push(str(data))
+    var out: Text
+    out.add("SNAILGPU")
+    add_u32(&out, images.len)
+    var offset = 12 + 12 * images.len
+    for i, image in images
+        add_u32(&out, image.arch)
+        add_u32(&out, offset)
+        add_u32(&out, ptx[i].len)
+        offset += ptx[i].len
+    for p in ptx
+        out.add(p)
+    let part = cat4(path, ".", int_text(process_id()), ".part")
+    write_file(part, out.view() as []u8)
+    publish(part, path)
+    out.free_all()
+    ptx.free()
+    return path
+
+fn add_u32(out: *Text, n: i64)
+    for shift in [0, 8, 16, 24]
+        out.ch((n >> shift) & 0xFF)
+
+# The GPU C: the prelude, the types and constants the GPU code uses, its @shared memory, and the
+# kernels with every function they call.
+fn device_program(kernels: *[..]*FnSym) -> str
+    let host = em
+    var fresh: Emitter
+    em = fresh
+    # #line directives name the Snail lines, so a clang error in the GPU C points at them.
+    new_emitter(host.debug, "gpu.c")
+    em.device = true
+    var none: []Value
+    for k in kernels
+        require(k, none)
+    while em.pending_head < em.pending.len
+        let inst = em.pending[em.pending_head]
+        em.pending_head += 1
+        emit_instance(inst)
+    # The initializers of the constants GPU code names. static_init expands the struct and array
+    # constants an initializer refers to, except that a slice names its array constant and records
+    # it in em.sliced.
+    var inits: Map      # ConstSym -> initializer text
+    var k: i64 = 0
+    while k < em.device_const_list.len
+        let c = em.device_const_list[k]
+        k += 1
+        em.fn_sym = null
+        em.env = new_env()
+        need_type(c.ty)
+        let init = static_init(c.decl.value, c.ty)
+        let (s, _) = inits.put_id(c as u64)
+        s.text = init
+    for g in em.device_shared_list
+        need_type(g.ty)
+
+    var out: Text
+    out.add(gpu_runtime_text())
+    out.add(gpu_f64_runtime_text())
+    out.add("\n// ---- types ----\n\n")
+    emit_types(&out)
+    out.add("\n// ---- shared memory and constants ----\n\n")
+    for g in em.device_shared_list
+        out.add(cat4("static __attribute__((address_space(3))) ", c_decl(g.ty, g.cname), global_align(g), ";\n"))
+    for c in ck.const_order
+        let init = inits.find_id(c as u64)
+        if init == null: continue
+        let aligned = c.is_array ? " __attribute__((aligned(64)))" : ""
+        out.add(cat6("static const ", c_decl(c.ty, c.cname), aligned, " = ", init.text, ";\n"))
+    out.add("\n// ---- functions ----\n\n")
+    for inst in em.instance_list
+        out.add(inst.prototype)
+        out.add(";\n")
+    out.ch('\n')
+    out.add(em.bodies.view())
+    let text = out.view()
+    em = host
+    return text
+
+# Compiles the GPU C to PTX with clang, unless the cache has it, and returns the PTX file. Each
+# build writes process-specific files and publishes them, so concurrent builds never see a
+# partly written PTX file.
+fn compile_ptx(c: str, arch: str, at: Pos) -> str
+    let clang = find_tool("clang", ck.options.cc)
+    let key = sha_of(["gpu 2", tool_identity(clang), arch, c])
+    let dir = make_dirs(combine3(local_data_dir(), "snailc", "gpu"))
+    let ptx = combine(dir, cat2(key[0..32], ".ptx"))
+    if not file_exists(ptx)
+        let pid = int_text(process_id())
+        let part = cat3(".", pid, ".part")
+        let source = combine(dir, cat4(key[0..32], ".", pid, ".c"))
+        write_text(source, c)
+        var args: [..]str
+        for w in Warnings
+            args.push(w)
+        # -ffp-contract=off rounds each floating-point operation as written, with no fused
+        # multiply-adds, as on the CPU (see clang_flags), so arithmetic gives the same results on
+        # the GPU as on the CPU.
+        for x in ["--target=nvptx64-nvidia-cuda", cat2("-march=", arch), "-O3", "-std=gnu17", "-ffreestanding",
+                "-fno-exceptions", "-ffp-contract=off", "-x", "c", "-S", source, "-o", cat2(ptx, part)]
+            args.push(x)
+        var versions = ptx_version_flags(clang, arch, dir)
+        for x in versions
+            args.push(x)
+        versions.free()
+        let (ok, output) = capture(clang, args.ptr[0..args.len])
+        args.free()
+        if not ok
+            delete_file(cat2(ptx, part))
+            fail(at, cat(["the GPU code did not compile for ", arch, " (", source, "):\n", trim_end(output)]))
+        publish(source, combine(dir, cat2(key[0..32], ".c")))
+        publish(cat2(ptx, part), ptx)
+    return ptx
+
+# Flags that make clang emit the oldest PTX ISA version that supports arch, but no older than 7.0,
+# instead of the version of the CUDA release it assumes (8.7 from clang 23 without a CUDA
+# toolkit). The driver rejects PTX of a newer ISA version than it knows, so clang's default would
+# require a driver as new as clang (R570 for PTX 8.7) on every GPU. 7.0 (CUDA 11.0, driver R450)
+# is the oldest version with every instruction the runtime headers use, such as tanh.approx, and
+# supports every architecture up to sm_80.
+#
+# Two compiles of a one-line probe find both versions: clang's default from a plain compile, and
+# LLVM's minimum for arch from a compile with that default removed. The chosen version is then
+# enabled explicitly, since clang accepts NVVM builtins such as __nvvm_barrier_sync only when some
+# PTX version is. Returns no flags when it is clang's default or a probe fails, which keeps
+# clang's default.
+fn ptx_version_flags(clang: str, arch: str, dir: str) -> [..]str
+    var flags: [..]str
+    let base = combine(dir, cat2("probe.", int_text(process_id())))
+    let source = cat2(base, ".c")
+    let out = cat2(base, ".ptx")
+    write_text(source, "int sn_probe(int x) \{ return x; }\n")
+    let assumed = ptx_feature_of(clang, arch, source, out, "")
+    var lowest = ""
+    if assumed.len > 0
+        lowest = ptx_feature_of(clang, arch, source, out, cat2("-", assumed))
+    if lowest.len > 0 and parse_int(lowest[3..lowest.len]) < 70
+        lowest = "ptx70"
+    delete_file(source)
+    if lowest.len > 0 and lowest != assumed
+        for x in ["-Xclang", "-target-feature", "-Xclang", cat2("-", assumed), "-Xclang", "-target-feature",
+                "-Xclang", cat2("+", lowest)]
+            flags.push(x)
+    return flags
+
+# Compiles source to PTX for arch, removing the target feature `cancel` ("-ptx87") when it is not
+# empty, and returns the PTX ISA version the output declares as a target feature name:
+# ".version 7.0" gives "ptx70". Empty when the compile fails.
+fn ptx_feature_of(clang: str, arch: str, source: str, out: str, cancel: str) -> str
+    var args: [..]str
+    for x in ["--target=nvptx64-nvidia-cuda", cat2("-march=", arch), "-x", "c", "-S", source, "-o", out]
+        args.push(x)
+    if cancel.len > 0
+        for x in ["-Xclang", "-target-feature", "-Xclang", cancel]
+            args.push(x)
+    let (ok, _) = capture(clang, args.ptr[0..args.len])
+    args.free()
+    let (data, read) = read_file(out)
+    delete_file(out)
+    if not ok or not read
+        return ""
+    let ptx = str(data)
+    let at = index_of_text(ptx, ".version ")
+    if at < 0
+        return ""
+    var name: Text
+    name.add("ptx")
+    var i = at + 9
+    while i < ptx.len and (is_digit(ptx[i]) or ptx[i] == '.')
+        if ptx[i] != '.'
+            name.ch(ptx[i])
+        i += 1
+    let feature = name.len > 3 ? name.done() : ""
+    name.free_all()
+    return feature
+
+# gpu_args(kernel, ...): a GpuArgs holding the kernel's name and each argument's bytes in a 64-bit
+# slot. The arguments are evaluated left to right, each once.
+fn emit_gpu_args(c: *CallExpr) -> str
+    let k = c.fn_sym
+    need_type(c.ty)
+    let t = temp()
+    var b: Text
+    b.add(cat5("({{ ", c_type(c.ty), " ", t, " = {{ 0 }; "))
+    b.add(cat5(t, ".kernel = ", c_string(k.cname), "; ", t))
+    b.add(cat3(".count = ", int_text(k.params.len), "; "))
+    for i, p in k.params
+        let bits = arg_bits(c.ordered[i + 1], p.ty)
+        b.add(cat6(t, ".values[", int_text(i), "] = ", bits, "; "))
+    b.add(cat2(t, "; })"))
+    let r = b.done()
+    b.free_all()
+    return r
+
+# The 64-bit slot of one launch argument for a parameter of type p.
+fn arg_bits(x: *Expr, p: *Ty) -> str
+    if p.kind == KPtr
+        if x.ty.kind == KStruct: return cat3("((u64)(", em_expr(x, null), ").ptr)")
+        if x.ty.kind == KPtr: return cat3("((u64)(uintptr_t)(", em_expr(x, null), "))")
+        return cat3("((u64)(", em_expr(x, ty_u64), "))")
+    let v = em_expr(x, p)
+    if is_half(p): return cat3("((u64)(", v, ").bits)")
+    if p == ty_f32: return cat3("((u64)__builtin_bit_cast(u32, (f32)(", v, ")))")
+    if p == ty_f64: return cat3("__builtin_bit_cast(u64, (f64)(", v, "))")
+    if p == ty_bool or repr(p).bits() <= 32: return cat3("((u64)(u32)(", v, "))")
+    return cat3("((u64)(", v, "))")

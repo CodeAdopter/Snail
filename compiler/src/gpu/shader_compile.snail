@@ -1,0 +1,318 @@
+# Shader compilation with DXC, cached by key under %LOCALAPPDATA%\snailc\shaders, and parsing of
+# DXC's resource-binding listing. The resource counts SDL GPU needs are read from that listing, so
+# they always match the compiled code.
+
+use base/mem
+use base/text
+use base/map
+use base/sys
+use base/error
+use base/paths
+use base/process
+use syntax/ast_types
+use gpu/shader_includes
+use gpu/shaders
+use gpu/shader_keys
+
+# Moves a finished file into the cache, and gives whether the file is now in place. If another
+# build already placed the same file there, that copy is equally valid and ours is deleted. A
+# cached file never changes once in place, so builds reading it, including clang's #embed, never
+# see it partly written. The move is tried at most 40 times, 25 ms apart, as something such as a
+# virus scanner may hold the file for a moment.
+fn publish(part: str, final: str) -> bool
+    var attempt = 0
+    loop
+        if move_file(part, final): return true
+        if file_exists(final)
+            delete_file(part)
+            return true
+        attempt += 1
+        if attempt >= 40: return false
+        sleep_ms(25)
+
+# Creates a folder and any missing parents, and returns its full path.
+fn make_dirs(path: str) -> str
+    let full = full_path(path)
+    if dir_exists(full): return full
+    let parent = directory_name(full)
+    if not is_null(parent) and not dir_exists(parent)
+        make_dirs(parent)
+    make_dir(full)
+    return full
+
+# The register spaces SDL GPU binds each kind of resource in, indexed by stage (vertex, fragment,
+# compute). A resource in any other space is in no root signature SDL creates, and the driver then
+# rejects the pipeline with an error that names neither the shader nor the resource. A fragment
+# shader that reads a uniform block at b0 space1, the vertex stage's space, points the
+# investigation at the wrong shader, so the space is checked at compile time.
+const SpaceText = ["textures and samplers in space0, uniform blocks in space1",
+    "textures and samplers in space2, uniform blocks in space3",
+    "textures, samplers and read only buffers in space0, read and write ones in space1, uniform blocks in space2"]
+const SpaceSampled = ["0", "2", "0"]
+const SpaceUniform = ["1", "3", "2"]
+const SpaceReadWrite = ["", "", "1"]
+
+# Fails when a resource is bound in a register space SDL does not use for its kind and stage.
+# Read-write resources (UAVs) outside compute shaders are rejected by compile_shader instead.
+fn require_space(path: str, entry: str, stage: int, name: str, kind: str, bind: str, pos: Pos)
+    if kind == "UAV" and stage != 2: return
+    # The space is a trailing ",space<digits>" on the bind column, such as "t0,space2"; without
+    # one the resource is in space 0.
+    var space = "0"
+    let comma = last_index_of(bind, ',')
+    if comma >= 0 and starts_with(bind[comma..bind.len], ",space") and bind.len > comma + 6
+        var digits = true
+        for i in comma + 6..bind.len
+            if bind[i] < '0' or bind[i] > '9'
+                digits = false
+        if digits
+            space = bind[comma + 6..bind.len]
+    let want = kind == "cbuffer" ? SpaceUniform[stage] : kind == "UAV" ? SpaceReadWrite[stage] : SpaceSampled[stage]
+    if space == want: return
+    fail(pos, cat([file_name_of(path), ": ", entry, " reads ", name, " at ", replace_char(bind, ',', ' '),
+        ", where SDL binds nothing for a ", ShaderStages[stage], " shader; SDL gives one ", SpaceText[stage]]))
+
+# Compiles a shader, or reuses its cached build, and reads its resource counts from DXC's listing.
+# A key computed ahead by precompute_shader_keys is used when there is one; otherwise the key is
+# hashed here.
+fn compile_shader(dxc: str, path: str, stage: int, entry: str, pos: Pos, libraries: *Map) -> *ShaderInfo
+    var hash = ""
+    let precomputed = shader_keys.get(cat([dxc, "|", path, "|", int_text(stage), "|", entry])) as *KeyJob
+    if precomputed != null
+        shader_bytes_hashed += precomputed.bytes
+        hash = keep(precomputed.hash[0..24] as str)
+    else
+        var parts = shader_key_parts(dxc, path, stage, entry, libraries)
+        var digest: [24]u8
+        shader_bytes_hashed += hash_parts(&parts, &digest[0])
+        hash = keep(digest[0..24] as str)
+        parts.free()
+    let source = full_path(path)
+    let known = shaders_compiled.get(cat([hash, "|", source])) as *ShaderInfo
+    if known != null: return known
+
+    let local_app_data = local_data_dir()
+    let cache_path = combine(combine(combine(local_app_data, "snailc"), "shaders"), hash)
+    # When the key worker found the cache entry, the folder exists, so its full path is all
+    # make_dirs would return.
+    let found = precomputed != null and precomputed.found
+    let cache = found ? full_path(cache_path) : make_dirs(cache_path)
+    let dxil = combine(cache, "code.dxil")
+    let listing = combine(cache, "listing.txt")
+    if not found and (not file_exists(dxil) or not file_exists(listing))
+        # Concurrent builds may compile the same shader, so each writes process-specific .part
+        # files and publishes them. The listing is published before code.dxil, so a build that
+        # finds code.dxil, which look_in_cache checks first, also finds the listing.
+        let part = cat([".", int_text(process_id()), ".part"])
+        var args: [..]str
+        for a in ["-T", ShaderProfiles[stage], "-E", entry, "-HV", "2021"]
+            args.push(a)
+        let folders = include_folders(libraries)
+        for f in folders
+            args.push("-I")
+            args.push(f)
+        for a in ["-Fo", cat2(dxil, part), "-Fc", cat2(listing, part), path]
+            args.push(a)
+        let (ok, output) = capture(dxc, args.ptr[0..args.len])
+        if not ok
+            fail(pos, cat([file_name_of(path), " does not compile as a ", ShaderStages[stage], " shader:\n",
+                trim_end(output)]))
+        # A shader whose files could not be placed would read no listing and report no resources,
+        # so that is an error.
+        if not publish(cat2(listing, part), listing) or not publish(cat2(dxil, part), dxil)
+            fail(pos, cat(["could not move the compiled ", file_name_of(path), " into the shader cache at ", cache,
+                "; something keeps the files there open"]))
+
+    let info = take(sizeof(ShaderInfo)) as *ShaderInfo
+    info.dxil_path = dxil
+    info.source = source
+    info.compiler = dxc
+    var joined: Text
+    let folders = include_folders(libraries)
+    for i, f in folders
+        if i > 0
+            joined.ch(';')
+        joined.add(f)
+    info.includes = joined.done()
+    joined.free_all()
+    info.entry = entry
+    info.stage = stage
+    # Cache files the key worker read are not watched (base/sys.snail): a cached file never changes
+    # once in place, and a build made from it already holds what it read.
+    info.dxil_size = found ? precomputed.dxil_size : -1
+    var textures = 0
+    var in_table = false
+    let text = (found ? file_bytes(precomputed.listing, precomputed.listing_size) : read_file(listing).0) as str
+    var start: i64 = 0
+    while start < text.len
+        var k = start
+        while k < text.len and text[k] != '\n' and text[k] != '\r'
+            k += 1
+        let raw = text[start..k]
+        start = k < text.len and text[k] == '\r' and k + 1 < text.len and text[k + 1] == '\n' ? k + 2 : k + 1
+        # The binding table is a block of ';' comment lines; the first code line after it ends it.
+        if raw.len == 0 or raw[0] != ';'
+            if in_table: break
+            continue
+        var c: i64 = 0
+        while c < raw.len and raw[c] == ';'
+            c += 1
+        let line = trim(raw[c..raw.len])
+        if starts_with(line, "Resource Bindings")
+            in_table = true
+            continue
+        if not in_table: continue
+
+        # Columns: name, type, format, dim, ID, bind, count. The header and separator rows are
+        # skipped, and a count that is not a number (such as "unbounded") counts as 1.
+        let cols = split_white(line)
+        if cols.len < 7 or cols[0] == "Name" or starts_with(cols[0], "---"): continue
+        var count = 1
+        let last = cols[cols.len - 1]
+        if is_int_text(last)
+            count = parse_int(last) as int
+        let kind = cols[1]
+        let dim = cols[3]
+        let buffer = dim == "r/o" or dim == "r/w" or dim == "buf"
+        if kind == "cbuffer" or kind == "sampler" or kind == "texture" or kind == "UAV"
+            require_space(path, entry, stage, cols[0], kind, cols[5], pos)
+
+        # SDL binds uniform buffers and samplers to slots 0 through count - 1, so a resource above a
+        # slot DXC dropped as unused still needs the slots below it: the count is the highest
+        # register used plus that resource's array size. The bind column is a register class
+        # letter followed by the register number, such as "b2".
+        var slots = count
+        let bind = cols[5]
+        var b: i64 = 0
+        while b < bind.len and bind[b] >= 'a' and bind[b] <= 'z'
+            b += 1
+        var d = b
+        while d < bind.len and bind[d] >= '0' and bind[d] <= '9'
+            d += 1
+        if b > 0 and d > b
+            slots = parse_int(bind[b..d]) as int + count
+        if kind == "cbuffer": info.uniform_buffers = max(info.uniform_buffers, slots)
+        elif kind == "sampler": info.samplers = max(info.samplers, slots)
+        elif kind == "texture" and buffer: info.storage_buffers += count
+        elif kind == "texture": textures += count
+        elif kind == "UAV" and buffer: info.read_write_buffers += count
+        elif kind == "UAV": info.read_write_textures += count
+
+    # SDL pairs each sampled texture with the sampler at the same index; the remaining textures are
+    # storage textures.
+    info.storage_textures = max(0, textures - info.samplers)
+    if stage != 2 and info.read_write_textures + info.read_write_buffers > 0
+        fail(pos, cat([file_name_of(path), ": SDL GPU gives ", ShaderStages[stage],
+            " shaders no read-write resources; use a compute shader"]))
+    # SDL needs a compute shader's thread-group size, read from its [numthreads] attribute.
+    if stage == 2
+        let (x, y, z, found) = find_numthreads(shader_text(path), entry)
+        if not found
+            fail(pos, cat([file_name_of(path), ": cannot find [numthreads(x, y, z)] on ", entry]))
+        info.threads_x = x
+        info.threads_y = y
+        info.threads_z = z
+    shaders_compiled.set(cat([hash, "|", source]), info)
+    return info
+
+fn trim_end(s: str) -> str
+    var n = s.len
+    while n > 0 and is_space(s[n - 1])
+        n -= 1
+    return s[0..n]
+
+# Whether s is a decimal integer: optional surrounding white space, an optional sign, then digits.
+# A magnitude above 2147483648 is rejected.
+fn is_int_text(s: str) -> bool
+    let t = trim(s)
+    var i: i64 = 0
+    if i < t.len and (t[i] == '-' or t[i] == '+')
+        i += 1
+    if i >= t.len: return false
+    var n: i64 = 0
+    while i < t.len
+        if t[i] < '0' or t[i] > '9': return false
+        n = n * 10 + (t[i] - '0')
+        if n > 2147483648: return false
+        i += 1
+    return true
+
+# The fields of a line separated by runs of white space. The line must be trimmed, or leading white
+# space gives an empty first field.
+fn split_white(line: str) -> []str
+    var parts: [..]str
+    var start: i64 = 0
+    var i: i64 = 0
+    while i <= line.len
+        if i == line.len or is_space(line[i])
+            parts.push(line[start..i])
+            while i < line.len and is_space(line[i])
+                i += 1
+            start = i
+            if i == line.len: break
+            continue
+        i += 1
+    let q = take(parts.len * sizeof(str)) as *str
+    for k in 0..parts.len
+        q[k] = parts[k]
+    let n = parts.len
+    parts.free()
+    return q[0..n]
+
+fn skip_regex_space(text: str, i: i64) -> i64
+    var k = i
+    while k < text.len and is_space(text[k])
+        k += 1
+    return k
+
+fn read_digits(text: str, i: i64) -> (i64, int)
+    var k = i
+    var n = 0
+    while k < text.len and text[k] >= '0' and text[k] <= '9'
+        n = n * 10 + (text[k] - '0')
+        k += 1
+    return k, n
+
+fn is_word_char(c: u8) -> bool
+    return c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c >= '0' and c <= '9' or c == '_'
+
+# The thread-group size of a compute entry point: x, y and z from the first occurrence of
+# "[numthreads(x, y, z)] void <entry>" in the text, with decimal numbers. Any white space may
+# separate the tokens, at least one space must follow "void", and entry must not continue into a
+# longer identifier.
+fn find_numthreads(text: str, entry: str) -> (int, int, int, bool)
+    for p in 0..text.len
+        if text[p] != '[': continue
+        var i = skip_regex_space(text, p + 1)
+        if not (i + 10 <= text.len and text[i..i + 10] == "numthreads"): continue
+        i = skip_regex_space(text, i + 10)
+        if i >= text.len or text[i] != '(': continue
+        i = skip_regex_space(text, i + 1)
+        let (i1, x) = read_digits(text, i)
+        if i1 == i: continue
+        i = skip_regex_space(text, i1)
+        if i >= text.len or text[i] != ',': continue
+        i = skip_regex_space(text, i + 1)
+        let (i2, y) = read_digits(text, i)
+        if i2 == i: continue
+        i = skip_regex_space(text, i2)
+        if i >= text.len or text[i] != ',': continue
+        i = skip_regex_space(text, i + 1)
+        let (i3, z) = read_digits(text, i)
+        if i3 == i: continue
+        i = skip_regex_space(text, i3)
+        if i >= text.len or text[i] != ')': continue
+        i = skip_regex_space(text, i + 1)
+        if i >= text.len or text[i] != ']': continue
+        i = skip_regex_space(text, i + 1)
+        if not (i + 4 <= text.len and text[i..i + 4] == "void"): continue
+        i += 4
+        let after = skip_regex_space(text, i)
+        if after == i: continue
+        i = after
+        if not (i + entry.len <= text.len and text[i..i + entry.len] == entry): continue
+        let end = i + entry.len
+        if end < text.len and is_word_char(text[end]) and is_word_char(entry[entry.len - 1])
+            continue
+        return x, y, z, true
+    return 0, 0, 0, false

@@ -1,0 +1,102 @@
+# Shaders: shader() compiled with DXC, register-space checks, and HLSL headers written from @hlsl.
+
+use base/mem
+use base/text
+use base/sort
+use base/sys
+use base/paths
+use harness
+
+fn run_gpu_suites()
+    let dxc = find_dxc()
+    if dxc.len == 0
+        skip("shaders/", "no DXC: set SNAIL_DXC, put dxc.exe on PATH, or install the Windows SDK")
+    else
+        shaders(dxc)
+        register_spaces(dxc)
+    hlsl_headers()
+
+# DXC from SNAIL_DXC, else dxc (dxc.exe on Windows) on PATH, else, on Windows, the newest Windows
+# SDK's.
+fn find_dxc() -> str
+    let (named, set) = env_var("SNAIL_DXC")
+    if set and file_exists(named)
+        return named
+    let (path, found) = env_var("PATH")
+    if found
+        for dir in split_char(path, path_list_sep())
+            if dir.len == 0
+                continue
+            let candidate = combine(dir, exe_name("dxc"))
+            if file_exists(candidate)
+                return candidate
+    if not on_windows()
+        return ""
+    let sdk = "C:\\Program Files (x86)\\Windows Kits\\10\\bin"
+    let (entries, listed) = list_dir(sdk)
+    if not listed
+        return ""
+    var versions: [..]str
+    for e in entries
+        if e.is_dir and starts_with(e.name, "10.")
+            versions.push(e.name)
+    sort_ordinal(&versions)
+    var i = versions.len - 1
+    while i >= 0
+        let candidate = combine(combine3(sdk, versions[i], "x64"), "dxc.exe")
+        if file_exists(candidate)
+            return candidate
+        i -= 1
+    return ""
+
+fn shaders(dxc: str)
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+    let exe = combine(dir, "shaders.exe")
+    let built = snailc(["build", test_path("shaders/main.snail"), "--dxc", dxc, "--lib", test_path("shader_lib/palette"), "-o", exe])
+    if built.code != 0
+        record("shaders/", cat2(exit_problem(built), built.out))
+        return
+    let r = run(exe, [])
+    record("shaders/", r.code != 0 ? cat2(exit_problem(r), r.out) : check_contains(r.out, [
+        "ps_main stage 1 bytes true samplers 1 textures 0 buffers 0 uniforms 1 rw 0 0 threads 0 0 0",
+        "cs_main stage 2 bytes true samplers 0 textures 0 buffers 1 uniforms 1 rw 0 1 threads 64 1 1",
+        "tint from true built by true",
+        "far_ps stage 1 bytes true samplers 0 textures 0 buffers 0 uniforms 0 rw 0 0 threads 0 0 0",
+        "gap_ps stage 1 bytes true samplers 0 textures 0 buffers 0 uniforms 3 rw 0 0 threads 0 0 0",
+        "glow_ps stage 1 bytes true samplers 0 textures 0 buffers 0 uniforms 1 rw 0 0 threads 0 0 0",
+        "pair_ps stage 1 bytes true samplers 2 textures 0 buffers 0 uniforms 0 rw 0 0 threads 0 0 0",
+        "glow 80 bytes, 3 spots, strength 2.000",
+        "lit_ps stage 1 bytes true samplers 0 textures 0 buffers 0 uniforms 1 rw 0 0 threads 0 0 0",
+        "lib_ps stage 1 bytes true samplers 0 textures 0 buffers 0 uniforms 0 rw 0 0 threads 0 0 0",
+        "lit includes from true"]))
+
+# A shader that reads a resource in a register space where SDL binds nothing for its stage is an
+# error at the shader() call.
+fn register_spaces(dxc: str)
+    let r = snailc(["check", test_path("shader_space/main.snail"), "--dxc", dxc])
+    if r.code == 0
+        record("shader_space/", "built a shader reading a block SDL never binds")
+        return
+    record("shader_space/", check_contains(cat2(r.err, r.out), [
+        "main.snail:2:", "ps_main reads Frame at cb0 space1, where SDL binds nothing for a fragment shader"]))
+
+# Two Snail files write one HLSL header. Checking a program that loads only one of them keeps the
+# other file's part of the header.
+fn hlsl_headers()
+    let shared = test_path("hlsl_headers/out/shared.hlsli")
+    if file_exists(shared)
+        delete_file(shared)
+    let one = ["// Written by snailc from what b.snail marks @hlsl.", "#define BRings 6"]
+    let two = ["// Written by snailc from what a.snail and b.snail mark @hlsl.", "// From ../a.snail", "#define ASpots 3",
+        "struct AGlow", "// From ../b.snail", "#define BRings 6"]
+    for (program, both) in [("only_b.snail", false), ("only_a.snail", true), ("both.snail", true), ("only_b.snail", true)]
+        let r = snailc(["check", test_path(cat2("hlsl_headers/", program))])
+        var problem = r.code != 0 ? cat2(exit_problem(r), r.out) : passed()
+        if is_null(problem)
+            problem = both ? check_contains(read_text(shared), two) : check_contains(read_text(shared), one)
+        if not is_null(problem)
+            record("hlsl_headers/", cat(["after ", program, ": ", problem]))
+            return
+    record("hlsl_headers/", check_contains(read_text(test_path("hlsl_headers/out/own.hlsli")), [
+        "from what a.snail marks @hlsl", "#define AOwn 7"]))

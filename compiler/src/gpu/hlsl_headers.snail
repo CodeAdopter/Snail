@@ -1,0 +1,327 @@
+# HLSL headers generated from @hlsl declarations.
+#
+# A struct or constant marked @hlsl("file.hlsli") is written into that header (a path relative to
+# the declaring Snail file) before any shader compiles, so shaders include exactly the layout the
+# program fills. Several Snail files may write into one header; each owns a marked part, and a
+# program that loads only some of them leaves the other parts unchanged. A header is rewritten
+# only when its content changes, so shader hot reloading sees no spurious modifications.
+
+use base/mem
+use base/text
+use base/map
+use base/sys
+use base/error
+use base/paths
+use check/types
+use syntax/ast_types
+use syntax/ast_decls
+use syntax/ast_exprs
+use gpu/shader_includes
+use gpu/shader_compile
+use check/checker
+use check/declarations
+use check/constants
+use gpu/hlsl_layout
+
+# One declaration's HLSL text and the source line it is declared on, which orders the pieces of a
+# source file.
+struct HeaderPiece
+    line: int
+    text: str
+
+# The pieces one Snail file contributes to a header.
+struct HeaderSource
+    source: str
+    pieces: [..]HeaderPiece
+
+struct Header
+    path: str
+    sources: [..]*HeaderSource      # one per source file, in first-seen order
+
+    # The entry for a source file, created on first use.
+    fn source(name: str) -> *HeaderSource
+        for s in sources
+            if same_path(s.source, name): return s
+        let s = take(sizeof(HeaderSource)) as *HeaderSource
+        s.source = name
+        sources.push(s)
+        return s
+
+# One source file's part of a header: the Snail file's full path and the part's text.
+struct HeaderPart
+    source: str
+    text: str
+
+# Writes every header that @hlsl declarations target. Each Snail file's part lists its declarations
+# in source line order. A header is written only when its content differs from the file on disk.
+fn write_gpu_headers()
+    var headers: [..]*Header
+    for i in 0..ck.types.entries.len
+        let s = &ck.types.entries[i]
+        if not s.live() or (s.ptr as *Ty).kind != KStruct: continue
+        let st = s.ptr as *StructTy
+        if st.decl == null or st.decl.kind != DStruct: continue
+        let sd = st.decl as *StructDecl
+        let target = header_target(sd as *Decl)
+        if is_null(target): continue
+        add_piece(&headers, target, sd.pos, sd.file.path, struct_text(st, sd))
+    for c in ck.const_order
+        let target = header_target(c.decl as *Decl)
+        if is_null(target): continue
+        add_piece(&headers, target, c.decl.pos, c.decl.file.path, define_text(c))
+
+    # The program's own source files, whose parts are regenerated; parts from any other file are
+    # kept as an earlier build wrote them.
+    var loaded: Map
+    loaded.fold = paths_ignore_case()
+    for f in ck.files
+        loaded.add(full_path(f.path))
+    var roots: [..]str
+    for f in ck.files
+        if f.root.len > 0
+            add_once(&roots, f.root)
+
+    for h in headers
+        let content = header_text(h.path, merge_parts(h, &loaded, &roots))
+        if file_exists(h.path)
+            let (old, _) = read_file(h.path)
+            if old as str == content: continue
+        make_dirs(directory_name(h.path))
+        write_text(h.path, content)
+
+fn add_piece(headers: *[..]*Header, target: str, pos: Pos, source: str, text: str)
+    var header: *Header = null
+    for i in 0..headers.len
+        if same_path(headers[i].path, target)
+            header = headers[i]
+            break
+    if header == null
+        header = take(sizeof(Header)) as *Header
+        header.path = target
+        headers.push(header)
+    header.source(source).pieces.push(HeaderPiece(pos.line, text))
+
+# Adds a source's part, or replaces its text when the source is already present. Parts stay sorted
+# by source path compared ignoring ASCII case, so their order in the header is stable across builds.
+fn put_part(parts: *[..]HeaderPart, source: str, text: str)
+    for i in 0..parts.len
+        if same_path(parts[i].source, source)
+            parts[i].text = text
+            return
+    var at = parts.len
+    while at > 0 and compare_ignore_case(parts[at - 1].source, source) > 0
+        at -= 1
+    parts.push(HeaderPart(source, text))
+    var k = parts.len - 1
+    while k > at
+        parts[k] = parts[k - 1]
+        k -= 1
+    parts[at] = HeaderPart(source, text)
+
+fn has_part(parts: *[..]HeaderPart, source: str) -> bool
+    for i in 0..parts.len
+        if same_path(parts[i].source, source): return true
+    return false
+
+# The header's parts: the current text of each of this program's source files, plus the parts an
+# earlier build wrote for Snail files this program does not load, kept as written while those
+# files still exist.
+fn merge_parts(h: *Header, loaded: *Map, roots: *[..]str) -> [..]HeaderPart
+    var parts: [..]HeaderPart
+    for s in h.sources
+        # Stable insertion sort by line: pieces declared on the same line keep their order.
+        let n = s.pieces.len
+        for i in 1..n
+            let item = s.pieces[i]
+            var j = i - 1
+            while j >= 0 and s.pieces[j].line > item.line
+                s.pieces[j + 1] = s.pieces[j]
+                j -= 1
+            s.pieces[j + 1] = item
+        var t: Text
+        for i in 0..n
+            t.ch('\n')
+            t.add(s.pieces[i].text)
+        put_part(&parts, full_path(s.source), t.done())
+        t.free_all()
+    if not file_exists(h.path): return parts
+    let (data, _) = read_file(h.path)
+    let written = written_parts(h.path, data as str, roots)
+    for i in 0..written.len
+        let w = written[i]
+        if not loaded.has(w.source) and not has_part(&parts, w.source) and file_exists(w.source)
+            put_part(&parts, w.source, w.text)
+    return parts
+
+# The marker lines header_text writes and written_parts parses. A header that does not start with
+# HeadText is treated as holding no parts, so changing these texts drops the parts of files that
+# the next build does not load.
+const HeadText = "// Written by snailc from what "
+const TailText = " @hlsl. Change it there, not here.\n"
+const FromText = "// From "
+const MarksTail = " marks @hlsl. Change it there, not here."
+
+# The header's full text. The include guard is SNAIL_ followed by the file name in upper case, with
+# every byte other than an ASCII letter, a digit or a non-ASCII byte replaced by '_'.
+fn header_text(path: str, parts: [..]HeaderPart) -> str
+    var text: Text
+    let name = file_name_of(path)
+    var guard: Text
+    guard.add("SNAIL_")
+    for i in 0..name.len
+        let c = name[i]
+        if c >= 'a' and c <= 'z': guard.ch(c - 32)
+        elif c >= 'A' and c <= 'Z' or c >= '0' and c <= '9' or c >= 0x80: guard.ch(c)
+        else: guard.ch('_')
+    text.add(HeadText)
+    for i in 0..parts.len
+        if i > 0
+            text.add(i == parts.len - 1 ? " and " : ", ")
+        text.add(file_name_of(parts[i].source))
+    text.add(parts.len == 1 ? " marks" : " mark")
+    text.add(TailText)
+    text.add("#ifndef ")
+    text.add(guard.view())
+    text.add("\n#define ")
+    text.add(guard.view())
+    text.add("\n")
+    # A single-part header has no "// From" lines; written_parts finds its source from the first
+    # line instead.
+    if parts.len == 1
+        text.add(parts[0].text)
+    else
+        let dir = directory_name(path)
+        for i in 0..parts.len
+            text.ch('\n')
+            text.add(FromText)
+            text.add(replace_char(relative_path(dir, parts[i].source), '\\', '/'))
+            text.ch('\n')
+            text.add(parts[i].text)
+    text.add("\n#endif\n")
+    let r = text.done()
+    text.free_all()
+    guard.free_all()
+    return r
+
+# The parts an existing header holds, each keyed by the full path of its Snail file. A multi-part
+# header names each part's file, relative to the header, on a "// From" line. A single-part header
+# gives only the file's name, on its first line, so that file is searched for under the roots.
+fn written_parts(path: str, content: str, roots: *[..]str) -> [..]HeaderPart
+    var found: [..]HeaderPart
+    let folder = directory_name(path)
+    if not starts_with(content, HeadText): return found
+    let open = index_of_text(content, "#define ")
+    let close = last_index_of_text(content, "\n#endif")
+    if open < 0 or close < 0: return found
+    var body = open
+    while body < content.len and content[body] != '\n'
+        body += 1
+    body += 1
+    let inside = content[body..close]
+
+    # Each line that starts with "// From <name>" begins a part. A match may include one empty line
+    # before the marker, so neither that line nor the marker belongs to a part's text. The name must
+    # be non-empty and the line must end with a newline. starts, ends and names hold each match's
+    # start, end and name.
+    var starts: [..]i64
+    var ends: [..]i64
+    var names: [..]str
+    var p: i64 = 0
+    while p <= inside.len
+        if p > 0 and inside[p - 1] != '\n'
+            p += 1
+            continue
+        var i = p
+        if i < inside.len and inside[i] == '\n' and i + 1 + FromText.len <= inside.len and inside[i + 1..i + 1 + FromText.len] == FromText
+            i += 1
+        if i + FromText.len <= inside.len and inside[i..i + FromText.len] == FromText
+            let name_start = i + FromText.len
+            var j = name_start
+            while j < inside.len and inside[j] != '\n'
+                j += 1
+            if j < inside.len and j > name_start
+                starts.push(p)
+                ends.push(j + 1)
+                names.push(inside[name_start..j])
+                p = j + 1
+                continue
+        p += 1
+
+    # No markers: a single-part header, whose first line names the source file.
+    if starts.len == 0
+        var nl: i64 = 0
+        while nl < content.len and content[nl] != '\n'
+            nl += 1
+        let named = content[HeadText.len..nl]
+        if not ends_with(named, MarksTail): return found
+        let only = find_source(named[0..named.len - MarksTail.len], file_name_of(path), roots)
+        if not is_null(only)
+            found.push(HeaderPart(only, inside))
+        return found
+    for i in 0..starts.len
+        let start = ends[i]
+        let end = i + 1 < starts.len ? starts[i + 1] : inside.len
+        found.push(HeaderPart(full_path(combine(folder, names[i])), inside[start..end]))
+    return found
+
+# The full path of the only Snail file with this name under the roots whose text mentions the
+# header's file name (ignoring case) and contains "@hlsl("; null when there is no such file or more
+# than one.
+fn find_source(name: str, header: str, roots: *[..]str) -> str
+    var hits: [..]str
+    for i in 0..roots.len
+        if dir_exists(roots[i])
+            find_files(roots[i], name, &hits)
+    var count = 0
+    var only = null_text()
+    var seen: Map
+    seen.fold = paths_ignore_case()
+    for h in hits
+        let full = full_path(h)
+        if not seen.add(full): continue
+        let (data, _) = read_file(full)
+        let text = data as str
+        if contains_ignore_case(text, header) and contains_text(text, "@hlsl(")
+            count += 1
+            only = full
+    return count == 1 ? only : null_text()
+
+var tree_files: Map         # root as spelled (case-sensitive) -> *[..]str, every file under it
+
+# Every file under root, at any depth, listed once per compile, since each single-part header
+# searches the whole tree for its source.
+fn files_under(root: str) -> *[..]str
+    let known = tree_files.get(root) as *[..]str
+    if known != null: return known
+    let all = take(sizeof([..]str)) as *[..]str
+    var pending: [..]str
+    pending.push(root)
+    var head: i64 = 0
+    while head < pending.len
+        let dir = pending[head]
+        head += 1
+        let (entries, ok) = list_dir(dir)
+        if not ok: continue
+        for k in 0..entries.len
+            let e = &entries[k]
+            if e.is_dir
+                pending.push(combine(dir, e.name))
+            else
+                all.push(combine(dir, e.name))
+    pending.free()
+    tree_files.set(keep(root), all)
+    return all
+
+# Appends every file under root, at any depth, whose name equals name ignoring case.
+fn find_files(root: str, name: str, hits: *[..]str)
+    for path in files_under(root)
+        if equals_ignore_case(file_name_of(path), name)
+            hits.push(path)
+
+# The full path of the header a declaration's @hlsl attribute names, or null when it has none.
+fn header_target(d: *Decl) -> str
+    let attr = find_attr(d.attrs, "hlsl")
+    if attr == null: return null_text()
+    if attr.args.len != 1 or not is_plain_str(attr.args[0])
+        fail(d.pos, "@hlsl takes the header to write, in quotes: @hlsl(\"../shaders/types.hlsli\")")
+    return full_path(combine(directory_name(d.file.path), (attr.args[0] as *StrLit).parts[0].text))

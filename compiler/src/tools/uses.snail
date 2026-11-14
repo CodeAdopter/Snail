@@ -1,0 +1,196 @@
+# snailc uses: the `use` lines each file should add or remove, judged by the names it refers to.
+#
+# All names share one namespace, so the compiler accepts a missing or extra `use` as long as some
+# file loads the file needed. The convention checked here: a file uses the files it refers to
+# directly, leaving out any that one of those already reaches. A reference to a file whose use
+# lines reach this one (where a `use` would be a cycle) is a back reference, listed but allowed.
+# The command exits with 1 when a line should change, so a test suite can hold every file to the
+# convention.
+
+use base/mem
+use base/text
+use base/map
+use base/sys
+use base/error
+use base/paths
+use syntax/ast_types
+use syntax/ast_decls
+use driver/options
+use check/checker
+use driver/program
+
+struct UsesFile
+    sf: *SourceFile
+    uses: [..]str           # the files its use lines name, by their own path
+    closure: *Map           # every file those reach in turn; null until computed
+    targets: [..]FileTarget # the files it refers to, each once, with the first name referred to
+
+struct FileTarget
+    path: str
+    name: str
+
+struct Uses
+    by_path: Map            # path, ignoring case -> *UsesFile
+
+    fn file(path: str) -> *UsesFile
+        return by_path.get(path) as *UsesFile
+
+    # Every file reachable from path through use lines, computed once per file.
+    fn closure(path: str) -> *Map
+        let f = file(path)
+        if f.closure != null: return f.closure
+        let reached = take(sizeof(Map)) as *Map
+        reached.fold = paths_ignore_case()
+        for u in f.uses
+            reached.add(u)
+            let inner = closure(u)
+            for i in 0..inner.entries.len
+                let s = &inner.entries[i]
+                if s.live()
+                    reached.add(s.key)
+        let again = file(path)
+        again.closure = reached
+        return reached
+
+# A file's name in the report: its path from its root, after its library's name when it has one.
+fn shown_name(f: *SourceFile) -> str
+    let relative = replace_char(relative_path(f.root, f.path), '\\', '/')
+    return is_null(f.library) ? relative : cat3(f.library, "/", relative)
+
+# How the file at path is written in a use line of from: its path from its own root without the
+# extension, with its library's name in front when it belongs to a library that from does not.
+fn use_name(u: *Uses, from: *SourceFile, path: str) -> str
+    let to = u.file(path).sf
+    let relative = replace_char(change_extension(relative_path(to.root, path), null_text()), '\\', '/')
+    if not is_null(to.library) and not (not is_null(from.library) and equals_ignore_case(to.library, from.library))
+        return cat3(to.library, "/", relative)
+    return relative
+
+fn contains_folded(list: *[..]str, item: str) -> bool
+    for i in 0..list.len
+        if equals_ignore_case(list[i], item): return true
+    return false
+
+# Compiles the program and reports the use lines each file should add or remove. stand_in is the
+# generated program that loads every file of a library; it is checked but not reported.
+fn uses_run(entry: str, options: *Options, stand_in: str) -> int
+    compile_program(entry, false, null_text(), options)
+    var u: Uses
+    u.by_path.fold = paths_ignore_case()
+    for sf in ck.files
+        let f = take(sizeof(UsesFile)) as *UsesFile
+        f.sf = sf
+        u.by_path.set(sf.path, f)
+    for sf in ck.files
+        let f = u.file(sf.path)
+        for p in sf.used_files
+            let target = u.file(p)
+            if target != null
+                f.uses.push(target.sf.path)
+    for r in ck.file_ref_order
+        let from = file_name(r.from)
+        let to = file_name(r.to)
+        let ff = u.file(from)
+        let tf = u.file(to)
+        if ff == null or tf == null: continue
+        var listed = false
+        for t in ff.targets
+            if equals_ignore_case(t.path, tf.sf.path)
+                listed = true
+        if not listed
+            ff.targets.push(FileTarget(tf.sf.path, r.name))
+
+    let skip = stand_in
+    var shown = 0
+    for sf in ck.files
+        if is_null(skip) or not equals_ignore_case(sf.path, skip)
+            shown += 1
+    var out: Text
+    out.add(cat3("snailc uses: ", int_text(shown), " files, checked against what each one refers to\n"))
+    var back: [..]str
+    var changes = 0
+    for sf in ck.files
+        if not is_null(skip) and equals_ignore_case(sf.path, skip): continue
+        let f = u.file(sf.path)
+        # A target that reaches this file through its own use lines is a back reference.
+        var needed: [..]str
+        for t in f.targets
+            if not u.closure(t.path).has(sf.path)
+                needed.push(t.path)
+        for t in f.targets
+            if not contains_folded(&needed, t.path)
+                back.push(cat([" ", " ", file_name_without_extension(sf.path), " -> ",
+                    file_name_without_extension(t.path), " (", t.name, ")"]))
+
+        # The direct dependencies: needed files that no other needed file already reaches.
+        var wanted: [..]str
+        for g in needed
+            var through = false
+            for h in needed
+                if not equals_ignore_case(h, g) and u.closure(h).has(g)
+                    through = true
+                    break
+            if not through
+                wanted.push(g)
+
+        # The lines to add, sorted by their use name in ordinal order, and the lines to remove.
+        let current = &f.uses
+        var add: [..]str
+        var add_names: [..]str
+        for w in wanted
+            if contains_folded(current, w): continue
+            let name = use_name(&u, sf, w)
+            var k = add.len
+            add.push(w)
+            add_names.push(name)
+            while k > 0 and compare_ordinal(add_names[k - 1], name) > 0
+                add[k] = add[k - 1]
+                add_names[k] = add_names[k - 1]
+                k -= 1
+            add[k] = w
+            add_names[k] = name
+        var remove: [..]str
+        for c in current
+            if not contains_folded(&wanted, c)
+                remove.push(c)
+        if add.len + remove.len == 0: continue
+
+        out.ch('\n')
+        out.add(cat3("  ", shown_name(sf), "\n"))
+        for k, a in add
+            var name = ""
+            for t in f.targets
+                if equals_ignore_case(t.path, a)
+                    name = t.name
+                    break
+            out.add(cat5("    add     use ", pad_right(add_names[k], 14), " it refers to ", name, "\n"))
+        for r in remove
+            var via = null_text()
+            for w in wanted
+                if u.closure(w).has(r)
+                    via = w
+                    break
+            var why = "nothing here refers to it"
+            if not is_null(via)
+                why = cat2("already reached through use ", use_name(&u, sf, via))
+            else
+                for t in f.targets
+                    if equals_ignore_case(t.path, r)
+                        why = "refers back to this file, so it cannot be a use"
+            out.add(cat5("    remove  use ", pad_right(use_name(&u, sf, r), 14), " ", why, "\n"))
+        changes += (add.len + remove.len) as int
+
+    out.ch('\n')
+    if changes == 0
+        out.add("Every file uses exactly the files it refers to directly.\n")
+    else
+        out.add(cat3(int_text(changes), " use line(s) to change. Moving a 'use' can change the order init blocks run in.",
+            "\n"))
+    if back.len > 0
+        out.add("\nBack references (fine: these files use the one referring to them, so a 'use' would be a cycle):\n")
+        for b in back
+            out.add(b)
+            out.ch('\n')
+    write_stdout(out.view())
+    out.free_all()
+    return changes == 0 ? 0 : 1

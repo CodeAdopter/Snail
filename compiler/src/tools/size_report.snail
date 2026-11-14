@@ -1,0 +1,714 @@
+# snailc size: machine-code bytes attributed to Snail functions, compile-time instances, inlined
+# calls and source lines.
+#
+# The program's C is compiled to an object file with debug info. llvm-objdump lists the
+# instructions and llvm-symbolizer gives each one's inlining chain, so the numbers reflect what
+# clang actually generated. The C carries #line directives so the debug info names Snail lines;
+# neither the directives nor -g change the generated code.
+
+use base/mem
+use base/text
+use base/map
+use base/sys
+use base/error
+use base/paths
+use base/process
+use check/types
+use check/symbols
+use syntax/ast_types
+use driver/options
+use gpu/shader_compile
+use check/checker
+use emit/emitter
+use emit/functions
+use driver/program
+use driver/check_command
+use driver/builder
+use tools/size_tables
+
+# A function on an instruction's inline chain. For every frame but the innermost, file and line
+# are where it calls the frame inside it.
+struct Frame
+    cname: str
+    file: str
+    line: int
+
+# What a function's code counts as in the summary; the order indexes SizeState.by_kind.
+enum CodeOrigin: u8
+    KindSnail
+    KindRuntime
+    KindLibrary
+
+# A C function as Snail names it: base is the function, such as "Grid.fill", and values its
+# compile-time arguments, such as "Red, 4", if it has any.
+struct SizeName
+    base: str
+    values: str
+    kind: CodeOrigin
+
+    fn display() -> str
+        return values.len == 0 ? base : cat4(base, "[", values, "]")
+
+# Bytes broken down by the compile-time values of the copy they belong to, with the distinct
+# copies (inline contexts) behind each label.
+struct Split
+    labels: Map         # label -> bytes (num) and the set of copies (*Map in ptr)
+    total: i64
+
+    fn add(label: str, copy: str, bytes: i64)
+        total += bytes
+        let (s, added) = labels.put(label)
+        if added
+            s.key = keep(label)
+            let set = take(sizeof(Map)) as *Map
+            s.ptr = set
+        s.num += bytes
+        let set = s.ptr as *Map
+        let (c, fresh) = set.put(copy)
+        if fresh
+            c.key = keep(copy)
+
+# The code one call site inlines: the callee, the site (file:line) and the caller.
+struct SizeCall
+    callee: str
+    site: str
+    caller: str
+    split: Split
+
+# The code one source line produces; outside Snail files, the code of one function.
+struct SourceLine
+    where: str
+    function: str
+    split: Split
+
+# The bytes of the copies that share a label, and how many copies there are.
+struct CopyGroup
+    label: str
+    bytes: i64
+    count: i64
+
+# Totals collected over every instruction.
+struct SizeState
+    names: Map          # cname -> *SizeName
+    enums: [..]*EnumTy
+    total: i64
+    by_kind: [3]i64     # by the CodeOrigin of the innermost frame
+    out_of_line: Map    # cname -> bytes (num)
+    inlined: Map        # cname -> bytes (num)
+    inlined_copies: Map # cname -> *Map set of contexts
+    calls: Map          # key -> *SizeCall
+    call_pairs: Map     # pair -> bytes (num)
+    lines: Map          # key -> *SourceLine
+    by_value: Map       # value -> bytes (num)
+    in_copies: i64      # bytes in functions with compile-time values
+    full: bool          # set by --all, so copies columns list every copy group
+
+fn add_num(m: *Map, key: str, bytes: i64)
+    let (s, added) = m.put(key)
+    if added
+        s.key = keep(key)
+    s.num += bytes
+
+fn num_of(m: *Map, key: str) -> i64
+    let s = m.find(key)
+    return s == null ? 0 : s.num
+
+# A function symbol's Snail name: an init block by its file and line, the program's main as "main".
+fn snail_name(f: *FnSym) -> str
+    if f.init != null
+        return cat4("init at ", file_name_of(file_name(f.init.pos.file)), ":", int_text(f.init.pos.line))
+    return f.cname == "sn_user_main" ? "main" : f.display()
+
+# The SizeName for a C symbol, cached. measure registers Snail functions and instances up front;
+# any other symbol is classified by its C name: startup code, thread entry points, enum name tables
+# and other sn_ helpers are runtime, and everything else is the C library.
+fn resolve_name(st: *SizeState, cname: str) -> *SizeName
+    let known = st.names.get(cname) as *SizeName
+    if known != null: return known
+    let made = take(sizeof(SizeName)) as *SizeName
+    made.values = ""
+    if cname == "main"
+        made.base = "startup (C main)"
+        made.kind = KindRuntime
+    elif cname == "sn_init"
+        made.base = "startup (globals and init blocks)"
+        made.kind = KindRuntime
+    elif starts_with(cname, "sn_thread_")
+        made.base = cat2("thread start of ", resolve_name(st, cname[10..cname.len]).display())
+        made.kind = KindRuntime
+    elif ends_with(cname, "_name") and enum_named(st, cname[0..cname.len - 5])
+        made.base = cat2(cname[0..cname.len - 5], " names, for printing")
+        made.kind = KindRuntime
+    elif starts_with(cname, "sn_")
+        made.base = cname
+        made.kind = KindRuntime
+    else
+        made.base = cname
+        made.kind = KindLibrary
+    let (s, _) = st.names.put(keep(cname))
+    s.ptr = made
+    return made
+
+fn enum_named(st: *SizeState, name: str) -> bool
+    for e in st.enums
+        if e.type_name == name: return true
+    return false
+
+# The inline chain from frames[from] outward, as "cname:line < cname:line ...", which identifies
+# one inlined copy of the code.
+fn context_text(frames: *[..]Frame, from: i64) -> str
+    var t: Text
+    for k in from..frames.len
+        if k > from
+            t.add(" < ")
+        t.add(frames[k].cname)
+        t.ch(':')
+        t.add_int(frames[k].line)
+    let r = t.done()
+    t.free_all()
+    return r
+
+# A copy is named by the compile-time values nearest to the code: its own, else its callers'.
+fn copy_label(nm: *[..]*SizeName, from: i64) -> str
+    for k in from..nm.len
+        if nm[k].values.len > 0: return nm[k].values
+    return ""
+
+# Attributes one instruction's bytes along its inline chain, innermost frame first: to the totals,
+# the out-of-line function, each compile-time value on the chain, each inlined function and call
+# site, and the source line.
+fn count_frames(st: *SizeState, frames: *[..]Frame, bytes: i64)
+    var nm: [..]*SizeName
+    for f in frames
+        nm.push(resolve_name(st, f.cname))
+    st.total += bytes
+    st.by_kind[nm[0].kind as int] += bytes
+    add_num(&st.out_of_line, frames[frames.len - 1].cname, bytes)
+
+    # Each distinct compile-time value on the chain counts the bytes once.
+    var tokens: Map
+    var token_list: [..]str
+    for n in nm
+        if n.values.len == 0: continue
+        var s: i64 = 0
+        let v = n.values
+        var i: i64 = 0
+        while i <= v.len
+            if i == v.len or i + 1 < v.len and v[i] == ',' and v[i + 1] == ' '
+                let token = v[s..i]
+                if tokens.add(token)
+                    token_list.push(token)
+                s = i + 2
+                i += 2
+                continue
+            i += 1
+    for t in token_list
+        add_num(&st.by_value, t, bytes)
+    if token_list.len > 0
+        st.in_copies += bytes
+
+    # Every frame but the outermost is inlined into the frame outside it. A function inlined more
+    # than once on one chain counts the bytes once.
+    var seen: Map
+    for k in 1..frames.len
+        let callee = frames[k - 1].cname
+        let context = context_text(frames, k)
+        if seen.add(callee)
+            add_num(&st.inlined, callee, bytes)
+        let (cs, added) = st.inlined_copies.put(callee)
+        if added
+            cs.key = keep(callee)
+            cs.ptr = take(sizeof(Map))
+        (cs.ptr as *Map).add(context)
+
+        let site = cat3(frames[k].file, ":", int_text(frames[k].line))
+        let key = cat3(nm[k - 1].base, "|", site)
+        var call = st.calls.get(key) as *SizeCall
+        if call == null
+            call = take(sizeof(SizeCall)) as *SizeCall
+            call.callee = nm[k - 1].base
+            call.site = site
+            call.caller = nm[k].base
+            st.calls.set(key, call)
+        call.split.add(copy_label(&nm, k - 1), context, bytes)
+        add_num(&st.call_pairs, cat3(nm[k - 1].display(), " in ", nm[k].display()), bytes)
+
+    # Line 0 is code clang made from several lines at once, such as merged tails and spills. It is
+    # keyed by function too, so each function's share is its own row.
+    let first = frames[0]
+    let snail_line = ends_with_ignore_case(first.file, ".snail")
+    var where = ""
+    if not snail_line: where = nm[0].display()
+    elif first.line > 0: where = cat3(first.file, ":", int_text(first.line))
+    else: where = cat2(first.file, " (no single line)")
+    let line_key = snail_line and first.line == 0 ? cat3(where, "|", nm[0].base) : where
+    var sl = st.lines.get(line_key) as *SourceLine
+    if sl == null
+        sl = take(sizeof(SourceLine)) as *SourceLine
+        sl.where = where
+        sl.function = snail_line ? nm[0].base : ""
+        st.lines.set(line_key, sl)
+    sl.split.add(copy_label(&nm, 0), context_text(frames, 0), bytes)
+    nm.free()
+    token_list.free()
+
+# The frames of one llvm-symbolizer answer. It prints, innermost first, a function line and a
+# "file:line:column" line per frame; the column may be missing.
+fn parse_frames(block: str) -> [..]Frame
+    var lines: [..]str
+    var a: i64 = 0
+    var b = block.len
+    while a < b and block[a] == '\n'
+        a += 1
+    while b > a and block[b - 1] == '\n'
+        b -= 1
+    let text = block[a..b]
+    var s: i64 = 0
+    for i in 0..text.len + 1
+        if i == text.len or text[i] == '\n'
+            lines.push(text[s..i])
+            s = i + 1
+    var frames: [..]Frame
+    var i: i64 = 0
+    while i + 1 < lines.len
+        let where = lines[i + 1]
+        var file = where
+        var line = 0
+        let last = last_index_of(where, ':')
+        var before: i64 = -1
+        if last > 0
+            before = last_index_of(where[0..last], ':')
+        let (n1, ok1) = parse_int_text(before > 0 ? where[before + 1..last] : "")
+        if before > 0 and ok1
+            line = n1
+            file = where[0..before]
+        else
+            let (n2, ok2) = parse_int_text(last > 0 ? where[last + 1..where.len] : "")
+            if last > 0 and ok2
+                line = n2
+                file = where[0..last]
+        frames.push(Frame(lines[i], file_name_of(file), line))
+        i += 2
+    if frames.len == 0
+        frames.push(Frame("??", "??", 0))
+    lines.free()
+    return frames
+
+# One row of the Functions table.
+struct FunctionRow
+    function: str
+    bytes: i64
+    how: str
+    split: str
+
+# Measures in a temporary folder, which --keep-c keeps.
+fn size_run(entry: str, options: *Options) -> int
+    let dir = make_dirs(combine(combine(temp_dir(), "snailc-size"), int_text(process_id())))
+    let code = measure(entry, options, dir)
+    if options.keep_c
+        write_stderr(cat3("snailc size: kept the C and object file in ", dir, "\n"))
+    else
+        delete_tree(dir)
+    return code
+
+# Builds the program with debug info, attributes every instruction byte, and writes the report:
+# the summary, then the comparison with a saved report (--diff) or the function, call and line
+# tables, then the saved report itself (--save).
+# The sizes of the object file's code sections, in order, and the total size of its data sections,
+# from llvm-objdump's section headers. TEXT sections are code; .data and .rdata* sections are data.
+fn section_sizes(objdump: str, obj: str) -> ([..]i64, i64)
+    var args: [..]str
+    args.push("-h")
+    args.push(obj)
+    let (_, headers) = capture(objdump, args.ptr[0..args.len])
+    var code_sections: [..]i64
+    var data: i64 = 0
+    for row in split_char(headers, '\n')
+        let (ok, section, size, type) = section_row(row)
+        if not ok: continue
+        if type == "TEXT"
+            code_sections.push(size)
+        elif starts_with(section, ".rdata") or section == ".data"
+            data += size
+    return code_sections, data
+
+fn is_blank(c: u8) -> bool
+    return c == ' ' or c == '\t'
+
+# One row of the section headers: the index, the name, the size and the address in hex, then the
+# type, separated by spaces or tabs. Gives false for a row of another shape, such as the title.
+fn section_row(row: str) -> (bool, str, i64, str)
+    var i: i64 = 0
+    while i < row.len and is_blank(row[i])
+        i += 1
+    let index_start = i
+    while i < row.len and row[i] >= '0' and row[i] <= '9'
+        i += 1
+    if i == index_start or i >= row.len or not is_blank(row[i]): return false, "", 0, ""
+    while i < row.len and is_blank(row[i])
+        i += 1
+    let name_start = i
+    while i < row.len and not is_space(row[i])
+        i += 1
+    if i == name_start or i >= row.len or not is_blank(row[i]): return false, "", 0, ""
+    let section = row[name_start..i]
+    while i < row.len and is_blank(row[i])
+        i += 1
+    let size_start = i
+    while i < row.len and is_hex_digit(row[i])
+        i += 1
+    if i == size_start or i >= row.len or not is_blank(row[i]): return false, "", 0, ""
+    let size = parse_hex_text(row[size_start..i])
+    # The address, which is not used, then the type.
+    while i < row.len and is_blank(row[i])
+        i += 1
+    let address_start = i
+    while i < row.len and is_hex_digit(row[i])
+        i += 1
+    if i == address_start: return false, "", 0, ""
+    while i < row.len and is_blank(row[i])
+        i += 1
+    let type_start = i
+    while i < row.len and not is_space(row[i])
+        i += 1
+    return true, section, size, row[type_start..i]
+
+# The object file's instructions, section by section, from llvm-objdump's disassembly; addresses
+# restart at 0 in each. Each instruction is a Frame whose cname is the symbol it lies in and whose
+# line is its address.
+fn instruction_frames(objdump: str, obj: str) -> [..]*[..]Frame
+    var args: [..]str
+    for a in ["-d", "-z", "--no-show-raw-insn", obj]
+        args.push(a)
+    let (_, listing) = capture(objdump, args.ptr[0..args.len])
+    var sections: [..]*[..]Frame
+    var label = "??"
+    for raw in split_char(listing, '\n')
+        let line = trim_cr(raw)
+        if starts_with(line, "Disassembly of section ")
+            sections.push(take(sizeof([..]Frame)) as *[..]Frame)
+            label = "??"
+            continue
+        if sections.len == 0: continue
+        # A symbol line: a lower-case hex address, a space, then "<name>:".
+        var i: i64 = 0
+        while i < line.len and is_lower_hex(line[i])
+            i += 1
+        if i > 0 and i + 2 < line.len and line[i] == ' ' and line[i + 1] == '<' and ends_with(line, ">:") and line.len - 2 > i + 2
+            label = keep(line[i + 2..line.len - 2])
+            continue
+        # An instruction line: white space, a lower-case hex address, ':' and white space.
+        var k: i64 = 0
+        while k < line.len and is_space(line[k])
+            k += 1
+        if k == 0: continue
+        let address_start = k
+        while k < line.len and is_lower_hex(line[k])
+            k += 1
+        if k == address_start or k + 1 >= line.len or line[k] != ':' or not is_space(line[k + 1]): continue
+        sections[sections.len - 1].push(Frame(label, "", parse_hex_text(line[address_start..k]) as int))
+    return sections
+
+# llvm-symbolizer's answer for each instruction of the program's own code, the first section: a
+# block of frame lines per address, innermost first. The rest of the sections are C header
+# functions that clang puts in sections of their own (on Windows, printf's inline wrappers).
+fn symbolized_blocks(obj: str, main: *[..]Frame) -> [..]str
+    var input: Text
+    for f in main
+        input.add(keep(format(&scratch, "0x{f.line:x}\n")))
+    var args: [..]str
+    for a in [cat2("--obj=", obj), "--inlines", "--basenames", "--no-demangle"]
+        args.push(a)
+    let (symbolized, raw_answers) = capture_input(find_tool("llvm-symbolizer", null_text()), args.ptr[0..args.len],
+        input.view())
+    input.free_all()
+    # The blocks are separated by an empty line.
+    let answers = replace_text(raw_answers, "\r\n", "\n")
+    var blocks: [..]str
+    var start: i64 = 0
+    var i: i64 = 0
+    while i <= answers.len
+        if i == answers.len
+            blocks.push(answers[start..i])
+            break
+        if i + 1 < answers.len and answers[i] == '\n' and answers[i + 1] == '\n'
+            blocks.push(answers[start..i])
+            start = i + 2
+            i += 2
+            continue
+        i += 1
+    if not symbolized or blocks.len < main.len
+        fail(Pos(file_id("snailc size"), 0, 0), "llvm-symbolizer could not read the object file's debug info")
+    return blocks
+
+fn measure(entry: str, options: *Options, dir: str) -> int
+    # Compile the program's C to an object file with DWARF 5 debug info.
+    let name = file_name_without_extension(entry)
+    let c_file = combine(dir, cat2(name, ".c"))
+    let obj = combine(dir, cat2(name, ".o"))
+    let c = compile_program(entry, false, c_file, options)
+    write_text(c_file, c)
+
+    var args = clang_flags(options)
+    for a in ["-g", "-gdwarf-5", "-c", "-o", obj, c_file]
+        args.push(a)
+    let (compiled, clang_output) = capture(find_tool("clang", options.cc), args.ptr[0..args.len])
+    if not compiled
+        write_stderr(clang_output)
+        return 1
+
+    let objdump = find_tool("llvm-objdump", null_text())
+    let (code_sections, data) = section_sizes(objdump, obj)
+    let sections = instruction_frames(objdump, obj)
+    # Disassembled section i is code section i of the headers, whose size ends its last instruction.
+    if sections.len == 0 or sections.len != code_sections.len
+        fail(Pos(file_id("snailc size"), 0, 0), "could not read the disassembly of the object file")
+    let main = sections[0]
+    let blocks = symbolized_blocks(obj, main)
+
+    # Every compile-time instance is named by its Snail function and the values of its compile-time
+    # arguments. Enums are collected to order those values and to recognize enum name tables.
+    var st: SizeState
+    st.full = options.size_top == 0x7FFFFFFF
+    for inst in em.instance_list
+        let n = take(sizeof(SizeName)) as *SizeName
+        n.base = snail_name(inst.fn_sym)
+        var values: Text
+        for k, v in inst.cargs
+            if k > 0
+                values.add(", ")
+            values.add(value_name(v, inst.fn_sym.cparams[k].ty))
+        n.values = values.done()
+        values.free_all()
+        n.kind = KindSnail
+        st.names.set(inst.cname, n)
+    for k in 0..ck.types.entries.len
+        let slot = &ck.types.entries[k]
+        if slot.live() and (slot.ptr as *Ty).kind == KEnum
+            st.enums.push(slot.ptr as *EnumTy)
+
+    # An instruction's bytes run to the next instruction, or to the end of its section. In the first
+    # section the outermost frame is renamed to the symbol the disassembly puts the instruction in;
+    # the other sections have no inline chains.
+    for k in 0..main.len
+        let bytes = (k + 1 < main.len ? main[k + 1].line as i64 : code_sections[0]) - main[k].line as i64
+        var frames = parse_frames(blocks[k])
+        frames[frames.len - 1].cname = main[k].cname
+        count_frames(&st, &frames, bytes)
+        frames.free()
+    for sec in 1..sections.len
+        let list = sections[sec]
+        for k in 0..list.len
+            let bytes = (k + 1 < list.len ? list[k + 1].line as i64 : code_sections[sec]) - list[k].line as i64
+            var frames: [..]Frame
+            frames.push(Frame(list[k].cname, "??", 0))
+            count_frames(&st, &frames, bytes)
+            frames.free()
+
+    let functions = function_rows(&st)
+
+    # Bytes per function instance by display name, in first-seen order, for --save and --diff.
+    var fn_instances: Map
+    for k in 0..st.names.entries.len
+        let slot = &st.names.entries[k]
+        if not slot.live(): continue
+        if not st.out_of_line.has(slot.key) and not st.inlined.has(slot.key): continue
+        add_num(&fn_instances, (slot.ptr as *SizeName).display(),
+            num_of(&st.out_of_line, slot.key) + num_of(&st.inlined, slot.key))
+
+    # The summary.
+    var out: Text
+    let opt = options.debug ? "-O1" : cat4("-O", options.opt, " -march=", options.march)
+    out.add(cat5("snailc size: ", file_name_of(entry), ", compiled with clang ", opt, " (no PGO, before linking)\n\n"))
+    out.add(cat9("  code    ", pad_left(thousands(st.total), 9), " B   Snail ", thousands(st.by_kind[0]),
+        " + runtime helpers ", thousands(st.by_kind[1]), " + C library ", thousands(st.by_kind[2]), "\n"))
+    out.add(cat3("  data    ", pad_left(thousands(data), 9), " B   constant tables and strings\n"))
+    if st.in_copies > 0
+        # The eight values with the most bytes; the stable sort keeps equal values in first-seen
+        # order.
+        var vals: [..]CopyGroup
+        for k in 0..st.by_value.entries.len
+            let slot = &st.by_value.entries[k]
+            if not slot.live(): continue
+            let g = CopyGroup(slot.key, slot.num, 0)
+            var at = vals.len
+            vals.push(g)
+            while at > 0 and vals[at - 1].bytes < g.bytes
+                vals[at] = vals[at - 1]
+                at -= 1
+            vals[at] = g
+        var t: Text
+        for k in 0..min(8, vals.len)
+            if k > 0
+                t.add("; ")
+            t.add(vals[k].label)
+            t.ch(' ')
+            t.add(thousands(vals[k].bytes))
+        out.add(cat5("  copies  ", pad_left(thousands(st.in_copies), 9), " B   ", percent_text(st.in_copies, st.total),
+            " of the code is in functions built once per compile-time value\n"))
+        out.add(cat3("                      by value: ", t.done(), "\n"))
+        t.free_all()
+        vals.free()
+
+    # The comparison with a saved report, or the three tables. Calls and lines are sorted like
+    # functions: by bytes, largest first, ties by call site or line in ordinal order.
+    if not is_null(options.size_diff)
+        size_diff(&out, options.size_diff, opt, st.total, data, &fn_instances, &st.call_pairs, options.size_top)
+    else
+        write_tables(&out, &st, &functions, options.size_top as i64)
+
+    # The saved report, read back by size_diff: a '#' line with the options, the totals, then the
+    # fn and call rows sorted by key, all tab-separated.
+    if not is_null(options.size_save)
+        var save: Text
+        save.add(cat5("# snailc size ", file_name_of(entry), "\t", opt, "\n"))
+        save.add(cat5("total\tcode\t", int_text(st.total), "\ntotal\tdata\t", int_text(data), "\n"))
+        for (key, bytes) in sorted_nums(&fn_instances)
+            save.add(cat5("fn\t", key, "\t", int_text(bytes), "\n"))
+        for (key, bytes) in sorted_nums(&st.call_pairs)
+            save.add(cat5("call\t", key, "\t", int_text(bytes), "\n"))
+        write_text(options.size_save, save.view())
+        save.free_all()
+        out.add(cat5("\nsaved to ", options.size_save, "; after a change, compare with: snailc size --diff \"",
+            options.size_save, "\"\n"))
+    write_stdout(out.view())
+    out.free_all()
+    return 0
+
+# The rows of the functions table, sorted by bytes, largest first, ties by function name in ordinal
+# order: every function, out of line and inlined, with the copies it was built as.
+fn function_rows(st: *SizeState) -> [..]FunctionRow
+    # Every function, out of line and inlined, with the copies it was built as. C symbols are
+    # grouped by Snail function in first-seen order, so all instances of a function share a row.
+    var bases: [..]str
+    var groups: [..]*[..]str
+    for k in 0..st.names.entries.len
+        let slot = &st.names.entries[k]
+        if not slot.live(): continue
+        let cname = slot.key
+        if not st.out_of_line.has(cname) and not st.inlined.has(cname): continue
+        let base = resolve_name(st, cname).base
+        var group: *[..]str = null
+        for g, b in bases
+            if b == base
+                group = groups[g]
+                break
+        if group == null
+            group = take(sizeof([..]str)) as *[..]str
+            bases.push(base)
+            groups.push(group)
+        group.push(cname)
+
+    # Rows sorted by bytes, largest first, ties by function name in ordinal order.
+    var functions: [..]FunctionRow
+    for g, base in bases
+        let group = groups[g]
+        var bytes: i64 = 0
+        var outside = false
+        var copies: i64 = 0
+        var any_values = false
+        var instances: [..]CopyGroup
+        for c in group
+            let b = num_of(&st.out_of_line, c) + num_of(&st.inlined, c)
+            bytes += b
+            if st.out_of_line.has(c)
+                outside = true
+            let set = st.inlined_copies.get(c) as *Map
+            if set != null
+                copies += set.size()
+            let n = resolve_name(st, c)
+            if n.values.len > 0
+                any_values = true
+            instances.push(CopyGroup(n.values, b, 1))
+        var how = ""
+        if outside and copies == 0: how = "out of line"
+        elif not outside and copies == 1: how = "inlined once"
+        elif not outside: how = cat3("inlined ", int_text(copies), "x")
+        else: how = cat3("out of line, inlined ", int_text(copies), "x")
+        let split = any_values ? copies_text(&instances, &st.enums, st.full) : ""
+        instances.free()
+        let r = FunctionRow(base, bytes, how, split)
+        var at = functions.len
+        functions.push(r)
+        while at > 0 and (functions[at - 1].bytes < bytes
+            or functions[at - 1].bytes == bytes and compare_ordinal(functions[at - 1].function, base) > 0)
+            functions[at] = functions[at - 1]
+            at -= 1
+        functions[at] = r
+    return functions
+
+# The functions, inlined calls and lines tables, each with its top rows. Calls and lines are sorted
+# like functions: by bytes, largest first, ties by call site or line in ordinal order.
+fn write_tables(out: *Text, st: *SizeState, functions: *[..]FunctionRow, top: i64)
+    out.add("\nFunctions: every byte of each function, out of line and inlined, including what it inlines\n")
+    var rows: [..][]str
+    for k in 0..min(top, functions.len)
+        let f = functions[k]
+        rows.push(row([thousands(f.bytes), f.function, f.how, f.split]))
+    table(out, ["bytes", "function", "built", "copies"], &rows, functions.len, top)
+
+    var call_rows: [..]*SizeCall
+    for k in 0..st.calls.entries.len
+        let slot = &st.calls.entries[k]
+        if not slot.live(): continue
+        let c = slot.ptr as *SizeCall
+        var at = call_rows.len
+        call_rows.push(c)
+        while at > 0 and (call_rows[at - 1].split.total < c.split.total
+            or call_rows[at - 1].split.total == c.split.total
+            and compare_ordinal(call_rows[at - 1].site, c.site) > 0)
+            call_rows[at] = call_rows[at - 1]
+            at -= 1
+        call_rows[at] = c
+    out.add("\nInlined calls: what each call costs where it is inlined, including what it inlines in turn\n")
+    var rows2: [..][]str
+    for k in 0..min(top, call_rows.len)
+        let c = call_rows[k]
+        rows2.push(row([thousands(c.split.total), c.callee, c.site, c.caller,
+            split_copies(&c.split, &st.enums, st.full)]))
+    table(out, ["bytes", "call", "at", "in", "copies"], &rows2, call_rows.len, top)
+
+    var line_rows: [..]*SourceLine
+    for k in 0..st.lines.entries.len
+        let slot = &st.lines.entries[k]
+        if not slot.live(): continue
+        let l = slot.ptr as *SourceLine
+        var at = line_rows.len
+        line_rows.push(l)
+        while at > 0 and (line_rows[at - 1].split.total < l.split.total
+            or line_rows[at - 1].split.total == l.split.total
+            and compare_ordinal(line_rows[at - 1].where, l.where) > 0)
+            line_rows[at] = line_rows[at - 1]
+            at -= 1
+        line_rows[at] = l
+    out.add("\nLines: the code each line produces itself (inlined calls count at their own lines)\n")
+    var rows3: [..][]str
+    for k in 0..min(top, line_rows.len)
+        let l = line_rows[k]
+        rows3.push(row([thousands(l.split.total), l.where, l.function,
+            split_copies(&l.split, &st.enums, st.full)]))
+    table(out, ["bytes", "line", "in", "copies"], &rows3, line_rows.len, top)
+
+# A map's (key, num) pairs, sorted by key in ordinal order.
+fn sorted_nums(m: *Map) -> [](str, i64)
+    var keys: [..]str
+    var nums: [..]i64
+    for k in 0..m.entries.len
+        let slot = &m.entries[k]
+        if not slot.live(): continue
+        var at = keys.len
+        keys.push(slot.key)
+        nums.push(slot.num)
+        while at > 0 and compare_ordinal(keys[at - 1], slot.key) > 0
+            keys[at] = keys[at - 1]
+            nums[at] = nums[at - 1]
+            at -= 1
+        keys[at] = slot.key
+        nums[at] = slot.num
+    let p = take(keys.len * 24 + 8) as *(str, i64)
+    for k in 0..keys.len
+        p[k] = (keys[k], nums[k])
+    let n = keys.len
+    keys.free()
+    nums.free()
+    return p[0..n]

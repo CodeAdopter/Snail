@@ -1,0 +1,104 @@
+# Dependencies and non-Snail components
+
+Snail is written in Snail: the compiler, its support library, the test runner, the installer and
+the profiler. This document lists what Snail still relies on outside itself, and why each
+remaining non-Snail file exists.
+
+## External requirements
+
+| Requirement | Needed for | Why it cannot be avoided |
+|---|---|---|
+| Windows 10 or 11, or Linux, on x86-64 | everything | The compiler's system interface (`lib/base/c/sys.h`) has a Win32 and a POSIX side, and generated programs target x86-64. macOS and ARM64 are on the roadmap. |
+| clang 19 or later (LLVM) | building any program, including `snailc` | Snail compiles to C; clang turns that C into machine code. The generated C uses `#embed`, `__builtin_ctzg` and clang vector extensions. `lld` (shipped with LLVM) links debug builds, and `llvm-objdump`/`llvm-symbolizer` serve `snailc size` and `tools/profile`. |
+| Windows SDK (Windows) or the C library's headers (Linux) | building any program | Provides the C runtime headers (`stdio.h`, `stdlib.h`, ...) and libraries that generated programs include and link against. On Windows they come with Visual Studio or the Visual Studio Build Tools; on Linux with glibc's development package (`libc6-dev`). |
+| DXC | only programs that call `shader()` (Windows only) | Compiles HLSL. The Windows SDK includes a copy; `dxc =`, `--dxc` or `SNAIL_DXC` select another. |
+| NVIDIA driver | only running programs that use `lib/cuda` | `lib/cuda` loads the CUDA driver library (`nvcuda.dll`, `libcuda.so.1`) at run time to run GPU code. Building needs no CUDA toolkit; without a driver the program finds no GPU. |
+
+No other runtime, package manager or scripting language is needed to build, test or install
+Snail.
+
+## Non-Snail files in the repository
+
+### `runtime/snail.h`
+
+The C prelude embedded into every generated program, and the base the generated C is written
+against: type aliases, statement-expression macros, clang builtins, and the C library and Win32
+calls that Snail's built-in functions lower to. Its platform and CPU-feature decisions (`_WIN32`,
+`__BMI2__`) must be made when clang compiles the generated file, because a universal build compiles
+the same C once per CPU variant. If the prelude were written in Snail, every built-in would depend
+on a prelude compiled with the built-ins it implements.
+
+### `runtime/snail_gpu.h`
+
+The prelude for GPU code, used in place of `snail.h` when the emitter writes C for `@kernel`
+functions and clang compiles it for the NVPTX target. The GPU has no C library, so this file
+defines what `snail.h` gets from it, chiefly the math functions (see `docs/gpu.md`).
+
+### `runtime/snail_half.h`
+
+The `f16` and `bf16` types and their conversions, added after `snail.h` or `snail_gpu.h` when a
+program uses either type. The conversions use integer arithmetic so that the CPU and the GPU
+round identically.
+
+### `runtime/snail_sort.h`
+
+`sort()` for lists, slices and arrays, added after `snail.h` only when a program sorts. Like the
+list operations, it is a macro generic over the item type, so clang sees each comparison where it
+is used.
+
+### `runtime/snail_lists.h`
+
+The operations of the built-in list type `[..]T`. They are generic over the element type, and the
+emitter maps list built-ins directly onto these macros. GNU statement expressions with
+`__typeof__` give one definition for every element type and evaluate each argument exactly once,
+so the compiler emits no per-type list code.
+
+### `runtime/snail_simd.h`
+
+SIMD helpers such as `dot4` and `compress_store`. Each selects its instruction sequence (VNNI,
+AVX-512, AVX2, SSSE3 or a portable fallback) from clang's target-feature macros at C compile time,
+the only point at which the target is known in a universal build, and uses `immintrin.h`
+intrinsics that Snail does not expose directly.
+
+### `lib/base/c/sys.h`, `sys_windows.h` and `sys_posix.h`
+
+The system interface of the support library: files, folders, processes, threads, environment
+variables and the console. `sys.h` holds the shared part and includes `sys_windows.h` (Win32, with
+UTF-8 to UTF-16 conversion) or `sys_posix.h` (Linux); both define the same functions with the same
+behavior, and `snc_os()` tells the Snail code which one it runs on. Three parts cannot be
+expressed in Snail today: `snc_save`/`snc_restore`, a minimal setjmp/longjmp in inline assembly
+(one per calling convention) that the compiler's error recovery uses without SEH unwinding; the
+SHA-256 block function, which needs a per-function `__attribute__((target("sha")))`; and the
+sampling profiler (Windows only), which walks a raw x86-64 `CONTEXT` with `RtlVirtualUnwind`. The
+remaining platform code is kept beside them so that Snail code needs no platform types. The Win32
+side declares the functions it uses rather than including `windows.h`, which keeps compilation
+fast.
+
+### `lib/cuda/c/snail_cuda.h`
+
+Loads the CUDA driver library when a program first asks for a GPU and resolves the driver
+functions `lib/cuda` calls into a table of pointers. Nothing is linked, so a program using
+`lib/cuda` builds without the CUDA toolkit.
+
+### Test data
+
+`tests/library/shapes/include/cshapes.h` is a C header that the C-interop tests bind to.
+`tests/cuda/kernels.c` holds plain C kernels that the `lib/cuda` tests compile to PTX with clang.
+The `.hlsl` and `.hlsli` files under `tests/` are shaders for the `shader()` and `@hlsl` tests.
+
+### Configuration files
+
+`snail.toml` and `library.toml` files configure Snail builds. `editor/vscode/*.json` is the VS Code
+extension format. `.github/ISSUE_TEMPLATE/*.yml` are GitHub's issue forms. `LICENSE` holds the
+text of the Mozilla Public License 2.0.
+
+## Removed
+
+| File | Replaced by |
+|---|---|
+| `install.ps1` | `tools/install` |
+| `bootstrap.cmd`, `bootstrap.sh`, `compiler/bootstrap/snailc.c` | a release `snailc`, which `tools/install` builds the compiler with |
+| `tests/run.py` | `tools/test` |
+| `compiler/tools/profile.py` | `tools/profile` |
+| `compiler/tools/compare_check.py`, `compare_emit.py` | nothing: they compared the compiler with its retired C# implementation |
+| `compiler/tools/check_cats.py` | nothing: it checked `cat3`..`cat12` argument counts, which the compiler already enforces |

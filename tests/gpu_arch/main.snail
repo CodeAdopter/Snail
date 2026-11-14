@@ -1,0 +1,61 @@
+# GPU code built for several architectures (docs/gpu.md, Building). With the default gpu_arch,
+# sm_75 and sm_80, kernels that read gpu_arch() differ between the two copies, so gpu_code() is a
+# bundle of both and load_module picks the newest the GPU has. A warp_mma under
+# `if gpu_arch() >= 80` builds in both copies and runs only where there are tensor cores.
+# tools/test builds this with --lib lib/cuda; without an NVIDIA GPU it prints "no GPU".
+# On a GPU older than the architectures its kernels are built for, it prints "GPU too old".
+
+use cuda/driver
+
+@kernel
+fn report(out: *i32)
+    if thread_index().x == 0
+        out[0] = gpu_arch()
+
+# One warp computes acc = a * b with every element of a and b 1, so each element of acc is 16; in
+# the copy without tensor cores acc stays 0.
+@kernel
+fn ones(out: *f32)
+    var a: [8]f16
+    var b: [4]f16
+    var acc: [4]f32
+    for i in 0..8: a[i] = 1.0
+    for i in 0..4: b[i] = 1.0
+    if gpu_arch() >= 80
+        warp_mma(&acc, &a, &b)
+    for i in 0..4: out[lane_index() * 4 + i] = acc[i]
+
+fn main()
+    let code = gpu_code()
+    let images = is_gpu_bundle(code) ? bundle_u32(code, 8) : 1
+    print("cpu gpu_arch: {gpu_arch()}")
+    print("bundle: {images} images")
+    let (gpu, ok) = gpu_open(0)
+    if not ok
+        print("no GPU")
+        return
+    if not can_load(code)
+        print("GPU too old")
+        return
+    var module = load_module(code)
+    let expected = gpu.major * 10 + gpu.minor >= 80 ? 80 : 75
+
+    var seen = device_alloc(4)
+    var values = device_alloc(128 * 4)
+    launch(&module, 1, 32, 0, gpu_args(report, seen))
+    launch(&module, 1, 32, 0, gpu_args(ones, values))
+    gpu_sync()
+    var reported: [1]i32
+    download(&reported, seen, 4)
+    var acc: [128]f32
+    download(&acc, values, 128 * 4)
+    device_free(&seen)
+    device_free(&values)
+
+    print("gpu_arch: {module.arch == expected and reported[0] == expected}")
+    let want: f32 = expected >= 80 ? 16.0 : 0.0
+    var right = true
+    for v in acc
+        if v != want: right = false
+    print("warp_mma: {right}")
+    print("done")

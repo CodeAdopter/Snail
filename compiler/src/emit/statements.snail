@@ -1,0 +1,561 @@
+# Statement emission, including defer and with, which are expanded at every exit of their block.
+
+use base/mem
+use base/text
+use base/error
+use base/paths
+use syntax/tokens
+use check/types
+use check/builtin_types
+use check/type_interning
+use check/symbols
+use syntax/ast_types
+use syntax/ast_stmts
+use syntax/ast_exprs
+use check/relations
+use check/lifetimes
+use check/control_flow
+use check/eval
+use check/sizes
+use emit/emitter
+
+# A block's statements, then its deferred statements, unless the block ends in a jump, which runs
+# them itself.
+fn emit_block_body(block: *Block)
+    let scope = take(sizeof(DeferScope)) as *DeferScope
+    scope.loop_body = em.next_is_loop_body
+    em.next_is_loop_body = false
+    em.defer_scopes.push(scope)
+    for stmt in block.stmts
+        emit_stmt(stmt)
+    if scope.stmts.len > 0
+        let n = block.stmts.len
+        let jumps_last = n > 0 and (block.stmts[n - 1].kind == SReturn
+            or block.stmts[n - 1].kind == SBreak or block.stmts[n - 1].kind == SContinue)
+        if not jumps_last
+            run_defers(scope)
+    em.defer_scopes.pop()
+
+# A scope's deferred statements, in reverse order.
+fn run_defers(scope: *DeferScope)
+    var i = scope.stmts.len - 1
+    while i >= 0
+        emit_stmt(scope.stmts[i])
+        i -= 1
+
+# A break or continue runs the deferred statements of every block it leaves, up to and including
+# the loop's body.
+fn run_defers_to_loop()
+    var k = em.defer_scopes.len - 1
+    while k >= 0
+        let scope = em.defer_scopes[k]
+        run_defers(scope)
+        if scope.loop_body: break
+        k -= 1
+
+fn emit_block(block: *Block)
+    line("{{")
+    em.indent += 1
+    emit_block_body(block)
+    em.indent -= 1
+    line("}")
+
+# Emits stmt with its position as the Snail position for #line directives.
+fn emit_stmt(stmt: *Stmt)
+    let outer = em.snail_pos
+    em.snail_pos = stmt.pos
+    emit_stmt_at(stmt)
+    em.snail_pos = outer
+
+fn any_defers() -> bool
+    for d in em.defer_scopes
+        if d.stmts.len > 0: return true
+    return false
+
+fn emit_stmt_at(stmt: *Stmt)
+    match stmt.kind
+        SLet: emit_let(stmt as *LetStmt)
+        SAssign: emit_assign(stmt as *AssignStmt)
+        SExpr: line(cat2(em_expr((stmt as *ExprStmt).expr, null), ";"))
+        SIf: emit_if(stmt as *IfStmt)
+        SFor: emit_for(stmt as *ForStmt)
+        SWhile
+            let w = stmt as *WhileStmt
+            line(cat3("while (", em_cond(w.cond), ")"))
+            em.next_is_loop_body = true
+            emit_block(w.body)
+        SLoop
+            line("for (;;)")
+            em.next_is_loop_body = true
+            emit_block((stmt as *LoopStmt).body)
+        SBreak
+            run_defers_to_loop()
+            line("break;")
+        SContinue
+            run_defers_to_loop()
+            line("continue;")
+        SReturn
+            let r = stmt as *ReturnStmt
+            if not any_defers()
+                if r.value == null: line("return;")
+                else: line(cat3("return ", result_text(r.value), ";"))
+                return
+            # The return value is evaluated before deferred statements run, since they may modify
+            # state the value reads.
+            if r.value == null
+                var k = em.defer_scopes.len - 1
+                while k >= 0
+                    run_defers(em.defer_scopes[k])
+                    k -= 1
+                line("return;")
+                return
+            need_type(em.fn_sym.ret)
+            let held = temp()
+            if em.fn_sym.ret.kind == KArray
+                line(cat5(result_type(em.fn_sym.ret), " ", held, " = ", cat2(result_text(r.value), ";")))
+            else
+                line(cat4(c_decl(em.fn_sym.ret, held), " = ", result_text(r.value), ";"))
+            var k = em.defer_scopes.len - 1
+            while k >= 0
+                run_defers(em.defer_scopes[k])
+                k -= 1
+            line(cat3("return ", held, ";"))
+        SDefer
+            let top = em.defer_scopes[em.defer_scopes.len - 1]
+            top.stmts.push((stmt as *DeferStmt).inner)
+        SBlock: emit_block((stmt as *BlockStmt).body)
+        SWith: emit_stmt((stmt as *WithStmt).lowered as *Stmt)
+        SMatch: emit_match(stmt as *MatchStmt)
+
+# The C value a return statement returns; an array is returned in its box.
+fn result_text(value: *Expr) -> str
+    let ret = em.fn_sym.ret
+    if ret.kind == KArray: return boxed(value, ret as *ArrayTy)
+    return em_expr(value, ret)
+
+fn emit_let(l: *LetStmt)
+    if l.syms.len == 1
+        let sym = l.syms[0]
+        # A compile-time let only binds its value in the environment; no C is written.
+        if sym.is_const
+            let v = eval(l.init, em.env, 0)
+            if v.ty == null: fail(l.pos, "this must be known at compile time")
+            em.env.set(sym, convert_value(v, sym.ty))
+            return
+        need_type(sym.ty)
+
+        if sym.ty.kind == KArray and l.init != null and l.init.kind == EArray and not is_plain_array_lit(
+                l.init as *ListExpr)
+            # Rows that are not literals are copied in, as C cannot initialize an array from another
+            # array.
+            line(cat2(c_decl(sym.ty, sym.cname), ";"))
+            line(rows_into(sym.cname, l.init as *ListExpr, sym.ty as *ArrayTy))
+            return
+        if sym.ty.kind == KArray and l.init != null and l.init.kind != EArray and not l.undefined
+            # C initializes an array only from a brace list, so an array produced any other way is
+            # copied in with memcpy.
+            line(cat2(c_decl(sym.ty, sym.cname), ";"))
+            line(cat7("memcpy(", sym.cname, ", ", em_expr(l.init, sym.ty), ", sizeof(", sym.cname, "));"))
+            return
+
+        # A type with field defaults starts at its default value instead: through the
+        # initializer, or for an array, through a fill loop.
+        var fill = null_text()
+        if l.init == null and not l.undefined and sym.ty.kind == KArray
+            fill = default_fill(sym.cname, sym.ty)
+        var start = null_text()
+        if l.init == null and not l.undefined and is_null(fill)
+            start = default_init(sym.ty)
+        # Every other variable is zero-initialized unless declared '= undefined', which hot code
+        # uses to skip clearing a large buffer it is about to fill.
+        var init = ""
+        if l.undefined or not is_null(fill)
+            init = ""
+        elif not is_null(start)
+            init = cat2(" = ", start)
+        elif l.init == null
+            let k = sym.ty.kind
+            init = k == KArray or k == KStruct or k == KTuple or k == KSlice or k == KList or sym.ty == ty_str ? " = {{0}" : " = 0"
+        elif l.init.kind == EArray
+            init = cat2(" = ", array_init(l.init as *ListExpr, sym.ty as *ArrayTy))
+        else
+            init = cat2(" = ", em_expr(l.init, sym.ty))
+        line(cat3(c_decl(sym.ty, sym.cname), init, ";"))
+        if not is_null(fill)
+            line(fill)
+        # Large zero-initialized locals are recorded for the zeroing notes.
+        if (init == " = {{0}" or not is_null(fill) or not is_null(start)) and em.current != null
+            let (bytes, _) = size_of(sym.ty)
+            if bytes >= ZeroingNoteBytes
+                em.zeroed.push(Zeroed(em.current, l, sym.ty, bytes))
+        return
+
+    # let (a, b) = value: the tuple is held in a temporary and unpacked, skipping names that are _.
+    let tuple = concrete(l.init.ty)
+    need_type(tuple)
+    let t = temp()
+    line(cat5(c_type(tuple), " ", t, " = ", cat2(em_expr(l.init, tuple), ";")))
+    for i in 0..l.syms.len
+        if l.names[i] == "_": continue
+        line(cat5(c_decl(l.syms[i].ty, l.syms[i].cname), " = ", t, "._", cat2(int_text(i), ";")))
+
+# The brace list for a plain array literal. Nested literals stay nested brace lists, since C
+# initializes an array element only from a brace list.
+fn array_init(al: *ListExpr, t: *ArrayTy) -> str
+    var b: Text
+    b.add("{{ ")
+    for i, item in al.items
+        if i > 0
+            b.add(", ")
+        if item.kind == EArray and t.elem.kind == KArray
+            b.add(array_init(item as *ListExpr, t.elem as *ArrayTy))
+        else
+            b.add(em_expr(item, t.elem))
+    b.add(" }")
+    let r = b.done()
+    b.free_all()
+    return r
+
+fn emit_assign(a: *AssignStmt)
+    if a.target.kind == ETuple
+        let tt = a.target.ty
+        let t = temp()
+        need_type(tt)
+        line(cat5(c_type(tt), " ", t, " = ", cat2(em_expr(a.value, tt), ";")))
+        for i, item in (a.target as *ListExpr).items
+            line(cat5(em_expr(item, null), " = ", t, "._", cat2(int_text(i), ";")))
+        return
+
+    # An assignment through an operator function. A target that contains a call is evaluated once:
+    # its address is held in target_pointer, which the operator call reads through.
+    if a.op_call != null
+        let pointer = a.target_pointer
+        if pointer != null
+            pointer.cname = temp()
+            line("{{")
+            em.indent += 1
+            need_type(pointer.ty)
+            line(cat4(c_decl(pointer.ty, pointer.cname), " = &", paren(em_expr(a.target, null)), ";"))
+            line(cat4("*", pointer.cname, " = ", cat2(em_call(a.op_call), ";")))
+            em.indent -= 1
+            line("}")
+            return
+        line(cat4(em_expr(a.target, null), " = ", em_call(a.op_call), ";"))
+        return
+
+    # A lane of an f16 or bf16 vector is set through the vector's bits, since C cannot take a
+    # lane's address. The value is evaluated first, then the vector, through a pointer, then the
+    # lane's index, each once.
+    if a.target.kind == EIndex and is_half_vec((a.target as *IndexExpr).target.ty)
+        let ix = a.target as *IndexExpr
+        let vt = ix.target.ty as *VecTy
+        let h = vt.elem as *Ty
+        let lt = a.op == Assign or a.value.ty == ty_untyped_float or a.value.ty == ty_untyped_int ? h : concrete(a.value.ty)
+        need_type(vt as *Ty)
+        need_type(lt)
+        let v = temp()
+        let p = temp()
+        let k = temp()
+        let vector = cat3("(*", p, ")")
+        line("{{")
+        em.indent += 1
+        line(cat4(c_decl(lt, v), " = ", em_expr(a.value, lt), ";"))
+        line(cat5(ty_name(vt as *Ty), " *", p, " = &", cat2(paren(em_expr(ix.target, null)), ";")))
+        line(cat4("i64 ", k, " = ", cat2(em_expr(ix.indices[0], null), ";")))
+        var value = v
+        if a.op != Assign
+            value = half_binary(op_c(a.op), half_lane_read(vt, vector, k), h, v, lt, h)
+        line(cat2(half_lane_write(vt, vector, k, value), ";"))
+        em.indent -= 1
+        line("}")
+        return
+
+    # A compound assignment to a whole f16 or bf16 vector stores the operation's result
+    # (emit/half_vectors.snail), with the value evaluated first, then the target, once.
+    if a.op != Assign and is_half_vec(a.target.ty)
+        let vt = a.target.ty as *VecTy
+        need_type(vt as *Ty)
+        let v = temp()
+        let p = temp()
+        line("{{")
+        em.indent += 1
+        line(trim_end_text(half_operand_decl(a.value, vt, v)))
+        line(cat5(ty_name(vt as *Ty), " *", p, " = &", cat2(paren(em_expr(a.target, null)), ";")))
+        line(cat4("*", p, " = ", cat2(half_vector_op(a.op, vt, cat3("(*", p, ")"), vt as *Ty, v, a.value.ty), ";")))
+        em.indent -= 1
+        line("}")
+        return
+
+    # A compound assignment (+=, -=, *=, /=) to an f16 or bf16 target stores the result of
+    # half_binary. The value is evaluated first, then the target, once, through a pointer.
+    if a.op != Assign and is_half(a.target.ty)
+        let ht = a.target.ty
+        let vt = a.value.ty == ty_untyped_float or a.value.ty == ty_untyped_int ? ht : concrete(a.value.ty)
+        need_type(vt)
+        let v = temp()
+        let p = temp()
+        line("{{")
+        em.indent += 1
+        line(cat4(c_decl(vt, v), " = ", em_expr(a.value, vt), ";"))
+        line(cat5(half_name(ht), " *", p, " = &", cat2(paren(em_expr(a.target, null)), ";")))
+        line(cat4("*", p, " = ", cat2(half_binary(op_c(a.op), cat2("*", p), ht, v, vt, ht), ";")))
+        em.indent -= 1
+        line("}")
+        return
+
+    # A packed field is assigned by clearing its bits in the holder and ORing in the new value,
+    # shifted and masked.
+    if a.target.kind == EMember and (a.target as *MemberExpr).member_kind == MPackedField
+        let pm = a.target as *MemberExpr
+        let f = pm.info as *PackedFieldInfo
+        let pk = concrete(pm.target.ty.kind == KPtr ? (pm.target.ty as *PtrTy).elem : pm.target.ty) as *PackedTy
+        let holder = em_expr(pm.target, null)
+        var value = ""
+        if a.op == Assign
+            value = em_expr(a.value, f.ty)
+        else
+            let got = packed_get(holder, f)
+            value = cat7("(", got, " ", op_c(a.op), " ", em_expr(a.value, null), ")")
+        let mask_bits: u64 = f.width == 64 ? 0xFFFFFFFFFFFFFFFF : (1 << f.width) - 1
+        let mask = hex_text(mask_bits << f.offset)
+        let base_type = c_type(pk.base)
+        line(cat12(holder, " = (", c_type(pk as *Ty), ")((", holder, " & ~(", base_type, ")", mask,
+            ") | (((", base_type, cat9(")(", value, ") << ", int_text(f.offset), ") & (", base_type,
+            ")", mask, "));")))
+        return
+
+    # A value that calls something may grow a list the target lies in, moving its items, so the
+    # value is evaluated into a temporary first.
+    if a.target.ty.kind != KArray and reaches_list_item(a.target) and calls_something(a.value)
+        let v = temp()
+        need_type(a.target.ty)
+        line("{{")
+        em.indent += 1
+        let vt = a.value.ty == ty_untyped_float or a.value.ty == ty_untyped_int ? a.target.ty : a.value.ty
+        line(cat4(c_decl(concrete(vt), v), " = ", em_expr(a.value, a.op == Assign ? a.target.ty : null), ";"))
+        if a.op == Assign: line(cat4(em_expr(a.target, null), " = ", v, ";"))
+        else: line(cat5(em_expr(a.target, null), " ", op_c(a.op), "= ", cat2(v, ";")))
+        em.indent -= 1
+        line("}")
+        return
+
+    let target = em_expr(a.target, null)
+    if a.op == Assign
+        var value = ""
+        if a.value.kind == EArray and is_plain_array_lit(a.value as *ListExpr) and a.target.ty.kind == KArray
+            let at = a.target.ty as *ArrayTy
+            value = cat4("(", c_type(at.elem), "[])", array_init(a.value as *ListExpr, at))
+        else
+            value = em_expr(a.value, a.target.ty)
+        # C cannot assign an array, so an array is copied with memcpy.
+        if a.target.ty.kind == KArray
+            line(cat7("memcpy(", target, ", ", value, ", sizeof(", target, "));"))
+            return
+        line(cat4(target, " = ", value, ";"))
+        return
+
+    if a.op == ShlEq and a.value.kind != EInt and repr(a.target.ty).bits() == 64
+        line(cat4(target, " <<= ", em_expr(a.value, null), ";"))
+        return
+    line(cat6(target, " ", op_c(a.op), "= ",
+        em_expr(a.value, a.op == ShlEq or a.op == ShrEq ? null : a.target.ty), ";"))
+
+# Whether e designates storage inside a list's items: a list element, or a field of one reached
+# without going through a pointer.
+fn reaches_list_item(e: *Expr) -> bool
+    if e.kind == EIndex
+        let ix = e as *IndexExpr
+        return ix.target.ty.kind == KList or reaches_list_item(ix.target)
+    if e.kind == EMember
+        let m = e as *MemberExpr
+        if (m.member_kind == MField or m.member_kind == MTupleField) and not m.through_pointer
+            return reaches_list_item(m.target)
+    return false
+
+fn emit_if(i: *IfStmt)
+    # Branches on compile-time values are decided here; only the live ones are written.
+    var opened = false
+    for arm in i.arms
+        if is_comptime(arm.cond)
+            let v = eval(arm.cond, em.env, 0)
+            if v.ty != null
+                if not v.is_true(): continue
+                if opened
+                    line("else")
+                emit_block(arm.body)
+                return
+        line(cat4(opened ? "else if" : "if", " (", em_cond(arm.cond), ")"))
+        emit_block(arm.body)
+        opened = true
+    if i.else_body != null
+        if opened
+            line("else")
+        emit_block(i.else_body)
+
+fn emit_for(f: *ForStmt)
+    need_type(f.sym.ty)
+    match f.for_kind
+        ForRange
+            let range = f.iter as *RangeExpr
+            let type = c_type(f.sym.ty)
+            let lo = em_expr(range.lo, f.sym.ty)
+            var hi = ""
+            # The bound is evaluated once, before the loop, unless it is a constant or an
+            # immutable local; a held bound gets a block of its own.
+            var hi_fixed = is_comptime(range.hi)
+            if not hi_fixed and range.hi.kind == EName
+                let n = range.hi as *NameExpr
+                hi_fixed = n.name_kind == NLocal and not (n.target as *LocalSym).mutable
+            if hi_fixed
+                hi = em_expr(range.hi, f.sym.ty)
+            else
+                hi = temp()
+                line("{{")
+                em.indent += 1
+                line(cat5(type, " ", hi, " = ", cat2(em_expr(range.hi, f.sym.ty), ";")))
+            let v = f.sym.cname
+            line(cat12("for (", type, " ", v, " = ", lo, "; ", v, " < ", hi, "; ", cat2(v, "++)")))
+            em.next_is_loop_body = true
+            emit_block(f.body)
+            if not hi_fixed
+                em.indent -= 1
+                line("}")
+
+        ForBits
+            # Each pass takes the index of the lowest set bit, then clears that bit.
+            let t = temp()
+            line(cat10("for (u64 ", t, " = ", em_expr(f.iter, null), "; ", t, "; ", t, " &= ", cat2(t, " - 1)")))
+            line("{{")
+            em.indent += 1
+            line(cat6(c_decl(f.sym.ty, f.sym.cname), " = (", c_type(f.sym.ty), ")sn_ctz(", t, ");"))
+            em.next_is_loop_body = true
+            emit_block_body(f.body)
+            em.indent -= 1
+            line("}")
+
+        ForArray, ForSlice
+            var seq = temp()
+            let index = f.index_sym != null ? f.index_sym.cname : temp()
+            let elem = f.sym.ty
+            line("{{")
+            em.indent += 1
+            if f.for_kind == ForArray
+                let at = f.iter.ty as *ArrayTy
+                # A temporary array lives only until the end of its statement, so it is copied
+                # into a local for the loop.
+                var copy: [..]str
+                var items = ""
+                if is_temporary_array(f.iter): items = copy_temporary(f.iter, at, &copy)
+                else: items = em_expr(f.iter, null)
+                for held in copy
+                    line(held)
+                copy.free()
+                # An array of arrays is walked through a pointer to its rows.
+                if elem.kind == KArray: line(cat4(c_decl(ptr_of(elem), seq), " = ", items, ";"))
+                else: line(cat6(c_type(elem), " *", seq, " = ", items, ";"))
+                line(cat10("for (i64 ", index, " = 0; ", index, " < ", int_text(at.length), "; ", index, "++)", ""))
+            else
+                need_type(f.iter.ty)
+                line(cat6(c_type(f.iter.ty), " ", seq, " = ", em_expr(f.iter, null), ";"))
+                line(cat9("for (i64 ", index, " = 0; ", index, " < ", seq, ".len; ", index, "++)"))
+                seq = cat2(seq, ".ptr")
+            line("{{")
+            em.indent += 1
+            # A tuple unpacked into names is held in a temporary of its own.
+            let each = not f.has_names ? f.sym.cname : temp()
+            # C cannot initialize an array from another array, so a row is copied in with memcpy.
+            if elem.kind == KArray
+                line(cat12(c_decl(elem, each), "; memcpy(", each, ", ", seq, "[", index,
+                    "], sizeof(", each, "));", "", ""))
+            else
+                line(cat7(c_decl(elem, each), " = ", seq, "[", index, "];", ""))
+            for i in 0..f.name_syms.len
+                if f.names[i] != "_"
+                    line(cat5(c_decl(f.name_syms[i].ty, f.name_syms[i].cname), " = ", each, "._",
+                        cat2(int_text(i), ";")))
+            em.next_is_loop_body = true
+            emit_block_body(f.body)
+            em.indent -= 1
+            line("}")
+            em.indent -= 1
+            line("}")
+
+fn emit_match(m: *MatchStmt)
+    # Inside a switch, break leaves the switch, so a match whose arms break out of an enclosing loop
+    # is written as an if chain instead.
+    var has_loop_break = false
+    for a in m.arms
+        if contains_break(a.body)
+            has_loop_break = true
+    if not has_loop_break and m.else_body != null and contains_break(m.else_body)
+        has_loop_break = true
+    let subject_ty = m.subject.ty
+
+    # A compile-time subject selects its arm here; only that arm is written.
+    if is_comptime(m.subject)
+        let known = eval(m.subject, em.env, 0)
+        if known.ty != null
+            for arm in m.arms
+                var hit = false
+                for l in arm.labels
+                    if eval(l, em.env, 0).bits == known.bits
+                        hit = true
+                        break
+                if hit
+                    emit_block(arm.body)
+                    return
+            if m.else_body != null: emit_block(m.else_body)
+            elif m.closes: emit_block(m.arms[m.arms.len - 1].body)
+            return
+
+    if has_loop_break
+        let t = temp()
+        line("{{")
+        em.indent += 1
+        line(cat5(c_type(concrete(subject_ty)), " ", t, " = ", cat2(em_expr(m.subject, null), ";")))
+        for k, arm in m.arms
+            var cond: Text
+            for j, l in arm.labels
+                if j > 0
+                    cond.add(" || ")
+                cond.add(t)
+                cond.add(" == ")
+                cond.add(em_expr(l, subject_ty))
+            if m.closes and k == m.arms.len - 1 and k > 0: line("else")
+            else: line(cat4(k == 0 ? "if" : "else if", " (", cond.done(), ")"))
+            cond.free_all()
+            emit_block(arm.body)
+        if m.else_body != null
+            line("else")
+            emit_block(m.else_body)
+        em.indent -= 1
+        line("}")
+        return
+
+    # When the match closes (it names every enum member and each arm returns), a value outside the
+    # enum takes the last arm, so that arm is also the default.
+    line(cat3("switch (", em_expr(m.subject, null), ")"))
+    line("{{")
+    em.indent += 1
+    for k, arm in m.arms
+        for label in arm.labels
+            line(cat3("case ", em_expr(label, subject_ty), ":"))
+        if m.closes and k == m.arms.len - 1
+            line("default:")
+        line("{{")
+        em.indent += 1
+        emit_block_body(arm.body)
+        line("break;")
+        em.indent -= 1
+        line("}")
+    if not m.closes
+        line("default:")
+        line("{{")
+        em.indent += 1
+        if m.else_body != null
+            emit_block_body(m.else_body)
+        line("break;")
+        em.indent -= 1
+        line("}")
+    em.indent -= 1
+    line("}")

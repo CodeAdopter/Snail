@@ -1,0 +1,99 @@
+# Lexical scopes.
+#
+# A scope holds a block's names in a list searched newest first, as a block declares few names;
+# the first ScopeNames are stored inline. Scopes live only while the body that created them is
+# checked, so they are bump-allocated from a fixed stack that check_body restores when it returns.
+
+use check/symbols
+use syntax/ast_exprs
+
+const ScopeNames = 12
+
+struct Scope
+    parent: *Scope
+    fn_sym: *FnSym
+    names: [ScopeNames]*LocalSym
+    count: int
+    more: [..]*LocalSym     # names beyond the first ScopeNames
+    loop_depth: int
+    lambda: *LambdaExpr     # the lambda whose parameters this scope holds
+
+    fn get(name: str) -> *LocalSym
+        var i = count - 1
+        while i >= 0
+            let s = i < ScopeNames ? names[i] : more[i - ScopeNames]
+            if s.name == name: return s
+            i -= 1
+        return null
+
+    fn has(name: str) -> bool
+        return get(name) != null
+
+    # Binds name to sym in this scope, replacing an existing binding of the same name.
+    fn set(name: str, sym: *LocalSym)
+        var i = count - 1
+        while i >= 0
+            if i < ScopeNames
+                if names[i].name == name
+                    names[i] = sym
+                    return
+            elif more[i - ScopeNames].name == name
+                more[i - ScopeNames] = sym
+                return
+            i -= 1
+        if count < ScopeNames
+            names[count] = sym
+        else
+            more.push(sym)
+        count += 1
+
+    # Looks a name up through the enclosing scopes. A variable found outside a lambda becomes a
+    # capture of that lambda and of every lambda in between. Compile-time parameters are never
+    # captured: they are constants in each instantiation, not variables.
+    fn find(name: str) -> *LocalSym
+        var crossed: [..]*LambdaExpr
+        var s: *Scope = self
+        while s != null
+            let sym = s.get(name)
+            if sym != null
+                if crossed.len > 0 and not (s.fn_sym != null and fn_has_cparam(s.fn_sym, sym))
+                    for l in crossed
+                        if not has_local(&l.captures, sym)
+                            l.captures.push(sym)
+                crossed.free()
+                return sym
+            if s.lambda != null
+                crossed.push(s.lambda)
+            s = s.parent
+        crossed.free()
+        return null
+
+fn fn_has_cparam(f: *FnSym, sym: *LocalSym) -> bool
+    for c in f.cparams
+        if c == sym: return true
+    return false
+
+fn has_local(list: *[..]*LocalSym, sym: *LocalSym) -> bool
+    for i in 0..list.len
+        if list[i] == sym: return true
+    return false
+
+const ScopeStackBytes: i64 = 256 << 20
+
+var scope_mem: *u8
+var scope_top: i64
+
+# A new zeroed scope. Without f, it belongs to its parent's function; it starts at the parent's
+# loop depth.
+fn new_scope(parent: *Scope, f: *FnSym) -> *Scope
+    if scope_mem == null
+        scope_mem = alloc_large[u8](ScopeStackBytes)
+    let n = (sizeof(Scope) + 7) & ~7
+    if scope_top + n > ScopeStackBytes: panic("snailc: out of scope memory")
+    let s = (scope_mem + scope_top) as *Scope
+    scope_top += n
+    zero(s)
+    s.parent = parent
+    s.fn_sym = f != null ? f : parent != null ? parent.fn_sym : null
+    s.loop_depth = parent != null ? parent.loop_depth : 0
+    return s

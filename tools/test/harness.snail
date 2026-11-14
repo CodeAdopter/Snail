@@ -1,0 +1,135 @@
+# Test bookkeeping and the helpers every suite uses: running the compiler under test, comparing
+# output, and temporary folders.
+
+use base/mem
+use base/text
+use base/sort
+use base/sys
+use base/paths
+use base/process
+
+struct Harness
+    root: str           # repository root
+    tests: str          # <root>/tests
+    snailc: str         # the compiler under test
+    passed: int
+    failed: [..]str
+
+var h: Harness
+
+# The result of a test: null text when it passed, otherwise what went wrong.
+fn passed() -> str
+    return null_text()
+
+fn record(name: str, problem: str)
+    if is_null(problem)
+        h.passed += 1
+        print("ok    {name}")
+        return
+    h.failed.push(name)
+    let details = replace_text(problem, "\n", "\n      ")
+    print("FAIL  {name}")
+    print("      {details}")
+
+fn skip(name: str, reason: str)
+    print("skip  {name} ({reason})")
+
+# ---- running programs ----------------------------------------------------------------------------
+
+# Output is normalized to LF line endings, since programs on Windows write CRLF through the C
+# runtime.
+fn run(tool: str, args: []str) -> RunResult
+    return run_with_input(tool, args, "", false)
+
+fn run_with_input(tool: str, args: []str, input: str, has_input: bool) -> RunResult
+    let r = run_command(command_line(tool, args), 1, input, has_input)
+    return RunResult(code: r.code, out: lf(r.out), err: lf(r.err))
+
+fn snailc(args: []str) -> RunResult
+    return run(h.snailc, args)
+
+fn lf(s: str) -> str
+    return replace_text(s, "\r\n", "\n")
+
+# "exit N: <stderr>" for a run that should have succeeded, with stdout when stderr is empty.
+fn exit_problem(r: RunResult) -> str
+    let shown = r.err.len > 0 ? r.err : r.out
+    return cat(["exit ", int_text(r.code), ": ", trim(shown)])
+
+# ---- comparing output ----------------------------------------------------------------------------
+
+fn lines_of(text: str) -> [..]str
+    var end = text.len
+    while end > 0 and text[end - 1] == '\n'
+        end -= 1
+    return split_char(text[0..end], '\n')
+
+# Every wanted line must appear somewhere in the output.
+fn check_contains(output: str, wanted: []str) -> str
+    var missing: Text
+    for line in wanted
+        if not contains_text(output, line)
+            missing.add("\n")
+            missing.add(line)
+    if missing.len == 0
+        return passed()
+    return cat(["missing:", missing.done(), "\n--- output ---\n", output])
+
+fn count_text(s: str, what: str) -> int
+    var count = 0
+    var at: i64 = 0
+    loop
+        let found = index_of_text(s[at..s.len], what)
+        if found < 0
+            return count
+        count += 1
+        at += found + what.len
+
+# A file's text with LF line endings, or empty text when it cannot be read.
+fn read_text(path: str) -> str
+    return lf(read_raw(path))
+
+# A file's bytes exactly as stored.
+fn read_raw(path: str) -> str
+    let (data, ok) = read_file(path)
+    return ok ? data as str : ""
+
+# ---- files and folders ---------------------------------------------------------------------------
+
+fn test_path(relative: str) -> str
+    return combine(h.tests, on_windows() ? replace_char(relative, '/', '\\') : relative)
+
+var temp_count = 0
+
+# A new, empty folder under the system temp folder; remove it with remove_tree.
+fn new_temp_dir() -> str
+    temp_count += 1
+    let name = cat(["snail-test-", int_text(process_id()), "-", int_text(temp_count)])
+    let dir = combine(temp_dir(), name)
+    if dir_exists(dir)
+        remove_tree(dir)
+    make_dir(dir)
+    return dir
+
+fn remove_tree(dir: str)
+    let (entries, ok) = list_dir(dir)
+    if ok
+        for e in entries
+            let path = combine(dir, e.name)
+            if e.is_dir
+                remove_tree(path)
+            else
+                delete_file(path)
+    remove_dir(dir)
+
+# The .snail files directly in a folder, in ordinal order.
+fn snail_files(dir: str) -> [..]str
+    var names: [..]str
+    let (entries, ok) = list_dir(dir)
+    if not ok
+        return names
+    for e in entries
+        if not e.is_dir and ends_with(e.name, ".snail")
+            names.push(e.name)
+    sort_ordinal(&names)
+    return names

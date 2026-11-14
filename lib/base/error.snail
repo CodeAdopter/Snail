@@ -1,0 +1,77 @@
+# Source positions and compile errors.
+#
+# A Pos names its file by index. fail() reports an error at a position: inside try_call it unwinds
+# to the caller of try_call, otherwise it prints the error and exits.
+
+use base/mem
+use base/sys
+
+struct Pos
+    file: i32
+    line: int
+    col: int
+
+# File id 0 is reserved for "no file" and has an empty name, so a zero-initialized Pos refers to no
+# file.
+var file_names: [..]str
+
+fn file_id(path: str) -> i32
+    if file_names.len == 0
+        file_names.push("")
+    file_names.push(path)
+    return (file_names.len - 1) as i32
+
+fn file_name(id: i32) -> str
+    return id >= 0 and id < file_names.len ? file_names[id] : ""
+
+fn pos_text(p: Pos) -> str
+    return keep(format(&scratch, "{file_name(p.file)}:{p.line}:{p.col}"))
+
+# Position and message of the most recent fail().
+var error_pos: Pos
+var error_message: str
+
+fn fail(pos: Pos, message: str)
+    error_pos = pos
+    error_message = message
+    if snc_trying() != 0: snc_throw()
+    report_error()
+    exit(1)
+
+fn fail_text(pos: Pos, parts: []str)
+    fail(pos, cat(parts))
+
+# Prints "file:line:col: error: message", then the source line with a caret under the column.
+fn report_error()
+    write_stderr(cat([pos_text(error_pos), ": error: ", error_message, "\n"]))
+    print_source_line(error_pos)
+
+fn print_source_line(p: Pos)
+    let (data, ok) = read_file(file_name(p.file))
+    if not ok: return
+    var line = 1
+    var i: i64 = 0
+    while i < data.len and line < p.line
+        if data[i] == '\n'
+            line += 1
+        i += 1
+    # A line break at the end of the file does not start another line, and an empty file has no
+    # lines, so neither has a line to show.
+    if line != p.line or p.line < 1 or i >= data.len: return
+    var j = i
+    while j < data.len and data[j] != '\n' and data[j] != '\r'
+        j += 1
+    var t: Text
+    t.add("    ")
+    t.add(data[i..j] as str)
+    t.add("\n    ")
+    for k in 0..max(0, p.col - 1)
+        t.ch(' ')
+    t.add("^\n")
+    write_stderr(t.view())
+    t.free_all()
+
+# Runs f(env) and returns true when it returns normally, or false when it calls fail(); error_pos
+# and error_message then describe the error.
+fn try_call(f: extern fn(*void), env: *void) -> bool
+    return snc_try(f, env) == 0

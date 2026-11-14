@@ -1,0 +1,109 @@
+# snailc size --diff: the change in code size since a report saved with --save, function by
+# function and call by call.
+
+use base/mem
+use base/text
+use base/map
+use base/sys
+use base/paths
+use emit/emitter
+use tools/dump_ast
+use tools/size_tables
+use tools/size_report
+
+# One changed key; old or new is -1 where that report does not have it.
+struct DiffRow
+    key: str
+    old: i64
+    new: i64
+
+# Appends the comparison of this run with the report saved at path. The saved report is
+# tab-separated: a '#' line holding the options it was measured with, then "kind, key, bytes"
+# rows (see measure).
+fn size_diff(out: *Text, path: str, opt: str, total: i64, data: i64, fns: *Map, calls: *Map, top: int)
+    var before: Map
+    var saved_opt = ""
+    let (content, _) = read_file(path)
+    let text = content as str
+    var s: i64 = 0
+    # Lines end at \n, \r\n or a lone \r.
+    var lines: [..]str
+    var k: i64 = 0
+    while k < text.len
+        var e = k
+        while e < text.len and text[e] != '\n' and text[e] != '\r'
+            e += 1
+        lines.push(text[k..e])
+        k = e < text.len and text[e] == '\r' and e + 1 < text.len and text[e + 1] == '\n' ? e + 2 : e + 1
+    for line in lines
+        var parts: [..]str
+        var p: i64 = 0
+        for i in 0..line.len + 1
+            if i == line.len or line[i] == '\t'
+                parts.push(line[p..i])
+                p = i + 1
+        if line.len > 0 and line[0] == '#'
+            saved_opt = parts.len > 1 ? parts[1] : ""
+            parts.free()
+            continue
+        if parts.len == 3
+            let (bytes, ok) = parse_long_text(parts[2])
+            if ok
+                let (slot, added) = before.put(cat3(parts[0], "\t", parts[1]))
+                slot.num = bytes
+        parts.free()
+
+    let old_code = num_of(&before, "total\tcode")
+    let old_data = num_of(&before, "total\tdata")
+    out.add(cat12("\nCompared with ", file_name_of(path), ": code ", thousands(old_code), " -> ", thousands(total),
+        " B (", signed_text(total - old_code), "), data ", thousands(old_data), " -> ",
+        cat5(thousands(data), " B (", signed_text(data - old_data), ")", "\n")))
+    if saved_opt.len > 0 and saved_opt != opt
+        out.add(cat5("note: that file was measured with ", saved_opt, ", this run with ", opt, "\n"))
+    diff_changes(out, &before, "fn", "Functions that changed (each includes what it inlines)", fns, top)
+    diff_changes(out, &before, "call", "Inlined calls that changed", calls, top)
+
+# A table of the keys of one kind whose bytes changed, largest change first, ties by key in
+# ordinal order. A key missing from one report counts as 0 bytes there and shows as "-".
+fn diff_changes(out: *Text, before: *Map, kind: str, title: str, now: *Map, top: int)
+    let prefix = cat2(kind, "\t")
+    # The keys of both reports: the saved keys first, then the new ones, each once.
+    var keys: [..]str
+    var seen: Map
+    for k in 0..before.entries.len
+        let slot = &before.entries[k]
+        if not slot.live() or not starts_with(slot.key, prefix): continue
+        let key = slot.key[prefix.len..slot.key.len]
+        if seen.add(key)
+            keys.push(key)
+    for k in 0..now.entries.len
+        let slot = &now.entries[k]
+        if slot.live() and seen.add(slot.key)
+            keys.push(slot.key)
+    var rows: [..]DiffRow
+    for key in keys
+        let b = before.find(cat2(prefix, key))
+        let n = now.find(key)
+        let r = DiffRow(key, b == null ? -1 : b.num, n == null ? -1 : n.num)
+        if r.old == r.new: continue
+        let change = abs(max(r.new, 0) - max(r.old, 0))
+        var at = rows.len
+        rows.push(r)
+        while at > 0
+            let p = rows[at - 1]
+            let pc = abs(max(p.new, 0) - max(p.old, 0))
+            if pc > change or pc == change and compare_ordinal(p.key, key) <= 0: break
+            rows[at] = rows[at - 1]
+            at -= 1
+        rows[at] = r
+    out.ch('\n')
+    if rows.len == 0
+        out.add(cat2(title, ": none changed\n"))
+        return
+    out.add(cat2(title, ":\n"))
+    var cells: [..][]str
+    for k in 0..min(top as i64, rows.len)
+        let r = rows[k]
+        cells.push(row([r.old < 0 ? "-" : thousands(r.old), r.new < 0 ? "-" : thousands(r.new),
+            signed_text(max(r.new, 0) - max(r.old, 0)), r.key]))
+    table(out, ["before", "after", "change", kind == "fn" ? "function" : "inlined call"], &cells, rows.len, top as i64)

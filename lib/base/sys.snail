@@ -1,0 +1,415 @@
+# Files, folders, environment and threads, through the helpers in c/sys.h (Win32 on Windows,
+# POSIX on Linux). Paths are UTF-8.
+#
+# Every file and folder the compiler reads is recorded ("watched") so a later build can tell
+# whether anything it depended on changed (driver/manifest.snail).
+
+use base/mem
+use base/map
+
+extern include "sys.h"
+extern fn snc_read_file(path: *u8, len: int, size: *i64) -> *u8
+extern fn snc_write_file(path: *u8, len: int, data: *u8, size: i64) -> int
+extern fn snc_kind(path: *u8, len: int) -> int
+extern fn snc_stat(path: *u8, len: int, size: *i64, ticks: *i64) -> int
+extern fn snc_full_path(path: *u8, len: int, out: *u8, cap: int) -> int
+extern fn snc_make_dir(path: *u8, len: int) -> int
+extern fn snc_delete_file(path: *u8, len: int) -> int
+extern fn snc_remove_dir(path: *u8, len: int) -> int
+extern fn snc_move_file(from: *u8, from_len: int, to: *u8, to_len: int) -> int
+extern fn snc_copy_file(from: *u8, from_len: int, to: *u8, to_len: int) -> int
+extern fn snc_in_use(path: *u8, len: int) -> int
+extern fn snc_list_dir(path: *u8, len: int, size: *i64) -> *u8
+extern fn snc_cwd(out: *u8, cap: int) -> int
+extern fn snc_temp_dir(out: *u8, cap: int) -> int
+extern fn snc_env(name: *u8, len: int, out: *u8, cap: int) -> int
+extern fn snc_set_env(name: *u8, len: int, value: *u8, value_len: int)
+extern fn snc_user_env(name: *u8, len: int, out: *u8, cap: int, kind: *int) -> int
+extern fn snc_set_user_env(name: *u8, len: int, value: *u8, value_len: int, kind: int) -> int
+extern fn snc_environment_changed()
+extern fn snc_pid() -> int
+extern fn snc_wait_change(address: *int, seen: int, ms: int)
+extern fn snc_wake_all(address: *int)
+extern fn snc_write_out(to_error: int, text: *u8, len: i64)
+extern fn snc_run(command: *u8, command_len: int, capture: int, input: *u8, input_len: i64, out: **u8, out_len: *i64, err: **u8, err_len: *i64) -> int
+extern fn snc_free(p: *void)
+extern fn snc_try(f: extern fn(*void), env: *void) -> int
+extern fn snc_trying() -> int
+extern fn snc_throw()
+extern fn snc_profile_start()
+extern fn snc_self_path(out: *u8, cap: int) -> int
+extern fn snc_os() -> int
+
+# Whether this is Windows, where paths ignore case and '\' separates folders as '/' does; false on
+# Linux. snc_os is a C constant, so clang removes the branches for the other platform.
+fn on_windows() -> bool
+    return snc_os() == 0
+
+# The name of a program file: "name.exe" on Windows, name itself elsewhere.
+fn exe_name(name: str) -> str
+    return on_windows() ? cat2(name, ".exe") : name
+
+# "windows" or "linux".
+fn os_name() -> str
+    return on_windows() ? "windows" : "linux"
+
+# The character between folders in PATH: ';' on Windows, ':' on Linux.
+fn path_list_sep() -> u8
+    return on_windows() ? ';' : ':'
+
+# The folder for the current user's caches and other data that can be rebuilt: %LOCALAPPDATA% on
+# Windows, $XDG_CACHE_HOME or else ~/.cache on Linux. Reading it records the variables as build
+# inputs.
+fn local_data_dir() -> str
+    if on_windows()
+        let (local, _) = env_var("LOCALAPPDATA")
+        return local
+    let (cache, found) = env_var("XDG_CACHE_HOME")
+    if found: return cache
+    let (home, _) = env_var("HOME")
+    return cat2(home, "/.cache")
+
+const PathBytes = 16384
+
+# Reads a whole file and records it as a build input. A leading UTF-8 byte order mark is dropped.
+# The buffer is never freed and is followed by zero bytes, so views into it stay valid for the
+# whole compile.
+fn read_file(path: str) -> ([]u8, bool)
+    watch_file(path)
+    var size: i64 = 0
+    let data = snc_read_file(path.ptr, path.len as int, &size)
+    if data == null: return data[0..0], false
+    return file_bytes(data, size), true
+
+# The bytes read_file returns for a buffer from snc_read_file, which may have been read on another
+# thread.
+fn file_bytes(data: *u8, size: i64) -> []u8
+    if size >= 3 and data[0] == 0xEF and data[1] == 0xBB and data[2] == 0xBF
+        return data[3..size]
+    return data[0..size]
+
+fn write_file(path: str, data: []u8) -> bool
+    forget_listings()
+    return snc_write_file(path.ptr, path.len as int, data.ptr, data.len) != 0
+
+fn write_text(path: str, text: str) -> bool
+    forget_listings()
+    return snc_write_file(path.ptr, path.len as int, text.ptr, text.len) != 0
+
+fn file_exists(path: str) -> bool
+    return path.len > 0 and path_kind(path) == 1
+
+fn dir_exists(path: str) -> bool
+    return path.len > 0 and path_kind(path) == 2
+
+fn make_dir(path: str)
+    forget_listings()
+    snc_make_dir(path.ptr, path.len as int)
+
+fn remove_dir(path: str)
+    forget_listings()
+    snc_remove_dir(path.ptr, path.len as int)
+
+# A cached listing of one folder, which answers path_kind and file_stamp for the paths in it. Every
+# 'use' and shader() probes paths and each OS query costs tens of microseconds, so one listing per
+# folder replaces a query per path. On Windows names ignore case, and a name that a listing cannot
+# resolve exactly as Windows would, such as one that is not plain ASCII, is queried from the OS. On
+# Linux names are compared byte for byte, so a listing answers every name. All listings are
+# discarded whenever snailc writes, moves or deletes a file, creates or removes a folder, or runs a
+# program.
+struct Listing
+    names: Map      # name (ignoring case on Windows) -> num 1 file, 2 folder; ptr *FileStamp
+    listed: bool    # false when the folder exists but could not be listed
+    ascii: bool     # every name is ASCII, so a name not found does not exist under any case
+    hash: str       # listing_hash of its entries
+
+struct FileStamp
+    size: i64
+    ticks: i64
+
+var listings: Map   # folder (ignoring case on Windows) -> *Listing
+
+fn forget_listings()
+    listings.clear()
+
+# What exists at path: 0 nothing, 1 a file, 2 a folder.
+fn path_kind(path: str) -> int
+    let (s, answered) = listed_entry(path)
+    if not answered
+        let kind = snc_kind(path.ptr, path.len as int)
+        watch_kind(path, kind)
+        return kind
+    return s == null ? 0 : s.num as int
+
+# A file's size and write time, as file_stat returns them, answered from its folder's listing when
+# possible. Not ok when the path does not exist or is a folder.
+fn file_stamp(path: str) -> (i64, i64, bool)
+    let (s, answered) = listed_entry(path)
+    if not answered
+        var size: i64 = 0
+        var ticks: i64 = 0
+        let kind = snc_stat(path.ptr, path.len as int, &size, &ticks)
+        return size, ticks, kind == 1
+    if s == null or s.num != 1: return 0, 0, false
+    let st = s.ptr as *FileStamp
+    return st.size, st.ticks, true
+
+# Looks path up in its folder's listing. Returns the entry, or null when the listing has none;
+# answered is false when the listing cannot decide and the OS must be queried.
+fn listed_entry(path: str) -> (*Slot, bool)
+    let windows = on_windows()
+    var sep = path.len - 1
+    while sep >= 0 and path[sep] != '/' and not (windows and path[sep] == '\\')
+        sep -= 1
+    if sep < 0 or not plain_name(path[sep + 1..path.len]): return null, false
+    # The folder of C:\x is C:\, since C: alone means the drive's current folder; that of /x is /.
+    let l = listing_of(sep == 0 or windows and path[sep - 1] == ':' ? path[0..sep + 1] : path[0..sep])
+    if not l.listed: return null, false
+    let s = l.names.find(path[sep + 1..path.len])
+    if s != null: return s, true
+    return null, l.ascii or not windows
+
+# The listing of folder, made the first time it is requested.
+fn listing_of(folder: str) -> *Listing
+    listings.fold = on_windows()
+    var l = listings.get(folder) as *Listing
+    if l == null
+        l = take(sizeof(Listing)) as *Listing
+        l.names.fold = on_windows()
+        l.ascii = true
+        var (entries, ok) = list_dir(folder)
+        l.hash = listing_hash(entries.ptr[0..entries.len], ok)
+        # A folder that does not exist lists as empty. One that exists but cannot be listed
+        # leaves every lookup to the OS.
+        l.listed = ok or snc_kind(folder.ptr, folder.len as int) != 2
+        for e in entries
+            for i in 0..e.name.len
+                if e.name[i] >= 0x80
+                    l.ascii = false
+            let (s, _) = l.names.put(e.name)
+            s.num = e.is_dir ? 2 : 1
+            let st = take(sizeof(FileStamp)) as *FileStamp
+            st.size = e.size
+            st.ticks = e.ticks
+            s.ptr = st
+        entries.free()
+        listings.set(keep(folder), l)
+    return l
+
+# Build-input recording for manifest.snail, which skips a build when nothing it read changed.
+# While watching is set, watch_lines records once each: every folder listed (a hash of its names),
+# every file read or measured (its size and write time, taken before it is read), every path kind
+# queried from the OS because no listing could answer, and every environment variable read.
+
+var watching: bool
+var watch_lines: Text
+var watched: Map    # tag + path (ignoring case on Windows); each input is recorded once
+
+fn watch_once(tag: str, path: str) -> bool
+    watched.fold = on_windows()
+    let key = cat2(tag, path)
+    if watched.has(key): return false
+    watched.add(keep(key))
+    return true
+
+fn watch_file(path: str)
+    if not watching or not watch_once("F", path): return
+    let (size, ticks, ok) = file_stamp(path)
+    watch_lines.add(cat7("F\t", ok ? int_text(size) : "-1", "\t", ok ? int_text(ticks) : "-1", "\t", path, "\n"))
+
+fn watch_folder(path: str, entries: []DirEntry, ok: bool)
+    if not watching or not watch_once("D", path): return
+    watch_lines.add(cat5("D\t", listing_hash(entries, ok), "\t", path, "\n"))
+
+fn watch_kind(path: str, kind: int)
+    if not watching or not watch_once("K", path): return
+    watch_lines.add(cat5("K\t", int_text(kind), "\t", path, "\n"))
+
+fn watch_env(name: str, value: str, found: bool)
+    if not watching or not watch_once("E", name): return
+    watch_lines.add(cat7("E\t", found ? "1" : "0", "\t", name, "\t", value, "\n"))
+
+# A hash of a listing's names (ignoring ASCII case on Windows) and kinds, in listing order, as
+# hex; "none" for a listing that failed.
+fn listing_hash(entries: []DirEntry, ok: bool) -> str
+    if not ok: return "none"
+    let windows = on_windows()
+    var h: u64 = 14695981039346656037
+    for e in entries
+        h = (h ^ (windows ? hash_folded(e.name) : hash_text(e.name))) * 1099511628211
+        h = (h ^ (e.is_dir ? 2 : 1) as u64) * 1099511628211
+    return keep(format(&scratch, "{h:X}"))
+
+# Whether the OS resolves name literally, so that a listing lookup agrees with it. On Windows:
+# printable ASCII with no wildcard (* ?), stream separator (:), short-name marker (~) or other
+# character invalid in names (" < > |), and no trailing dot or space, which Windows strips. On
+# Linux any name but "." and "..". Excludes "".
+fn plain_name(name: str) -> bool
+    if not on_windows(): return name.len > 0 and name != "." and name != ".."
+    if name.len == 0 or name[name.len - 1] == '.' or name[name.len - 1] == ' ': return false
+    for i in 0..name.len
+        let c = name[i]
+        if c < 0x20 or c >= 0x7F or c == '*' or c == '?' or c == '~' or c == ':' or c == '"' or c == '<' or c == '>' or c == '|'
+            return false
+    return true
+
+# A file's size and last write time (100 ns ticks since 0001-01-01 UTC), recorded as a build
+# input. Not ok when nothing exists at path.
+fn file_stat(path: str) -> (i64, i64, bool)
+    watch_file(path)
+    var size: i64 = 0
+    var ticks: i64 = 0
+    let ok = snc_stat(path.ptr, path.len as int, &size, &ticks) != 0
+    return size, ticks, ok
+
+fn delete_file(path: str) -> bool
+    forget_listings()
+    return snc_delete_file(path.ptr, path.len as int) != 0
+
+fn move_file(from: str, to: str) -> bool
+    forget_listings()
+    return snc_move_file(from.ptr, from.len as int, to.ptr, to.len as int) != 0
+
+fn copy_file(from: str, to: str) -> bool
+    forget_listings()
+    return snc_copy_file(from.ptr, from.len as int, to.ptr, to.len as int) != 0
+
+# Whether path cannot be opened for exclusive writing, as when a running program holds it. Also
+# true when the file does not exist, so callers check file_exists first.
+fn file_in_use(path: str) -> bool
+    return snc_in_use(path.ptr, path.len as int) != 0
+
+var path_buffer: [PathBytes]u8
+
+fn current_dir() -> str
+    let n = snc_cwd(&path_buffer[0], PathBytes)
+    if n < 0: return ""
+    return keep(path_buffer[0..n] as str)
+
+fn self_path() -> str
+    let n = snc_self_path(&path_buffer[0], PathBytes)
+    if n < 0: return ""
+    return keep(path_buffer[0..n] as str)
+
+fn temp_dir() -> str
+    let n = snc_temp_dir(&path_buffer[0], PathBytes)
+    if n < 0: return ""
+    return keep(path_buffer[0..n] as str)
+
+# Reads an environment variable and records it as a build input.
+fn env_var(name: str) -> (str, bool)
+    let n = snc_env(name.ptr, name.len as int, &path_buffer[0], PathBytes)
+    if n < 0
+        watch_env(name, "", false)
+        return "", false
+    let value = keep(path_buffer[0..n] as str)
+    watch_env(name, value, true)
+    return value, true
+
+fn set_env_var(name: str, value: str)
+    snc_set_env(name.ptr, name.len as int, value.ptr, value.len as int)
+
+# A persistent user environment variable (HKEY_CURRENT_USER\Environment) and its registry type:
+# 1 for plain text, 2 for text whose %NAME% references expand when read. Writing a value back with
+# the same type keeps such references unexpanded. A value is at most 32767 UTF-16 units.
+fn user_env_var(name: str) -> (str, int, bool)
+    let cap = 32767 * 3
+    let buffer = take(cap)
+    var kind = 0
+    let n = snc_user_env(name.ptr, name.len as int, buffer, cap as int, &kind)
+    if n < 0
+        return "", 0, false
+    return buffer[0..n] as str, kind, true
+
+fn set_user_env_var(name: str, value: str, kind: int) -> bool
+    return snc_set_user_env(name.ptr, name.len as int, value.ptr, value.len as int, kind) == 0
+
+# Running programs reload the environment on this broadcast; call it after set_user_env_var.
+fn announce_environment_change()
+    snc_environment_changed()
+
+fn process_id() -> int
+    return snc_pid()
+
+# Sleeps until *address no longer holds seen, another thread calls wake_all on it, or ms
+# milliseconds pass; it may also return early, so a caller checks again in a loop. The OS puts the
+# thread to sleep rather than spinning.
+fn wait_change(address: *int, seen: int, ms: int)
+    snc_wait_change(address, seen, ms)
+
+# Wakes every thread waiting in wait_change on address.
+fn wake_all(address: *int)
+    snc_wake_all(address)
+
+# The absolute form of path (GetFullPathNameW on Windows, its equivalent in c/sys_posix.h on Linux),
+# or path unchanged when the call fails.
+fn os_full_path(path: str) -> str
+    let n = snc_full_path(path.ptr, path.len as int, &path_buffer[0], PathBytes)
+    if n < 0: return path
+    return keep(path_buffer[0..n] as str)
+
+fn write_stdout(text: str)
+    snc_write_out(0, text.ptr, text.len)
+
+fn write_stderr(text: str)
+    snc_write_out(1, text.ptr, text.len)
+
+# One entry of a folder listing.
+struct DirEntry
+    name: str
+    is_dir: bool
+    size: i64
+    ticks: i64          # last write time, 100 ns ticks since 0001-01-01 UTC
+
+# Lists a folder, without . and .., in the order Windows returns the names (c/sys_posix.h sorts
+# Linux listings the same way for ASCII names; see snc_entry_order), and records it as a build
+# input. Returns false when the folder cannot be read.
+fn list_dir(path: str) -> ([..]DirEntry, bool)
+    var entries: [..]DirEntry
+    var size: i64 = 0
+    let data = snc_list_dir(path.ptr, path.len as int, &size)
+    if data == null
+        watch_folder(path, entries.ptr[0..0], false)
+        return entries, false
+    # Each record: the UTF-8 name, a kind byte (1 file, 2 folder), the size and write time as
+    # 8 bytes each, and a zero byte. Names never contain bytes below 3, so the first such byte is
+    # the kind.
+    var i: i64 = 0
+    while i < size
+        var j = i
+        while data[j] > 2
+            j += 1
+        let e = entries.add()
+        e.name = keep(data[i..j] as str)
+        e.is_dir = data[j] == 2
+        copy(&e.size as *u8, &data[j + 1], 8)
+        copy(&e.ticks as *u8, &data[j + 9], 8)
+        i = j + 18
+    snc_free(data)
+    watch_folder(path, entries.ptr[0..entries.len], true)
+    return entries, true
+
+struct RunResult
+    code: int
+    out: str
+    err: str
+
+# Runs an already quoted command line. capture: 0 inherits this console, 1 captures stdout and
+# stderr, 2 captures stdout only. When has_input is set, input is written to the child's stdin.
+# Folder listings are discarded afterward, since the child may have changed files.
+fn run_command(command: str, capture: int, input: str, has_input: bool) -> RunResult
+    var out: *u8 = null
+    var err: *u8 = null
+    var out_len: i64 = 0
+    var err_len: i64 = 0
+    var r: RunResult
+    r.code = snc_run(command.ptr, command.len as int, capture, has_input ? input.ptr : null, input.len, &out, &out_len,
+        &err, &err_len)
+    forget_listings()
+    if out != null
+        r.out = keep(out[0..out_len] as str)
+        snc_free(out)
+    if err != null
+        r.err = keep(err[0..err_len] as str)
+        snc_free(err)
+    return r

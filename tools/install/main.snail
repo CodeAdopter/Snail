@@ -1,0 +1,227 @@
+# Builds snailc from source and installs it for the current user.
+#
+#   snailc run tools/install -- [--seed <snailc>] [--prefix <folder>] [--no-path] [--no-editor]
+#
+#   --seed <snailc>    the compiler that builds stage 1 (default: the snailc on PATH, such as a
+#                      release download)
+#   --prefix <folder>  install into <folder>/bin (default: %LOCALAPPDATA%\Programs\Snail on
+#                      Windows, ~/.local on Linux)
+#   --no-path          leave the user PATH unchanged
+#   --no-editor        skip the VS Code highlighting
+#
+# Snail is written in Snail, so building it from source needs an existing compiler: a release, or
+# any earlier build that compiles the current source.
+#
+# 1. The seed builds the compiler from source (stage 1); stage 1 builds it again (stage 2).
+# 2. Stage 1 and stage 2 must generate byte-identical C for the compiler. A difference means the
+#    compiler's output depends on how it was built, and the build is not reproducible.
+# 3. Stage 2 is installed to <prefix>/bin. On Windows that folder is added to the user PATH; on
+#    Linux, where each shell sets PATH in its own startup files, the line to add is printed when
+#    the folder is not on PATH already.
+# 4. When VS Code is installed, the Snail syntax highlighting is copied into its extensions.
+
+use base/mem
+use base/text
+use base/sys
+use base/paths
+use base/process
+use files
+
+fn main()
+    let root = find_root()
+    if root.len == 0
+        fail_install("run this from inside the Snail repository")
+    let build = combine3(root, "compiler", "build")
+    var seed = ""
+    var prefix = ""
+    var update_path = true
+    var editor = true
+    var i = 1
+    while i < arg_count()
+        let a = arg(i)
+        let has_value = i + 1 < arg_count()
+        if a == "--seed" and has_value
+            seed = full_path(arg(i + 1))
+            i += 2
+        elif a == "--prefix" and has_value
+            prefix = full_path(arg(i + 1))
+            i += 2
+        elif a == "--no-path"
+            update_path = false
+            i += 1
+        elif a == "--no-editor"
+            editor = false
+            i += 1
+        else
+            fail_install(cat3("unknown argument '", a, "'"))
+    if seed.len == 0
+        seed = snailc_on_path()
+        if seed.len == 0
+            fail_install("no snailc on PATH to build with; install a Snail release or pass --seed")
+    elif not file_exists(seed)
+        fail_install(cat2("no seed compiler at ", seed))
+    if prefix.len == 0
+        prefix = default_prefix()
+
+    make_dirs(build)
+    let stage1 = combine(build, exe_name("stage1"))
+    let stage2 = combine(build, exe_name("snailc"))
+    step("building stage 1 with the seed compiler")
+    if run_program(seed, ["build", "-c", "release", root, "-o", stage1]) != 0
+        fail_install("the compiler did not build from its source")
+    step("building stage 2 with stage 1")
+    if run_program(stage1, ["build", "-c", "release", root]) != 0
+        fail_install("stage 1 did not build the compiler")
+    step("checking that stage 1 and stage 2 generate identical C")
+    if not same_output(stage1, stage2, root, build)
+        fail_install("stage 1 and stage 2 generate different C for the compiler; the build is not reproducible")
+    delete_file(stage1)
+
+    let installed = install_compiler(stage2, combine(prefix, "bin"))
+    if update_path
+        if on_windows()
+            add_to_user_path(directory_name(installed))
+        else
+            check_path(directory_name(installed))
+    if editor
+        install_editor_support(root)
+    run_program(installed, ["version"])
+
+fn step(text: str)
+    print("install: {text}")
+
+fn fail_install(message: str)
+    write_stderr(cat3("install: ", message, "\n"))
+    exit(1)
+
+# The nearest folder at or above the current one holding the compiler's sources.
+fn find_root() -> str
+    var dir = current_dir()
+    while dir.len > 0
+        if file_exists(combine(dir, "snail.toml")) and dir_exists(combine3(dir, "compiler", "src"))
+            return dir
+        let parent = directory_name(dir)
+        if parent == dir or is_null(parent)
+            return ""
+        dir = parent
+    return ""
+
+# The first snailc on PATH, or "" when there is none.
+fn snailc_on_path() -> str
+    let (path, found) = env_var("PATH")
+    if not found
+        return ""
+    for dir in split_char(path, path_list_sep())
+        if dir.len == 0
+            continue
+        let candidate = combine(dir, exe_name("snailc"))
+        if file_exists(candidate)
+            return candidate
+    return ""
+
+# %LOCALAPPDATA%\Programs\Snail on Windows; ~/.local on Linux, whose bin folder most distributions
+# put on PATH.
+fn default_prefix() -> str
+    if not on_windows()
+        let (home, found) = env_var("HOME")
+        if not found
+            fail_install("HOME is not set; pass --prefix")
+        return combine(home, ".local")
+    let (local, found) = env_var("LOCALAPPDATA")
+    if not found
+        fail_install("LOCALAPPDATA is not set; pass --prefix")
+    return combine3(local, "Programs", "Snail")
+
+fn same_output(a: str, b: str, root: str, build: str) -> bool
+    let a_c = combine(build, "stage1.c")
+    let b_c = combine(build, "stage2.c")
+    let made = run_program(a, ["emit", root, "-o", a_c]) == 0 and run_program(b, ["emit", root, "-o", b_c]) == 0
+    let (a_text, a_ok) = read_file(a_c)
+    let (b_text, b_ok) = read_file(b_c)
+    let same = made and a_ok and b_ok and a_text as str == b_text as str
+    delete_file(a_c)
+    delete_file(b_c)
+    return same
+
+# Copies the compiler into bin. A running snailc (snailc serve, for example) keeps its executable
+# open. Windows refuses to delete an open file but allows renaming it, so it is moved aside; Linux
+# allows deleting it.
+fn install_compiler(exe: str, bin: str) -> str
+    make_dirs(bin)
+    let suffix = exe_name("")
+    let (entries, ok) = list_dir(bin)
+    if ok
+        for e in entries
+            if starts_with(e.name, "snailc.old-") and ends_with(e.name, suffix)
+                delete_file(combine(bin, e.name))
+    let installed = combine(bin, exe_name("snailc"))
+    if file_exists(installed) and not delete_file(installed)
+        let aside = combine(bin, cat3("snailc.old-", int_text(now_ms() as i64), suffix))
+        if not move_file(installed, aside)
+            fail_install(cat2("cannot replace ", installed))
+    if not copy_file(exe, installed)
+        fail_install(cat2("cannot copy the compiler to ", installed))
+    step(cat2("installed ", installed))
+    return installed
+
+# Appends bin to the user PATH unless it is already there. A PATH that does not exist yet is
+# created as an expandable string, the type Windows itself uses for it.
+fn add_to_user_path(bin: str)
+    let (current, kind, found) = user_env_var("Path")
+    for entry in split_char(current, ';')
+        if same_folder(entry, bin)
+            return
+    var value = bin
+    if current.len > 0
+        value = ends_with(current, ";") ? cat2(current, bin) : cat3(current, ";", bin)
+    if not set_user_env_var("Path", value, found ? kind : 2)
+        fail_install(cat3("cannot add ", bin, " to the user PATH"))
+    announce_environment_change()
+    step(cat3("added ", bin, " to your PATH (open a new terminal to use it)"))
+
+fn same_folder(a: str, b: str) -> bool
+    return same_path(trim_end_seps(trim(a)), trim_end_seps(b))
+
+# On Linux, prints how to add bin to PATH when this process's PATH does not include it. Each shell
+# sets PATH in its own startup files, so the installer does not edit them.
+fn check_path(bin: str)
+    let (current, _) = env_var("PATH")
+    for entry in split_char(current, path_list_sep())
+        if same_folder(entry, bin)
+            return
+    step(cat3("add ", bin, " to your PATH, for example with this line in ~/.profile or ~/.bashrc:"))
+    print("    export PATH=\"{bin}:$PATH\"")
+
+# Installs the highlighting as a local VS Code extension, which loads after "Developer: Reload
+# Window".
+fn install_editor_support(root: str)
+    let (profile, found) = env_var(on_windows() ? "USERPROFILE" : "HOME")
+    if not found
+        return
+    let extensions = combine3(profile, ".vscode", "extensions")
+    if not dir_exists(extensions)
+        return
+    let source = combine3(root, "editor", "vscode")
+    let (entries, ok) = list_dir(extensions)
+    if ok
+        for e in entries
+            if e.is_dir and starts_with(e.name, "snail.snail-")
+                remove_tree(combine(extensions, e.name))
+    let target = combine(extensions, cat2("snail.snail-", extension_version(source)))
+    if not copy_tree(source, target)
+        fail_install(cat2("cannot copy the VS Code extension to ", target))
+    step("installed VS Code highlighting for .snail files (reload the window to load it)")
+
+# The "version" field of the extension's package.json.
+fn extension_version(source: str) -> str
+    let (data, ok) = read_file(combine(source, "package.json"))
+    if not ok
+        return "0.0.0"
+    let text = data as str
+    let key = "\"version\": \""
+    let at = index_of_text(text, key)
+    if at < 0
+        return "0.0.0"
+    let start = at + key.len
+    let end = index_of(text[start..text.len], '"')
+    return end < 0 ? "0.0.0" : text[start..start + end]

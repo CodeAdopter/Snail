@@ -1,0 +1,237 @@
+# Split output for debug builds: the program as one shared header and many C files, so each file
+# compiles on its own core against a precompiled header and unchanged files are not recompiled.
+#
+#   sn_common.h   C headers, the runtime, every type, and declarations of everything shared
+#   sn_data.c     globals, constants, embedded files, shaders, thunks, extern wrappers, main
+#   sn_fNN.c      functions, NN chosen by the Snail file each is declared in
+#
+# An edit to one function changes only its own file: functions are grouped by source path and
+# ordered by position rather than discovery order, lambdas are named after their enclosing
+# function, embedded files are named after their paths, and the header lists everything by name.
+
+use base/mem
+use base/text
+use base/map
+use base/sort
+use base/error
+use check/types
+use check/builtin_types
+use check/type_interning
+use check/symbols
+use syntax/ast_types
+use syntax/ast_exprs
+use check/checker
+use emit/emitter
+use emit/globals
+use emit/literals
+use emit/c_types
+
+struct SplitFile
+    name: str
+    text: str
+
+# The files of the last split build: sn_common.h, sn_data.c, then the function files.
+var split_files: [..]SplitFile
+
+# The number of function files: a power of two, about one per 192 KB of function C, at most 64.
+const SplitMost = 64
+const SplitBytes = 196608
+
+# Writes the program as split files into split_files. Returns "", since there is no single text.
+fn split_program(headers: *[..]str, runtime: str, list_runtime: str, simd_runtime: str,
+        global_inits: *Text, global_starts: *Map, aggregate_inits: *[..]str, array_inits: *[..]str,
+        main: *FnSym, main_instance: *Instance) -> str
+    split_files.clear()
+    # The types are written first, since writing the data below may need more of them.
+    var types: Text
+    emit_types(&types)
+
+    # sn_data.c is written before the header, since its constants and globals may create thunks
+    # that the header declares.
+    var data: Text
+    data.add("// snailc split build: the program's data, wrappers and main\n\n")
+    for x in em.extern_checks
+        data.add(cat7("_Static_assert(", x.name, " == ", x.value, ", \"", x.name, " does not match its header\");\n"))
+    data.add("int sn_argc;\nchar **sn_argv;\nbool sn_large_pages_active;\n\n")
+    for g in ck.global_order
+        if not global_starts.has_id(g as u64)
+            write_global(&data, g, global_starts)
+    var k: i64 = 0
+    for c in ck.const_order
+        if not c.is_array: continue
+        data.add(cat5("const ", c_decl(c.ty, c.cname), " __attribute__((aligned(64))) = ", array_inits[k], ";\n"))
+        k += 1
+    k = 0
+    for c in ck.const_order
+        if not c.is_aggregate: continue
+        data.add(cat5("const ", c_decl(c.ty, c.cname), " = ", aggregate_inits[k], ";\n"))
+        k += 1
+    for g in ck.global_order
+        if global_starts.has_id(g as u64)
+            write_global(&data, g, global_starts)
+    for d in em.split_data
+        data.add(d)
+    data.ch('\n')
+    data.add(em.lambdas.view())
+    data.add(em.split_thunks.view())
+    var wrappers: [..]SortItem
+    for f in em.wrapper_list
+        wrappers.push(SortItem(key: f.cname, ptr: f))
+    sort_items(&wrappers)
+    var wrapper_prototypes: [..]str
+    for w in wrappers
+        let (prototype, body) = wrapper_text(w.ptr as *FnSym)
+        wrapper_prototypes.push(prototype)
+        data.add(prototype)
+        data.add(body)
+    data.add("\nstatic void sn_init(void)\n{{\n")
+    data.add(global_inits.view())
+    for init in ck.inits
+        data.add(cat3("    ", init.cname, "();\n"))
+    data.add("}\n\n")
+    var call_main = ""
+    if main.ret == ty_void
+        call_main = cat2(main_instance.cname, "();\n    sn_flush();\n    return 0;")
+    else
+        call_main = cat3("int sn_code = (int)", main_instance.cname, "();\n    sn_flush();\n    return sn_code;")
+    data.add(cat3("int main(int argc, char **argv)\n{{\n    sn_start(argc, argv);\n    sn_init();\n    ",
+        call_main, "\n}\n"))
+
+    # sn_common.h
+    var h: Text
+    for x in headers
+        h.add("#include \"")
+        h.add(x)
+        h.add("\"\n")
+    if headers.len > 0
+        h.ch('\n')
+    h.add(split_runtime(runtime))
+    var any_list = false
+    for t in em.needed_list
+        if t.kind == KList
+            any_list = true
+    if any_list
+        h.ch('\n')
+        h.add(list_runtime)
+    if em.uses_simd
+        h.ch('\n')
+        h.add(simd_runtime)
+    if em.uses_sort
+        h.ch('\n')
+        h.add(sort_runtime_text())
+    if em.debug
+        h.add(DebugCheck)
+    h.add("\n// ---- types ----\n\n")
+    h.add(types.view())
+    h.add("\n// ---- declarations ----\n\n")
+    for c in ck.const_order
+        if not c.is_string: continue
+        let text = (c.decl.value as *StrLit).parts[0].text
+        h.add(cat7("static const str ", c.cname, " = {{ (u8 *)", c_string(text), ", ", int_text(text.len), " };\n"))
+    for g in ck.global_order
+        h.add(cat4("extern ", c_decl(g.ty, g.cname), global_align(g), ";\n"))
+    for c in ck.const_order
+        if c.is_array
+            h.add(cat3("extern const ", c_decl(c.ty, c.cname), " __attribute__((aligned(64)));\n"))
+        elif c.is_aggregate
+            h.add(cat3("extern const ", c_decl(c.ty, c.cname), ";\n"))
+    for d in em.split_data_decls
+        h.add(d)
+    # A debug build is never a tune build, so the tune registry is empty and every file can hold
+    # its own static copy.
+    write_tuned(&h)
+    # Prototypes are sorted by name, so the header does not depend on discovery order.
+    var prototypes: [..]SortItem
+    for inst in em.instance_list
+        prototypes.push(SortItem(key: inst.cname, key2: inst.prototype))
+    for p in em.split_prototypes
+        prototypes.push(SortItem(key: p))
+    for p in wrapper_prototypes
+        prototypes.push(SortItem(key: p))
+    sort_items(&prototypes)
+    h.ch('\n')
+    for p in prototypes
+        h.add(is_null(p.key2) or p.key2.len == 0 ? p.key : p.key2)
+        h.add(";\n")
+    split_files.push(SplitFile("sn_common.h", keep(h.view())))
+    split_files.push(SplitFile("sn_data.c", keep(data.view())))
+
+    # sn_fNN.c: a hash of the Snail file's path picks each function's file, and each file holds its
+    # functions in source order (path, line, column), independent of discovery order.
+    var total: i64 = 0
+    for inst in em.instance_list
+        total += inst.body.len + inst.lambdas.len
+    var count: i64 = 1
+    while count < SplitMost and count * SplitBytes < total
+        count *= 2
+    var placed: [..]SortItem
+    for inst in em.instance_list
+        let f = inst.fn_sym
+        var at: Pos
+        if f.decl != null: at = f.decl.pos
+        elif f.init != null: at = f.init.pos
+        placed.push(SortItem(key: file_name(at.file), a: at.line, b: at.col, key2: inst.cname, ptr: inst))
+    sort_items(&placed)
+    var files: [..]Text
+    files.resize(count)
+    for p in placed
+        let inst = p.ptr as *Instance
+        let t = &files[(hash_folded(p.key) & (count - 1) as u64) as i64]
+        t.add(inst.lambdas.view())
+        t.add(inst.body)
+    for i in 0..count
+        let name = cat4("sn_f", i < 10 ? "0" : "", int_text(i), ".c")
+        split_files.push(SplitFile(name, keep(files[i].view())))
+        files[i].free_all()
+    files.free()
+    placed.free()
+    prototypes.free()
+    wrappers.free()
+    wrapper_prototypes.free()
+    types.free_all()
+    data.free_all()
+    h.free_all()
+    return ""
+
+# The runtime with its program-wide state (sn_argc, sn_argv, sn_large_pages_active) declared
+# extern instead of static; sn_data.c defines it.
+fn split_runtime(runtime: str) -> str
+    var r = runtime
+    for name in ["int sn_argc;", "char **sn_argv;", "bool sn_large_pages_active;"]
+        let from = cat2("static ", name)
+        if index_of_text(r, from) < 0
+            panic(cat3("snailc: the runtime no longer holds '", from, "'; update split_runtime"))
+        r = replace_text(r, from, cat2("extern ", name))
+    return r
+
+# The prototype and body of the wrapper a split build calls an extern through. Its return type is
+# the __typeof__ of an unevaluated call with dummy arguments, so callers convert the result exactly
+# as they would the C function's own.
+fn wrapper_text(f: *FnSym) -> (str, str)
+    var params: Text
+    var dummies: Text
+    var names: Text
+    for i, p in f.params
+        let t = p.is_ref ? ptr_of(p.ty) : p.ty
+        let name = cat2("a", int_text(i))
+        if i > 0
+            params.add(", ")
+            dummies.add(", ")
+            names.add(", ")
+        params.add(c_decl(t, name))
+        dummies.add(cat3("*(", trim_end_text(c_decl(ptr_of(t), "")), ")0"))
+        names.add(name)
+    if f.params.len == 0
+        params.add("void")
+    let call = cat4(f.cname, "(", names.view(), ")")
+    var result = "void"
+    if f.ret != ty_void
+        result = cat5("__typeof__(", f.cname, "(", dummies.view(), "))")
+    let prototype = cat6(result, " sn_x_", f.cname, "(", params.view(), ")")
+    let body = f.ret == ty_void ? cat3("\n{{\n    ", call, ";\n}\n") : cat3("\n{{\n    return ", call, ";\n}\n")
+    let r = keep(prototype)
+    let b = keep(body)
+    params.free_all()
+    dummies.free_all()
+    names.free_all()
+    return r, b

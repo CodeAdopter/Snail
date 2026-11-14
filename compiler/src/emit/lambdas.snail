@@ -1,0 +1,174 @@
+# Function values and lambdas, written above the function bodies that create them. A function
+# value is a pair of a C function and an environment pointer. A lambda becomes a static C function
+# that receives the variables it captures as pointers in an environment struct, a compound literal
+# on the stack where the lambda is written. The struct outlives every call of the lambda, since a
+# function value that captures variables can only be a parameter or a let.
+
+use base/mem
+use base/map
+use check/types
+use check/builtin_types
+use check/type_interning
+use check/symbols
+use syntax/ast_stmts
+use syntax/ast_exprs
+use emit/emitter
+use emit/globals
+use emit/functions
+use emit/statements
+use emit/expressions
+
+# The pointer a by-reference local holds. Inside a lambda that captures the local, the pointer is
+# read from the environment.
+fn ref_pointer(r: *LocalSym) -> str
+    return em.reached.has_id(r as u64) ? cat2("sn_env->", r.cname) : r.cname
+
+# A named function as a function value: its thunk, with no environment.
+fn function_value(f: *FnSym, ft: *Ty) -> str
+    need_type(ft)
+    return cat5("((", c_type(ft), "){{ ", function_thunk(f), ", 0 })")
+
+# The thunk through which a named function is called as a value: it takes the environment
+# pointer, ignores it, and calls the function. Written once per function.
+fn function_thunk(f: *FnSym) -> str
+    let known = em.function_values.find_id(f as u64)
+    if known != null: return known.text
+    var none: []Value
+    let inst = require(f, none)
+    let thunk = cat2(inst.cname, "__value")
+    var parms: Text
+    parms.add("void *sn_envp")
+    var names: Text
+    for i, p in f.params
+        parms.add(", ")
+        parms.add(c_decl(p.ty, cat2("sn_a", int_text(i))))
+        if i > 0
+            names.add(", ")
+        names.add(cat2("sn_a", int_text(i)))
+    let call = cat4(inst.cname, "(", names.done(), ")")
+    # In a split build the thunk has external linkage, so one copy, declared in the header, serves
+    # every file.
+    let prototype = cat6(em.split ? "" : "static ", c_type(f.ret), " ", thunk, "(", cat2(parms.done(), ")"))
+    let (s, _) = em.thunk_prototypes.put_id(f as u64)
+    s.text = prototype
+    let text = cat4(prototype, "\n{{\n    (void)sn_envp;\n    ",
+        f.ret == ty_void ? call : cat2("return ", call), ";\n}\n\n")
+    if em.split
+        em.split_thunks.add(text)
+        em.split_prototypes.push(prototype)
+    else
+        em.lambdas.add(text)
+    let (v, _) = em.function_values.put_id(f as u64)
+    v.text = thunk
+    parms.free_all()
+    names.free_all()
+    return thunk
+
+fn fn_has_param(f: *FnSym, sym: *LocalSym) -> bool
+    for p in f.params
+        if p == sym: return true
+    return false
+
+fn em_lambda(lam: *LambdaExpr) -> str
+    if em.device: fail(lam.pos, "GPU code (a @kernel and the functions it calls) has no lambdas")
+    let ft = lam.ty as *FnTy
+    need_type(lam.ty)
+
+    # A split build names a lambda after the function it is written in and keeps it in that
+    # function's file, so adding a lambda elsewhere renames none of them.
+    let owner = em.split ? em.writing : null
+    var name = ""
+    var env_name = ""
+    if owner != null
+        owner.lambda_count += 1
+        let id = int_text(owner.lambda_count)
+        name = cat3(owner.cname, "__lambda_", id)
+        env_name = cat3(owner.cname, "__env_", id)
+    else
+        em.lambda_count += 1
+        let id = int_text(em.lambda_count)
+        name = cat2("sn_lambda_", id)
+        env_name = cat2("sn_env_", id)
+
+    # The environment holds the address of each captured variable, taken where the lambda is
+    # written. A variable the enclosing lambda captured, or a by-reference local, is already a
+    # pointer. An array parameter is a pointer to its first item in C, so it is cast to a pointer
+    # to the array instead.
+    var inits: [..]str
+    for c in lam.captures
+        if em.reached.has_id(c as u64)
+            inits.push(cat2("sn_env->", c.cname))
+        elif c.is_ref
+            inits.push(c.cname)
+        elif c.ty.kind == KArray and em.fn_sym != null and fn_has_param(em.fn_sym, c)
+            inits.push(cat5("((", trim_end_text(c_decl(ptr_of(c.ty), "")), ")", c.cname, ")"))
+        else
+            inits.push(cat2("&", c.cname))
+
+    # Inside the body, captured variables are read through sn_env, except self, which is copied
+    # into a local of its own.
+    let saved = em.reached
+    let reached = take(sizeof(Map)) as *Map
+    for c in lam.captures
+        if c.name != "self"
+            reached.add_id(c as u64)
+    em.reached = reached
+    var body = ""
+    if lam.assign != null
+        # A body that is an assignment is written as a statement into a buffer of its own. That
+        # text is not in the enclosing function's output, so the presumed line is reset, which
+        # forces a #line directive at the next line written.
+        let outer = em.sb
+        let depth = em.indent
+        let text = take(sizeof(Text)) as *Text
+        em.sb = text
+        em.indent = 1
+        emit_stmt(lam.assign as *Stmt)
+        var n = text.len
+        while n > 0 and text.ptr[n - 1] == '\n'
+            n -= 1
+        body = keep(text.ptr[0..n] as str)
+        text.free_all()
+        em.sb = outer
+        em.indent = depth
+        em.presumed_line = -1
+    else
+        body = em_expr(lam.body, ft.ret == ty_void ? null : ft.ret)
+    em.reached = saved
+
+    # The environment struct, then the function.
+    var text: Text
+    if lam.captures.len > 0
+        text.add(cat3("struct ", env_name, "\n{{\n"))
+        for c in lam.captures
+            text.add(cat3("    ", c_decl(ptr_of(c.ty), c.cname), ";\n"))
+        text.add("};\n\n")
+    var parms: Text
+    parms.add("void *sn_envp")
+    for p in lam.param_syms
+        parms.add(", ")
+        parms.add(c_decl(p.ty, p.cname))
+    text.add(cat7("static ", c_type(ft.ret), " ", name, "(", parms.done(), ")\n{{\n"))
+    parms.free_all()
+    text.add(lam.captures.len > 0 ? cat3("    struct ", env_name, " *sn_env = sn_envp;\n") : "    (void)sn_envp;\n")
+    for c in lam.captures
+        if c.name == "self"
+            text.add(cat3("    ", c_decl(c.ty, "self"), " = *sn_env->self;\n"))
+            break
+    if lam.assign != null: text.add(cat2(body, "\n}\n\n"))
+    elif ft.ret == ty_void: text.add(cat3("    ", body, ";\n}\n\n"))
+    else: text.add(cat3("    return ", body, ";\n}\n\n"))
+    if owner != null
+        owner.lambdas.add(text.view())
+    else
+        em.lambdas.add(text.view())
+    text.free_all()
+
+    # The function value: the function, and the environment as a compound literal on the stack.
+    var r = ""
+    if lam.captures.len == 0
+        r = cat5("((", c_type(lam.ty), "){{ ", name, ", 0 })")
+    else
+        r = cat9("((", c_type(lam.ty), "){{ ", name, ", &(struct ", env_name, "){{ ", join_list(", ", &inits), " } })")
+    inits.free()
+    return r

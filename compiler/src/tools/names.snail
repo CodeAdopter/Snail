@@ -1,0 +1,156 @@
+# snailc names: global names declared more than once across libraries and the programs that use
+# them.
+#
+# All global names share one namespace, so two files declaring the same name clash only once a
+# program loads both. This reports such a clash as soon as it is written: across every file of
+# the libraries, and between each program and the libraries.
+
+use base/mem
+use base/text
+use base/map
+use base/sort
+use base/sys
+use base/error
+use base/paths
+use syntax/lexer
+use syntax/ast_decls
+use syntax/parser
+
+# A name a file declares in the global namespace, with its kind for messages.
+struct GlobalName
+    name: str
+    kind: str
+    pos: Pos
+
+# The first declaration of a name.
+struct NameFirst
+    kind: str
+    pos: Pos
+
+# try_call passes one pointer, so the parser's arguments travel in a NamesParseJob.
+struct NamesParseJob
+    sf: *SourceFile
+    src: []u8
+
+fn names_parse_job(env: *void)
+    let job = env as *NamesParseJob
+    parse_file(job.sf, job.src)
+
+# The global names a file declares. Methods are scoped to their types and operators may be
+# overloaded, so neither is listed. A file that does not parse yields no names.
+fn globals_of(path: str) -> [..]GlobalName
+    var names: [..]GlobalName
+    let sf = take(sizeof(SourceFile)) as *SourceFile
+    sf.path = path
+    sf.file = file_id(path)
+    let (data, _) = read_file(path)
+    var job = NamesParseJob(sf: sf, src: normalize_newlines(data))
+    parse_stack.items.clear()
+    if not try_call(names_parse_job, &job): return names
+    for d in sf.decls
+        if d.is_type()
+            names.push(GlobalName(d.name, "type", d.pos))
+            if d.kind == DEnum
+                for m in (d as *EnumDecl).members
+                    names.push(GlobalName(m.name, "enum member", m.pos))
+        elif d.kind == DFn
+            if not (d as *FnDecl).is_operator
+                names.push(GlobalName(d.name, "function", d.pos))
+        elif d.kind == DConst
+            names.push(GlobalName(d.name, "constant", d.pos))
+        elif d.kind == DGlobal
+            names.push(GlobalName(d.name, "global", d.pos))
+    return names
+
+# Enum members are resolved through the type the context expects, so a member may share its name
+# with another enum's member or with a type, as an enum member Sphere and a struct Sphere may.
+# Every other pair of kinds clashes.
+fn names_clash(kind: str, other: str) -> bool
+    return not (kind == "enum member" and (other == "enum member" or other == "type")
+        or other == "enum member" and kind == "type")
+
+fn report_clash(out: *Text, g: GlobalName, first: *NameFirst)
+    out.add(cat8(pos_text(g.pos), ": ", g.kind, " '", g.name, "' is also the ", first.kind,
+        cat3(" at ", pos_text(first.pos), "\n")))
+
+# Appends the .snail files in dir, and in its subfolders when recursive, in listing order.
+fn snail_files_under(dir: str, recursive: bool, out: *[..]str)
+    let (entries, ok) = list_dir(dir)
+    if not ok: return
+    for k in 0..entries.len
+        let e = &entries[k]
+        let path = combine(dir, e.name)
+        if e.is_dir
+            if recursive
+                snail_files_under(path, true, out)
+        elif ends_with_ignore_case(e.name, ".snail")
+            out.push(path)
+
+fn names_run(args: *[..]str) -> int
+    if args.len < 2
+        write_stderr("snailc names <library folder> [more library folders, program folders or .snail files...]\n")
+        return 2
+    # The first folder is a library, and so is any later folder with a library.toml. All their
+    # files share one namespace, which each program is then checked against.
+    var targets: [..]str
+    for i in 1..args.len
+        targets.push(full_path(args[i]))
+    var libraries: [..]str
+    for i, t in targets
+        if i == 0 or file_exists(combine(t, "library.toml"))
+            libraries.push(t)
+    var known: Map
+    var out: Text
+    var clashes = 0
+
+    # Files are sorted ordinally, so which declaration counts as first does not depend on the
+    # order folders are listed in.
+    for library in libraries
+        var files: [..]str
+        snail_files_under(library, true, &files)
+        sort_ordinal(&files)
+        for file in files
+            for g in globals_of(file)
+                let first = known.get(g.name) as *NameFirst
+                if first == null
+                    let f = take(sizeof(NameFirst)) as *NameFirst
+                    f.kind = g.kind
+                    f.pos = g.pos
+                    known.set(g.name, f)
+                elif names_clash(g.kind, first.kind)
+                    report_clash(&out, g, first)
+                    clashes += 1
+
+    # Each program is checked against the libraries and itself, not against other programs.
+    for target in targets
+        if contains_text_list(&libraries, target): continue
+        var files: [..]str
+        if dir_exists(target)
+            snail_files_under(target, false, &files)
+            sort_ordinal(&files)
+        else
+            files.push(target)
+        var mine: Map
+        for file in files
+            for g in globals_of(file)
+                var first = known.get(g.name) as *NameFirst
+                if first == null
+                    first = mine.get(g.name) as *NameFirst
+                if first == null
+                    let f = take(sizeof(NameFirst)) as *NameFirst
+                    f.kind = g.kind
+                    f.pos = g.pos
+                    mine.set(g.name, f)
+                elif names_clash(g.kind, first.kind)
+                    report_clash(&out, g, first)
+                    clashes += 1
+    if clashes == 0
+        out.add("every global name is declared once\n")
+    write_stdout(out.view())
+    out.free_all()
+    return clashes == 0 ? 0 : 1
+
+fn contains_text_list(list: *[..]str, item: str) -> bool
+    for i in 0..list.len
+        if list[i] == item: return true
+    return false
