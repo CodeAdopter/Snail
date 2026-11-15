@@ -71,6 +71,14 @@ __declspec(dllimport) int __stdcall WriteFile(void *file, const void *buffer, un
     unsigned long *written, void *overlapped);
 __declspec(dllimport) int __stdcall CloseHandle(void *handle);
 __declspec(dllimport) int __stdcall GetFileSizeEx(void *file, long long *size);
+__declspec(dllimport) int __stdcall SetFilePointerEx(void *file, long long distance, long long *position,
+    unsigned long method);
+__declspec(dllimport) void *__stdcall CreateFileMappingW(void *file, void *security, unsigned long protect,
+    unsigned long size_high, unsigned long size_low, const snc_wchar *name);
+__declspec(dllimport) void *__stdcall MapViewOfFile(void *mapping, unsigned long access, unsigned long offset_high,
+    unsigned long offset_low, size_t bytes);
+__declspec(dllimport) int __stdcall UnmapViewOfFile(const void *view);
+__declspec(dllimport) unsigned long __stdcall GetLastError(void);
 __declspec(dllimport) unsigned long __stdcall GetFileAttributesW(const snc_wchar *name);
 __declspec(dllimport) int __stdcall GetFileAttributesExW(const snc_wchar *name, int level, void *info);
 __declspec(dllimport) unsigned long __stdcall GetFullPathNameW(const snc_wchar *name, unsigned long size,
@@ -98,6 +106,7 @@ __declspec(dllimport) int __stdcall CreateProcessW(const snc_wchar *app, snc_wch
     snc_startup *startup, snc_process_info *info);
 __declspec(dllimport) unsigned long __stdcall WaitForSingleObject(void *handle, unsigned long ms);
 __declspec(dllimport) int __stdcall GetExitCodeProcess(void *process, unsigned long *code);
+__declspec(dllimport) int __stdcall TerminateProcess(void *process, unsigned int code);
 __declspec(dllimport) void *__stdcall GetStdHandle(unsigned long which);
 __declspec(dllimport) void *__stdcall CreateThread(void *attributes, size_t stack,
     unsigned long (__stdcall *start)(void *), void *data, unsigned long flags, unsigned long *id);
@@ -653,6 +662,178 @@ static int snc_run(const char *command, int command_len, int capture, const unsi
 // Releases buffers from snc_read_file, snc_list_dir and snc_run. They come from malloc, not from
 // Snail's allocator, so Snail's free must not be used on them.
 static void snc_free(void *p) { free(p); }
+
+// ---- Streams -----------------------------------------------------------------------------------
+// Files and child processes read and written in pieces (base/stream.snail). A handle is a Win32
+// HANDLE as an integer, -1 for none. Reads go straight into the caller's buffer and writes straight
+// from it, at most 1 GB per ReadFile or WriteFile, which take 32-bit sizes.
+
+// Opens path. mode 0 reads, sharing read, write and delete access, with FILE_FLAG_SEQUENTIAL_SCAN
+// (0x08000000) so Windows reads ahead; 1 creates or truncates the file for writing (CREATE_ALWAYS);
+// 2 appends, creating the file if needed (OPEN_ALWAYS with only FILE_APPEND_DATA, 0x4, so every
+// write goes to the end). Both write modes share read access, so a log can be read while it is
+// written. A folder cannot be opened. -1 on failure.
+static long long snc_open(const char *path, int len, int mode)
+{
+    snc_wchar *w = snc_wide(path, len);
+    void *f;
+    if (mode == 0)
+        f = CreateFileW(w, 0x80000000UL, 1 | 2 | 4, NULL, 3, 0x80 | 0x08000000UL, NULL);
+    else if (mode == 1)
+        f = CreateFileW(w, 0x40000000UL, 1, NULL, 2, 0x80, NULL);
+    else
+        f = CreateFileW(w, 0x4UL | 0x00100000UL, 1, NULL, 4, 0x80, NULL);
+    free(w);
+    return f == (void *)(long long)-1 ? -1 : (long long)f;
+}
+
+// Reads until bytes have been read or the stream ends, and returns the number read; -1 on an
+// error. A pipe whose writer has closed it reports ERROR_BROKEN_PIPE (109), its end of file.
+static long long snc_read(long long handle, unsigned char *buffer, long long bytes)
+{
+    long long got = 0;
+    while (got < bytes)
+    {
+        unsigned long chunk = bytes - got > (1 << 30) ? (1 << 30) : (unsigned long)(bytes - got);
+        unsigned long n = 0;
+        if (!ReadFile((void *)handle, buffer + got, chunk, &n, NULL))
+        {
+            if (GetLastError() == 109) break;
+            return -1;
+        }
+        if (n == 0) break;
+        got += n;
+    }
+    return got;
+}
+
+// Writes all bytes; 1 on success, 0 on an error.
+static int snc_write(long long handle, const unsigned char *data, long long bytes)
+{
+    long long done = 0;
+    while (done < bytes)
+    {
+        unsigned long chunk = bytes - done > (1 << 30) ? (1 << 30) : (unsigned long)(bytes - done);
+        unsigned long wrote = 0;
+        if (!WriteFile((void *)handle, data + done, chunk, &wrote, NULL) || wrote == 0) return 0;
+        done += wrote;
+    }
+    return 1;
+}
+
+// Moves to offset bytes from the start (FILE_BEGIN); 1 on success.
+static int snc_seek(long long handle, long long offset)
+{
+    long long position = 0;
+    return SetFilePointerEx((void *)handle, offset, &position, 0) ? 1 : 0;
+}
+
+// The file's size in bytes; -1 for a pipe or on an error.
+static long long snc_size(long long handle)
+{
+    long long n = 0;
+    return GetFileSizeEx((void *)handle, &n) ? n : -1;
+}
+
+static void snc_close(long long handle) { CloseHandle((void *)handle); }
+
+// The bytes an empty file maps to, since Windows cannot map a file of size 0.
+static unsigned char snc_empty_map[16];
+
+// Maps a whole file read-only (PAGE_READONLY 2, FILE_MAP_READ 4) and sets *size. The view stays
+// valid after its file and mapping handles are closed, until snc_unmap. NULL on failure.
+static unsigned char *snc_map(const char *path, int len, long long *size)
+{
+    *size = 0;
+    long long f = snc_open(path, len, 0);
+    if (f < 0) return NULL;
+    long long n = 0;
+    if (!GetFileSizeEx((void *)f, &n))
+    {
+        CloseHandle((void *)f);
+        return NULL;
+    }
+    if (n == 0)
+    {
+        CloseHandle((void *)f);
+        return snc_empty_map;
+    }
+    void *mapping = CreateFileMappingW((void *)f, NULL, 2, 0, 0, NULL);
+    CloseHandle((void *)f);
+    if (!mapping) return NULL;
+    void *view = MapViewOfFile(mapping, 4, 0, 0, 0);
+    CloseHandle(mapping);
+    if (!view) return NULL;
+    *size = n;
+    return (unsigned char *)view;
+}
+
+static void snc_unmap(unsigned char *data, long long size)
+{
+    if (size > 0) UnmapViewOfFile(data);
+}
+
+// Starts a command line, already quoted, with its standard output going to a pipe that this
+// process reads with snc_read, and its standard input and error this process's own. Returns the
+// process as an integer handle and the pipe's read end in *output, or -1 when it cannot start.
+// The pipe holds 1 MB, so a fast writer rarely waits for its reader. As in snc_run, the pipe is
+// created and the child started under the snc_spawning lock.
+static long long snc_spawn(const char *command, int command_len, long long *output)
+{
+    while (__atomic_exchange_n(&snc_spawning, 1, __ATOMIC_ACQUIRE)) Sleep(0);
+    snc_security inherit = { sizeof(snc_security), NULL, 1 };
+    void *out_read = NULL, *out_write = NULL;
+    if (!CreatePipe(&out_read, &out_write, &inherit, 1 << 20))
+    {
+        __atomic_store_n(&snc_spawning, 0, __ATOMIC_RELEASE);
+        return -1;
+    }
+    SetHandleInformation(out_read, 1, 0);
+    snc_startup startup;
+    memset(&startup, 0, sizeof startup);
+    startup.cb = sizeof startup;
+    startup.flags = 0x100; // STARTF_USESTDHANDLES
+    startup.std_input = GetStdHandle((unsigned long)-10);
+    startup.std_output = out_write;
+    startup.std_error = GetStdHandle((unsigned long)-12);
+    snc_wchar *w = snc_wide(command, command_len);
+    snc_process_info info;
+    memset(&info, 0, sizeof info);
+    int started = CreateProcessW(NULL, w, NULL, NULL, 1, 0, NULL, NULL, &startup, &info);
+    free(w);
+    CloseHandle(out_write);
+    __atomic_store_n(&snc_spawning, 0, __ATOMIC_RELEASE);
+    if (!started)
+    {
+        CloseHandle(out_read);
+        return -1;
+    }
+    CloseHandle(info.thread);
+    *output = (long long)out_read;
+    return (long long)info.process;
+}
+
+// Waits for a process from snc_spawn to end, releases it, and returns its exit code.
+static int snc_wait(long long process)
+{
+    WaitForSingleObject((void *)process, 0xFFFFFFFFUL);
+    unsigned long code = 1;
+    GetExitCodeProcess((void *)process, &code);
+    CloseHandle((void *)process);
+    return (int)code;
+}
+
+// Ends a process from snc_spawn at once; snc_wait still releases it.
+static void snc_kill(long long process) { TerminateProcess((void *)process, 1); }
+
+// Ends this process at once with code, without the C library's and the loaded libraries'
+// shutdown, which can wait forever on a driver that has stopped answering.
+__declspec(dllimport) void *__stdcall GetCurrentProcess(void);
+static void snc_quit(int code)
+{
+    fflush(stdout);
+    TerminateProcess(GetCurrentProcess(), (unsigned int)code);
+}
 
 // ---- Sampling profiler -------------------------------------------------------------------------
 // For work on snailc's own speed. With SNAILC_PROFILE=<file>, a thread suspends the main thread

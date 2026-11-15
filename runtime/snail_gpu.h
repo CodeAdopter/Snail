@@ -69,6 +69,8 @@ static u64 sn_pdep(u64 x, u64 mask)
     typedef bool NAME##_sn_mask __attribute__((ext_vector_type(N))); \
     SN_INLINE NAME sn_load_##NAME(const void *p) { NAME v; __builtin_memcpy(&v, p, sizeof v); return v; } \
     SN_INLINE void sn_store_##NAME(void *p, NAME v) { __builtin_memcpy(p, &v, sizeof v); } \
+    SN_INLINE NAME sn_load_aligned_##NAME(const void *p) { return *(const NAME *)__builtin_assume_aligned(p, sizeof(NAME)); } \
+    SN_INLINE void sn_store_aligned_##NAME(void *p, NAME v) { *(NAME *)__builtin_assume_aligned(p, sizeof(NAME)) = v; } \
     SN_INLINE u64 sn_vmask_##NAME(NAME v) \
     { \
         NAME##_sn_mask m = __builtin_convertvector(v != 0, NAME##_sn_mask); \
@@ -141,6 +143,22 @@ __attribute__((noreturn, cold)) static i64 sn_gpu_check_failed(i64 index, i64 le
 
 #define sn_check(i, n) ({ i64 sn_i_ = (i64)(i); i64 sn_n_ = (i64)(n); (u64)sn_i_ < (u64)sn_n_ ? sn_i_ : sn_gpu_check_failed(sn_i_, sn_n_, __FILE__, __LINE__); })
 
+// A pointer given to load_aligned or store_aligned that is not aligned to the vector's size, in
+// debug builds.
+__attribute__((noreturn, cold)) static void *sn_gpu_misaligned(u64 address, i64 bytes, const char *file, i32 line)
+{
+    bool first = sn_gpu_first_failure();
+    if (first)
+    {
+        struct { u64 address; i64 bytes; const char *file; i32 line; sn_gpu_place at; } args = { address, bytes,
+            file, line, sn_gpu_here() };
+        vprintf("panic: address 0x%llx is not aligned to %lld bytes at %s:%d (block %u %u %u, thread %u %u %u)\n", &args);
+    }
+    sn_gpu_stop(first);
+}
+
+#define sn_check_aligned(p, bytes) ({ void *sn_p_ = (void *)(p); ((u64)sn_p_ & (u64)((bytes) - 1)) == 0 ? sn_p_ : sn_gpu_misaligned((u64)sn_p_, (bytes), __FILE__, __LINE__); })
+
 // ---- Threads, blocks and warps -----------------------------------------------------------------
 
 // The launch's dynamic shared memory, which shared_memory[T]() points at.
@@ -170,6 +188,30 @@ SN_GPU_SHUFFLES(idx, __nvvm_shfl_sync_idx, 31)
 SN_GPU_SHUFFLES(xor, __nvvm_shfl_sync_bfly, 31)
 SN_GPU_SHUFFLES(down, __nvvm_shfl_sync_down, 31)
 SN_GPU_SHUFFLES(up, __nvvm_shfl_sync_up, 0)
+
+// shared_copy_async: queues a copy of 16 bytes from GPU memory to shared memory that the thread
+// does not wait for (cp.async, sm_80 and later). Only the first `valid` bytes are read; the rest
+// of the 16 are written as zero, so a copy that reaches past the end of its source reads nothing
+// there. shared_copy_commit ends a group of queued copies, and shared_copy_wait(n) waits until
+// at most the thread's n latest groups are still copying. Both addresses are multiples of 16.
+#if !defined(SN_GPU_ARCH) || SN_GPU_ARCH >= 80
+SN_INLINE void sn_gpu_copy_async(void *to, const void *from, u32 valid)
+{
+    __attribute__((address_space(3))) u8 *s = (__attribute__((address_space(3))) u8 *)to;
+    __asm__ volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" : : "l"(s), "l"(from), "r"(valid) : "memory");
+}
+
+SN_INLINE void sn_gpu_copy_commit(void) { __asm__ volatile("cp.async.commit_group;" : : : "memory"); }
+
+#define sn_gpu_copy_wait(pending) ({ __asm__ volatile("cp.async.wait_group " #pending ";" : : : "memory"); })
+#else
+__attribute__((error("shared_copy_async needs sm_80 or later, and this program's GPU code is also built for an "
+    "older architecture: put it under `if gpu_arch() >= 80`, or set gpu_arch = \"sm_80\""))) void
+    sn_gpu_copy_unavailable(void);
+#define sn_gpu_copy_async(to, from, valid) sn_gpu_copy_unavailable()
+#define sn_gpu_copy_commit() sn_gpu_copy_unavailable()
+#define sn_gpu_copy_wait(pending) sn_gpu_copy_unavailable()
+#endif
 
 // ---- Math helpers ------------------------------------------------------------------------------
 

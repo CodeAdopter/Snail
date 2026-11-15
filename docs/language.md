@@ -305,6 +305,9 @@ then passed in parameter order.
   position type of a `@bits` set).
 - `for x in array`, `for i, x in array` iterate arrays, slices and lists, with an optional index.
 - `for (x, y, size) in [(24.0, 70.0, 1.4), (34.0, 58.0, 0.8)]` unpacks tuples.
+- `@unroll` on the line before a `for` asks clang to unroll the loop fully when its trip count is
+  known at compile time. A small array indexed by the loop variable, such as a GPU thread's
+  accumulators, then stays in registers (see [gpu.md](gpu.md#registers-and-unrolling)).
 
 ### match
 
@@ -411,6 +414,13 @@ comparisons (giving lane masks), `.bits`, `.any`, `.all`, `.sum`, `.min`, `.max`
 `T.load(pointer)` and `v.store(pointer)`. Float math functions, `min`, `max`, `abs` and `clamp`
 work lane by lane on float vectors.
 
+`load` and `store` accept any address. `T.load_aligned(pointer)` and `v.store_aligned(pointer)`
+require one aligned to the vector's size (16 bytes for an `f32x4`; `alloc` returns 64-byte
+aligned memory) and compile to a single aligned access, which the GPU needs for its 128-bit
+loads and stores; with an unknown alignment it reads 4 bytes or fewer at a time. A misaligned
+address is undefined behavior in a release build and a panic naming the Snail line in a debug
+build.
+
 - Vectors of `f16` and `bf16` lanes (`f16x8`, `bf16x32`) compute each lane as the scalar does:
   in f32, rounded back once, so a lane has the bits of the same scalar operation. A scalar
   operand is converted to f32 (a constant takes the lane type first) and used in every lane.
@@ -464,6 +474,7 @@ work lane by lane on float vectors.
 | `@ordinal` | distinct integer types | position arithmetic |
 | `@align(n)` | fields, globals | alignment in bytes |
 | `@volatile` | fields | re-read on every access |
+| `@unroll` | `for` loops | unrolled fully when the trip count is known at compile time (see Loops) |
 | `@hlsl("file.hlsli")` | structs, constants | shared with shaders (see [shaders.md](shaders.md)) |
 | `@tune` | constants, globals | per-thread tunable values (see [Tune builds](#tune-builds)) |
 | `@kernel` | functions | runs on NVIDIA GPUs (see [gpu.md](gpu.md)) |
@@ -495,7 +506,7 @@ it folds at compile time or runs in GPU code.
 | Control | `assert`, `static_assert`, `panic`, `exit`, `unreachable`; the branch hints `likely(c)` and `unlikely(c)` |
 | Build information | `build_date()` (`"2026-11-09"`), `version()` (the `version` in `snail.toml`, `""` otherwise), `cpu_variant()` (the running copy of a `--universal` build, `""` otherwise) |
 | Files and shaders | `embed(path)`, `shader(path, ...)` (see [shaders.md](shaders.md)) |
-| GPU | `gpu_code()`, `gpu_args(kernel, ...)`, `gpu_arch()`; in GPU code `thread_index block_index block_size grid_size lane_index sync_threads sync_warp thread_fence warp_shuffle warp_shuffle_xor warp_shuffle_down warp_shuffle_up warp_any warp_all warp_ballot shared_memory[T] warp_mma` (see [gpu.md](gpu.md)) |
+| GPU | `gpu_code()`, `gpu_args(kernel, ...)`, `gpu_arch()`; in GPU code `thread_index block_index block_size grid_size lane_index sync_threads sync_warp thread_fence warp_shuffle warp_shuffle_xor warp_shuffle_down warp_shuffle_up warp_any warp_all warp_ballot shared_memory[T] warp_mma warp_load_matrix warp_load_matrix_transposed shared_copy_async shared_copy_commit shared_copy_wait` (see [gpu.md](gpu.md)) |
 
 Notes:
 

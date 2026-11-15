@@ -25,7 +25,8 @@ use check/shader_calls
 # Built-ins that only GPU code may use.
 const GpuOnlyBuiltins = ["thread_index", "block_index", "block_size", "grid_size", "lane_index", "sync_threads",
     "sync_warp", "thread_fence", "warp_shuffle", "warp_shuffle_xor", "warp_shuffle_down", "warp_shuffle_up",
-    "warp_any", "warp_all", "warp_ballot", "shared_memory", "warp_mma"]
+    "warp_any", "warp_all", "warp_ballot", "shared_memory", "warp_mma", "warp_load_matrix",
+    "warp_load_matrix_transposed", "shared_copy_async", "shared_copy_commit", "shared_copy_wait"]
 
 # Fast approximate math functions. GPU code uses the hardware's approximate instructions; CPU code
 # uses the accurate function of the same name without the fast_ prefix.
@@ -167,6 +168,42 @@ fn check_gpu_builtin(c: *CallExpr, name: str, args: []*Expr, cargs: []*Expr, has
             fail(args[1].pos, cat(["warp_mma takes a *[8]f16 or *[8]bf16 second, not ", ty_name(args[1].ty)]))
         if b == null or b.elem != a.elem or b.length != 4
             fail(args[2].pos, cat(["warp_mma takes a *[4]", ty_name(a.elem), " third, not ", ty_name(args[2].ty)]))
+        c.ty = ty_void
+    elif name == "warp_load_matrix" or name == "warp_load_matrix_transposed"
+        # The warp loads four 8 x 8 matrices of 16-bit values from shared memory, each lane
+        # receiving its two values of each matrix: what it passes to warp_mma (docs/gpu.md).
+        arity(c, name, args, 2, 2)
+        for x in args
+            check_expr(x, scope, null)
+        let out = fragment(args[0])
+        if out == null or not is_half(out.elem) or out.length != 8
+            fail(args[0].pos, cat([name, " loads into a *[8]f16 or *[8]bf16, not ", ty_name(args[0].ty)]))
+        if args[1].ty.kind != KPtr or (args[1].ty as *PtrTy).elem != out.elem
+            fail(args[1].pos, cat([name, " takes a *", ty_name(out.elem), " to a row in shared memory second, not ",
+                ty_name(args[1].ty)]))
+        c.ty = ty_void
+    elif name == "shared_copy_async"
+        # shared_copy_async(to, from, valid) queues a copy of 16 bytes from GPU memory to shared
+        # memory, reading only the first `valid` bytes and writing zero for the rest.
+        arity(c, name, args, 3, 3)
+        check_expr(args[0], scope, null)
+        check_expr(args[1], scope, null)
+        if args[0].ty.kind != KPtr
+            fail(args[0].pos, cat(["shared_copy_async copies to a pointer into shared memory, not ", ty_name(args[0].ty)]))
+        if args[1].ty.kind != KPtr
+            fail(args[1].pos, cat(["shared_copy_async copies from a pointer into GPU memory, not ", ty_name(args[1].ty)]))
+        check_expr(args[2], scope, ty_i32)
+        require_assignable(args[2], ty_i32)
+        c.ty = ty_void
+    elif name == "shared_copy_commit"
+        arity(c, name, args, 0, 0)
+        c.ty = ty_void
+    elif name == "shared_copy_wait"
+        # The instruction takes the number of groups as an immediate.
+        arity(c, name, args, 1, 1)
+        check_expr(args[0], scope, ty_i32)
+        if args[0].kind != EInt or (args[0] as *IntLit).value > 15
+            fail(args[0].pos, "shared_copy_wait takes the number of groups that may still be copying as an integer literal, 0 to 15")
         c.ty = ty_void
     elif name == "gpu_code"
         arity(c, name, args, 0, 0)

@@ -165,6 +165,42 @@ fn extremes(n: int, x: *i32, lo: *i32, hi: *i32)
         atomic_min(lo, x[i])
         atomic_max(hi, x[i])
 
+# Reverses each block's 256 values through the launch's dynamic shared memory.
+@kernel
+fn reverse_blocks(x: *f32, out: *f32)
+    let t = thread_index().x
+    let base = block_index().x * 256
+    let staged = shared_memory[f32]()
+    staged[t] = x[base + t]
+    sync_threads()
+    out[base + t] = staged[255 - t]
+
+# The same with 56 KB of dynamic shared memory per block, more than a launch may use before
+# allow_shared raises the kernel's limit (Turing allows 64 KB at most).
+const Large = 14336
+
+@kernel
+fn reverse_large(x: *f32, out: *f32)
+    let t = thread_index().x
+    let base = block_index().x * Large
+    let staged = shared_memory[f32]()
+    var i = t
+    while i < Large
+        staged[i] = x[base + i]
+        i += 1024
+    sync_threads()
+    i = t
+    while i < Large
+        out[base + i] = staged[Large - 1 - i]
+        i += 1024
+
+# Doubles 4 values per thread with aligned vector loads and stores (ld.global.v4 and st.global.v4).
+@kernel
+fn double_aligned(n: int, x: *f32, out: *f32)
+    let i = (block_index().x * block_size().x + thread_index().x) * 4
+    if i < n
+        (f32x4.load_aligned(x + i) * f32x4.splat(2.0)).store_aligned(out + i)
+
 fn main()
     let (gpu, ok) = gpu_open(0)
     if not ok
@@ -254,6 +290,31 @@ fn main()
         lo_want = min(lo_want, ints[i])
         hi_want = max(hi_want, ints[i])
     print("extremes: {lo == lo_want and hi == hi_want}")
+
+    launch(&code, N / 256, 256, 256 * 4, gpu_args(reverse_blocks, da, dout))
+    download(out, dout, bytes)
+    wrong = 0
+    for i in 0..N
+        if out[i] != a[(i / 256) * 256 + 255 - i % 256]
+            wrong += 1
+    print("dynamic shared memory: {wrong} wrong")
+
+    allow_shared(&code, "reverse_large", Large * 4)
+    launch(&code, N / Large, 1024, Large * 4, gpu_args(reverse_large, da, dout))
+    download(out, dout, bytes)
+    wrong = 0
+    for i in 0..(N / Large) * Large
+        if out[i] != a[(i / Large) * Large + Large - 1 - i % Large]
+            wrong += 1
+    print("large shared memory: {wrong} wrong")
+
+    launch(&code, N / 1024, 256, 0, gpu_args(double_aligned, N, da, dout))
+    download(out, dout, bytes)
+    wrong = 0
+    for i in 0..N
+        if out[i] != 2.0 * a[i]
+            wrong += 1
+    print("aligned vectors: {wrong} wrong")
 
     # Finite inputs of both signs from 2^-34 to 2^26, covering f16 subnormals, normals and overflow.
     let hx = alloc[f32](N)

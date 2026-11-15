@@ -78,6 +78,13 @@ A library is a folder of Snail files shared by several programs. `libs` mounts l
 library is known by its folder's name: with `libs = ["../../engine"]`, `use engine/gpu/device`
 reads `../../engine/gpu/device.snail`. `--lib <folder>` mounts a library from the command line.
 
+The libraries that come with Snail, `base` and `cuda`, are mounted by name: `libs = ["cuda"]`, or
+`--lib cuda`. A name without a path separator means the folder of that name beside the
+`snail.toml` (or, for `--lib`, in the current folder) when there is one, and otherwise the library
+of that name that came with `snailc`. An installed `snailc` keeps them in `lib/snail` beside its
+`bin` folder (`%LOCALAPPDATA%\Programs\Snail\lib\snail` on Windows, `~/.local/lib/snail` on
+Linux); a `snailc` built inside the Snail repository uses the repository's `lib` folder.
+
 A library's `library.toml`, in its root folder, may set `libs`, `include`, `libpath`, `link`, `dxc`
 and `copy`. These apply to every program using the library, so a program only names the library.
 A library may mount other libraries in turn.

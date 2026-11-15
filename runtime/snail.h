@@ -145,6 +145,8 @@ static u64 sn_pdep(u64 x, u64 mask)
     typedef bool NAME##_sn_mask __attribute__((ext_vector_type(N))); \
     SN_INLINE NAME sn_load_##NAME(const void *p) { NAME v; __builtin_memcpy(&v, p, sizeof v); return v; } \
     SN_INLINE void sn_store_##NAME(void *p, NAME v) { __builtin_memcpy(p, &v, sizeof v); } \
+    SN_INLINE NAME sn_load_aligned_##NAME(const void *p) { return *(const NAME *)__builtin_assume_aligned(p, sizeof(NAME)); } \
+    SN_INLINE void sn_store_aligned_##NAME(void *p, NAME v) { *(NAME *)__builtin_assume_aligned(p, sizeof(NAME)) = v; } \
     SN_INLINE u64 sn_vmask_##NAME(NAME v) \
     { \
         NAME##_sn_mask m = __builtin_convertvector(v != 0, NAME##_sn_mask); \

@@ -1,0 +1,139 @@
+# Files and child processes read and written in pieces, for data too large to hold in memory at
+# once or arriving over time, such as a month of games or another program's output.
+#
+# Reads go straight into the caller's buffer and writes straight from it, with no copy in between,
+# so reading or writing a large block costs one system call per gigabyte. map_file gives a whole
+# file as memory, which suits random access to large files. read_file and write_file (base/sys)
+# remain the simplest way to handle a small file whole.
+#
+#   let (games, ok) = open_file("games.bin")
+#   var buffer: [1 << 20]u8
+#   loop
+#       let n = games.read(buffer[0..buffer.len])
+#       if n <= 0: break
+#       ...
+#   games.close()
+
+use base/sys
+use base/process
+
+extern fn snc_open(path: *u8, len: int, mode: int) -> i64
+extern fn snc_read(handle: i64, buffer: *u8, bytes: i64) -> i64
+extern fn snc_write(handle: i64, data: *u8, bytes: i64) -> int
+extern fn snc_seek(handle: i64, offset: i64) -> int
+extern fn snc_size(handle: i64) -> i64
+extern fn snc_close(handle: i64)
+extern fn snc_map(path: *u8, len: int, size: *i64) -> *u8
+extern fn snc_unmap(data: *u8, size: i64)
+extern fn snc_spawn(command: *u8, len: int, output: *i64) -> i64
+extern fn snc_wait(process: i64) -> int
+extern fn snc_kill(process: i64)
+extern fn snc_quit(code: int)
+
+# Ends this program at once with exit code, after flushing standard output. Unlike exit, it runs
+# none of the shutdown of the C library and of loaded libraries, which can wait forever when one of
+# them has stopped answering, such as a GPU driver whose kernel never returns. Open files are
+# closed by the system with what was written to them; child processes keep running, so stop them
+# first (Process.stop).
+fn quit(code: int)
+    snc_quit(code)
+
+# An open file, or the output of a child process (Process.output). A File that is not open has
+# handle -1.
+struct File
+    handle: i64 = -1
+
+    fn is_open() -> bool
+        return handle >= 0
+
+    # Reads into buffer until it is full or the stream ends, and returns the number of bytes read:
+    # fewer than buffer.len only at the end, 0 once the end has been reached, -1 on an error. From a
+    # child process, it waits for the process to write that much or to finish.
+    fn read(buffer: []u8) -> i64
+        return snc_read(handle, buffer.ptr, buffer.len)
+
+    # Writes all of data; false on an error such as a full disk.
+    fn write(data: []u8) -> bool
+        return snc_write(handle, data.ptr, data.len) != 0
+
+    # Moves to byte offset from the start of the file, where the next read or write begins.
+    fn seek(offset: i64) -> bool
+        return snc_seek(handle, offset) != 0
+
+    # The file's size in bytes, or -1 for a child process's output.
+    fn size() -> i64
+        return snc_size(handle)
+
+    fn close()
+        if handle >= 0: snc_close(handle)
+        handle = -1
+
+# Opens a file for reading, from its start. Other programs may read, write or delete it meanwhile.
+fn open_file(path: str) -> (File, bool)
+    let h = snc_open(path.ptr, path.len as int, 0)
+    return File(handle: h), h >= 0
+
+# Creates a file for writing, replacing any file of that name.
+fn create_file(path: str) -> (File, bool)
+    let h = snc_open(path.ptr, path.len as int, 1)
+    return File(handle: h), h >= 0
+
+# Opens a file for writing at its end, creating it if it does not exist. Each write goes to the
+# end, so several programs can append to one log.
+fn append_file(path: str) -> (File, bool)
+    let h = snc_open(path.ptr, path.len as int, 2)
+    return File(handle: h), h >= 0
+
+# A whole file in memory, read-only. The system reads each part from the file when it is first
+# touched, and may drop it again when memory runs short, so even a file larger than memory can be
+# read at random. The data stays valid until close.
+struct MappedFile
+    data: []u8
+
+    fn close()
+        snc_unmap(data.ptr, data.len)
+        data = data[0..0]
+
+fn map_file(path: str) -> (MappedFile, bool)
+    var size: i64 = 0
+    let p = snc_map(path.ptr, path.len as int, &size)
+    var m: MappedFile
+    if p == null: return m, false
+    m.data = p[0..size]
+    return m, true
+
+# A child program started by start_process. Its standard output is read through output.
+struct Process
+    handle: i64 = -1
+    output: File
+
+    # Waits for the program to end and returns its exit code; on Linux, 128 plus the signal's
+    # number when a signal ended it. Closes output.
+    fn wait() -> int
+        output.close()
+        if handle < 0: return -1
+        let code = snc_wait(handle)
+        handle = -1
+        return code
+
+    # Ends the program at once, for when this one has read all it needs, and waits for it.
+    fn stop() -> int
+        output.close()
+        if handle < 0: return -1
+        snc_kill(handle)
+        let code = snc_wait(handle)
+        handle = -1
+        return code
+
+# Starts tool with args, each passed to it unchanged (base/process quotes them). Its standard
+# output goes to a 1 MB pipe that the returned Process's output reads; its standard input and error
+# are this program's. On Linux, a tool without a '/' in its name is looked up on PATH; on Windows,
+# as CreateProcess looks it up. Reports false when the program cannot start.
+fn start_process(tool: str, args: []str) -> (Process, bool)
+    let command = command_line(tool, args)
+    var p: Process
+    var out: i64 = -1
+    p.handle = snc_spawn(command.ptr, command.len as int, &out)
+    if p.handle < 0: return p, false
+    p.output = File(handle: out)
+    return p, true

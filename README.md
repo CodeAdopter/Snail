@@ -100,9 +100,11 @@ for 44 runnable programs that teach it step by step, from FizzBuzz to a regex en
 
 ### Install
 
-Download `snailc` for Windows or Linux from the
-[releases page](https://github.com/CodeAdopter/Snail/releases) and put it in a folder on your
-`PATH`.
+Download the archive for Windows or Linux from the
+[releases page](https://github.com/CodeAdopter/Snail/releases), extract it into a folder of its
+own, and put its `bin` folder on your `PATH`. Beside `bin/snailc`, the archive holds the libraries
+that come with Snail in `lib/snail` (`base` and `cuda`), which a program mounts by name:
+`libs = ["cuda"]` in its `snail.toml`.
 
 ### Building from source
 
@@ -114,11 +116,12 @@ snailc run tools/install
 ```
 
 This builds `snailc` from its source with the `snailc` on your `PATH`, builds it again with the
-result, checks that both builds generate identical C, and installs the second build. On Windows it
-goes to `%LOCALAPPDATA%\Programs\Snail\bin`, which is added to your user `PATH`; open a new
-terminal afterward. On Linux it goes to `~/.local/bin`, and the installer prints the line to add
-to your shell's startup file when that folder is not on `PATH`. Syntax highlighting for VS Code is
-installed too when VS Code is present.
+result, checks that both builds generate identical C, and installs the second build, with the
+libraries of `lib/` in `lib/snail` beside its `bin` folder. On Windows it goes to
+`%LOCALAPPDATA%\Programs\Snail\bin`, which is added to your user `PATH`; open a new terminal
+afterward. On Linux it goes to `~/.local/bin`, with the libraries in `~/.local/lib/snail`, and the
+installer prints the line to add to your shell's startup file when that folder is not on `PATH`.
+Syntax highlighting for VS Code is installed too when VS Code is present.
 
 Options go after `--`, as in `snailc run tools/install -- --prefix <folder>`: `--seed <snailc>`
 builds with another compiler, `--prefix <folder>` installs elsewhere, and `--no-path` and

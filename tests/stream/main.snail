@@ -1,0 +1,110 @@
+# base/stream: a file written, appended to, read back in pieces, sought in and mapped; empty,
+# missing and folder paths; and a child program's output read as a stream, to its end and stopped
+# early. snail.toml mounts lib/base by name (libs = ["base"]), which a compiler built in the Snail
+# tree finds in the tree's lib folder. tools/test runs it with a temporary folder as its argument.
+
+use base/sys
+use base/paths
+use base/stream
+
+const ChildBytes: i64 = 3 * 1048576 + 17
+
+fn pattern(i: i64) -> u8
+    return ((i * 7 + i / 251) & 0xFF) as u8
+
+# The byte at offset i of data.bin: the pattern for 1000 bytes, then "tail".
+fn expected(i: i64) -> u8
+    return i < 1000 ? pattern(i) : "tail"[i - 1000]
+
+# As "child": writes ChildBytes of the pattern to standard output in pieces of growing size.
+fn child()
+    let data = alloc[u8](ChildBytes)
+    for i in 0..ChildBytes
+        data[i] = pattern(i)
+    var at: i64 = 0
+    var piece: i64 = 1
+    while at < ChildBytes
+        let n = min(piece, ChildBytes - at)
+        write_stdout(data[at..at + n] as str)
+        at += n
+        piece = piece * 3 + 1
+
+fn main()
+    if arg_count() > 1 and arg(1) == "child"
+        child()
+        return
+    let dir = arg(1)
+    let path = combine(dir, "data.bin")
+
+    var block: [1000]u8
+    for i in 0..1000
+        block[i] = pattern(i)
+    var (out, created) = create_file(path)
+    let wrote = out.write(block[0..600]) and out.write(block[600..1000])
+    out.close()
+    var (log, appended) = append_file(path)
+    let added = log.write("tail" as []u8)
+    log.close()
+    print("write: {created} {wrote}, append: {appended} {added}")
+
+    var (input, opened) = open_file(path)
+    var buffer: [300]u8
+    var total: i64 = 0
+    var reads = 0
+    var right = true
+    loop
+        let n = input.read(buffer[0..300])
+        if n <= 0: break
+        for k in 0..n
+            if buffer[k] != expected(total + k): right = false
+        total += n
+        reads += 1
+    print("read: {opened}, size {input.size()}, {total} bytes in {reads} reads, right {right}")
+    let sought = input.seek(998)
+    let n = input.read(buffer[0..300])
+    print("seek: {sought}, {n} bytes, right {buffer[0] == pattern(998) and buffer[2] == 't' and buffer[5] == 'l'}")
+    input.close()
+
+    var (mapped, ok) = map_file(path)
+    right = mapped.data.len == 1004
+    for i in 0..mapped.data.len
+        if mapped.data[i] != expected(i): right = false
+    mapped.close()
+    print("map: {ok}, right {right}")
+
+    let empty = combine(dir, "empty.bin")
+    var (blank, made) = create_file(empty)
+    blank.close()
+    var (nothing, mapped_empty) = map_file(empty)
+    print("empty: {made} {mapped_empty} {nothing.data.len}")
+    nothing.close()
+    let (_, missing) = open_file(combine(dir, "missing.bin"))
+    let (_, folder) = open_file(dir)
+    let (_, missing_map) = map_file(combine(dir, "missing.bin"))
+    print("missing: {missing} {missing_map}, folder: {folder}")
+
+    var (p, started) = start_process(self_path(), ["child"])
+    let got = alloc[u8](ChildBytes + 1048576)
+    total = 0
+    reads = 0
+    var sizes: [8]i64
+    loop
+        let r = p.output.read(got[total..total + 1048576])
+        if reads < 8: sizes[reads] = r
+        if r <= 0: break
+        total += r
+        reads += 1
+    right = total == ChildBytes
+    for i in 0..total
+        if got[i] != pattern(i): right = false
+    let code = p.wait()
+    print("child: {started}, {total} bytes in {reads} reads, right {right}, exit {code}")
+    print("child read: {sizes[0]} {sizes[1]} {sizes[2]} {sizes[3]} {sizes[4]}")
+
+    var (early, again) = start_process(self_path(), ["child"])
+    let first = early.output.read(buffer[0..300])
+    early.stop()
+    print("stopped: {again}, read {first} first")
+
+    let (_, none) = start_process(combine(dir, exe_name("no-such-program")), [])
+    print("no program: {none}")

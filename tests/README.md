@@ -22,15 +22,16 @@ alter the generated code.
 | `library/` | Libraries: `library.toml`, C headers, embedded files and versions. |
 | `embed/` | `embed()`. |
 | `tune/` | Tune builds and their errors. |
-| `debug/` | Debug-build bounds checks report the Snail line. |
+| `debug/` | Debug-build bounds and alignment checks report the Snail line. |
 | `windows_header/` | A program that includes `windows.h` before the runtime (Windows only). |
 | `shaders/`, `shader_lib/`, `shader_space/`, `shared/` | `shader()` with DXC, includes from libraries, register-space errors. |
 | `hlsl_headers/` | HLSL headers written from `@hlsl`, shared by several Snail files. |
 | `names/`, `uses/`, `size/`, `notes/` | The `names`, `uses` and `size` reports and the recursion notes. |
 | `cuda/` | `lib/cuda` with C kernels (`kernels.c`) that the runner compiles to PTX with clang. |
-| `gpu/`, `gpu_math/`, `gpu_mma/` | `@kernel` functions written in Snail, the GPU's math against the CPU's C library, and `warp_mma` on the tensor cores. |
+| `gpu/`, `gpu_math/`, `gpu_mma/` | `@kernel` functions written in Snail, the GPU's math against the CPU's C library, and `warp_mma` on the tensor cores, with `shared_copy_async` and `warp_load_matrix` bringing its operands through shared memory. |
 | `gpu_builtins/` | The integer, hint and ordered-atomic built-ins in GPU code, against the CPU's results. |
 | `gpu_fail/` | A failed `assert`, `panic` or bounds check in GPU code prints its message once. |
+| `stream/` | `base/stream`: files read, written, appended, sought and mapped, and a child program's output read as a stream; mounts `lib/base` by name. |
 
 `tools/test` also runs every program in `examples/` against its saved output (see
 `examples/README.md`).

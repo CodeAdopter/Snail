@@ -1,5 +1,6 @@
 # Tests warp_mma on the tensor cores with c = a * b, an M x K by K x N product, one warp per 16 x 8
-# tile of c. Each warp loads its fragments in PTX's layout for mma.m16n8k16 (docs/gpu.md). With
+# tile of c; then the same product with the tiles copied to shared memory by shared_copy_async and
+# read as fragments by warp_load_matrix and warp_load_matrix_transposed. Each warp loads its fragments in PTX's layout for mma.m16n8k16 (docs/gpu.md). With
 # small integers every product and sum is exact, so the GPU must match the CPU exactly. With random
 # values the GPU's f32 accumulation rounds, so its results must be within 1e-4 of the f64 reference.
 # tools/test builds this with --lib lib/cuda; without an NVIDIA GPU it prints "no GPU".
@@ -62,6 +63,55 @@ fn matmul_f16(n: int, k: int, a: *f16, b: *f16, c: *f32)
         let r = row0 + group + (i >= 2 ? 8 : 0)
         let col = col0 + pair + (i & 1)
         c[r * n + col] = acc[i]
+
+# A 16-wide row of a tile in shared memory, in bf16: 8 more than its values, so that the 8 rows
+# one matrix load reads fall in different banks.
+const TileRow = 16 + 8
+
+# c = a * b, one warp per 16 x 16 tile of c, in steps of 16 along k. Each step copies a 16 x 16
+# tile of each operand to shared memory, a lane copying 8 values of each, and loads the warp's
+# fragments from there. a is [M][K] and b [K][N], so a's tile is read as it lies and b's
+# transposed; with turned not 0, a is [K][M] and b [N][K], and the loads are the other two.
+@kernel
+fn matmul_tiles(turned: int, a: *bf16, b: *bf16, c: *f32)
+    let lane = lane_index()
+    let r = lane % 8
+    let q = lane / 8
+    let row0 = block_index().y * 16
+    let col0 = block_index().x * 16
+    let ta = shared_memory[bf16]()
+    let tb = ta + 16 * TileRow
+    let piece_row = lane / 2
+    let piece_at = (lane % 2) * 8
+    var acc: [2][4]f32
+    var kk = 0
+    while kk < K
+        if turned != 0
+            shared_copy_async(ta + piece_row * TileRow + piece_at, a + ((kk + piece_row) * M + row0 + piece_at), 16)
+            shared_copy_async(tb + piece_row * TileRow + piece_at, b + ((col0 + piece_row) * K + kk + piece_at), 16)
+        else
+            shared_copy_async(ta + piece_row * TileRow + piece_at, a + ((row0 + piece_row) * K + kk + piece_at), 16)
+            shared_copy_async(tb + piece_row * TileRow + piece_at, b + ((kk + piece_row) * N + col0 + piece_at), 16)
+        shared_copy_commit()
+        shared_copy_wait(0)
+        sync_warp()
+        var fa: [8]bf16
+        var fb: [8]bf16
+        if turned != 0
+            warp_load_matrix_transposed(&fa, ta + (r + 8 * (q >> 1)) * TileRow + 8 * (q & 1))
+            warp_load_matrix(&fb, tb + (r + 8 * (q >> 1)) * TileRow + 8 * (q & 1))
+        else
+            warp_load_matrix(&fa, ta + (r + 8 * (q & 1)) * TileRow + 8 * (q >> 1))
+            warp_load_matrix_transposed(&fb, tb + (r + 8 * (q & 1)) * TileRow + 8 * (q >> 1))
+        # fb holds the b fragments of the tile's two halves of 8 columns.
+        warp_mma(&acc[0], &fa, &fb[0] as *[4]bf16)
+        warp_mma(&acc[1], &fa, &fb[4] as *[4]bf16)
+        kk += 16
+    for j in 0..2
+        for i in 0..4
+            let row = row0 + lane / 4 + (i >= 2 ? 8 : 0)
+            let col = col0 + j * 8 + (lane % 4) * 2 + (i & 1)
+            c[row * N + col] = acc[j][i]
 
 # The product on the CPU, in f64.
 fn reference(a: *f32, b: *f32, c: *f64)
@@ -135,5 +185,33 @@ fn main()
                 print("mma {name} exact: {wrong} wrong")
             else
                 print("mma {name} random: {worst < 1.0e-4 ? "ok" : "too far"}")
+    # The same product through shared memory, on small integers, with the operands as they are
+    # and turned.
+    for i in 0..M * K
+        ab[i] = ((i * 7) % 9 - 4) as bf16
+        af[i] = ab[i] as f32
+    for i in 0..K * N
+        bb[i] = ((i * 5) % 7 - 3) as bf16
+        bf[i] = bb[i] as f32
+    reference(af, bf, want)
+    let at = alloc[bf16](K * M)
+    let bt = alloc[bf16](N * K)
+    for i in 0..M
+        for j in 0..K
+            at[j * M + i] = ab[i * K + j]
+    for i in 0..K
+        for j in 0..N
+            bt[j * K + i] = bb[i * N + j]
+    for turned in 0..2
+        upload(da, turned == 0 ? ab : at, M * K * 2)
+        upload(db, turned == 0 ? bb : bt, K * N * 2)
+        launch_on(&code, Stream(handle: null), N / 16, M / 16, 1, 32, 1, 1, 2 * 16 * TileRow * 2, gpu_args(matmul_tiles, turned, da, db, dc))
+        download(out, dc, M * N * 4)
+        var wrong = 0
+        for i in 0..M * N
+            if out[i] as f64 != want[i]
+                wrong += 1
+        let name = turned == 0 ? "tiles" : "tiles turned"
+        print("{name}: {wrong} wrong")
     gpu_sync()
     print("done")

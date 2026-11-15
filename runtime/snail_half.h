@@ -302,4 +302,32 @@ __attribute__((error("warp_mma needs the tensor cores of sm_80 or later, and thi
 #define sn_gpu_mma_f16(d, a, b) sn_gpu_mma_unavailable()
 #define sn_gpu_mma_bf16(d, a, b) sn_gpu_mma_unavailable()
 #endif
+
+// warp_load_matrix and warp_load_matrix_transposed: the warp loads four 8 x 8 matrices of 16-bit
+// values from shared memory (ldmatrix m8n8.x4, sm_75 and later). Lane 8 i + r passes the address
+// of row r of matrix i, 8 values that start at a multiple of 16 bytes. Each lane receives two
+// values of every matrix: of row lane / 4 the columns 2 (lane % 4) and the next, or, transposed,
+// of column lane / 4 the rows 2 (lane % 4) and the next. These are the values a lane passes to
+// warp_mma for its a and b tiles (docs/gpu.md). The instruction takes a shared-memory address,
+// which the cast to address space 3 converts the generic pointer to.
+#define SN_GPU_LDMATRIX(NAME, FORM) \
+    SN_INLINE void NAME(void *out_values, const void *row) \
+    { \
+        u16 *out = (u16 *)out_values; \
+        const __attribute__((address_space(3))) u8 *s = (const __attribute__((address_space(3))) u8 *)row; \
+        u32 r0, r1, r2, r3; \
+        __asm__ volatile("ldmatrix.sync.aligned.m8n8.x4" FORM ".shared.b16 {%0, %1, %2, %3}, [%4];" \
+            : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "l"(s)); \
+        out[0] = (u16)r0; \
+        out[1] = (u16)(r0 >> 16); \
+        out[2] = (u16)r1; \
+        out[3] = (u16)(r1 >> 16); \
+        out[4] = (u16)r2; \
+        out[5] = (u16)(r2 >> 16); \
+        out[6] = (u16)r3; \
+        out[7] = (u16)(r3 >> 16); \
+    }
+
+SN_GPU_LDMATRIX(sn_gpu_ldmatrix, "")
+SN_GPU_LDMATRIX(sn_gpu_ldmatrix_trans, ".trans")
 #endif

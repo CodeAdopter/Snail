@@ -87,6 +87,8 @@ other than `@shared` ones. Each use is a compile error at its Snail line.
 | `warp_shuffle_xor(v, mask)`, `warp_shuffle_down(v, delta)`, `warp_shuffle_up(v, delta)` | The value of `v` in lane `lane_index() ^ mask`, `lane_index() + delta` or `lane_index() - delta`. If that lane is outside the warp, the thread gets its own `v`. |
 | `warp_any(c)`, `warp_all(c)`, `warp_ballot(c)` | Whether the condition holds in any lane or in every lane, or a `u32` with one bit per lane |
 | `shared_memory[T]()` | A `*T` to the launch's dynamic shared memory (the `shared` bytes passed to the launch) |
+| `shared_copy_async(to, from, valid)`, `shared_copy_commit()`, `shared_copy_wait(n)` | Copies from GPU memory to shared memory that the thread does not wait for (see [Operands through shared memory](#operands-through-shared-memory)) |
+| `warp_load_matrix(&frag, p)`, `warp_load_matrix_transposed(&frag, p)` | The warp loads 8 x 8 matrices of `f16` or `bf16` from shared memory as `warp_mma` takes them (see the same section) |
 | `gpu_arch()` | The architecture this copy of the GPU code is built for, such as 75 or 80, as an `i32`; 0 in CPU code (see [Building](#building)) |
 
 The shuffles take 32- and 64-bit integers and floats. Shuffles and votes always involve the full
@@ -190,6 +192,35 @@ One difference comes from the hardware, not from Snail: an invalid f32 operation
 `inf - inf` gives a different NaN on the GPU (0x7FFFFFFF) than on x86 (0xFFC00000), so its result
 rounded to f16 or bf16 has other bits. Both are NaN.
 
+## Registers and unrolling
+
+A thread's local array, such as `var acc: [16]f32`, stays in registers only when every index into
+it is known when the kernel is compiled. Indexed by a loop variable in a loop that is not
+unrolled, it goes to local memory, which is as slow as GPU memory. clang unrolls small loops on
+its own but may decline for nested loops with large bodies, so mark the loops that index such
+arrays with `@unroll`:
+
+```snail
+var acc: [4][4]f32
+@unroll
+for i in 0..4
+    @unroll
+    for j in 0..4
+        acc[i][j] = fma(a[i], b[j], acc[i][j])
+```
+
+In a tiled matrix product with `warp_mma`, unrolling its loops took the accumulators and
+fragments out of local memory and made the kernel about three times as fast.
+
+GPU memory is read fastest in 128-bit pieces. `f32x4.load_aligned(p)` and
+`v.store_aligned(p)` compile to one such access (`ld.global.v4`) when `p` is 16-byte aligned,
+while `f32x4.load(p)`, which accepts any address, cannot assume that and reads one value at a
+time (see [SIMD vectors](language.md#simd-vectors)). A load is a round trip to memory whatever
+its size, and a warp waits for each one, so a kernel that mostly moves data is paced by how many
+loads it makes: with every lane reading 16 bytes, a warp's load covers 512 bytes instead of 128.
+A kernel that few warps of a multiprocessor can run at once, because each needs much shared
+memory or many registers, gains the most; one kernel of this kind ran in half the time.
+
 ## Tensor cores
 
 `warp_mma(&acc, &a, &b)` runs a matrix multiply-accumulate on the tensor cores. The 32 threads of
@@ -215,6 +246,54 @@ same type, and `acc` as a `[4]f32`. With `g = lane_index() / 4` and
 `tests/gpu_mma` multiplies a 64 x 96 matrix by a 96 x 48 matrix this way, one warp per tile of
 the result, and compares the product with the CPU's: exactly for small integers, and to within
 1e-4 for random values.
+
+### Operands through shared memory
+
+A product spends most of its time on the tensor cores only when its operands reach them cheaply.
+Three built-ins bring tiles of `f16` or `bf16` values from GPU memory to shared memory and from
+there into the lanes' fragments, without the values passing through registers one at a time.
+
+| Built-in | Effect |
+|---|---|
+| `shared_copy_async(to, from, valid)` | Queues a copy of 16 bytes from GPU memory at `from` to shared memory at `to`, which the thread does not wait for. Only the first `valid` bytes are read; the rest of the 16 are written as zero, so a tile that reaches past the end of its matrix needs no branch: `valid` is 0 there. Both addresses are multiples of 16. (PTX `cp.async`, sm_80 and later.) |
+| `shared_copy_commit()` | Ends a group: the copies the thread has queued since its last group. |
+| `shared_copy_wait(n)` | Waits until at most the thread's `n` latest groups are still copying; `n` is an integer literal. `shared_copy_wait(0)` waits for all of them. A `sync_threads()` after it makes every thread's copies visible to the block. |
+| `warp_load_matrix(&frag, p)` | The warp loads four 8 x 8 matrices from shared memory into `frag`, a `[8]f16` or `[8]bf16` per lane. Lane `8 i + r` passes in `p` the address of row `r` of matrix `i`: 8 values that start at a multiple of 16 bytes. Each lane receives in `frag[2 i]` and `frag[2 i + 1]` the values of matrix `i` at row `lane / 4`, columns `2 (lane % 4)` and the next. (PTX `ldmatrix`.) |
+| `warp_load_matrix_transposed(&frag, p)` | The same load, with each lane receiving the values at column `lane / 4`, rows `2 (lane % 4)` and the next. |
+
+What a lane receives is what it passes to `warp_mma`. With `r = lane % 8` and `q = lane / 8`,
+and a tile in shared memory whose rows are `row` values apart:
+
+- An `a` tile stored with its rows along `k` (`[m][k]`): the lane passes the address of tile row
+  `r + 8 (q & 1)` at column `8 (q >> 1)`, and `warp_load_matrix` gives the lane's `[8]` of `a`.
+- An `a` tile stored `[k][m]`: tile row `r + 8 (q >> 1)` at column `8 (q & 1)`, with
+  `warp_load_matrix_transposed`.
+- A `b` tile stored `[n][k]`: tile row `r + 8 (q >> 1)` at column `8 (q & 1)`, with
+  `warp_load_matrix`. The 8 values are the lane's `[4]` of two `b` tiles side by side, columns
+  0 to 7 and 8 to 15: pass `&frag[0] as *[4]bf16` and `&frag[4] as *[4]bf16` to `warp_mma`.
+- A `b` tile stored `[k][n]`: tile row `r + 8 (q & 1)` at column `8 (q >> 1)`, with
+  `warp_load_matrix_transposed`.
+
+So a matrix is used in whichever direction it is stored and never transposed in memory. One
+load reads 8 rows of 16 bytes for each matrix; a row length that is 16 bytes more than a multiple
+of 64 (for example 32 values and 8 of padding) puts those rows in different banks.
+
+The copies overlap the multiplies when they are queued a step or more ahead: a kernel keeps two
+or three tiles of each operand in shared memory, queues the copies for step `s + 1` or `s + 2`,
+and calls `shared_copy_wait(0)` or `shared_copy_wait(1)` before it reads step `s`.
+
+```snail
+shared_copy_async(tile + row * TileRow + column, matrix + (first + row) * width + k + column, 16)
+shared_copy_commit()
+...
+shared_copy_wait(0)
+sync_threads()
+warp_load_matrix(&fa, tile + (r + 8 * (q & 1)) * TileRow + 8 * (q >> 1))
+```
+
+`tests/gpu_mma` repeats its product this way with the operands stored in both directions. Like
+`warp_mma`, `shared_copy_async` needs sm_80: in a program also built for sm_75 it goes under
+`if gpu_arch() >= 80`.
 
 ## Building
 

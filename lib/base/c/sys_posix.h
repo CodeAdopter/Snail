@@ -16,6 +16,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -676,6 +677,164 @@ static int snc_run(const char *command, int command_len, int capture, const unsi
 // Releases buffers from snc_read_file, snc_list_dir and snc_run. They come from malloc, not from
 // Snail's allocator, so Snail's free must not be used on them.
 static void snc_free(void *p) { free(p); }
+
+// ---- Streams -----------------------------------------------------------------------------------
+// Files and child processes read and written in pieces (base/stream.snail). A handle is a file
+// descriptor, -1 for none. Reads go straight into the caller's buffer and writes straight from it,
+// at most 1 GB per read or write.
+
+// Opens path. mode 0 reads, advising the kernel of sequential access so it reads ahead; 1 creates
+// or truncates the file for writing; 2 appends, creating the file if needed. A folder cannot be
+// opened, as on Windows. -1 on failure.
+static int64_t snc_open(const char *path, int len, int mode)
+{
+    char *z = snc_z(path, len);
+    int flags = mode == 0 ? O_RDONLY : mode == 1 ? O_WRONLY | O_CREAT | O_TRUNC : O_WRONLY | O_CREAT | O_APPEND;
+    int fd = open(z, flags | O_CLOEXEC, 0666);
+    free(z);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || S_ISDIR(st.st_mode))
+    {
+        close(fd);
+        return -1;
+    }
+    if (mode == 0) posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    return fd;
+}
+
+// Reads until bytes have been read or the stream ends, and returns the number read; -1 on an
+// error.
+static int64_t snc_read(int64_t handle, unsigned char *buffer, int64_t bytes)
+{
+    int64_t got = 0;
+    while (got < bytes)
+    {
+        size_t chunk = bytes - got > (1 << 30) ? (size_t)(1 << 30) : (size_t)(bytes - got);
+        ssize_t r = read((int)handle, buffer + got, chunk);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) return -1;
+        if (r == 0) break;
+        got += r;
+    }
+    return got;
+}
+
+// Writes all bytes; 1 on success, 0 on an error.
+static int snc_write(int64_t handle, const unsigned char *data, int64_t bytes)
+{
+    return snc_write_all((int)handle, data, bytes);
+}
+
+// Moves to offset bytes from the start; 1 on success.
+static int snc_seek(int64_t handle, int64_t offset)
+{
+    return lseek((int)handle, (off_t)offset, SEEK_SET) >= 0 ? 1 : 0;
+}
+
+// The file's size in bytes; -1 for a pipe or on an error.
+static int64_t snc_size(int64_t handle)
+{
+    struct stat st;
+    if (fstat((int)handle, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+    return (int64_t)st.st_size;
+}
+
+static void snc_close(int64_t handle) { close((int)handle); }
+
+// The bytes an empty file maps to, as on Windows, which cannot map a file of size 0.
+static unsigned char snc_empty_map[16];
+
+// Maps a whole file read-only and sets *size. The mapping stays valid after the file is closed,
+// until snc_unmap. NULL on failure.
+static unsigned char *snc_map(const char *path, int len, int64_t *size)
+{
+    *size = 0;
+    int64_t fd = snc_open(path, len, 0);
+    if (fd < 0) return NULL;
+    int64_t n = snc_size(fd);
+    if (n <= 0)
+    {
+        close((int)fd);
+        return n == 0 ? snc_empty_map : NULL;
+    }
+    void *view = mmap(NULL, (size_t)n, PROT_READ, MAP_PRIVATE, (int)fd, 0);
+    close((int)fd);
+    if (view == MAP_FAILED) return NULL;
+    *size = n;
+    return (unsigned char *)view;
+}
+
+static void snc_unmap(unsigned char *data, int64_t size)
+{
+    if (size > 0) munmap(data, (size_t)size);
+}
+
+// Starts a command line, quoted as base/process.snail quotes it, with its standard output going
+// to a pipe that this process reads with snc_read, and its standard input and error this
+// process's own. Returns the process id and the pipe's read end in *output, or -1 when it cannot
+// start. The pipe is raised to 1 MB (F_SETPIPE_SZ, 1031) where the system allows it, so a fast
+// writer rarely waits for its reader. As in snc_run, the pipe is created and the child started
+// under the snc_spawning lock, and SIGPIPE is ignored here but not in the child.
+static int64_t snc_spawn(const char *command, int command_len, int64_t *output)
+{
+    char **argv = snc_split_command(command, command_len);
+    int outp[2] = { -1, -1 };
+    while (__atomic_exchange_n(&snc_spawning, 1, __ATOMIC_ACQUIRE)) sched_yield();
+    signal(SIGPIPE, SIG_IGN);
+    snc_pipe(outp);
+    if (outp[0] < 0)
+    {
+        __atomic_store_n(&snc_spawning, 0, __ATOMIC_RELEASE);
+        free(argv);
+        return -1;
+    }
+    fcntl(outp[0], 1031, 1 << 20);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, outp[1], 1);
+    posix_spawnattr_t attributes;
+    posix_spawnattr_init(&attributes);
+    sigset_t defaults;
+    sigemptyset(&defaults);
+    sigaddset(&defaults, SIGPIPE);
+    posix_spawnattr_setsigdefault(&attributes, &defaults);
+    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGDEF);
+    pid_t pid = 0;
+    int started = argv[0][0] && posix_spawnp(&pid, argv[0], &actions, &attributes, argv, environ) == 0;
+    posix_spawnattr_destroy(&attributes);
+    posix_spawn_file_actions_destroy(&actions);
+    close(outp[1]);
+    __atomic_store_n(&snc_spawning, 0, __ATOMIC_RELEASE);
+    free(argv);
+    if (!started)
+    {
+        close(outp[0]);
+        return -1;
+    }
+    *output = outp[0];
+    return (int64_t)pid;
+}
+
+// Waits for a process from snc_spawn to end and returns its exit code, 128 plus the signal number
+// when a signal ended it.
+static int snc_wait(int64_t process)
+{
+    int status = 0;
+    while (waitpid((pid_t)process, &status, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
+}
+
+// Ends a process from snc_spawn at once; snc_wait still collects it.
+static void snc_kill(int64_t process) { kill((pid_t)process, SIGKILL); }
+
+// Ends this process at once with code, without the C library's and the loaded libraries'
+// shutdown, which can wait forever on a driver that has stopped answering.
+static void snc_quit(int code)
+{
+    fflush(stdout);
+    _exit(code);
+}
 
 // ---- Sampling profiler -------------------------------------------------------------------------
 // The SNAILC_PROFILE sampler unwinds with Win64 unwind tables; on Linux use perf instead.

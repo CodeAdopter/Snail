@@ -1,7 +1,7 @@
 # cuda
 
 NVIDIA GPUs from Snail, through the CUDA driver API: devices, memory, copies, streams, timing, and
-launching kernels. Mount it with `libs = ["path/to/lib/cuda"]` and `use cuda/driver`.
+launching kernels. It comes with Snail: mount it with `libs = ["cuda"]` and `use cuda/driver`.
 
 The driver is loaded when a program first asks for a GPU (`nvcuda.dll` on Windows,
 `libcuda.so.1` on Linux), so nothing is linked: a program builds without the CUDA toolkit and
