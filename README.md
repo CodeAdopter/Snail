@@ -3,12 +3,28 @@
   <h1>Snail</h1>
   <p>Code that reads like the algorithm, compiled to C</p>
   <p>
+    <a href="https://github.com/CodeAdopter/Snail/releases/latest"><img src="https://img.shields.io/github/v/release/CodeAdopter/Snail?label=release&color=1c6f52" alt="Latest release"></a>
+    <a href="https://github.com/CodeAdopter/Snail/releases"><img src="https://img.shields.io/github/downloads/CodeAdopter/Snail/total?label=downloads&color=1c6f52" alt="Downloads"></a>
+    <a href="https://github.com/CodeAdopter/Snail/issues"><img src="https://img.shields.io/github/issues/CodeAdopter/Snail?label=issues&color=1c6f52" alt="Open issues"></a>
+    <a href="https://github.com/CodeAdopter/Snail/commits/main"><img src="https://img.shields.io/github/last-commit/CodeAdopter/Snail?label=last%20commit&color=1c6f52" alt="Last commit"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/CodeAdopter/Snail?label=license&color=1c6f52" alt="License"></a>
+  </p>
+  <p>
     <a href="#install">Install</a> ·
     <a href="docs/language.md">Language</a> ·
     <a href="examples/README.md">Examples</a> ·
     <a href="#documentation">Docs</a>
   </p>
   <sub>Alpha 0.1 · Windows and Linux on x86-64 · <a href="LICENSE">MPL 2.0</a></sub>
+  <br>
+  <sub>
+    Snail projects:
+    <b>Snail</b> ·
+    <a href="https://github.com/CodeAdopter/Snail-Chess">Snail Chess</a> ·
+    <a href="https://github.com/CodeAdopter/Snail-Chess-Gui">Snail Chess GUI</a> ·
+    <a href="https://github.com/CodeAdopter/Snail-Ganglia">Ganglia</a> ·
+    <a href="https://github.com/CodeAdopter/Snail-Db">Snail Db</a>
+  </sub>
 </div>
 
 ---
