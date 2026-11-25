@@ -42,6 +42,7 @@ The language reference ([language.md](language.md)) shows how the built-ins fit 
 | `parse_float(s)` | `f64` | C's `strtod` on the first 63 bytes of `s`. |
 | `str(c)` | `str` | A `cstr` as a `str`, measured with `strlen`; a null `cstr` gives `""`. |
 | `str(bytes)` | `str` | A `[]u8` read as text, without copying: both are a pointer and a length. |
+| `text.split(sep)`, `text.split()` | `str` pieces | Only as a `for` loop's sequence: the pieces between occurrences of `sep` (a `str` or a byte), or between runs of whitespace, each a view into `text`, found as the loop runs without allocating. See [Loops](language.md#loops). |
 | `read_line()` | `(str, bool)` | The next line of standard input, without its line break (a `\r` before the `\n` is dropped too), and `false` at the end of input. The text lives in a buffer that the next `read_line` reuses, so copy it to keep it. |
 | `arg_count()` | `int` | The number of command-line arguments, the program's own path included. |
 | `arg(i)` | `str` | Argument `i`; `arg(0)` is the program. An index out of range gives `""`. |

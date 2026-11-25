@@ -263,6 +263,9 @@ fn one(a: *Expr) -> []*Expr
     p[0] = a
     return p[0..1]
 
+fn is_split(e: *Expr) -> bool
+    return e.kind == ECall and (e as *CallExpr).call_kind == CBuiltin and (e as *CallExpr).builtin == "split"
+
 fn check_for(f: *ForStmt, scope: *Scope)
     let inner = new_scope(scope, null)
     inner.loop_depth += 1
@@ -278,7 +281,10 @@ fn check_for(f: *ForStmt, scope: *Scope)
             t = fits_int(range.lo) and fits_int(range.hi) ? ty_i32 : ty_i64
         f.sym = new_local(f.var_name, concrete(t))
     else
+        let outer_sequence = ck.loop_sequence
+        ck.loop_sequence = f.iter
         check_expr(f.iter, scope, null)
+        ck.loop_sequence = outer_sequence
         var it = f.iter.ty
         # A pointer to an array, slice or list is iterated through an inserted dereference.
         if it.kind == KPtr
@@ -289,7 +295,16 @@ fn check_for(f: *ForStmt, scope: *Scope)
                 d.ty = elem
                 f.iter = d as *Expr
                 it = elem
-        if is_unsigned_int(it) or it.kind == KDistinct and is_unsigned_int((it as *DistinctTy).base)
+        if is_split(f.iter)
+            f.for_kind = ForSplit
+            f.sym = new_local(f.var_name, ty_str)
+            let c = f.iter as *CallExpr
+            # Pieces from the end match those from the start only when no separator can overlap
+            # another: whitespace, or a single byte. A str separator such as "::" overlaps in
+            # ":::", where scanning from the end would cut different pieces.
+            if f.reverse and c.args.len == 1 and c.args[0].value.ty == ty_str
+                fail(c.args[0].value.pos, "reverse splits at a byte such as ',' or at whitespace with split(); a str separator can overlap itself, which would cut different pieces from the end")
+        elif is_unsigned_int(it) or it.kind == KDistinct and is_unsigned_int((it as *DistinctTy).base)
             # The positions of the set bits, lowest first: of type T for a @bits(T) set, else int.
             let index = bit_index_of(it)
             f.for_kind = ForBits
@@ -321,6 +336,8 @@ fn check_for(f: *ForStmt, scope: *Scope)
     if f.step != null
         if f.for_kind == ForBits
             fail(f.step.pos, "step applies to ranges, arrays, slices, lists and str, not to the set bits of an integer")
+        if f.for_kind == ForSplit
+            fail(f.step.pos, "step applies to ranges, arrays, slices, lists and str, not to split's pieces")
         # The step is evaluated once, before the loop, so it cannot see the loop's variables.
         check_expr(f.step, scope, null)
         let st = f.step.ty

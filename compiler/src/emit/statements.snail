@@ -504,9 +504,83 @@ fn emit_for_range_reverse(f: *ForStmt)
         em.indent -= 1
         line("}")
 
+# for piece in text.split(sep), text.split() or either reversed. The text and the separator are
+# held, in source order; each pass then asks the split helpers of snail.h for the next piece's
+# bounds, so every piece is a str view into the text and nothing is allocated. An index variable
+# counts pieces from the first; reversed, it starts at the number of pieces, counted first.
+fn emit_for_split(f: *ForStmt)
+    let c = f.iter as *CallExpr
+    line("{{")
+    em.indent += 1
+    let text = temp()
+    line(cat4("str ", text, " = ", cat2(em_expr(c.receiver, null), ";")))
+    let lo = temp()
+    let hi = temp()
+    var sep = ""
+    var byte = ""
+    if c.args.len == 1
+        let value = c.args[0].value
+        sep = temp()
+        if value.ty == ty_str
+            line(cat4("str ", sep, " = ", cat2(em_expr(value, null), ";")))
+            line(cat5("if (", sep, ".len == 0) sn_panic(", str_const(cat2(pos_text(value.pos), ": split's separator is empty")),
+                ");"))
+        else
+            # A byte separator; a reversed loop scans for the byte itself.
+            byte = temp()
+            line(cat4("u8 ", byte, " = (u8)(", cat2(em_expr(value, null), ");")))
+            if not f.reverse: line(cat5("str ", sep, " = (str){{ &", byte, ", 1 };"))
+
+    # Each form gives the first piece's bounds, the test that a piece remains, and the step to
+    # the next piece.
+    let n = cat2(text, ".len")
+    var first = ""
+    var more = ""
+    var next = ""
+    var count = ""
+    if sep == "" and not f.reverse
+        first = cat(["i64 ", lo, " = sn_space_end(", text, ", 0), ", hi, " = sn_word_end(", text, ", ", lo, ")"])
+        more = cat3(lo, " < ", n)
+        next = cat([lo, " = sn_space_end(", text, ", ", hi, "), ", hi, " = sn_word_end(", text, ", ", lo, ")"])
+    elif sep == ""
+        first = cat(["i64 ", hi, " = sn_space_start(", text, ", ", n, "), ", lo, " = sn_word_start(", text, ", ", hi, ")"])
+        more = cat2(hi, " > 0")
+        next = cat([hi, " = sn_space_start(", text, ", ", lo, "), ", lo, " = sn_word_start(", text, ", ", hi, ")"])
+        count = cat3("sn_word_count(", text, ")")
+    elif not f.reverse
+        first = cat(["i64 ", lo, " = 0, ", hi, " = sn_split_end(", text, ", ", sep, ", 0)"])
+        more = cat3(lo, " <= ", n)
+        next = cat([lo, " = ", hi, " + ", sep, ".len, ", hi, " = sn_split_end(", text, ", ", sep, ", ", lo, ")"])
+    else
+        # The checker allows reverse only at a byte, which cannot overlap another.
+        first = cat(["i64 ", hi, " = ", n, ", ", lo, " = sn_split_start(", text, ", ", byte, ", ", n, ")"])
+        more = cat2(hi, " >= 0")
+        next = cat([hi, " = ", lo, " - 1, ", lo, " = ", hi, " >= 0 ? sn_split_start(", text, ", ", byte, ", ", hi,
+            ") : 0"])
+        count = cat5("sn_split_count(", text, ", ", byte, ")")
+    if f.index_sym != null
+        let index = f.index_sym.cname
+        if f.reverse
+            first = cat5(first, ", ", index, " = ", cat2(count, " - 1"))
+            next = cat4(next, ", ", index, "--")
+        else
+            first = cat4(first, ", ", index, " = 0")
+            next = cat4(next, ", ", index, "++")
+    unroll_hint(f)
+    line(cat7("for (", first, "; ", more, "; ", next, ")"))
+    line("{{")
+    em.indent += 1
+    line(cat9(c_decl(ty_str, f.sym.cname), " = sn_str_slice(", text, ", ", lo, ", ", hi, ");", ""))
+    emit_pass(f)
+    em.indent -= 1
+    line("}")
+    em.indent -= 1
+    line("}")
+
 fn emit_for(f: *ForStmt)
     need_type(f.sym.ty)
     match f.for_kind
+        ForSplit: emit_for_split(f)
         ForRange
             if f.step != null
                 emit_for_range_step(f)

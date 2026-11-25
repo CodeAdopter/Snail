@@ -218,6 +218,62 @@ static bool sn_str_eq(str a, str b) { return a.len == b.len && memcmp(a.ptr, b.p
 // Bytes lo to hi, exclusive; not bounds-checked.
 SN_INLINE str sn_str_slice(str s, i64 lo, i64 hi) { return (str){ s.ptr + lo, hi - lo }; }
 
+// ---- split: the piece bounds a `for piece in text.split(...)` loop finds as it runs -------------
+// A loop holds the start and end of the current piece and asks for the next pair, so the pieces
+// are views into the text and nothing is allocated.
+
+// The end of the piece that starts at from: the index of the next sep at or after from, or s.len.
+// A one-byte separator is found with memchr. sep is not empty; the loop checks it first.
+SN_INLINE i64 sn_split_end(str s, str sep, i64 from)
+{
+    if (from >= s.len) return s.len;
+    if (sep.len == 1)
+    {
+        const u8 *hit = (const u8 *)memchr(s.ptr + from, sep.ptr[0], (size_t)(s.len - from));
+        return hit ? (i64)(hit - s.ptr) : s.len;
+    }
+    for (i64 i = from; i + sep.len <= s.len; i++)
+        if (s.ptr[i] == sep.ptr[0] && memcmp(s.ptr + i, sep.ptr, (size_t)sep.len) == 0) return i;
+    return s.len;
+}
+
+// Reversed, at a one-byte separator: the start of the piece that ends at to, one past the last
+// sep before to, or 0.
+SN_INLINE i64 sn_split_start(str s, u8 sep, i64 to)
+{
+    for (i64 i = to - 1; i >= 0; i--)
+        if (s.ptr[i] == sep) return i + 1;
+    return 0;
+}
+
+// The number of pieces a split at a one-byte separator gives: one more than the separators.
+SN_INLINE i64 sn_split_count(str s, u8 sep)
+{
+    i64 n = 1;
+    for (i64 i = 0; i < s.len; i++) n += s.ptr[i] == sep;
+    return n;
+}
+
+// split() with no separator: runs of spaces, tabs, line breaks, vertical tabs and form feeds
+// separate the pieces, and no piece is empty.
+SN_INLINE bool sn_is_space(u8 c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+
+// The first index at or after i that is not whitespace, and the first that is.
+SN_INLINE i64 sn_space_end(str s, i64 i) { while (i < s.len && sn_is_space(s.ptr[i])) i++; return i; }
+SN_INLINE i64 sn_word_end(str s, i64 i) { while (i < s.len && !sn_is_space(s.ptr[i])) i++; return i; }
+
+// Reversed: the start of the run of whitespace, or of a word, that ends at i.
+SN_INLINE i64 sn_space_start(str s, i64 i) { while (i > 0 && sn_is_space(s.ptr[i - 1])) i--; return i; }
+SN_INLINE i64 sn_word_start(str s, i64 i) { while (i > 0 && !sn_is_space(s.ptr[i - 1])) i--; return i; }
+
+// The number of words split() gives.
+SN_INLINE i64 sn_word_count(str s)
+{
+    i64 n = 0;
+    for (i64 i = sn_space_end(s, 0); i < s.len; i = sn_space_end(s, sn_word_end(s, i))) n++;
+    return n;
+}
+
 // An optionally signed decimal integer after leading spaces and tabs. Parsing stops at the first
 // non-digit; no digits gives 0. Overflow is not detected.
 static i64 sn_parse_int(str s)

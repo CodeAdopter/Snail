@@ -316,6 +316,14 @@ then passed in parameter order.
   (9, 6, 3, 0). The step is an integer evaluated once, before the loop; a constant step must be
   positive, and any other step that is not positive stops the program with its line. A stepped
   range never forms a value past its end, so a `u8` loop up to 255 cannot wrap.
+- `for piece in text.split(sep)` gives the pieces of `text` between occurrences of `sep`, a
+  `str` or a byte such as `','`, keeping empty pieces: `"a,,b"` gives `"a"`, `""` and `"b"`.
+  `text.split()` splits at runs of whitespace and gives no empty pieces. The pieces are found as
+  the loop runs and are views into `text`, so nothing is allocated; `split` is therefore used
+  only as a loop's sequence. An index variable counts pieces. `reverse` applies to a byte
+  separator and to `split()`, where the pieces from the end are the same; a `str` separator
+  such as `"::"` can overlap itself (`":::"`), so it is not reversed. An empty separator stops
+  the program with its line.
 - `where cond` runs only the passes whose condition holds: `for item in items where item.active`.
   The condition sees the loop's variables, including an index and unpacked names, and is
   evaluated once per pass. `reverse`, `step` and `where` may follow a sequence in any order, and
