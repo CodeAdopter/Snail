@@ -425,6 +425,24 @@ beyond ASCII is stored as UTF-8 bytes, so `.len` counts bytes.
 pointer, or a `[]u8`) and returns it as a `str`. Text that does not fit is truncated, and the
 buffer always ends with a zero byte, so `text.ptr as cstr` hands it to C.
 
+A `[..]u8` list builds text of any length. `+=` appends a `str`, an interpolated string (formatted
+straight into the list, as `print` would write it) or a byte, growing the list as `push` does, and
+`str(list)` reads the list as text without copying:
+
+```snail
+var out: [..]u8
+for i, row in ranks
+    if i > 0: out += '/'
+    out += "{row}"
+out += " w {castling}"
+print(str(out))
+out.free()
+```
+
+The list owns its bytes, so nothing is allocated behind the program's back: `clear()` keeps the
+buffer for reuse and `free()` releases it. A `str` taken from the list views its bytes and is
+valid until the list next grows or is freed.
+
 `read_line()` returns `(str, bool)`; `arg_count()` and `arg(i)` give the command line.
 
 ## SIMD vectors

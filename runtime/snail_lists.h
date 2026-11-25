@@ -24,6 +24,43 @@ static __attribute__((unused)) void sn_list_grow(void **ptr, i64 *cap, i64 size,
     *cap = c;
 }
 
+// text += piece on a [..]u8: appends the bytes of s. s may view this list's own bytes, which
+// growing moves, so its offset is kept across the growth and the copy may overlap.
+static __attribute__((unused)) void sn_text_append(u8 **ptr, i64 *len, i64 *cap, str s)
+{
+    if (s.len <= 0) return;
+    if (*len + s.len > *cap)
+    {
+        bool own = *ptr && s.ptr >= *ptr && s.ptr < *ptr + *len;
+        i64 at = own ? (i64)(s.ptr - *ptr) : 0;
+        sn_list_grow((void **)ptr, cap, 1, *len + s.len);
+        if (own) s.ptr = *ptr + at;
+    }
+    memmove(*ptr + *len, s.ptr, (size_t)s.len);
+    *len += s.len;
+}
+
+// text += "...{x}..." on a [..]u8: appends what print would write. It formats into the spare
+// capacity first and, when that is too small, grows to fit and formats again. vsnprintf writes a
+// zero byte after the text, inside the capacity but past the length.
+static __attribute__((unused)) void sn_text_appendf(u8 **ptr, i64 *len, i64 *cap, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    i64 room = *cap - *len;
+    int n = vsnprintf(room > 0 ? (char *)*ptr + *len : NULL, room > 0 ? (size_t)room : 0, format, args);
+    va_end(args);
+    if (n < 0) return;
+    if ((i64)n >= room)
+    {
+        sn_list_grow((void **)ptr, cap, 1, *len + n + 1);
+        va_start(args, format);
+        vsnprintf((char *)*ptr + *len, (size_t)n + 1, format, args);
+        va_end(args);
+    }
+    *len += n;
+}
+
 // Panic for pop() on an empty list; never returns.
 static __attribute__((unused)) i64 sn_list_empty(void)
 {
