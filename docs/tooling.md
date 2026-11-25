@@ -160,7 +160,10 @@ C:\chess\src\fen.snail:16:23: error: unknown name 'postition_str'
     |                       ^^^^^^^^^^^^^
 ```
 
-The first line never changes form, so editors and tools can read it: VS Code's terminal opens the
+Errors inside function bodies are reported together, one per function that fails, followed by
+their count (`3 errors`); an error in lexing, parsing or a declaration stops the compile at that
+error, since what follows depends on it. The first line of each error never changes form, so
+editors and tools can read it: VS Code's terminal opens the
 file at the line and column when the path is clicked, and the extension lists the error in the
 Problems panel (see Editor support). On a terminal the error, the gutter and the carets are
 colored; output to a pipe or file is plain. `NO_COLOR` set to any value turns colors off
@@ -207,7 +210,9 @@ another `snailc`. **Snail: Run Snail Project** in the command palette does the s
 any editor with an LSP client can use it, and the VS Code extension starts it itself (the
 `snail.languageServer` setting). It reports, as code is typed and before it is saved:
 
-- **Errors**, at the name or number they name, as `snailc check` reports them without clang's pass.
+- **Errors**, at the name or number they name, as `snailc check` reports them without clang's pass:
+  one for each function body that fails, or the one syntax or declaration error that stops the
+  program.
 - **Hints** for code that wastes time or space: a struct whose fields leave padding that another
   order of the same fields would not ("Loose is 24 bytes, 8 of them padding between fields; listed
   from the largest alignment to the smallest, its fields take 16"), and a parameter larger than a

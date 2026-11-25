@@ -207,8 +207,16 @@ DXC's listing (`gpu/shader_compile.snail`). See [shaders.md](shaders.md).
 
 `fail` (`lib/base/error.snail`) reports an error at a Snail position and exits, so a compile stops
 at the first error. Inside `try_call`, `fail` instead returns to the caller of `try_call`;
-`snailc check`, the auxiliary commands and one step of the checker use it to recover. Its state is
+`snailc check`, the auxiliary commands and two steps of the checker use it to recover. Its state is
 process-wide, so only one thread at a time may use it.
+
+Function bodies are the exception to stopping at the first error. Each depends only on the
+declarations checked before it, so `check_bodies` (`check/checker.snail`) checks each body under
+`try_call`; a body that fails has its error recorded (`record_error`), the state its checking left
+behind is reset (the scope stack, the loop being checked and the compile-time evaluation sets), and
+the next body is checked. Once every body is checked, or 100 have failed, the program fails with
+the first recorded error, and `report_error` prints all of them with their count. Errors in
+lexing, parsing and declarations still stop the compile, since what follows depends on them.
 
 `snailc check` (`driver/check_command.snail`) runs the front end and then clang over the generated
 C, syntax and types only, with `#line` directives so clang's errors name Snail lines. When clang
