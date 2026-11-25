@@ -255,12 +255,17 @@ Conditions accept bools, integers (non-zero is true) and pointers.
 | `==` `!=` `<` `<=` `>` `>=` `in` `not in` | one per expression: `a < b < c` is an error |
 | `not` | `not x == 6` is `not (x == 6)` |
 | `and`, then `or` | |
+| `a ?? b` | `a` unless it is null, else `b`; groups to the right |
 | `c ? a : b` | |
 
 The generated C is always fully parenthesized.
 
 - An untyped constant shifted by a run-time amount is 64 bits wide, so `1 << n` does not overflow.
 - `i in bits` tests whether bit `i` of an integer is set.
+- `a ?? b` gives `a` unless it is null, and otherwise `b`, which must have `a`'s type. It applies
+  to the values that can be null: pointers, `cstr`, distinct types over pointers, C function
+  pointers and function values. `a` is evaluated once and `b` only when `a` is null, so
+  `node.next ?? &sentinel` and `f ?? default_handler` cost one test.
 - A float constant takes the type of the float it meets, so `f32` code stays `f32`: with `a: f32`,
   `a * 2.0` and `clamp(a, 0.0, 1.0)` are `f32` and written as `2.0f` in the C. Mixed with an
   integer, a float constant is `f64`.
