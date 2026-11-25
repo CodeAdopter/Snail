@@ -14,7 +14,7 @@ to build and test it, and the conventions every change follows.
 | `tools/` | Snail programs for developing Snail: `test`, `install`, `profile`. |
 | `tests/` | Regression tests (see `tests/README.md`). |
 | `examples/` | Example programs for learning Snail, from easy to hard (see `examples/README.md`). |
-| `editor/vscode/` | The VS Code extension: syntax highlighting, a Run button and check on save. |
+| `editor/vscode/` | The VS Code extension: syntax highlighting, a Run button and a client for `snailc lsp`. |
 | `docs/` | Documentation; `docs/dependencies.md` lists every external requirement and non-Snail file. |
 
 The compiler is organized by subsystem. Each file covers one topic and begins with a header
@@ -26,8 +26,8 @@ comment describing it. `docs/compiler.md` describes how the stages fit together.
 | `check/` | Types, symbols, name resolution, type checking and compile-time evaluation. |
 | `emit/` | C generation: program layout, statements, expressions, calls, C types and C names. |
 | `gpu/` | HLSL shaders: include resolution, cache keys, DXC invocation, shared HLSL headers. |
-| `driver/` | Options, project files, program loading, clang invocation, debug and release builds, caching. |
-| `tools/` | Auxiliary commands: `bind`, `size`, `uses`, `names`, token and syntax-tree dumps. |
+| `driver/` | Options, project files, program loading, clang invocation, debug and release builds, caching, the language server. |
+| `tools/` | Auxiliary commands: `bind`, `size`, `uses`, `names`, `analyze`, token and syntax-tree dumps. |
 
 All Snail declarations share one namespace. A file's `use` lines list the files it directly
 depends on, ordered from lower to higher layers; a reference to a higher layer (for example

@@ -445,6 +445,18 @@ static void snc_wake_all(int *address) { syscall(SYS_futex, address, 129, 0x7FFF
 
 // Writes to stdout, or to stderr when to_error is nonzero, and flushes, so the two streams
 // interleave in call order.
+// Reads up to len bytes of standard input, waiting only until some are available. Returns how
+// many, or 0 at the end of the input.
+static int64_t snc_read_in(unsigned char *buffer, int64_t len)
+{
+    for (;;)
+    {
+        ssize_t n = read(0, buffer, (size_t)(len > 0x40000000 ? 0x40000000 : len));
+        if (n >= 0) return n;
+        if (errno != EINTR) return 0;
+    }
+}
+
 // Whether standard error is a terminal, which shows ANSI colors; a pipe or file does not.
 static int snc_stderr_colors(void)
 {

@@ -487,11 +487,26 @@ static void snc_wait_change(int *address, int seen, int ms)
 static void snc_wake_all(int *address) { WakeByAddressAll(address); }
 
 int __cdecl _setmode(int fd, int mode);
+int __cdecl _read(int fd, void *buffer, unsigned int count);
 
 // Writes to stdout, or to stderr when to_error is nonzero. Both streams switch to binary mode
 // (0x8000, _O_BINARY) on first use, so "\n" is written as is rather than translated to "\r\n";
 // anything already buffered in text mode is flushed first. Every write is flushed, so the two
 // streams interleave in call order.
+// Reads up to len bytes of standard input, in binary mode, waiting only until some are available:
+// what a pipe holds, or one line from a console. Returns how many, or 0 at the end of the input.
+static long long snc_read_in(unsigned char *buffer, long long len)
+{
+    static int binary;
+    if (!binary)
+    {
+        _setmode(_fileno(stdin), 0x8000);
+        binary = 1;
+    }
+    int n = _read(_fileno(stdin), buffer, len > 0x40000000 ? 0x40000000u : (unsigned)len);
+    return n > 0 ? n : 0;
+}
+
 // Whether standard error is a console that shows ANSI colors. A console interprets escape
 // sequences once ENABLE_VIRTUAL_TERMINAL_PROCESSING (4) is set, which Windows 10 and later allow; a
 // pipe or file, as when an editor or a test runner reads the output, has no console mode.

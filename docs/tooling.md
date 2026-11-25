@@ -181,7 +181,8 @@ colored; output to a pipe or file is plain. `NO_COLOR` set to any value turns co
 ## Editor support
 
 `editor/vscode` is the VS Code extension, which `tools/install` installs (see the README). Reload
-the VS Code window after installing. It has syntax highlighting, a Run button and check on save.
+the VS Code window after installing. It has syntax highlighting, a Run button and the language
+server described below, or check on save where the server is turned off.
 `editor/vscode/examples/highlighting.snail` is a runnable program that contains every kind of
 token the highlighting colors.
 
@@ -200,8 +201,36 @@ one first, so a program waiting for input doesn't pile up. The terminal takes th
 program reading stdin (a UCI engine) can be typed to. The `snail.compilerPath` setting names
 another `snailc`. **Snail: Run Snail Project** in the command palette does the same.
 
+### Language server
+
+`snailc lsp` is a language server: it speaks the Language Server Protocol on stdin and stdout, so
+any editor with an LSP client can use it, and the VS Code extension starts it itself (the
+`snail.languageServer` setting). It reports, as code is typed and before it is saved:
+
+- **Errors**, at the name or number they name, as `snailc check` reports them without clang's pass.
+- **Hints** for code that wastes time or space: a struct whose fields leave padding that another
+  order of the same fields would not ("Loose is 24 bytes, 8 of them padding between fields; listed
+  from the largest alignment to the smallest, its fields take 16"), and a parameter larger than a
+  cache line (64 bytes) that is copied on every call, which `ref` would pass by address.
+- **Hover**: the declaration of the name under the cursor, its comment, and for types, fields and
+  structs their size, alignment and offset.
+- **Go to definition**, the **outline** (structs with their fields and methods, enums with their
+  members) and **inlay hints** that show each struct's size after its name.
+
+After each change the server runs `snailc analyze` in a child process, with the editor's unsaved
+text on its stdin, so every analysis starts with fresh memory and the server's own memory stays
+flat however long it runs. A project is the nearest `snail.toml` above the file; an open file its
+program does not use yet is analyzed by itself. A change that does not check updates the errors
+but keeps the last index, so hover and go to definition keep working while code is typed.
+
+`snailc analyze [target]` prints that analysis as tab-separated lines, for tools; its format is
+described at the top of `compiler/src/tools/analyze.snail`.
+
+### Check on save
+
 Check on save runs `snailc check` for a project whenever one of its `.snail` files or its
-`snail.toml` is saved, and once when the first of them is opened. Its errors and notes appear in
+`snail.toml` is saved, and once when the first of them is opened, while the language server is
+off or cannot start. Its errors and notes appear in
 the Problems panel and as underlines on the name each one names; clicking a problem opens the file
 at it. A check sees the files as saved, covers the files `main` reaches through `use` lines (a
 file the program does not use yet is not checked), and replaces a check still running for the

@@ -1,0 +1,819 @@
+# snailc analyze: what an editor needs to know about a program, for the language server
+# (driver/lsp.snail). It reads the editor's unsaved files on stdin, loads and checks the program as
+# check does but without clang, and prints one line per fact on stdout:
+#
+#   OK or FAIL                                              whether the program checked
+#   U path                                                  a file the program uses (after OK)
+#   D path line col len severity message                    a diagnostic: severity 1 is an error,
+#                                                           3 information
+#   R path line col len def_path def_line def_col hover     a name, its declaration and its hover
+#   S path kind name line col end_line parent_line          a declaration for the outline; kind is
+#                                                           the LSP SymbolKind, parent_line the
+#                                                           line of the enclosing one or 0
+#   I path line col label                                   an inlay hint after the position
+#
+# Fields are separated by tabs. Paths are written as they are; other text escapes backslash, tab
+# and line break as \\, \t and \n. Lines
+# and columns count from 1, as Pos does. R, S and I lines cover only the files the editor sent,
+# which are the ones open in it. A FAIL result carries only its error, as a program that did not
+# check has no complete index.
+#
+# An unsaved file arrives as "F path", then "L count", then count lines of text.
+
+use base/mem
+use base/text
+use base/map
+use base/sys
+use base/error
+use base/paths
+use syntax/ast_types
+use syntax/ast_exprs
+use syntax/ast_stmts
+use syntax/ast_decls
+use check/types
+use check/builtin_types
+use check/symbols
+use check/relations
+use check/sizes
+use check/checker
+use driver/options
+use driver/overlays
+use driver/program
+
+# A parameter copied on every call is worth a hint when it is larger than a cache line.
+const CopyHintBytes = 64
+
+var analysis: Text          # the lines printed at the end
+var indexed_files: Map      # path -> true for the files whose index lines are printed
+
+# A source file's text split into lines, loaded on first use, by file id.
+struct SourceLines
+    text: str
+    starts: [..]i64
+    loaded: bool
+
+var line_tables: [..]SourceLines
+
+fn read_overlays()
+    indexed_files.fold = paths_ignore_case()
+    loop
+        let (head, ok) = read_line()
+        if not ok: return
+        if not starts_with(head, "F "): continue
+        let path = full_path(keep(head[2..head.len]))
+        let (count_line, has_count) = read_line()
+        if not has_count or not starts_with(count_line, "L "): return
+        let count = parse_int(count_line[2..count_line.len])
+        var t: Text
+        for k in 0..count
+            let (line, more) = read_line()
+            if not more: break
+            if k > 0
+                t.ch('\n')
+            t.add(line)
+        set_overlay(path, t.done())
+        t.free_all()
+        indexed_files.add(path)
+
+fn is_indexed(file: i32) -> bool
+    return file > 0 and indexed_files.has(file_name(file))
+
+# ---- Source text -------------------------------------------------------------------------------
+
+fn source_line(file: i32, line: int) -> str
+    if file <= 0 or line < 1: return ""
+    while line_tables.len <= file as i64
+        line_tables.add()
+    let t = &line_tables[file]
+    if not t.loaded
+        t.loaded = true
+        let path = file_name(file)
+        let (edited, has_edits) = overlay_of(path)
+        if has_edits
+            t.text = edited
+        else
+            let (data, ok) = read_file(path)
+            t.text = ok ? str(data) : ""
+        t.starts.push(0)
+        for i in 0..t.text.len
+            if t.text[i] == '\n'
+                t.starts.push(i + 1)
+    if line > t.starts.len: return ""
+    let a = t.starts[line - 1]
+    var b = line < t.starts.len ? t.starts[line] - 1 : t.text.len
+    if b > a and t.text[b - 1] == '\r'
+        b -= 1
+    return t.text[a..b]
+
+# The column of name written at or after p on its line, as a whole word; p's own column otherwise.
+# Declarations record where their statement starts, which is before the name.
+fn name_column(p: Pos, name: str) -> int
+    let line = source_line(p.file, p.line)
+    var i: i64 = max(0, p.col - 1)
+    while i + name.len <= line.len
+        if line[i..i + name.len] == name and (i == 0 or not error_word_byte(line[i - 1]))
+            if i + name.len == line.len or not error_word_byte(line[i + name.len])
+                return (i + 1) as int
+        i += 1
+    return p.col
+
+fn name_at(p: Pos, name: str) -> Pos
+    return Pos(p.file, p.line, name_column(p, name))
+
+# The length of the name or number at p, at least 1.
+fn word_length(p: Pos) -> i64
+    let line = source_line(p.file, p.line)
+    let at: i64 = max(0, p.col - 1)
+    var n: i64 = 0
+    while at + n < line.len and error_word_byte(line[at + n])
+        n += 1
+    return max(n, 1)
+
+# The comment lines directly above a declaration, without their '#', as its documentation.
+fn doc_comment(p: Pos) -> str
+    var first = p.line
+    while first > 1 and starts_with(trim(source_line(p.file, first - 1)), "#")
+        first -= 1
+    if first == p.line: return ""
+    var t: Text
+    for line in first..p.line
+        var c = trim(source_line(p.file, line))
+        c = c[1..c.len]
+        if c.len > 0 and c[0] == ' '
+            c = c[1..c.len]
+        if t.len > 0
+            t.ch(' ')
+        t.add(c)
+    let r = t.done()
+    t.free_all()
+    return r
+
+# ---- Output lines ------------------------------------------------------------------------------
+
+fn add_text(s: str)
+    analysis.ch('\t')
+    for i in 0..s.len
+        let c = s[i]
+        if c == '\\': analysis.add("\\\\")
+        elif c == '\t': analysis.add("\\t")
+        elif c == '\n': analysis.add("\\n")
+        elif c != '\r': analysis.ch(c)
+
+fn add_number(n: i64)
+    analysis.ch('\t')
+    analysis.add_int(n)
+
+# A path is written as it is: it holds no tab or line break, and its backslashes are not escapes.
+fn add_path(path: str)
+    analysis.ch('\t')
+    analysis.add(path)
+
+fn add_pos(p: Pos)
+    add_path(p.file > 0 ? file_name(p.file) : "")
+    add_number(p.line)
+    add_number(p.col)
+
+fn diagnostic(p: Pos, severity: int, message: str)
+    if p.file <= 0: return
+    analysis.add("D")
+    add_pos(p)
+    add_number(word_length(p))
+    add_number(severity)
+    add_text(message)
+    analysis.ch('\n')
+
+fn reference(at: Pos, length: i64, def: Pos, hover: str)
+    if not is_indexed(at.file) or at.line < 1: return
+    analysis.add("R")
+    add_pos(at)
+    add_number(length)
+    add_pos(def)
+    add_text(hover)
+    analysis.ch('\n')
+
+fn symbol(at: Pos, kind: int, name: str, end_line: int, parent_line: int)
+    if not is_indexed(at.file): return
+    analysis.add("S")
+    add_path(file_name(at.file))
+    add_number(kind)
+    add_text(name)
+    add_number(at.line)
+    add_number(at.col)
+    add_number(max(end_line, at.line))
+    add_number(parent_line)
+    analysis.ch('\n')
+
+fn inlay(at: Pos, label: str)
+    if not is_indexed(at.file): return
+    analysis.add("I")
+    add_pos(at)
+    add_text(label)
+    analysis.ch('\n')
+
+# ---- Hover text --------------------------------------------------------------------------------
+
+# A code line in Snail, then the declaration's comment and any notes, as Markdown.
+fn hover(code: str, doc: str, note: str) -> str
+    var t: Text
+    t.add("```snail\n")
+    t.add(code)
+    t.add("\n```")
+    if doc.len > 0
+        t.add("\n\n")
+        t.add(doc)
+    if note.len > 0
+        t.add("\n\n")
+        t.add(note)
+    let r = t.done()
+    t.free_all()
+    return r
+
+fn bytes_text(n: i64) -> str
+    return cat2(int_text(n), n == 1 ? " byte" : " bytes")
+
+fn layout_note(t: *Ty) -> str
+    if t == null or t == ty_void or has_extern(t): return ""
+    let (size, align) = size_of(t)
+    return cat([bytes_text(size), ", aligned to ", int_text(align)])
+
+fn local_hover(l: *LocalSym) -> str
+    var word = l.mutable ? "var" : "let"
+    if l.is_param: word = l.is_ref ? "ref" : "param"
+    if l.is_cparam: word = "compile-time param"
+    elif l.is_const and not l.is_param: word = "const"
+    return hover(cat([word, " ", l.name, ": ", ty_name(l.ty)]), "", "")
+
+fn fn_signature(f: *FnSym) -> str
+    var t: Text
+    t.add("fn ")
+    if f.owner != null
+        t.add(f.owner.type_name)
+        t.ch('.')
+    t.add(f.name)
+    if f.cparams.len > 0
+        t.ch('[')
+        for k, p in f.cparams
+            if k > 0
+                t.add(", ")
+            t.add(cat3(p.name, ": ", ty_name(p.ty)))
+        t.ch(']')
+    t.ch('(')
+    for k, p in f.params
+        if k > 0
+            t.add(", ")
+        if p.is_ref
+            t.add("ref ")
+        t.add(cat3(p.name, ": ", ty_name(p.ty)))
+    t.ch(')')
+    if f.ret != ty_void
+        t.add(cat2(" -> ", ty_name(f.ret)))
+    let r = t.done()
+    t.free_all()
+    return r
+
+fn fn_hover(f: *FnSym) -> str
+    let doc = f.decl != null ? doc_comment(f.decl.pos) : ""
+    return hover(fn_signature(f), doc, "")
+
+# How a named type is declared, with its layout.
+fn type_hover(n: *NamedTy) -> str
+    let t = n as *Ty
+    var code = cat2("type ", n.type_name)
+    match t.kind
+        KStruct: code = cat2(struct_is_union(t as *StructTy) ? "union " : "struct ", n.type_name)
+        KEnum: code = cat(["enum ", n.type_name, ": ", ty_name((t as *EnumTy).base)])
+        KPacked: code = cat(["packed ", n.type_name, ": ", ty_name((t as *PackedTy).base)])
+        KDistinct: code = cat(["type ", n.type_name, " = ", ty_name((t as *DistinctTy).base)])
+        else: code = cat2("type ", n.type_name)
+    let doc = n.decl != null ? doc_comment(n.decl.pos) : ""
+    return hover(code, doc, layout_note(t))
+
+fn declared_at(d: *Decl) -> Pos
+    if d == null
+        var none: Pos
+        return none
+    return name_at(d.pos, d.name)
+
+# ---- What names refer to -----------------------------------------------------------------------
+
+fn struct_of(t: *Ty) -> *StructTy
+    var s = t
+    if s != null and s.kind == KPtr
+        s = (s as *PtrTy).elem
+    if s == null or s.kind != KStruct: return null
+    return s as *StructTy
+
+fn field_decl_of(st: *StructTy, name: str) -> *FieldDecl
+    if st == null or st.decl == null or st.decl.kind != DStruct: return null
+    for f in (st.decl as *StructDecl).fields
+        if f.name == name: return f
+    return null
+
+fn field_hover(st: *StructTy, f: *FieldInfo) -> str
+    var note = ""
+    if st != null
+        let at = field_offset(st, f.name)
+        let (size, _) = size_of(f.ty)
+        note = cat(["offset ", int_text(at), " in ", st.type_name, ", ", bytes_text(size)])
+    let d = field_decl_of(st, f.name)
+    return hover(cat3(f.name, ": ", ty_name(f.ty)), d != null ? doc_comment(d.pos) : "", note)
+
+fn field_ref(at: Pos, st: *StructTy, f: *FieldInfo)
+    let d = field_decl_of(st, f.name)
+    var def: Pos
+    if d != null
+        def = name_at(d.pos, d.name)
+    reference(at, f.name.len, def, field_hover(st, f))
+
+fn member_decl_of(e: *EnumTy, name: str) -> *EnumMemberDecl
+    if e.decl == null or e.decl.kind != DEnum: return null
+    for m in (e.decl as *EnumDecl).members
+        if m.name == name: return m
+    return null
+
+fn enum_member_ref(at: Pos, m: *EnumMember)
+    let d = member_decl_of(m.owner, m.name)
+    var def: Pos
+    if d != null
+        def = name_at(d.pos, d.name)
+    let code = cat([m.owner.type_name, ".", m.name, " = ", int_text(m.value)])
+    reference(at, m.name.len, def, hover(code, d != null ? doc_comment(d.pos) : "", ""))
+
+fn fn_ref(at: Pos, length: i64, f: *FnSym)
+    var def: Pos
+    if f.decl != null
+        def = declared_at(f.decl as *Decl)
+    reference(at, length, def, fn_hover(f))
+
+fn type_ref(at: Pos, length: i64, n: *NamedTy)
+    reference(at, length, declared_at(n.decl), type_hover(n))
+
+fn name_ref(n: *NameExpr)
+    let at = n.pos
+    let length = n.name.len
+    match n.name_kind
+        NLocal
+            let l = n.target as *LocalSym
+            reference(at, length, name_at(l.pos, l.name), local_hover(l))
+        NGlobal
+            let g = n.target as *GlobalSym
+            let code = cat(["var ", g.name, ": ", ty_name(g.ty)])
+            reference(at, length, declared_at(g.decl as *Decl), hover(code, doc_comment(g.decl.pos), ""))
+        NConst
+            let c = n.target as *ConstSym
+            var code = cat(["const ", c.name, ": ", ty_name(c.ty)])
+            if c.value.ty != null and is_integer_like(c.value.ty)
+                code = cat3(code, " = ", int_text(c.value.bits))
+            reference(at, length, declared_at(c.decl as *Decl), hover(code, doc_comment(c.decl.pos), ""))
+        NFunction, NFunctionValue: fn_ref(at, length, n.target as *FnSym)
+        NEnumMember: enum_member_ref(at, n.target as *EnumMember)
+        NSelfField: field_ref(at, current_struct, n.target as *FieldInfo)
+        NType: type_ref(at, length, n.target as *NamedTy)
+        NBuiltin
+            var none: Pos
+            reference(at, length, none, hover(cat2("built-in ", n.name), "", ""))
+        else: return
+
+fn member_ref(m: *MemberExpr)
+    let at = m.name_pos
+    if at.line < 1: return
+    match m.member_kind
+        MField, MSelfFieldPtr: field_ref(at, struct_of(m.target.ty), m.info as *FieldInfo)
+        MEnumMember: enum_member_ref(at, m.info as *EnumMember)
+        MMethod
+            let c = m.info as *CallExpr
+            if c != null and c.fn_sym != null: fn_ref(at, m.name.len, c.fn_sym)
+        MPackedField
+            let f = m.info as *PackedFieldInfo
+            var none: Pos
+            let note = cat(["bits ", int_text(f.offset), " to ", int_text(f.offset + f.width - 1)])
+            reference(at, m.name.len, none, hover(cat3(f.name, ": ", ty_name(f.ty)), "", note))
+        MBuiltin
+            var none: Pos
+            reference(at, m.name.len, none, hover(cat3(ty_name(m.target.ty), ".", m.name), "built-in", ""))
+        else: return
+
+fn named_type_ref(t: *NamedTypeExpr)
+    let s = ck.types.find(t.name)
+    if s == null or s.ptr == null: return
+    let n = s.ptr as *NamedTy
+    if n.decl == null
+        var none: Pos
+        reference(t.pos, t.name.len, none, hover(t.name, "built-in type", layout_note(n as *Ty)))
+        return
+    type_ref(t.pos, t.name.len, n)
+
+# ---- Walking the program -----------------------------------------------------------------------
+
+# Interpolated values take the position of their string literal, so the names in them are walked
+# for their nested lambdas and blocks but give no references, which would point at the wrong
+# column.
+var in_string = 0
+
+# The struct whose methods are being walked, which a field named without self. belongs to.
+var current_struct: *StructTy
+
+fn walk_type(t: *TypeExpr)
+    if t == null: return
+    match t.kind
+        TNamed
+            if in_string == 0: named_type_ref(t as *NamedTypeExpr)
+        TArray
+            let a = t as *ArrayTypeExpr
+            walk_expr(a.length)
+            walk_type(a.elem)
+        TSlice, TList, TPointer: walk_type((t as *ElemTypeExpr).elem)
+        TFn
+            let f = t as *FnTypeExpr
+            for p in f.params
+                walk_type(p)
+            walk_type(f.ret)
+        TTuple
+            for e in (t as *TupleTypeExpr).elems
+                walk_type(e)
+
+fn walk_exprs(list: []*Expr)
+    for e in list
+        walk_expr(e)
+
+fn walk_expr(e: *Expr)
+    if e == null: return
+    match e.kind
+        EName
+            if in_string == 0: name_ref(e as *NameExpr)
+        EMember
+            let m = e as *MemberExpr
+            walk_expr(m.target)
+            if in_string == 0: member_ref(m)
+        ECall
+            let c = e as *CallExpr
+            # A method call refers to the method through its callee's member name.
+            if c.callee.kind == EMember and c.fn_sym != null and c.call_kind == CMethod
+                let m = c.callee as *MemberExpr
+                walk_expr(m.target)
+                if in_string == 0 and m.name_pos.line > 0: fn_ref(m.name_pos, m.name.len, c.fn_sym)
+            elif c.callee.kind == EName and (c.callee as *NameExpr).name_kind == NUnresolved
+                # The checker resolves a call by name onto the call, not the name: a function, a
+                # struct to construct, a type to convert to, or a built-in.
+                let n = c.callee as *NameExpr
+                if in_string == 0
+                    if c.fn_sym != null
+                        fn_ref(n.pos, n.name.len, c.fn_sym)
+                    elif c.constructed_type != null
+                        type_ref(n.pos, n.name.len, c.constructed_type)
+                    elif c.call_kind == CBuiltin or c.call_kind == CCast
+                        var none: Pos
+                        reference(n.pos, n.name.len, none, hover(cat2(n.name, "(...)"), "built-in", layout_note(c.ty)))
+            else
+                walk_expr(c.callee)
+            for a in c.args
+                walk_expr(a.value)
+        EIndex
+            let x = e as *IndexExpr
+            walk_expr(x.target)
+            walk_exprs(x.indices)
+        EUnary: walk_expr((e as *UnaryExpr).operand)
+        EBinary
+            let b = e as *BinaryExpr
+            walk_expr(b.left)
+            walk_expr(b.right)
+        ETernary
+            let t = e as *TernaryExpr
+            walk_expr(t.cond)
+            walk_expr(t.then)
+            walk_expr(t.otherwise)
+        ECast
+            let c = e as *CastExpr
+            walk_expr(c.value)
+            walk_type(c.type)
+        ERange
+            let r = e as *RangeExpr
+            walk_expr(r.lo)
+            walk_expr(r.hi)
+        ETuple, EArray: walk_exprs((e as *ListExpr).items)
+        ENew, ESizeOf, ETypeArg: walk_type((e as *TypeOpExpr).type)
+        EAddrOf, EDeref: walk_expr((e as *OperandExpr).operand)
+        EMatch
+            let m = e as *MatchExpr
+            walk_expr(m.subject)
+            for arm in m.arms
+                walk_exprs(arm.labels)
+                walk_expr(arm.value)
+            walk_expr(m.else_value)
+        ELambda
+            let l = e as *LambdaExpr
+            for t in l.param_types
+                walk_type(t)
+            walk_expr(l.body)
+            if l.assign != null: walk_stmt(l.assign as *Stmt)
+        EStr
+            in_string += 1
+            for part in (e as *StrLit).parts
+                if part.is_interp: walk_expr(part.expr)
+            in_string -= 1
+        else: return
+
+fn walk_block(b: *Block)
+    if b == null: return
+    for s in b.stmts
+        walk_stmt(s)
+
+# A local declared at p: a reference from its name to itself, which hover and the outline of
+# references use.
+fn local_decl(p: Pos, l: *LocalSym)
+    if l == null: return
+    let at = name_at(p, l.name)
+    reference(at, l.name.len, at, local_hover(l))
+
+fn walk_stmt(s: *Stmt)
+    match s.kind
+        SLet
+            let l = s as *LetStmt
+            walk_type(l.type)
+            walk_expr(l.init)
+            for sym in l.syms
+                local_decl(l.pos, sym)
+        SAssign
+            let a = s as *AssignStmt
+            walk_expr(a.target)
+            walk_expr(a.value)
+        SExpr: walk_expr((s as *ExprStmt).expr)
+        SIf
+            let i = s as *IfStmt
+            for arm in i.arms
+                walk_expr(arm.cond)
+                walk_block(arm.body)
+            walk_block(i.else_body)
+        SFor
+            let f = s as *ForStmt
+            if f.index_sym != null: local_decl(f.pos, f.index_sym)
+            if f.has_names
+                for part in f.name_syms
+                    if part.name != "_": local_decl(f.pos, part)
+            else
+                local_decl(f.pos, f.sym)
+            walk_expr(f.iter)
+            walk_expr(f.step)
+            walk_expr(f.filter)
+            walk_block(f.body)
+        SWhile
+            let w = s as *WhileStmt
+            walk_expr(w.cond)
+            walk_block(w.body)
+        SLoop: walk_block((s as *LoopStmt).body)
+        SReturn: walk_expr((s as *ReturnStmt).value)
+        SDefer: walk_stmt((s as *DeferStmt).inner)
+        SBlock: walk_block((s as *BlockStmt).body)
+        SWith
+            let w = s as *WithStmt
+            walk_expr(w.value)
+            walk_block(w.body)
+        SMatch
+            let m = s as *MatchStmt
+            walk_expr(m.subject)
+            for arm in m.arms
+                walk_exprs(arm.labels)
+                walk_block(arm.body)
+            walk_block(m.else_body)
+        else: return
+
+# The last line a block's statements reach, for the extent of a declaration in the outline.
+fn last_line(b: *Block, line: int) -> int
+    var last = line
+    if b == null: return last
+    for s in b.stmts
+        last = max(last, s.pos.line)
+        match s.kind
+            SIf
+                let i = s as *IfStmt
+                for arm in i.arms
+                    last = last_line(arm.body, last)
+                last = last_line(i.else_body, last)
+            SFor: last = last_line((s as *ForStmt).body, last)
+            SWhile: last = last_line((s as *WhileStmt).body, last)
+            SLoop: last = last_line((s as *LoopStmt).body, last)
+            SBlock: last = last_line((s as *BlockStmt).body, last)
+            SWith: last = last_line((s as *WithStmt).body, last)
+            SMatch
+                let m = s as *MatchStmt
+                for arm in m.arms
+                    last = last_line(arm.body, last)
+                last = last_line(m.else_body, last)
+            else: continue
+    return last
+
+# ---- Declarations, the outline and hints -------------------------------------------------------
+
+# LSP SymbolKind values.
+const SymNamespace = 3
+const SymClass = 5
+const SymMethod = 6
+const SymField = 8
+const SymEnum = 10
+const SymFunction = 12
+const SymVariable = 13
+const SymConstant = 14
+const SymEnumMember = 22
+const SymStruct = 23
+const SymTypeParameter = 26
+
+fn index_fn(f: *FnDecl, parent_line: int)
+    let at = name_at(f.pos, f.name)
+    if f.sym != null
+        reference(at, f.name.len, at, fn_hover(f.sym))
+        for k, pa in f.params
+            if k < f.sym.params.len: local_decl(pa.pos, f.sym.params[k])
+        for k, cp in f.cparams
+            if k < f.sym.cparams.len: local_decl(cp.pos, f.sym.cparams[k])
+    for pa in f.params
+        walk_type(pa.type)
+        walk_expr(pa.default)
+    for cp in f.cparams
+        walk_type(cp.type)
+    walk_type(f.ret)
+    walk_block(f.body)
+    let kind = parent_line > 0 ? SymMethod : SymFunction
+    symbol(at, kind, f.name, last_line(f.body, f.pos.line), parent_line)
+    copy_hints(f)
+
+# A parameter larger than a cache line is copied into the callee on every call; a ref parameter
+# passes its address instead.
+fn copy_hints(f: *FnDecl)
+    if f.sym == null or f.is_extern or not is_indexed(f.pos.file): return
+    for k, pa in f.params
+        if pa.is_ref or k >= f.sym.params.len: continue
+        let t = f.sym.params[k].ty
+        if not (t.kind == KStruct or t.kind == KArray or t.kind == KTuple) or has_extern(t): continue
+        let (size, _) = size_of(t)
+        if size <= CopyHintBytes: continue
+        let name = ty_name(t)
+        diagnostic(name_at(pa.pos, pa.name), 3, cat(["'", pa.name, "' is a ", name, " of ", int_text(size),
+            " bytes, copied on every call; 'ref ", pa.name, ": ", name, "' passes its address instead"]))
+
+# The size of a struct with its fields ordered from the largest alignment to the smallest, which
+# leaves no padding between them.
+fn packed_order_size(st: *StructTy) -> i64
+    var sizes: [..]i64
+    var aligns: [..]i64
+    for f in st.fields
+        let (s, a0) = size_of(f.ty)
+        sizes.push(s)
+        aligns.push(max(a0, f.align as i64))
+    # Stable insertion sort by decreasing alignment.
+    for i in 1..aligns.len
+        let s = sizes[i]
+        let a = aligns[i]
+        var j = i - 1
+        while j >= 0 and aligns[j] < a
+            sizes[j + 1] = sizes[j]
+            aligns[j + 1] = aligns[j]
+            j -= 1
+        sizes[j + 1] = s
+        aligns[j + 1] = a
+    var offset: i64 = 0
+    var max_align: i64 = 1
+    for i in 0..sizes.len
+        offset = (offset + aligns[i] - 1) / aligns[i] * aligns[i] + sizes[i]
+        max_align = max(max_align, aligns[i])
+    sizes.free()
+    aligns.free()
+    return (offset + max_align - 1) / max_align * max_align
+
+# A struct whose fields leave padding that another order of the same fields would not.
+fn padding_hint(sd: *StructDecl, at: Pos)
+    let st = sd.ty as *StructTy
+    if st == null or struct_is_union(st) or sd.is_extern or has_extern(st as *Ty) or st.fields.len < 2: return
+    let (size, _) = size_of(st as *Ty)
+    let best = packed_order_size(st)
+    if best >= size: return
+    diagnostic(at, 3, cat([st.type_name, " is ", int_text(size), " bytes, ", int_text(size - best),
+        " of them padding between fields; listed from the largest alignment to the smallest, its fields take ",
+        int_text(best)]))
+
+fn index_methods(methods: []*FnDecl, parent_line: int)
+    for m in methods
+        index_fn(m, parent_line)
+
+fn index_decl(d: *Decl)
+    let at = declared_at(d)
+    match d.kind
+        DFn: index_fn(d as *FnDecl, 0)
+        DStruct
+            let sd = d as *StructDecl
+            var last = sd.pos.line
+            if sd.ty != null
+                reference(at, d.name.len, at, type_hover(sd.ty))
+                inlay(Pos(at.file, at.line, at.col + d.name.len as int), cat2(" ", layout_note(sd.ty as *Ty)))
+                padding_hint(sd, at)
+            let st = sd.ty as *StructTy
+            for f in sd.fields
+                walk_type(f.type)
+                walk_expr(f.default)
+                let fat = name_at(f.pos, f.name)
+                last = max(last, f.pos.line)
+                if st != null
+                    let info = st.find(f.name)
+                    if info != null: reference(fat, f.name.len, fat, field_hover(st, info))
+                symbol(fat, SymField, f.name, f.pos.line, sd.pos.line)
+            for m in sd.methods
+                last = max(last, last_line(m.body, m.pos.line))
+            symbol(at, SymStruct, d.name, last, 0)
+            current_struct = st
+            index_methods(sd.methods, sd.pos.line)
+            current_struct = null
+        DEnum
+            let ed = d as *EnumDecl
+            var last = ed.pos.line
+            if ed.ty != null: reference(at, d.name.len, at, type_hover(ed.ty))
+            walk_type(ed.base)
+            let et = ed.ty as *EnumTy
+            for m in ed.members
+                walk_expr(m.value)
+                let mat = name_at(m.pos, m.name)
+                last = max(last, m.pos.line)
+                if et != null
+                    let info = et.find(m.name)
+                    if info != null: enum_member_ref(mat, info)
+                symbol(mat, SymEnumMember, m.name, m.pos.line, ed.pos.line)
+            for m in ed.methods
+                last = max(last, last_line(m.body, m.pos.line))
+            symbol(at, SymEnum, d.name, last, 0)
+            index_methods(ed.methods, ed.pos.line)
+        DPacked
+            let pd = d as *PackedDecl
+            if pd.ty != null: reference(at, d.name.len, at, type_hover(pd.ty))
+            walk_type(pd.base)
+            for f in pd.fields
+                walk_type(f.type)
+                walk_expr(f.width)
+                symbol(name_at(f.pos, f.name), SymField, f.name, f.pos.line, pd.pos.line)
+            symbol(at, SymStruct, d.name, pd.pos.line, 0)
+            index_methods(pd.methods, pd.pos.line)
+        DDistinct
+            let dd = d as *DistinctDecl
+            if dd.ty != null: reference(at, d.name.len, at, type_hover(dd.ty))
+            walk_type(dd.base)
+            symbol(at, SymTypeParameter, d.name, dd.pos.line, 0)
+            index_methods(dd.methods, dd.pos.line)
+        DExtend
+            let xd = d as *ExtendDecl
+            let s = ck.types.find(d.name)
+            if s != null and s.ptr != null: type_ref(at, d.name.len, s.ptr as *NamedTy)
+            symbol(at, SymNamespace, d.name, xd.pos.line, 0)
+            if s != null and s.ptr != null and (s.ptr as *Ty).kind == KStruct
+                current_struct = s.ptr as *StructTy
+            index_methods(xd.methods, xd.pos.line)
+            current_struct = null
+        DConst
+            let cd = d as *ConstDecl
+            walk_type(cd.type)
+            walk_expr(cd.value)
+            if cd.sym != null
+                var code = cat(["const ", d.name, ": ", ty_name(cd.sym.ty)])
+                if cd.sym.value.ty != null and is_integer_like(cd.sym.value.ty)
+                    code = cat3(code, " = ", int_text(cd.sym.value.bits))
+                reference(at, d.name.len, at, hover(code, doc_comment(d.pos), ""))
+            symbol(at, SymConstant, d.name, d.pos.line, 0)
+        DGlobal
+            let gd = d as *GlobalDecl
+            walk_type(gd.type)
+            walk_expr(gd.init)
+            if gd.sym != null
+                reference(at, d.name.len, at, hover(cat(["var ", d.name, ": ", ty_name(gd.sym.ty)]), doc_comment(d.pos), ""))
+            symbol(at, SymVariable, d.name, d.pos.line, 0)
+        DInit
+            let n = d as *InitDecl
+            walk_block(n.body)
+            symbol(d.pos, SymFunction, "init", last_line(n.body, d.pos.line), 0)
+        DAssert: walk_expr((d as *AssertDecl).call)
+        else: return
+
+# ---- The command -------------------------------------------------------------------------------
+
+struct AnalyzeJob
+    entry: str
+    options: *Options
+    files: [..]*SourceFile
+
+fn analyze_job(env: *void)
+    let job = env as *AnalyzeJob
+    job.files = load_and_check(job.entry, job.options)
+
+fn analyze_run(entry: str, options: *Options) -> int
+    read_overlays()
+    var job = AnalyzeJob(entry: entry, options: options)
+    if not try_call(analyze_job, &job)
+        analysis.add("FAIL\n")
+        diagnostic(error_pos, 1, error_message)
+    else
+        analysis.add("OK\n")
+        for sf in job.files
+            analysis.add("U")
+            add_path(sf.path)
+            analysis.ch('\n')
+        for sf in job.files
+            if not is_indexed(sf.file): continue
+            for d in sf.decls
+                index_decl(d)
+    write_stdout(analysis.view())
+    return 0

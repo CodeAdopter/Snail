@@ -5,8 +5,13 @@
 // build. A run replaces the project's previous run, which is stopped first, so a program that
 // waits for input (a UCI engine) doesn't pile up.
 //
-// Check on save: saving or opening a .snail file or snail.toml runs `snailc check` for its project
-// and shows the errors and notes in the Problems panel, each underlining the name it names.
+// The language server: `snailc lsp`, reached through a client of the Language Server Protocol
+// written here, so the extension needs no packages. It reports errors and hints as code is typed
+// and answers hover, go to definition, the outline and inlay hints.
+//
+// Check on save, used when the language server is turned off or cannot start: saving or opening a
+// .snail file or snail.toml runs `snailc check` for its project and shows its errors and notes in
+// the Problems panel, each underlining the name it names.
 'use strict';
 
 const vscode = require('vscode');
@@ -41,6 +46,7 @@ function activate(context) {
             }
         }),
     );
+    if (vscode.workspace.getConfiguration('snail').get('languageServer', true)) startServer(context);
     for (const d of vscode.workspace.textDocuments) scheduleCheck(d, true);
     // The button shows in every tab of a Snail workspace (snail.hasProject), and on .snail files
     // anywhere.
@@ -158,8 +164,9 @@ async function stopRuns(key) {
 
 // ---- Check on save -------------------------------------------------------------------------------
 
+// The language server's diagnostics take the place of check on save while it runs.
 function checkOnSave() {
-    return vscode.workspace.getConfiguration('snail').get('checkOnSave', true);
+    return !server.running && vscode.workspace.getConfiguration('snail').get('checkOnSave', true);
 }
 
 function isSnailDocument(d) {
@@ -193,6 +200,7 @@ function scheduleCheck(document, onlyIfNew) {
 // Runs snailc check for the target, replacing a check still running for it, and publishes what it
 // reports. A check sees the files as saved on disk.
 function check(target, key) {
+    if (!checkOnSave()) return;
     checking.get(key)?.kill();
     const compiler = vscode.workspace.getConfiguration('snail').get('compilerPath') || 'snailc';
     const args = ['check'];
@@ -202,6 +210,7 @@ function check(target, key) {
         (error, stdout, stderr) => {
             if (checking.get(key) !== child) return; // replaced by a newer check
             checking.delete(key);
+            if (server.running) return; // the language server reports instead
             if (error && error.code === 'ENOENT') {
                 if (!missingCompiler) {
                     missingCompiler = true;
@@ -259,8 +268,227 @@ function wordRange(file, line, column) {
     return new vscode.Range(line, column, line, end);
 }
 
+// ---- Language server ----------------------------------------------------------------------------
+
+const server = {
+    process: undefined,
+    running: false,
+    buffer: Buffer.alloc(0),
+    nextId: 1,
+    replies: new Map(),     // request id -> its promise's resolve
+    changes: new Map(),     // document URI -> the timer of a change not sent yet
+    restarts: 0,
+};
+
+const SnailFiles = { language: 'snail', scheme: 'file' };
+
+function isServerDocument(d) {
+    return d.uri.scheme === 'file' && d.languageId === 'snail';
+}
+
+function startServer(context) {
+    const compiler = vscode.workspace.getConfiguration('snail').get('compilerPath') || 'snailc';
+    let child;
+    try {
+        child = childProcess.spawn(compiler, ['lsp'], { windowsHide: true });
+    } catch {
+        return;
+    }
+    server.process = child;
+    server.buffer = Buffer.alloc(0);
+    child.on('error', () => serverStopped(context, child));
+    child.on('exit', () => serverStopped(context, child));
+    child.stdout.on('data', (data) => receive(data));
+    child.stderr.on('data', () => {});
+
+    request('initialize', { processId: process.pid, rootUri: null, capabilities: {} }).then(() => {
+        if (server.process !== child) return;
+        server.running = true;
+        // The server's diagnostics replace those of check on save.
+        diagnostics.clear();
+        reported.clear();
+        notify('initialized', {});
+        for (const d of vscode.workspace.textDocuments) if (isServerDocument(d)) opened(d);
+    });
+
+    if (context.snailServerHooked) return;
+    context.snailServerHooked = true;
+    context.subscriptions.push(
+        vscode.workspace.onDidOpenTextDocument((d) => { if (server.running && isServerDocument(d)) opened(d); }),
+        vscode.workspace.onDidChangeTextDocument((e) => { if (server.running && isServerDocument(e.document)) changed(e.document); }),
+        vscode.workspace.onDidSaveTextDocument((d) => {
+            if (!server.running || !isServerDocument(d)) return;
+            flush(d);
+            notify('textDocument/didSave', { textDocument: { uri: d.uri.toString() } });
+        }),
+        vscode.workspace.onDidCloseTextDocument((d) => {
+            if (!server.running || !isServerDocument(d)) return;
+            flush(d);
+            notify('textDocument/didClose', { textDocument: { uri: d.uri.toString() } });
+        }),
+        vscode.languages.registerHoverProvider(SnailFiles, { provideHover: hoverAt }),
+        vscode.languages.registerDefinitionProvider(SnailFiles, { provideDefinition: definitionAt }),
+        vscode.languages.registerDocumentSymbolProvider(SnailFiles, { provideDocumentSymbols: symbolsOf }),
+        vscode.languages.registerInlayHintsProvider(SnailFiles, { provideInlayHints: hintsOf }),
+        { dispose: stopServer },
+    );
+}
+
+// A server that exits unexpectedly is restarted, up to three times; after that, check on save takes
+// over.
+function serverStopped(context, child) {
+    if (server.process !== child) return;
+    server.process = undefined;
+    const wasRunning = server.running;
+    server.running = false;
+    for (const resolve of server.replies.values()) resolve(undefined);
+    server.replies.clear();
+    if (server.restarts < 3 && !server.stopping) {
+        server.restarts++;
+        startServer(context);
+    } else if (wasRunning) {
+        diagnostics.clear();
+        for (const d of vscode.workspace.textDocuments) scheduleCheck(d, true);
+    }
+}
+
+function stopServer() {
+    if (!server.process) return;
+    server.stopping = true;
+    request('shutdown', null).then(() => notify('exit', null));
+    const child = server.process;
+    setTimeout(() => child.kill(), 1000);
+}
+
+function send(message) {
+    if (!server.process) return;
+    const text = JSON.stringify(message);
+    server.process.stdin.write(`Content-Length: ${Buffer.byteLength(text, 'utf8')}\r\n\r\n${text}`);
+}
+
+function notify(method, params) {
+    send({ jsonrpc: '2.0', method, params });
+}
+
+function request(method, params) {
+    if (!server.process) return Promise.resolve(undefined);
+    return new Promise((resolve) => {
+        const id = server.nextId++;
+        server.replies.set(id, resolve);
+        send({ jsonrpc: '2.0', id, method, params });
+    });
+}
+
+function receive(data) {
+    server.buffer = Buffer.concat([server.buffer, data]);
+    for (;;) {
+        const end = server.buffer.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        const header = /Content-Length:\s*(\d+)/i.exec(server.buffer.slice(0, end).toString('ascii'));
+        const length = header ? Number(header[1]) : 0;
+        if (server.buffer.length < end + 4 + length) return;
+        const body = server.buffer.slice(end + 4, end + 4 + length).toString('utf8');
+        server.buffer = server.buffer.slice(end + 4 + length);
+        let message;
+        try { message = JSON.parse(body); } catch { continue; }
+        if (message.id !== undefined && server.replies.has(message.id)) {
+            const resolve = server.replies.get(message.id);
+            server.replies.delete(message.id);
+            resolve(message.result ?? undefined);
+        } else if (message.method === 'textDocument/publishDiagnostics') {
+            published(message.params);
+        }
+    }
+}
+
+function opened(d) {
+    notify('textDocument/didOpen', {
+        textDocument: { uri: d.uri.toString(), languageId: 'snail', version: d.version, text: d.getText() },
+    });
+}
+
+// Typing sends the document's text once it has paused for 300 ms, so the server analyzes once per
+// pause rather than once per keystroke.
+function changed(d) {
+    const key = d.uri.toString();
+    clearTimeout(server.changes.get(key));
+    server.changes.set(key, setTimeout(() => flush(d), 300));
+}
+
+// Sends a change still waiting for its pause, so a request sees the text on screen.
+function flush(d) {
+    const key = d.uri.toString();
+    if (!server.changes.has(key)) return;
+    clearTimeout(server.changes.get(key));
+    server.changes.delete(key);
+    notify('textDocument/didChange', {
+        textDocument: { uri: key, version: d.version },
+        contentChanges: [{ text: d.getText() }],
+    });
+}
+
+const Severities = [undefined, vscode.DiagnosticSeverity.Error, vscode.DiagnosticSeverity.Warning,
+    vscode.DiagnosticSeverity.Information, vscode.DiagnosticSeverity.Hint];
+
+function toRange(r) {
+    return new vscode.Range(r.start.line, r.start.character, r.end.line, r.end.character);
+}
+
+function published(params) {
+    const list = params.diagnostics.map((p) => {
+        const d = new vscode.Diagnostic(toRange(p.range), p.message, Severities[p.severity] ?? vscode.DiagnosticSeverity.Error);
+        d.source = p.source;
+        return d;
+    });
+    diagnostics.set(vscode.Uri.parse(params.uri), list);
+}
+
+function position(d, p) {
+    return { textDocument: { uri: d.uri.toString() }, position: { line: p.line, character: p.character } };
+}
+
+async function hoverAt(d, p) {
+    flush(d);
+    const r = await request('textDocument/hover', position(d, p));
+    if (!r) return undefined;
+    return new vscode.Hover(new vscode.MarkdownString(r.contents.value), r.range ? toRange(r.range) : undefined);
+}
+
+async function definitionAt(d, p) {
+    flush(d);
+    const r = await request('textDocument/definition', position(d, p));
+    if (!r) return undefined;
+    return new vscode.Location(vscode.Uri.parse(r.uri), toRange(r.range));
+}
+
+function toSymbol(s) {
+    const symbol = new vscode.DocumentSymbol(s.name, '', s.kind - 1, toRange(s.range), toRange(s.selectionRange));
+    symbol.children = (s.children ?? []).map(toSymbol);
+    return symbol;
+}
+
+async function symbolsOf(d) {
+    flush(d);
+    const r = await request('textDocument/documentSymbol', { textDocument: { uri: d.uri.toString() } });
+    return (r ?? []).map(toSymbol);
+}
+
+async function hintsOf(d, range) {
+    flush(d);
+    const r = await request('textDocument/inlayHint', {
+        textDocument: { uri: d.uri.toString() },
+        range: { start: { line: range.start.line, character: 0 }, end: { line: range.end.line, character: 0 } },
+    });
+    return (r ?? []).map((h) => {
+        const hint = new vscode.InlayHint(new vscode.Position(h.position.line, h.position.character), h.label);
+        hint.paddingLeft = true;
+        return hint;
+    });
+}
+
 function deactivate() {
     for (const child of checking.values()) child.kill();
+    stopServer();
 }
 
 module.exports = { activate, deactivate };

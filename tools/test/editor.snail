@@ -1,0 +1,105 @@
+# The editor commands: snailc analyze, which reports on a program with the editor's unsaved text,
+# and snailc lsp, the language server built on it.
+
+use base/mem
+use base/text
+use harness
+
+fn run_editor_suites()
+    analysis()
+    unsaved_error()
+    language_server()
+
+fn program_path() -> str
+    return test_path("editor/analyze.snail")
+
+# The record analyze reads for an unsaved file.
+fn overlay(path: str, text: str) -> str
+    let lines = lines_of(text)
+    var t: Text
+    t.add(cat3("F ", path, "\nL "))
+    t.add_int(lines.len)
+    t.ch('\n')
+    for line in lines
+        t.add(line)
+        t.ch('\n')
+    return t.done()
+
+fn analysis()
+    let path = program_path()
+    let r = run_with_input(h.snailc, ["analyze", path], overlay(path, read_text(path)), true)
+    if r.code != 0
+        record("editor/analyze", exit_problem(r))
+        return
+    record("editor/analyze", check_contains(r.out, [
+        "OK\n",
+        "\t9\t8\t5\t3\tLoose is 24 bytes, 8 of them padding between fields; listed from the largest alignment to the smallest, its fields take 16",
+        "\t14\t10\t5\t3\t'board' is a Board of 104 bytes, copied on every call; 'ref board: Board' passes its address instead",
+        "```snail\\nstruct Board\\n```\\n\\nWhere the pieces stand and whose move it is.\\n\\n104 bytes, aligned to 8",
+        "\t20\t13\t5\t", "```snail\\nfn count(board: Board) -> int\\n```",
+        "```snail\\nside: u8\\n```\\n\\noffset 96 in Board, 1 byte",
+        "\t23\tBoard\t5\t8\t7\t0", "\t8\tside\t7\t5\t7\t5",
+        "\t5\t13\t 104 bytes, aligned to 8"]))
+
+# Unsaved text replaces the file: an error typed but not saved is reported where it is.
+fn unsaved_error()
+    let path = program_path()
+    let text = replace_text(read_text(path), "count(b)", "cuont(b)")
+    let r = run_with_input(h.snailc, ["analyze", path], overlay(path, text), true)
+    if r.code != 0
+        record("editor/analyze unsaved", exit_problem(r))
+        return
+    record("editor/analyze unsaved", check_contains(r.out, ["FAIL\n", "\t20\t13\t5\t1\tunknown name 'cuont'"]))
+
+fn json_quoted(s: str) -> str
+    var t: Text
+    t.ch('"')
+    for i in 0..s.len
+        let c = s[i]
+        if c == '"': t.add("\\\"")
+        elif c == '\\': t.add("\\\\")
+        elif c == '\n': t.add("\\n")
+        elif c != '\r': t.ch(c)
+    t.ch('"')
+    return t.done()
+
+fn framed(json: str) -> str
+    return cat(["Content-Length: ", int_text(json.len), "\r\n\r\n", json])
+
+fn file_uri(path: str) -> str
+    var t: Text
+    t.add("file:///")
+    for i in 0..path.len
+        let c = path[i]
+        if c == '\\': t.ch('/')
+        elif c == ' ': t.add("%20")
+        else: t.ch(c)
+    return t.done()
+
+# A session: initialize, open the program, hover over a call, shut down. The server answers with
+# its capabilities, the program's diagnostics and the call's signature, and exits when told.
+fn language_server()
+    let path = program_path()
+    let uri = json_quoted(file_uri(path))
+    var session: Text
+    session.add(framed("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"capabilities\":{{}}}}}}"))
+    session.add(framed("{{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{{}}}}"))
+    session.add(framed(cat(["{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":",
+        uri, ",\"languageId\":\"snail\",\"version\":1,\"text\":", json_quoted(read_text(path)), "}}}}}}"])))
+    session.add(framed(cat(["{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{{\"textDocument\":{{\"uri\":",
+        uri, "}},\"position\":{{\"line\":19,\"character\":13}}}}}}"])))
+    session.add(framed("{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/rename\",\"params\":{{}}}}"))
+    session.add(framed("{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\",\"params\":null}}"))
+    session.add(framed("{{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}}"))
+    let r = run_with_input(h.snailc, ["lsp"], session.done(), true)
+    if r.code != 0
+        record("editor/lsp", exit_problem(r))
+        return
+    record("editor/lsp", check_contains(r.out, [
+        "\"id\":1,\"result\":{{\"capabilities\":{{\"textDocumentSync\":{{\"openClose\":true,\"change\":1",
+        "\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"inlayHintProvider\":true",
+        "\"method\":\"textDocument/publishDiagnostics\"",
+        "Loose is 24 bytes, 8 of them padding between fields",
+        "\"id\":2,\"result\":{{\"contents\":{{\"kind\":\"markdown\",\"value\":\"```snail\\nfn count(board: Board) -> int\\n```\"}}",
+        "\"id\":3,\"error\":{{\"code\":-32601",
+        "\"id\":4,\"result\":null"]))

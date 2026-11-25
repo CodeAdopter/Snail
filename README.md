@@ -137,7 +137,7 @@ libraries of `lib/` in `lib/snail` beside its `bin` folder. On Windows it goes t
 `%LOCALAPPDATA%\Programs\Snail\bin`, which is added to your user `PATH`; open a new terminal
 afterward. On Linux it goes to `~/.local/bin`, with the libraries in `~/.local/lib/snail`, and the
 installer prints the line to add to your shell's startup file when that folder is not on `PATH`.
-The VS Code extension (syntax highlighting, a Run button and errors in the Problems panel) is installed too when VS Code is present.
+The VS Code extension (syntax highlighting, a Run button and the `snailc lsp` language server) is installed too when VS Code is present. Other editors can use `snailc lsp` through their own LSP client.
 
 Options go after `--`, as in `snailc run tools/install -- --prefix <folder>`: `--seed <snailc>`
 builds with another compiler, `--prefix <folder>` installs elsewhere, and `--no-path` and
@@ -197,7 +197,7 @@ for commands, options, libraries and build configurations.
 | `tools/` | Snail programs that build, test and profile Snail itself |
 | `tests/` | Regression tests |
 | `examples/` | Example programs, from easy to hard |
-| `editor/vscode/` | The VS Code extension: syntax highlighting, a Run button and check on save |
+| `editor/vscode/` | The VS Code extension: syntax highlighting, a Run button and a language server client |
 | `docs/` | Documentation |
 
 ## Developing Snail
