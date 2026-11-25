@@ -41,12 +41,33 @@ fn fail(pos: Pos, message: str)
 fn fail_text(pos: Pos, parts: []str)
     fail(pos, cat(parts))
 
-# Prints "file:line:col: error: message", then the source line with a caret under the column.
-fn report_error()
-    write_stderr(cat([pos_text(error_pos), ": error: ", error_message, "\n"]))
-    print_source_line(error_pos)
+# The ANSI sequence that selects SGR code, ESC [ code m, or "" when colors are off.
+fn error_color(on: bool, code: str) -> str
+    if not on: return ""
+    var t: Text
+    t.ch(27)
+    t.ch('[')
+    t.add(code)
+    t.ch('m')
+    return t.done()
 
-fn print_source_line(p: Pos)
+# Prints "file:line:col: error: message", the form editors and terminals recognize as a link to
+# the position, then the source line in a gutter with its number and carets under the name or
+# number that starts at the column. On a terminal that shows them, colors set apart the error,
+# the gutter and the carets; output to a pipe or file, as an editor or the test runner reads it,
+# is plain text with the same first line.
+fn report_error()
+    let on = stderr_colors()
+    let bold = error_color(on, "1")
+    let reset = error_color(on, "0")
+    write_stderr(cat([bold, pos_text(error_pos), ":", reset, " ", error_color(on, "1;31"), "error:", reset, " ", bold,
+        error_message, reset, "\n"]))
+    print_source_line(error_pos, on)
+
+fn error_word_byte(c: u8) -> bool
+    return c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c >= '0' and c <= '9' or c == '_'
+
+fn print_source_line(p: Pos, on: bool)
     let (data, ok) = read_file(file_name(p.file))
     if not ok: return
     var line = 1
@@ -61,15 +82,40 @@ fn print_source_line(p: Pos)
     var j = i
     while j < data.len and data[j] != '\n' and data[j] != '\r'
         j += 1
+    let source = data[i..j] as str
+    let number = int_text(p.line)
+    let blue = error_color(on, "1;34")
+    let reset = error_color(on, "0")
     var t: Text
-    t.add("    ")
-    t.add(data[i..j] as str)
-    t.add("\n    ")
-    for k in 0..max(0, p.col - 1)
-        t.ch(' ')
-    t.add("^\n")
+    # The gutter is as wide as the line number, plus a space on each side.
+    var pad: Text
+    for k in 0..number.len + 1
+        pad.ch(' ')
+    let gutter = cat4(blue, pad.view(), " |", reset)
+    t.add(gutter)
+    t.ch('\n')
+    t.add(cat5(blue, " ", number, " |", reset))
+    t.ch(' ')
+    t.add(source)
+    t.ch('\n')
+    t.add(gutter)
+    t.ch(' ')
+    # Tabs before the column are kept, so the carets line up under a tab-indented line.
+    let at = max(0, p.col - 1)
+    for k in 0..at
+        t.ch(k < source.len and source[k] == '\t' ? '\t' : ' ')
+    var width: i64 = 1
+    if at < source.len and error_word_byte(source[at])
+        while at + width < source.len and error_word_byte(source[at + width])
+            width += 1
+    t.add(error_color(on, "1;31"))
+    for k in 0..width
+        t.ch('^')
+    t.add(reset)
+    t.ch('\n')
     write_stderr(t.view())
     t.free_all()
+    pad.free_all()
 
 # Runs f(env) and returns true when it returns normally, or false when it calls fail(); error_pos
 # and error_message then describe the error.

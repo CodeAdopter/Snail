@@ -445,6 +445,12 @@ static void snc_wake_all(int *address) { syscall(SYS_futex, address, 129, 0x7FFF
 
 // Writes to stdout, or to stderr when to_error is nonzero, and flushes, so the two streams
 // interleave in call order.
+// Whether standard error is a terminal, which shows ANSI colors; a pipe or file does not.
+static int snc_stderr_colors(void)
+{
+    return isatty(2);
+}
+
 static void snc_write_out(int to_error, const unsigned char *text, int64_t len)
 {
     FILE *f = to_error ? stderr : stdout;

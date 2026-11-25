@@ -108,6 +108,8 @@ __declspec(dllimport) unsigned long __stdcall WaitForSingleObject(void *handle, 
 __declspec(dllimport) int __stdcall GetExitCodeProcess(void *process, unsigned long *code);
 __declspec(dllimport) int __stdcall TerminateProcess(void *process, unsigned int code);
 __declspec(dllimport) void *__stdcall GetStdHandle(unsigned long which);
+__declspec(dllimport) int __stdcall GetConsoleMode(void *console, unsigned long *mode);
+__declspec(dllimport) int __stdcall SetConsoleMode(void *console, unsigned long mode);
 __declspec(dllimport) void *__stdcall CreateThread(void *attributes, size_t stack,
     unsigned long (__stdcall *start)(void *), void *data, unsigned long flags, unsigned long *id);
 __declspec(dllimport) void __stdcall Sleep(unsigned long milliseconds);
@@ -490,6 +492,18 @@ int __cdecl _setmode(int fd, int mode);
 // (0x8000, _O_BINARY) on first use, so "\n" is written as is rather than translated to "\r\n";
 // anything already buffered in text mode is flushed first. Every write is flushed, so the two
 // streams interleave in call order.
+// Whether standard error is a console that shows ANSI colors. A console interprets escape
+// sequences once ENABLE_VIRTUAL_TERMINAL_PROCESSING (4) is set, which Windows 10 and later allow; a
+// pipe or file, as when an editor or a test runner reads the output, has no console mode.
+static int snc_stderr_colors(void)
+{
+    void *h = GetStdHandle((unsigned long)-12);
+    unsigned long mode;
+    if (!h || h == (void *)-1 || !GetConsoleMode(h, &mode)) return 0;
+    if (mode & 4) return 1;
+    return SetConsoleMode(h, mode | 4) != 0;
+}
+
 static void snc_write_out(int to_error, const unsigned char *text, long long len)
 {
     static int binary;

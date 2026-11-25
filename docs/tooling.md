@@ -150,6 +150,20 @@ once, not once per copy.
 
 ## Diagnostics and reports
 
+A compile error is one line in the form editors and terminals link to the source, then the line
+it is on, with carets under the name or number at the column:
+
+```
+C:\chess\src\fen.snail:16:23: error: unknown name 'postition_str'
+    |
+ 16 |     let index_start = postition_str.len
+    |                       ^^^^^^^^^^^^^
+```
+
+The first line never changes form, so editors and tools can read it. On a terminal the error, the gutter and the carets are
+colored; output to a pipe or file is plain. `NO_COLOR` set to any value turns colors off
+([no-color.org](https://no-color.org)); `SNAIL_COLOR=1` forces them on and `SNAIL_COLOR=0` off.
+
 - `snailc check` reports errors at Snail lines, including errors clang finds in the generated C.
   It also notes large locals that are zeroed on every call inside recursion.
 - `snailc size` compiles the program's C to an object file and charges every byte of machine code
