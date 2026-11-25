@@ -405,9 +405,63 @@ fn is_fixed_bound(e: *Expr) -> bool
     let n = e as *NameExpr
     return n.name_kind == NLocal and not (n.target as *LocalSym).mutable
 
+# A stepped loop's step as C text, evaluated once before the loop; "" without a step. The checker
+# rejects a constant step that is not positive. Any other step is held and checked when the loop
+# starts, since a step that is not positive would never reach the end.
+fn emit_step(f: *ForStmt) -> str
+    if f.step == null: return ""
+    if is_comptime(f.step): return em_expr(f.step, f.step.ty == ty_untyped_int ? ty_i64 : null)
+    let s = temp()
+    line(cat5(c_type(f.step.ty), " ", s, " = ", cat2(em_expr(f.step, null), ";")))
+    line(cat5("if (!(", s, " > 0)) sn_panic(", str_const(cat2(pos_text(f.step.pos), ": a loop's step must be positive")),
+        ");"))
+    return s
+
+# for i in lo..hi step k, forward or reversed. The loop counts its passes in a u64 and computes
+# each pass's value from the pass number, so no value past hi is ever formed and a variable near
+# its type's limit never wraps. The bounds and the step are evaluated once, in source order.
+fn emit_for_range_step(f: *ForStmt)
+    let range = f.iter as *RangeExpr
+    let type = c_type(f.sym.ty)
+    line("{{")
+    em.indent += 1
+    let lo = temp()
+    line(cat5(type, " ", lo, " = ", cat2(em_expr(range.lo, f.sym.ty), ";")))
+    let hi = temp()
+    line(cat5(type, " ", hi, " = ", cat2(em_expr(range.hi, f.sym.ty), ";")))
+    let step = cat3("(u64)(", emit_step(f), ")")
+    # (u64)hi - (u64)lo is the exact distance for any integer type when hi > lo.
+    let count = temp()
+    line(cat12("u64 ", count, " = ", hi, " > ", lo, " ? ((u64)", hi, " - (u64)", lo, " - 1) / ",
+        cat2(step, " + 1 : 0;")))
+    let k = temp()
+    unroll_hint(f)
+    line(cat9("for (u64 ", k, " = 0; ", k, " < ", count, "; ", k, "++)"))
+    line("{{")
+    em.indent += 1
+    let pass = f.reverse ? cat5("(", count, " - 1 - ", k, ")") : k
+    line(cat9(c_decl(f.sym.ty, f.sym.cname), " = (", type, ")((u64)", lo, " + ", pass, " * ",
+        cat2(step, ");")))
+    em.next_is_loop_body = true
+    emit_block_body(f.body)
+    em.indent -= 1
+    line("}")
+    em.indent -= 1
+    line("}")
+
 # The loop over the indices of count items. Reversed, the index counts down from count and steps
-# before each pass, so it ends at 0 without going below it.
-fn emit_index_loop(f: *ForStmt, index: str, count: str)
+# before each pass, so it ends at 0 without going below it. With a step, the forward loop adds
+# it; the reversed loop starts at the last index the step reaches and subtracts it, ending below
+# 0.
+fn emit_index_loop(f: *ForStmt, index: str, count: str, step: str)
+    if step != ""
+        let k = cat3("(i64)(", step, ")")
+        if f.reverse
+            let last = cat8(count, " > 0 ? (", count, " - 1) / ", k, " * ", k, " : -1")
+            line(cat9("for (i64 ", index, " = ", last, "; ", index, " >= 0; ", index, cat3(" -= ", k, ")")))
+        else
+            line(cat10("for (i64 ", index, " = 0; ", index, " < ", count, "; ", index, " += ", cat2(k, ")")))
+        return
     if f.reverse
         line(cat5("for (i64 ", index, " = ", count, cat3("; ", index, "-- > 0; )")))
     else
@@ -447,6 +501,9 @@ fn emit_for(f: *ForStmt)
     need_type(f.sym.ty)
     match f.for_kind
         ForRange
+            if f.step != null
+                emit_for_range_step(f)
+                return
             if f.reverse
                 emit_for_range_reverse(f)
                 return
@@ -513,13 +570,15 @@ fn emit_for(f: *ForStmt)
                 # An array of arrays is walked through a pointer to its rows.
                 if elem.kind == KArray: line(cat4(c_decl(ptr_of(elem), seq), " = ", items, ";"))
                 else: line(cat6(c_type(elem), " *", seq, " = ", items, ";"))
+                let step = emit_step(f)
                 unroll_hint(f)
-                emit_index_loop(f, index, int_text(at.length))
+                emit_index_loop(f, index, int_text(at.length), step)
             else
                 need_type(f.iter.ty)
                 line(cat6(c_type(f.iter.ty), " ", seq, " = ", em_expr(f.iter, null), ";"))
+                let step = emit_step(f)
                 unroll_hint(f)
-                emit_index_loop(f, index, cat2(seq, ".len"))
+                emit_index_loop(f, index, cat2(seq, ".len"), step)
                 seq = cat2(seq, ".ptr")
             line("{{")
             em.indent += 1

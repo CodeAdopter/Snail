@@ -311,6 +311,11 @@ then passed in parameter order.
   starts at `'o'`, and set bits come highest first. An index variable still gives each item's
   position: `for i, x in [10, 20, 30] reverse` yields `2, 30` first. `reverse` is not reserved,
   so it remains usable as a name.
+- `step k` after a range, array, slice, list or `str` visits every k-th item from the first:
+  `for i in 0..10 step 3` yields 0, 3, 6 and 9, and with `reverse` the same items last first
+  (9, 6, 3, 0). The step is an integer evaluated once, before the loop; a constant step must be
+  positive, and any other step that is not positive stops the program with its line. A stepped
+  range never forms a value past its end, so a `u8` loop up to 255 cannot wrap.
 - `for (x, y, size) in [(24.0, 70.0, 1.4), (34.0, 58.0, 0.8)]` unpacks tuples.
 - `@unroll` on the line before a `for` asks clang to unroll the loop fully when its trip count is
   known at compile time. A small array indexed by the loop variable, such as a GPU thread's
