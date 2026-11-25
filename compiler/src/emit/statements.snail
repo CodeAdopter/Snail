@@ -397,20 +397,66 @@ fn emit_if(i: *IfStmt)
 fn unroll_hint(f: *ForStmt)
     if f.unroll: line("_Pragma(\"unroll\")")
 
+# Whether a range bound may be read on every pass: a constant or an immutable local. Any other
+# bound is evaluated once, before the loop, into a temporary.
+fn is_fixed_bound(e: *Expr) -> bool
+    if is_comptime(e): return true
+    if e.kind != EName: return false
+    let n = e as *NameExpr
+    return n.name_kind == NLocal and not (n.target as *LocalSym).mutable
+
+# The loop over the indices of count items. Reversed, the index counts down from count and steps
+# before each pass, so it ends at 0 without going below it.
+fn emit_index_loop(f: *ForStmt, index: str, count: str)
+    if f.reverse
+        line(cat5("for (i64 ", index, " = ", count, cat3("; ", index, "-- > 0; )")))
+    else
+        line(cat9("for (i64 ", index, " = 0; ", index, " < ", count, "; ", index, "++)"))
+
+# for i in lo..hi reverse. The variable starts at hi and steps down at the start of each pass,
+# so it never goes below lo and an unsigned variable never wraps. lo is compared on every pass,
+# so it is held as the forward loop holds hi; it is evaluated first, as the source reads.
+fn emit_for_range_reverse(f: *ForStmt)
+    let range = f.iter as *RangeExpr
+    let type = c_type(f.sym.ty)
+    let lo_fixed = is_fixed_bound(range.lo)
+    var lo = ""
+    if lo_fixed
+        lo = em_expr(range.lo, f.sym.ty)
+    else
+        lo = temp()
+        line("{{")
+        em.indent += 1
+        line(cat5(type, " ", lo, " = ", cat2(em_expr(range.lo, f.sym.ty), ";")))
+    let hi = em_expr(range.hi, f.sym.ty)
+    let v = f.sym.cname
+    unroll_hint(f)
+    line(cat9("for (", type, " ", v, " = ", hi, "; ", v, cat3(" > ", lo, "; )")))
+    line("{{")
+    em.indent += 1
+    line(cat2(v, " -= 1;"))
+    em.next_is_loop_body = true
+    emit_block_body(f.body)
+    em.indent -= 1
+    line("}")
+    if not lo_fixed
+        em.indent -= 1
+        line("}")
+
 fn emit_for(f: *ForStmt)
     need_type(f.sym.ty)
     match f.for_kind
         ForRange
+            if f.reverse
+                emit_for_range_reverse(f)
+                return
             let range = f.iter as *RangeExpr
             let type = c_type(f.sym.ty)
             let lo = em_expr(range.lo, f.sym.ty)
             var hi = ""
-            # The bound is evaluated once, before the loop, unless it is a constant or an
-            # immutable local; a held bound gets a block of its own.
-            var hi_fixed = is_comptime(range.hi)
-            if not hi_fixed and range.hi.kind == EName
-                let n = range.hi as *NameExpr
-                hi_fixed = n.name_kind == NLocal and not (n.target as *LocalSym).mutable
+            # The bound is evaluated once, before the loop, unless it is fixed; a held bound
+            # gets a block of its own.
+            let hi_fixed = is_fixed_bound(range.hi)
             if hi_fixed
                 hi = em_expr(range.hi, f.sym.ty)
             else
@@ -428,14 +474,20 @@ fn emit_for(f: *ForStmt)
                 line("}")
 
         ForBits
-            # Each pass takes the index of the lowest set bit, then clears that bit.
+            # Each pass takes the index of the lowest set bit, then clears that bit; reversed,
+            # the highest.
             let t = temp()
             let bits = em_expr(f.iter, null)
             unroll_hint(f)
-            line(cat10("for (u64 ", t, " = ", bits, "; ", t, "; ", t, " &= ", cat2(t, " - 1)")))
+            if f.reverse
+                line(cat11("for (u64 ", t, " = ", bits, "; ", t, "; ", t, " &= ~((u64)1 << (63 - sn_clz(", t,
+                    "))))"))
+            else
+                line(cat10("for (u64 ", t, " = ", bits, "; ", t, "; ", t, " &= ", cat2(t, " - 1)")))
             line("{{")
             em.indent += 1
-            line(cat6(c_decl(f.sym.ty, f.sym.cname), " = (", c_type(f.sym.ty), ")sn_ctz(", t, ");"))
+            let first = f.reverse ? cat3("(63 - sn_clz(", t, "))") : cat3("sn_ctz(", t, ")")
+            line(cat5(c_decl(f.sym.ty, f.sym.cname), " = (", c_type(f.sym.ty), ")", cat2(first, ";")))
             em.next_is_loop_body = true
             emit_block_body(f.body)
             em.indent -= 1
@@ -462,12 +514,12 @@ fn emit_for(f: *ForStmt)
                 if elem.kind == KArray: line(cat4(c_decl(ptr_of(elem), seq), " = ", items, ";"))
                 else: line(cat6(c_type(elem), " *", seq, " = ", items, ";"))
                 unroll_hint(f)
-                line(cat10("for (i64 ", index, " = 0; ", index, " < ", int_text(at.length), "; ", index, "++)", ""))
+                emit_index_loop(f, index, int_text(at.length))
             else
                 need_type(f.iter.ty)
                 line(cat6(c_type(f.iter.ty), " ", seq, " = ", em_expr(f.iter, null), ";"))
                 unroll_hint(f)
-                line(cat9("for (i64 ", index, " = 0; ", index, " < ", seq, ".len; ", index, "++)"))
+                emit_index_loop(f, index, cat2(seq, ".len"))
                 seq = cat2(seq, ".ptr")
             line("{{")
             em.indent += 1

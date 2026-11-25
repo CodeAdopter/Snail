@@ -306,6 +306,11 @@ then passed in parameter order.
 - `for x in array`, `for i, x in array` iterate arrays, slices and lists, with an optional index.
 - `for c in text`, `for i, c in text` iterate the bytes of a `str` as `u8`, so text beyond ASCII
   yields its UTF-8 bytes. A `cstr` is not measured; loop over `str(text)`.
+- `reverse` after the sequence walks the same items last first, without copying or reversing
+  the sequence: `for i in 0..8 reverse` counts from 7 down to 0, `for c in "potato" reverse`
+  starts at `'o'`, and set bits come highest first. An index variable still gives each item's
+  position: `for i, x in [10, 20, 30] reverse` yields `2, 30` first. `reverse` is not reserved,
+  so it remains usable as a name.
 - `for (x, y, size) in [(24.0, 70.0, 1.4), (34.0, 58.0, 0.8)]` unpacks tuples.
 - `@unroll` on the line before a `for` asks clang to unroll the loop fully when its trip count is
   known at compile time. A small array indexed by the loop variable, such as a GPU thread's
