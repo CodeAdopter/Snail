@@ -242,12 +242,10 @@ fn check_stmt(stmt: *Stmt, scope: *Scope)
             if not is_integer_like(subject)
                 fail(m.subject.pos, "match needs an integer or enum value")
             var seen: Map
+            var ranges: [..]LabelRange
             for arm in m.arms
                 for label in arm.labels
-                    check_expr(label, scope, subject)
-                    require_assignable(label, subject)
-                    let v = eval_required(label, scope).bits
-                    if not seen.add_id(v as u64): fail(label.pos, "this case is already covered")
+                    check_match_label(label, scope, subject, &seen, &ranges)
                 check_block(arm.body, new_scope(scope, null))
             # Without an else, a match on an enum is exhaustive when its labels cover every member.
             if m.else_body != null
@@ -260,6 +258,51 @@ fn check_stmt(stmt: *Stmt, scope: *Scope)
                         break
                 m.exhaustive = all
             free_map(&seen)
+            ranges.free()
+
+# A range among a match's labels: lo to hi, hi excluded.
+struct LabelRange
+    lo: i64
+    hi: i64
+
+# Whether a comes before b among the values of a subject's type, compared as the type stores them:
+# signed, or unsigned.
+fn label_before(a: i64, b: i64, signed: bool) -> bool
+    return signed ? a < b : (a as u64) < (b as u64)
+
+# Checks one label of a match on subject: a constant, or a range lo..hi of constants, which like
+# every range excludes hi. Each label covers values that no earlier one covers; seen holds the
+# single values so far and ranges the ranges. A range is for integers: an enum's cases are named.
+fn check_match_label(label: *Expr, scope: *Scope, subject: *Ty, seen: *Map, ranges: *[..]LabelRange)
+    let signed = repr(subject).is_signed()
+    if label.kind != ERange
+        check_expr(label, scope, subject)
+        require_assignable(label, subject)
+        let v = eval_required(label, scope).bits
+        for r in ranges
+            if not label_before(v, r.lo, signed) and label_before(v, r.hi, signed)
+                fail(label.pos, "this case is already covered by a range")
+        if not seen.add_id(v as u64): fail(label.pos, "this case is already covered")
+        return
+    let range = label as *RangeExpr
+    if subject.kind == KEnum
+        fail(label.pos, "a range label needs an integer subject; for an enum, name its members")
+    check_expr(range.lo, scope, subject)
+    require_assignable(range.lo, subject)
+    check_expr(range.hi, scope, subject)
+    require_assignable(range.hi, subject)
+    let lo = eval_required(range.lo, scope).bits
+    let hi = eval_required(range.hi, scope).bits
+    if not label_before(lo, hi, signed)
+        fail(label.pos, "this range is empty: a range excludes its end, so 1..4 covers 1, 2 and 3")
+    for r in ranges
+        if label_before(lo, r.hi, signed) and label_before(r.lo, hi, signed)
+            fail(label.pos, "this range overlaps a range before it")
+    for s in seen.entries
+        if s.live() and not label_before(s.id as i64, lo, signed) and label_before(s.id as i64, hi, signed)
+            fail(label.pos, "this range covers a case already covered")
+    ranges.push(LabelRange(lo, hi))
+    range.ty = subject
 
 fn free_map(m: *Map)
     if m.buckets != null

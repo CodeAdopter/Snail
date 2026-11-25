@@ -359,6 +359,24 @@ gives a value:
 `let h = match kind` with arms `Pine: 16.0` and `Birch, Cedar: 13.0`. Only the chosen arm is
 evaluated, and an `else` is required unless every enum member is named.
 
+An arm's label is `label: statement` on one line, or the label alone with the arm's block indented
+on the lines below it. A label may be a range of integers or characters, `lo..hi`, which like
+every range excludes `hi`:
+
+```snail
+match index
+    0: read_pieces(field)
+    1..4: read_meta(field)          # 1, 2 and 3
+    else: return false
+
+match c
+    '0'..'9' + 1: skip_squares(c - '0')
+    'a'..'z' + 1, 'A'..'Z' + 1: place(c)
+```
+
+Labels and ranges may not overlap, and a range may not be empty. An enum's cases are named, not
+given as a range. In a `switch` a range becomes a C case range.
+
 ### defer and with
 
 `defer stmt` runs `stmt` however its block is left (falling off the end, `return`, `break` or
