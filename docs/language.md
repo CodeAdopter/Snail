@@ -304,6 +304,8 @@ then passed in parameter order.
 - `for bit in mask` iterates the set bits of an unsigned integer, lowest first, as `int` (or the
   position type of a `@bits` set).
 - `for x in array`, `for i, x in array` iterate arrays, slices and lists, with an optional index.
+- `for c in text`, `for i, c in text` iterate the bytes of a `str` as `u8`, so text beyond ASCII
+  yields its UTF-8 bytes. A `cstr` is not measured; loop over `str(text)`.
 - `for (x, y, size) in [(24.0, 70.0, 1.4), (34.0, 58.0, 0.8)]` unpacks tuples.
 - `@unroll` on the line before a `for` asks clang to unroll the loop fully when its trip count is
   known at compile time. A small array indexed by the loop variable, such as a GPU thread's
