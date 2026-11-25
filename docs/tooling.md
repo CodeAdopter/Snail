@@ -164,7 +164,22 @@ once, not once per copy.
 
 ## Editor support
 
-`editor/vscode` contains syntax highlighting for VS Code, which `tools/install` installs (see the
-README). Reload the VS Code window after installing.
+`editor/vscode` is the VS Code extension, which `tools/install` installs (see the README). Reload
+the VS Code window after installing. It has syntax highlighting and a Run button.
 `editor/vscode/examples/highlighting.snail` is a runnable program that contains every kind of
 token the highlighting colors.
+
+The Run button is the Snail spiral in the editor title bar. It shows in every tab of a workspace
+that holds a `snail.toml`, and on `.snail` files anywhere. A click saves the edited `.snail` and
+`.toml` files and runs `snailc run` in a terminal panel:
+
+| Active tab | What runs |
+|---|---|
+| A file with a `snail.toml` at or above its folder | That project, the nearest `snail.toml`, as `snailc` finds it |
+| A `.snail` file with no `snail.toml` above it | That file by itself |
+| Anything else (a preview, a chat panel) | The project run last; else the workspace's `snail.toml`; else a choice of them |
+
+Alt+click runs the release build (`-c release --no-pgo`). A new run stops the project's previous
+one first, so a program waiting for input doesn't pile up. The terminal takes the keyboard, so a
+program reading stdin (a UCI engine) can be typed to. The `snail.compilerPath` setting names
+another `snailc`. **Snail: Run Snail Project** in the command palette does the same.
