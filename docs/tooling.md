@@ -160,7 +160,9 @@ C:\chess\src\fen.snail:16:23: error: unknown name 'postition_str'
     |                       ^^^^^^^^^^^^^
 ```
 
-The first line never changes form, so editors and tools can read it. On a terminal the error, the gutter and the carets are
+The first line never changes form, so editors and tools can read it: VS Code's terminal opens the
+file at the line and column when the path is clicked, and the extension lists the error in the
+Problems panel (see Editor support). On a terminal the error, the gutter and the carets are
 colored; output to a pipe or file is plain. `NO_COLOR` set to any value turns colors off
 ([no-color.org](https://no-color.org)); `SNAIL_COLOR=1` forces them on and `SNAIL_COLOR=0` off.
 
@@ -179,7 +181,7 @@ colored; output to a pipe or file is plain. `NO_COLOR` set to any value turns co
 ## Editor support
 
 `editor/vscode` is the VS Code extension, which `tools/install` installs (see the README). Reload
-the VS Code window after installing. It has syntax highlighting and a Run button.
+the VS Code window after installing. It has syntax highlighting, a Run button and check on save.
 `editor/vscode/examples/highlighting.snail` is a runnable program that contains every kind of
 token the highlighting colors.
 
@@ -197,3 +199,10 @@ Alt+click runs the release build (`-c release --no-pgo`). A new run stops the pr
 one first, so a program waiting for input doesn't pile up. The terminal takes the keyboard, so a
 program reading stdin (a UCI engine) can be typed to. The `snail.compilerPath` setting names
 another `snailc`. **Snail: Run Snail Project** in the command palette does the same.
+
+Check on save runs `snailc check` for a project whenever one of its `.snail` files or its
+`snail.toml` is saved, and once when the first of them is opened. Its errors and notes appear in
+the Problems panel and as underlines on the name each one names; clicking a problem opens the file
+at it. A check sees the files as saved, covers the files `main` reaches through `use` lines (a
+file the program does not use yet is not checked), and replaces a check still running for the
+same project. `snail.checkOnSave` turns it off.

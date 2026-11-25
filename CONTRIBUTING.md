@@ -14,7 +14,7 @@ to build and test it, and the conventions every change follows.
 | `tools/` | Snail programs for developing Snail: `test`, `install`, `profile`. |
 | `tests/` | Regression tests (see `tests/README.md`). |
 | `examples/` | Example programs for learning Snail, from easy to hard (see `examples/README.md`). |
-| `editor/vscode/` | The VS Code extension: syntax highlighting and a Run button. |
+| `editor/vscode/` | The VS Code extension: syntax highlighting, a Run button and check on save. |
 | `docs/` | Documentation; `docs/dependencies.md` lists every external requirement and non-Snail file. |
 
 The compiler is organized by subsystem. Each file covers one topic and begins with a header
