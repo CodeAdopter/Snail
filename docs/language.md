@@ -316,6 +316,10 @@ then passed in parameter order.
   (9, 6, 3, 0). The step is an integer evaluated once, before the loop; a constant step must be
   positive, and any other step that is not positive stops the program with its line. A stepped
   range never forms a value past its end, so a `u8` loop up to 255 cannot wrap.
+- `where cond` runs only the passes whose condition holds: `for item in items where item.active`.
+  The condition sees the loop's variables, including an index and unpacked names, and is
+  evaluated once per pass. `reverse`, `step` and `where` may follow a sequence in any order, and
+  none of them is reserved.
 - `for (x, y, size) in [(24.0, 70.0, 1.4), (34.0, 58.0, 0.8)]` unpacks tuples.
 - `@unroll` on the line before a `for` asks clang to unroll the loop fully when its trip count is
   known at compile time. A small array indexed by the loop variable, such as a GPU thread's
