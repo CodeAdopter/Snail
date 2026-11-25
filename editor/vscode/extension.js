@@ -28,6 +28,7 @@ const reported = new Map();     // target key -> the file URIs its last check re
 const checking = new Map();     // target key -> the snailc check process in flight
 const pending = new Map();      // target key -> the timer of a check about to start
 let missingCompiler = false;    // shown once when snailc cannot be started
+let serverHooked = false;       // the server's event handlers and providers are registered
 
 function activate(context) {
     context.subscriptions.push(
@@ -46,7 +47,15 @@ function activate(context) {
             }
         }),
     );
-    if (vscode.workspace.getConfiguration('snail').get('languageServer', true)) startServer(context);
+    // A problem starting the server must not stop the rest of the extension from activating; check
+    // on save then reports instead.
+    if (vscode.workspace.getConfiguration('snail').get('languageServer', true)) {
+        try {
+            startServer(context);
+        } catch (e) {
+            console.error('snail: the language server did not start:', e);
+        }
+    }
     for (const d of vscode.workspace.textDocuments) scheduleCheck(d, true);
     // The button shows in every tab of a Snail workspace (snail.hasProject), and on .snail files
     // anywhere.
@@ -311,8 +320,9 @@ function startServer(context) {
         for (const d of vscode.workspace.textDocuments) if (isServerDocument(d)) opened(d);
     });
 
-    if (context.snailServerHooked) return;
-    context.snailServerHooked = true;
+    // A restart reuses the handlers. They are tracked here, not on context, which VS Code seals.
+    if (serverHooked) return;
+    serverHooked = true;
     context.subscriptions.push(
         vscode.workspace.onDidOpenTextDocument((d) => { if (server.running && isServerDocument(d)) opened(d); }),
         vscode.workspace.onDidChangeTextDocument((e) => { if (server.running && isServerDocument(e.document)) changed(e.document); }),
