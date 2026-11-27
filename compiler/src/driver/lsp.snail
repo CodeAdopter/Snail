@@ -31,6 +31,7 @@ struct LspDoc
 
 struct LspProject
     target: Text        # what lsp_analyze is given: a project folder, or a lone .snail file
+    library: Text       # the library a lone file belongs to, mounted for its analysis, or empty
     index: Text         # the R, S and I lines of the last analysis that checked
     reported: Text      # the paths given diagnostics by the last analysis, one per line
     analyzed: bool
@@ -362,9 +363,17 @@ fn lsp_open_doc(uri: str) -> *LspDoc
     return d
 
 # What analyze is run for to cover path: the folder of the nearest snail.toml above it, or the
-# file by itself.
-fn lsp_target_for(path: str, into: *Text)
+# file by itself. A file below a library.toml that comes before any snail.toml belongs to that
+# library, which is mounted for the analysis (library). The library's file of its own name, as
+# game/game.snail, is analyzed when it has one, since it loads every file of the library and the
+# files may refer to each other's names without use lines; otherwise the file by itself.
+fn lsp_target_for(path: str, into: *Text, library: *Text)
     into.clear()
+    lsp_library_for(path, library)
+    if library.len > 0
+        let main = combine(library.view(), cat2(file_name_of(library.view()), ".snail"))
+        into.add(file_exists(main) ? main : path)
+        return
     var dir = directory_name(path)
     loop
         if file_exists(combine(dir, "snail.toml"))
@@ -375,19 +384,36 @@ fn lsp_target_for(path: str, into: *Text)
         dir = up
     into.add(path)
 
+# The folder of the library path belongs to: that of the nearest library.toml above it, when no
+# snail.toml comes first; else empty.
+fn lsp_library_for(path: str, into: *Text)
+    into.clear()
+    var dir = directory_name(path)
+    loop
+        if file_exists(combine(dir, "snail.toml")): return
+        if file_exists(combine(dir, "library.toml"))
+            into.add(dir)
+            return
+        let up = directory_name(dir)
+        if up.len == 0 or up == dir: return
+        dir = up
+
 fn lsp_project_for(path: str) -> *LspProject
     var target: Text
-    lsp_target_for(path, &target)
-    let p = lsp_project_of(target.view())
+    var library: Text
+    lsp_target_for(path, &target, &library)
+    let p = lsp_project_of(target.view(), library.view())
     target.free_all()
+    library.free_all()
     return p
 
-# The project analyze is run for with this target, made on first use.
-fn lsp_project_of(target: str) -> *LspProject
+# The project analyze is run for with this target and library, made on first use.
+fn lsp_project_of(target: str, library: str) -> *LspProject
     for p in lsp_projects
-        if lsp_same_file(p.target.view(), target): return p
+        if lsp_same_file(p.target.view(), target) and p.library.view() == library: return p
     let p = new LspProject
     p.target.add(target)
+    p.library.add(library)
     lsp_projects.push(p)
     return p
 
@@ -457,9 +483,13 @@ fn lsp_add_file(path: str, text: str)
     lsp_input.ch('\n')
 
 # Runs snailc analyze for the project with lsp_input on its stdin, and keeps what it prints in
-# lsp_output.
+# lsp_output. A file of a library is analyzed with that library mounted, which mounts the
+# libraries its library.toml names.
 fn lsp_run_analysis(p: *LspProject)
-    let command = command_line(self_path(), ["analyze", p.target.view()])
+    let library = p.library.view()
+    var command = ""
+    if library.len > 0: command = command_line(self_path(), ["analyze", "--lib", library, p.target.view()])
+    else: command = command_line(self_path(), ["analyze", p.target.view()])
     var result: *u8 = null
     var errors: *u8 = null
     var result_len: i64 = 0
@@ -489,7 +519,10 @@ fn lsp_analyze(p: *LspProject)
     # analyzed by itself. That analysis reuses lsp_output, so p.index is read here, not text.
     for d in lsp_docs
         if d.open and d.project == p and not lsp_uses(p.index.view(), d.path.view())
-            let alone = lsp_project_of(d.path.view())
+            var library: Text
+            lsp_library_for(d.path.view(), &library)
+            let alone = lsp_project_of(d.path.view(), library.view())
+            library.free_all()
             if alone != p
                 d.project = alone
                 lsp_analyze(alone)
