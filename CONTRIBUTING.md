@@ -11,6 +11,7 @@ to build and test it, and the conventions every change follows.
 | `runtime/` | C prelude embedded into every generated program. |
 | `lib/base/` | Support library shared by the compiler and the tools; `c/sys.h` is its system interface, with a Win32 and a POSIX side. |
 | `lib/cuda/` | An optional library for NVIDIA GPUs through the CUDA driver API. |
+| `lib/game/` | Windows, input, shapes, text, images and sound for 2D games, over `sdl3` and `math` (see `docs/game.md`). |
 | `lib/sdl3/` | SDL 3 bindings, headers and the SDL library for Windows and Linux (see `lib/sdl3/README.md`). |
 | `lib/math/` | Vectors, matrices, colors, random numbers, noise, springs and collision for games (see `docs/math.md`). |
 | `tools/` | Snail programs for developing Snail: `test`, `install`, `profile`. |

@@ -1,0 +1,62 @@
+# Sounds from WAV files, played over each other. Each play takes one of a fixed set of SDL audio
+# streams, which SDL mixes on the default playback device; a stream is free once it has played
+# everything given to it. With every stream busy, the oldest sound playing is cut short.
+
+use sdl3
+use game/window
+
+const SoundStreams = 16
+
+struct Sound
+    data: *u8
+    length: u32
+    spec: SDL_AudioSpec
+
+struct Audio
+    device: SDL_AudioDeviceID
+    streams: [SoundStreams]*SDL_AudioStream
+    specs: [SoundStreams]SDL_AudioSpec
+    next: int                   # where to look for a free stream first
+    failed: bool                # no playback device opened; play then does nothing
+
+extend Window
+    # Loads a WAV file. A file that cannot be read stops the game with a message naming it.
+    fn sound(path: str) -> Sound
+        var s: Sound
+        if not SDL_LoadWAV("{path}", &s.spec, &s.data, &s.length)
+            panic("cannot load the sound {path}: {str(SDL_GetError())}")
+        return s
+
+    # Plays s from the start, at volume from 0 (silent) to 1 (as recorded) or more.
+    fn play(s: Sound, volume: f32 = 1.0)
+        if audio.failed: return
+        if audio.device == 0
+            if not SDL_InitSubSystem(SDL_INIT_AUDIO)
+                audio.failed = true
+                return
+            audio.device = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, null)
+            if audio.device == 0
+                audio.failed = true
+                return
+        var k = -1
+        for step in 0..SoundStreams
+            let i = (audio.next + step) % SoundStreams
+            if audio.streams[i] == null or SDL_GetAudioStreamQueued(audio.streams[i]) == 0
+                k = i
+                break
+        if k < 0: k = audio.next
+        audio.next = (k + 1) % SoundStreams
+        var stream = audio.streams[k]
+        let was = audio.specs[k]
+        let same = (stream != null and was.format == s.spec.format and was.channels == s.spec.channels and
+            was.freq == s.spec.freq)
+        if not same
+            if stream != null: SDL_DestroyAudioStream(stream)
+            stream = SDL_CreateAudioStream(&s.spec, null)
+            if stream == null: return
+            SDL_BindAudioStream(audio.device, stream)
+            audio.streams[k] = stream
+            audio.specs[k] = s.spec
+        SDL_ClearAudioStream(stream)
+        SDL_SetAudioStreamGain(stream, volume)
+        SDL_PutAudioStreamData(stream, s.data as *void, s.length as int)

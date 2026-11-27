@@ -1,0 +1,154 @@
+# Making games
+
+`lib/game` opens a window, reads the keyboard, mouse and gamepad, and draws shapes, text and
+images, with sound. It runs on SDL (`lib/sdl3`), which comes with `snailc`, so a game builds and
+runs with nothing else installed, on Windows and Linux.
+
+## A square that moves
+
+```
+snailc init mygame
+cd mygame
+```
+
+Add the library to `snail.toml`:
+
+```toml
+libs = ["game"]
+```
+
+and put this in `main.snail`:
+
+```snail
+use game
+
+fn main()
+    var win = window("My game", 1280, 720)
+    var player = win.center
+    while win.frame()
+        player += win.move * 300.0 * win.dt
+        win.square(player, 40.0, rgb(250, 200, 60))
+```
+
+`snailc run` opens the window. W, A, S and D, the arrow keys or a gamepad move the square, and
+Escape or closing the window quits.
+
+- `window(title, width, height)` opens a window `width` by `height` drawing units big. Resizing it
+  scales the picture to fit.
+- `while win.frame()` runs once per frame, 60 or more times a second. Each pass shows what the one
+  before drew, clears the window, and reads the input. It returns false once the window closes.
+- `win.move` is the direction the player is steering in, no longer than 1. Multiplied by a speed
+  and by `win.dt`, the seconds since the last frame, it moves the same distance every second
+  however fast the computer is.
+- (0, 0) is the top-left corner, and y points down.
+
+## A small game
+
+Enemies that come at the player, and a score:
+
+```snail
+use game
+
+struct Enemy
+    pos: Vec2
+    speed: f32
+
+fn main()
+    var win = window("Snail Survivors", 1280, 720)
+    var rng = Rng.seeded(1)
+    var player = win.center
+    var enemies: [..]Enemy
+    var spawn: f32 = 0.0
+    var score = 0
+
+    while win.frame()
+        player += win.move * 300.0 * win.dt
+
+        # A new enemy every half second, somewhere on a circle around the player.
+        spawn -= win.dt
+        if spawn <= 0.0
+            enemies.push(Enemy(player + rng.direction() * 700.0, rng.range(60.0, 120.0)))
+            spawn = 0.5
+
+        for ref e in enemies
+            e.pos = e.pos.move_toward(player, e.speed * win.dt)
+
+        # Clicking an enemy removes it; one that reaches the player ends the game.
+        var i = enemies.len - 1
+        while i >= 0
+            if win.clicked(MouseLeft) and enemies[i].pos.distance(win.mouse) < 20.0
+                enemies.swap_remove(i)
+                score += 1
+            elif enemies[i].pos.distance(player) < 30.0
+                win.quit()
+            i -= 1
+
+        for e in enemies
+            win.circle(e.pos, 16.0, rgb(220, 70, 70))
+        win.square(player, 30.0, rgb(250, 200, 60))
+        win.text(16.0, 16.0, "score {score}")
+```
+
+`examples/games/survivors` grows this into a full game with weapons, experience and levels.
+
+## The window
+
+| | |
+|---|---|
+| `win.frame()` | The frame loop; false once the window is closed, Escape is pressed or `win.quit()` was called |
+| `win.dt`, `win.time`, `win.frames`, `win.fps` | Seconds since the previous frame (at most 0.1), since the window opened, frames shown, frames a second |
+| `win.width`, `win.height`, `win.size`, `win.center` | The drawing area |
+| `win.background` | The color each frame starts with |
+| `win.quit_on_escape` | Whether Escape quits (true) |
+| `win.camera`, `win.zoom`, `win.look_at(p)` | The world position at the top-left corner, the scale, and centering the view on `p` |
+| `win.to_screen(p)`, `win.to_world(p)` | Between world and screen positions |
+
+## Input
+
+| | |
+|---|---|
+| `win.down(W)`, `win.pressed(Space)`, `win.released(Enter)` | A key held, gone down this frame, or come up this frame |
+| `win.move` | Steering from W, A, S, D, the arrows, the d-pad and the left stick, no longer than 1 |
+| `win.mouse`, `win.mouse_world` | The mouse on the screen, and where it points in the world |
+| `win.clicked(MouseLeft)`, `win.mouse_held(MouseRight)` | Mouse buttons |
+| `win.input.wheel` | Wheel turns this frame |
+| `win.input.pad_held(South)`, `win.input.pad_pressed(Start)`, `win.input.pad_axis(RightX)`, `win.input.stick` | The first gamepad plugged in |
+
+Keys are named by their place on the keyboard: `A` to `Z`, `Num0` to `Num9`, `Space`, `Enter`,
+`Escape`, `Tab`, `Backspace`, `Left`, `Right`, `Up`, `Down`, `LeftShift`, `LeftCtrl`, `F1` to
+`F12` and the rest in `lib/game/keys.snail`. Gamepad buttons are named by position: `South` is A
+on an Xbox pad and Cross on a PlayStation pad.
+
+## Drawing
+
+Shapes and images are placed in the world and seen through the camera; text is placed on the
+screen, over the world.
+
+| | |
+|---|---|
+| `win.square(center, size, color)`, `win.box(center, size, color)` | Filled squares and rectangles, centered |
+| `win.rect(x, y, w, h, color)`, `win.rect_outline(...)` | Rectangles from their top-left corner |
+| `win.circle(center, radius, color)`, `win.circle_outline(...)` | Circles |
+| `win.line(a, b, color)` | A line |
+| `win.text(x, y, text)`, `win.text(x, y, text, color, size)` | Text on the screen in an 8 by 8 pixel font, `size` times as large (2) |
+| `win.text_at(pos, text)` | Text in the world, centered on `pos` |
+| `win.image("player.png")`, `win.sprite(img, center, scale, angle, flip, tint)` | Images from PNG or BMP files, moved, scaled, turned, mirrored and tinted |
+
+Colors come from `rgb(r, g, b)` and `rgba(r, g, b, a)`, each from 0 to 255, or
+`Color.hex(0x336699)`; `color.with_alpha(0.5)` makes one see-through.
+
+## Sound
+
+```snail
+let hit = win.sound("hit.wav")
+win.play(hit)               # or win.play(hit, 0.5) at half the volume
+```
+
+Sounds are WAV files. Up to 16 play at once; a seventeenth cuts the oldest short.
+
+## Everything else
+
+`use game` also brings in all of [lib/math](math.md): vectors, colors, random numbers (`Rng`),
+noise, springs and easing, shapes and collision tests, and a spatial grid for finding what is
+near a point among many enemies. Underneath is SDL itself (`lib/sdl3`), whose every function a
+game can call, through `win.renderer` and `win.sdl`, for what `lib/game` does not cover.

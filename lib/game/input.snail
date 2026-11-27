@@ -1,0 +1,121 @@
+# Keyboard, mouse and gamepad state for one frame. Window.frame feeds it SDL's events, so a key
+# tapped and let go between two frames still counts as pressed in the second; key repeats from
+# holding a key down are not presses. The first gamepad plugged in is the one read.
+
+use math/vec2
+use sdl3
+use game/keys
+
+struct Input
+    key_down: [KeyCount]bool
+    key_pressed: [KeyCount]bool
+    key_released: [KeyCount]bool
+    mouse: Vec2                 # where the mouse is, in the window's drawing coordinates
+    mouse_down: [8]bool
+    mouse_pressed: [8]bool
+    mouse_released: [8]bool
+    wheel: f32                  # wheel turns this frame: positive away from the player
+    pad: *SDL_Gamepad
+    pad_down: [PadButtonCount]bool
+    pad_before: [PadButtonCount]bool
+
+    # Forgets the presses and releases of the previous frame.
+    fn begin_frame()
+        for ref k in key_pressed
+            k = false
+        for ref k in key_released
+            k = false
+        for ref b in mouse_pressed
+            b = false
+        for ref b in mouse_released
+            b = false
+        wheel = 0.0
+
+    fn handle(e: *SDL_Event)
+        let t = e.type
+        if t == SDL_EVENT_KEY_DOWN as u32 or t == SDL_EVENT_KEY_UP as u32
+            let code = e.key.scancode as int
+            if code < 0 or code >= KeyCount or e.key.repeat: return
+            if e.key.down
+                key_down[code] = true
+                key_pressed[code] = true
+            else
+                key_down[code] = false
+                key_released[code] = true
+        elif t == SDL_EVENT_MOUSE_BUTTON_DOWN as u32 or t == SDL_EVENT_MOUSE_BUTTON_UP as u32
+            let b = e.button.button as int
+            if b >= 8: return
+            mouse_down[b] = e.button.down
+            if e.button.down: mouse_pressed[b] = true
+            else: mouse_released[b] = true
+        elif t == SDL_EVENT_MOUSE_WHEEL as u32
+            wheel += e.wheel.y
+        elif t == SDL_EVENT_GAMEPAD_ADDED as u32
+            if pad == null: pad = SDL_OpenGamepad(e.gdevice.which)
+        elif t == SDL_EVENT_GAMEPAD_REMOVED as u32
+            if pad != null and SDL_GetGamepadID(pad) == e.gdevice.which
+                SDL_CloseGamepad(pad)
+                pad = null
+
+    # Reads what events do not carry: where the mouse is now, and the gamepad's buttons.
+    fn end_events(renderer: *SDL_Renderer)
+        var wx: f32 = 0.0
+        var wy: f32 = 0.0
+        SDL_GetMouseState(&wx, &wy)
+        var x: f32 = 0.0
+        var y: f32 = 0.0
+        SDL_RenderCoordinatesFromWindow(renderer, wx, wy, &x, &y)
+        mouse = Vec2(x, y)
+        pad_before = pad_down
+        for i in 0..PadButtonCount
+            pad_down[i] = pad != null and SDL_GetGamepadButton(pad, i as SDL_GamepadButton)
+
+    # Held down now.
+    fn down(k: Key) -> bool
+        return key_down[k as int]
+
+    # Went down since the previous frame.
+    fn pressed(k: Key) -> bool
+        return key_pressed[k as int]
+
+    # Came up since the previous frame.
+    fn released(k: Key) -> bool
+        return key_released[k as int]
+
+    fn mouse_held(b: MouseButton) -> bool
+        return mouse_down[b as int]
+
+    fn clicked(b: MouseButton) -> bool
+        return mouse_pressed[b as int]
+
+    fn pad_held(b: PadButton) -> bool
+        return pad_down[b as int]
+
+    fn pad_pressed(b: PadButton) -> bool
+        return pad_down[b as int] and not pad_before[b as int]
+
+    # An axis from -1 to 1 (triggers from 0 to 1), 0 without a gamepad.
+    fn pad_axis(a: PadAxis) -> f32
+        if pad == null: return 0.0
+        return SDL_GetGamepadAxis(pad, a as SDL_GamepadAxis) as f32 / 32767.0
+
+    # The left stick, with the small movements of a stick at rest ignored.
+    fn stick() -> Vec2
+        let v = Vec2(pad_axis(LeftX), pad_axis(LeftY))
+        let l = v.length
+        if l < 0.2: return Vec2(0.0, 0.0)
+        return v * (min(1.0, (l - 0.2) / 0.8) / l)
+
+    # Which way the player is steering: W, A, S and D, the arrow keys, the gamepad's d-pad and its
+    # left stick, as a direction no longer than 1, so moving diagonally is not faster. y points
+    # down the screen.
+    fn move() -> Vec2
+        var x: f32 = 0.0
+        var y: f32 = 0.0
+        if down(A) or down(Left) or pad_held(DpadLeft): x -= 1.0
+        if down(D) or down(Right) or pad_held(DpadRight): x += 1.0
+        if down(W) or down(Up) or pad_held(DpadUp): y -= 1.0
+        if down(S) or down(Down) or pad_held(DpadDown): y += 1.0
+        let keys = Vec2(x, y)
+        if x != 0.0 or y != 0.0: return keys.normalized
+        return stick()
