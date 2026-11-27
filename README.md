@@ -158,6 +158,14 @@ snailc build -c release hello.snail
 
 ### Projects
 
+`snailc init` starts one:
+
+```
+snailc init hello                  # hello/snail.toml and hello/main.snail
+cd hello
+snailc run
+```
+
 A project keeps its settings in a `snail.toml` next to its sources:
 
 ```toml

@@ -35,7 +35,7 @@ alter the generated code.
 | `stream/` | `base/stream`: files read, written, appended, sought and mapped, and a child program's output read as a stream; mounts `lib/base` by name. |
 
 `tools/test` also runs every program in `examples/` against its saved output (see
-`examples/README.md`).
+`examples/README.md`), and `snailc init` in a temporary folder, whose new project must run.
 
 Some suites run in temporary folders: universal builds with embedded files, and profile-guided
 builds whose training run reads standard input.

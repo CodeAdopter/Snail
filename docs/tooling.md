@@ -7,6 +7,7 @@ project files, libraries and build configurations.
 
 | Command | Purpose |
 |---|---|
+| `snailc init [folder]` | Start a project in `folder` (default: the current folder, created if missing): a `snail.toml`, a `main.snail` that prints a greeting, and a `.gitignore` for `build/`. Refuses a folder that already holds a `snail.toml` or `main.snail`. |
 | `snailc build [options] [target]` | Build an executable. A debug build unless `-c release`. |
 | `snailc run [options] [target] [args...]` | Build, then run the program with `args`. |
 | `snailc serve [options] [target] [args...]` | Release build, then run `<exe> serve [args...]` from the executable's folder. |
