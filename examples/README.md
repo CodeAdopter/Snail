@@ -85,7 +85,8 @@ full speed: `snailc run -c release examples/hard/regex.snail`.
 ## Games
 
 Games open a window and use [`lib/game`](../docs/game.md); play them with the keyboard or a
-gamepad.
+gamepad. `snailc init --example <name>` copies one into a folder of your own, and an installed
+`snailc` has them too, so this works without the repository.
 
 | Example | What it does | Snail you'll meet |
 |---|---|---|

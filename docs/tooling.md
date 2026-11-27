@@ -9,6 +9,7 @@ project files, libraries and build configurations.
 |---|---|
 | `snailc setup [--no-path] [--no-editor]` | Ready this `snailc` where it was unpacked: add its folder to the user `PATH` (on Linux, print the line to add), report the clang it builds with and the libraries that came with it, and install the VS Code extension that came with it. Exits 1 when no clang is found. |
 | `snailc init [--game] [folder]` | Start a project in `folder` (default: the current folder, created if missing): a `snail.toml`, a `main.snail` that prints a greeting, and a `.gitignore` for `build/`. With `--game`, the project mounts `lib/game` and opens a window with a square the arrow keys move (see [game.md](game.md)). Refuses a folder that already holds a `snail.toml` or `main.snail`. |
+| `snailc init --example [name] [folder]` | Copy an example game that came with `snailc`, such as `survivors`, into `folder` (default: a new folder named after it), ready to run and change. Without a name, list them. An installed `snailc` keeps them in `share/snail/examples`; one built in the Snail repository uses `examples/games`. |
 | `snailc build [options] [target]` | Build an executable. A debug build unless `-c release`. |
 | `snailc run [options] [target] [args...]` | Build, then run the program with `args`. |
 | `snailc serve [options] [target] [args...]` | Release build, then run `<exe> serve [args...]` from the executable's folder. |

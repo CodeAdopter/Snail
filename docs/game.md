@@ -86,6 +86,7 @@ fn main()
 ```
 
 `examples/games/survivors` grows this into a full game with weapons, experience and levels.
+`snailc init --example survivors` copies it into a folder of your own to play and change.
 
 ## The window
 

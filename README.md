@@ -179,7 +179,8 @@ snailc run
 ```
 
 `snailc init --game mygame` starts a game instead: a window with a square the arrow keys move,
-ready to grow into a game with [lib/game](docs/game.md).
+ready to grow into a game with [lib/game](docs/game.md). `snailc init --example survivors` copies
+a whole example game to play and change.
 
 A project keeps its settings in a `snail.toml` next to its sources:
 
