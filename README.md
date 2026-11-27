@@ -178,6 +178,9 @@ cd hello
 snailc run
 ```
 
+`snailc init --game mygame` starts a game instead: a window with a square the arrow keys move,
+ready to grow into a game with [lib/game](docs/game.md).
+
 A project keeps its settings in a `snail.toml` next to its sources:
 
 ```toml

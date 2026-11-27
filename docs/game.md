@@ -7,17 +7,13 @@ runs with nothing else installed, on Windows and Linux.
 ## A square that moves
 
 ```
-snailc init mygame
+snailc init --game mygame
 cd mygame
+snailc run
 ```
 
-Add the library to `snail.toml`:
-
-```toml
-libs = ["game"]
-```
-
-and put this in `main.snail`:
+`snailc init --game` writes a `snail.toml` that mounts the library (`libs = ["game"]`) and a
+`main.snail` like this one:
 
 ```snail
 use game
@@ -30,8 +26,8 @@ fn main()
         win.square(player, 40.0, rgb(250, 200, 60))
 ```
 
-`snailc run` opens the window. W, A, S and D, the arrow keys or a gamepad move the square, and
-Escape or closing the window quits.
+The window opens with a square that W, A, S and D, the arrow keys or a gamepad move. Escape or
+closing the window quits.
 
 - `window(title, width, height)` opens a window `width` by `height` drawing units big. Resizing it
   scales the picture to fit.
