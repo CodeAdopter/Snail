@@ -83,6 +83,10 @@ static __attribute__((unused)) i64 sn_list_empty(void)
 // every build.
 #define sn_list_remove(l, i) ({ __auto_type sn_l_ = (l); i64 sn_at_ = sn_check((i), sn_l_->len); __typeof__(*sn_l_->ptr) sn_r_ = sn_l_->ptr[sn_at_]; memmove(&sn_l_->ptr[sn_at_], &sn_l_->ptr[sn_at_ + 1], (size_t)(sn_l_->len - sn_at_ - 1) * sizeof(*sn_l_->ptr)); sn_l_->len--; sn_r_; })
 
+// swap_remove: removes item i by moving the last item into its place, and yields it. Constant
+// time, but the order of the items changes. The index is checked in every build.
+#define sn_list_swap_remove(l, i) ({ __auto_type sn_l_ = (l); i64 sn_at_ = sn_check((i), sn_l_->len); __typeof__(*sn_l_->ptr) sn_r_ = sn_l_->ptr[sn_at_]; sn_l_->ptr[sn_at_] = sn_l_->ptr[sn_l_->len - 1]; sn_l_->len--; sn_r_; })
+
 // reserve: ensures capacity for n items without changing the length.
 #define sn_list_reserve(l, n) ({ __auto_type sn_l_ = (l); i64 sn_need_ = (i64)(n); if (sn_need_ > sn_l_->cap) sn_list_grow((void **)&sn_l_->ptr, &sn_l_->cap, (i64)sizeof(*sn_l_->ptr), sn_need_); (void)0; })
 
