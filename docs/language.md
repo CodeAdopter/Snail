@@ -314,6 +314,11 @@ then passed in parameter order.
 - `for bit in mask` iterates the set bits of an unsigned integer, lowest first, as `int` (or the
   position type of a `@bits` set).
 - `for x in array`, `for i, x in array` iterate arrays, slices and lists, with an optional index.
+  The item is a copy. `for ref x in xs` (or `for i, ref x in xs`) names each item where it is
+  stored instead, so `x.hp -= 1` or `x = Enemy(...)` changes the item itself, as through a `ref`
+  parameter. It needs items that may be changed, as `xs[i] = v` does: any slice's or list's, or an
+  array's when the array is a `var`. A list's items move when it grows, so a loop that pushes onto
+  the list it walks must not keep using its `ref` item afterward.
 - `for c in text`, `for i, c in text` iterate the bytes of a `str` as `u8`, so text beyond ASCII
   yields its UTF-8 bytes. A `cstr` is not measured; loop over `str(text)`.
 - `reverse` after the sequence walks the same items last first, without copying or reversing
