@@ -128,8 +128,10 @@ snailc-<version>-x86_64-windows\bin\snailc setup      # on Linux: snailc-<versio
 shell's startup file), checks that clang is installed and recent enough, and installs the VS Code
 extension when VS Code is present. Open a new terminal afterward. `--no-path` and `--no-editor`
 skip those steps. Without the `PATH` step, `snailc` runs from its full path just the same. Beside
-`bin/snailc`, the archive holds the libraries that come with Snail in `lib/snail` (`base`, `math` and
-`cuda`), which a program mounts by name: `libs = ["math"]` in its `snail.toml`.
+`bin/snailc`, the archive holds the libraries that come with Snail in `lib/snail` (`base`, `math`, `sdl3` and
+`cuda`), which a program mounts by name: `libs = ["math"]` in its `snail.toml`. `sdl3` is
+[SDL 3](lib/sdl3/README.md), with the SDL library itself for Windows and Linux: windows, input,
+audio, 2D rendering and the GPU API, with nothing else to install.
 
 ### Building from source
 
