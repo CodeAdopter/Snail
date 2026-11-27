@@ -7,9 +7,12 @@
 # functions of a type named before the dot; alone, the locals in scope, the fields of the method's
 # struct, and every global name and built-in function. analyze then prints one line per item:
 #
-#   C label kind detail
+#   C label kind detail doc
 #
-# kind is the LSP CompletionItemKind; detail is the item's type or signature.
+# kind is the LSP CompletionItemKind; detail is the item's type or signature (for a struct type, its
+# fields as a constructor takes them: Vec2(x: f32, y: f32)); doc is the declaration's comment, or
+# empty. The language server also reads the signature of a call's function from these lines, for
+# parameter hints.
 
 use base/mem
 use base/text
@@ -35,22 +38,38 @@ struct CompletionItem
     label: str
     kind: int
     detail: str
+    doc: str
 
 var completion_wanted: bool         # the analysis is for completion (a C record came first)
 var completion_items: [..]CompletionItem
 var completion_labels: Map          # the labels recorded, so a name is offered once
 
-fn offer(label: str, kind: int, detail: str)
+fn offer(label: str, kind: int, detail: str, doc: str = "")
     if completion_labels.has(label): return
     completion_labels.add(label)
-    completion_items.push(CompletionItem(label, kind, detail))
+    completion_items.push(CompletionItem(label, kind, detail, doc))
+
+fn fn_doc(f: *FnSym) -> str
+    return f.decl != null ? doc_comment(f.decl.pos) : ""
 
 fn offer_methods(methods: *Map, statics: bool)
     for k in 0..methods.entries.len
         let s = &methods.entries[k]
         if not s.live(): continue
         let f = s.ptr as *FnSym
-        if f.is_static == statics: offer(f.name, KindMethod, fn_signature(f))
+        if f.is_static == statics: offer(f.name, KindMethod, fn_signature(f), fn_doc(f))
+
+# A type as completion shows it: a struct by its fields, as its constructor takes them.
+fn type_detail(t: *Ty) -> str
+    if t.kind != KStruct: return "type"
+    var d: Text
+    d.add((t as *StructTy).type_name)
+    d.ch('(')
+    for i, f in (t as *StructTy).fields
+        if i > 0: d.add(", ")
+        d.add(cat3(f.name, ": ", ty_name(f.ty)))
+    d.ch(')')
+    return d.done()
 
 # What may follow a dot after a value or type of type t.
 fn complete_members(t: *Ty)
@@ -106,16 +125,22 @@ fn complete_names(scope: *Scope)
             offer(l.name, KindVariable, ty_name(l.ty))
             i -= 1
         s = s.parent
+    # Inside a method, the struct's fields and methods are named without self.
     let owner = owner_struct(scope)
     if owner != null
         for f in owner.fields
             offer(f.name, KindField, ty_name(f.ty))
+        offer_methods(&owner.methods, false)
+        offer_methods(&owner.methods, true)
     for k in 0..ck.functions.entries.len
         let e = &ck.functions.entries[k]
-        if e.live(): offer(e.key, KindFunction, fn_signature(e.ptr as *FnSym))
+        if e.live(): offer(e.key, KindFunction, fn_signature(e.ptr as *FnSym), fn_doc(e.ptr as *FnSym))
     for k in 0..ck.types.entries.len
         let e = &ck.types.entries[k]
-        if e.live(): offer(e.key, (e.ptr as *Ty).kind == KEnum ? KindEnum : KindStruct, "type")
+        if not e.live(): continue
+        let t = e.ptr as *NamedTy
+        let doc = t.decl != null ? doc_comment(t.decl.pos) : ""
+        offer(e.key, (t as *Ty).kind == KEnum ? KindEnum : KindStruct, type_detail(t as *Ty), doc)
     for k in 0..ck.globals.entries.len
         let e = &ck.globals.entries[k]
         if e.live(): offer(e.key, KindVariable, ty_name((e.ptr as *GlobalSym).ty))
@@ -135,4 +160,5 @@ fn write_completion()
         add_text(item.label)
         add_number(item.kind)
         add_text(item.detail)
+        add_text(item.doc)
         analysis.ch('\n')

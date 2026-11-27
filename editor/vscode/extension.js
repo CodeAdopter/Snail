@@ -7,8 +7,8 @@
 //
 // The language server: `snailc lsp`, reached through a client of the Language Server Protocol
 // written here, so the extension needs no packages. It reports errors and hints as code is typed
-// and answers hover, go to definition, the outline, inlay hints and completion (the fields and
-// methods after a dot, and the names in scope).
+// and answers hover, go to definition, the outline, inlay hints, completion (the fields and
+// methods after a dot, and the names in scope) and parameter hints while a call is typed.
 //
 // Check on save, used when the language server is turned off or cannot start: saving or opening a
 // .snail file or snail.toml runs `snailc check` for its project and shows its errors and notes in
@@ -353,6 +353,7 @@ function startServer(context) {
         vscode.languages.registerDocumentSymbolProvider(SnailFiles, { provideDocumentSymbols: symbolsOf }),
         vscode.languages.registerInlayHintsProvider(SnailFiles, { provideInlayHints: hintsOf }),
         vscode.languages.registerCompletionItemProvider(SnailFiles, { provideCompletionItems: completionsAt }, '.'),
+        vscode.languages.registerSignatureHelpProvider(SnailFiles, { provideSignatureHelp: signatureAt }, '(', ','),
         { dispose: stopServer },
     );
 }
@@ -477,16 +478,84 @@ async function hoverAt(d, p) {
     return new vscode.Hover(new vscode.MarkdownString(r.contents.value), r.range ? toRange(r.range) : undefined);
 }
 
-// LSP numbers completion kinds from 1, VS Code from 0.
+// LSP numbers completion kinds from 1, VS Code from 0. A function or method that takes arguments is
+// inserted with a placeholder for each, named as its parameter, which Tab moves between, and the
+// parameter hints are shown; one that takes none is inserted by name, as Snail reads a method
+// without arguments like a field. Nothing is added when a '(' already follows the name.
 async function completionsAt(d, p) {
     flush(d);
     const r = await request('textDocument/completion', position(d, p));
     if (!r || !r.items) return undefined;
+    const word = d.getWordRangeAtPosition(p);
+    const after = d.lineAt(p.line).text.slice(word ? word.end.character : p.character);
+    const callFollows = after.trimStart().startsWith('(');
     return r.items.map((i) => {
         const item = new vscode.CompletionItem(i.label, (i.kind ?? 1) - 1);
         item.detail = i.detail;
+        if (i.documentation) item.documentation = new vscode.MarkdownString(i.documentation.value);
+        const callable = i.kind === 2 || i.kind === 3;
+        const names = callable ? parameterNames(i.detail) : [];
+        if (names.length > 0 && !callFollows) {
+            const holes = names.map((n, k) => `\${${k + 1}:${n}}`).join(', ');
+            item.insertText = new vscode.SnippetString(`${i.label}(${holes})`);
+            item.command = { command: 'editor.action.triggerParameterHints', title: 'Parameter hints' };
+        }
         return item;
     });
+}
+
+// The parameter names of a signature such as "fn Window.square(center: Vec2, size: f32)": the
+// parameter list is the first '(' outside the compile-time parameters' brackets, to its match. A
+// parameter's own type may hold parentheses and arrows, as extern fn(u64) -> *void does.
+function parameterNames(signature) {
+    if (!signature) return [];
+    let open = -1;
+    let depth = 0;
+    for (let k = 0; k < signature.length && open < 0; k++) {
+        if (signature[k] === '[') depth++;
+        else if (signature[k] === ']') depth--;
+        else if (signature[k] === '(' && depth === 0) open = k;
+    }
+    if (open < 0) return [];
+    let close = open;
+    depth = 0;
+    for (; close < signature.length; close++) {
+        if (signature[close] === '(') depth++;
+        else if (signature[close] === ')' && --depth === 0) break;
+    }
+    if (close >= signature.length) return [];
+    const inside = signature.slice(open + 1, close);
+    const names = [];
+    let start = 0;
+    depth = 0;
+    for (let k = 0; k <= inside.length; k++) {
+        const c = inside[k];
+        if (c === '(' || c === '[') depth++;
+        else if (c === ')' || c === ']') depth--;
+        else if (k === inside.length || (c === ',' && depth === 0)) {
+            const part = inside.slice(start, k).trim().replace(/^ref /, '');
+            const colon = part.indexOf(':');
+            if (colon > 0) names.push(part.slice(0, colon).trim());
+            start = k + 1;
+        }
+    }
+    return names;
+}
+
+async function signatureAt(d, p) {
+    flush(d);
+    const r = await request('textDocument/signatureHelp', position(d, p));
+    if (!r || !r.signatures || r.signatures.length === 0) return undefined;
+    const help = new vscode.SignatureHelp();
+    help.signatures = r.signatures.map((s) => {
+        const info = new vscode.SignatureInformation(s.label,
+            s.documentation ? new vscode.MarkdownString(s.documentation.value) : undefined);
+        info.parameters = (s.parameters ?? []).map((q) => new vscode.ParameterInformation(q.label));
+        return info;
+    });
+    help.activeSignature = r.activeSignature ?? 0;
+    help.activeParameter = r.activeParameter ?? 0;
+    return help;
 }
 
 async function definitionAt(d, p) {

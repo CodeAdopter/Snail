@@ -1,0 +1,249 @@
+# Completion and parameter hints for the language server (driver/lsp.snail). Both analyze a copy
+# of the document in which one name, the one being typed or the function being called, is replaced
+# by the marker of tools/completion.snail; the analysis prints what may stand there as C lines.
+#
+# Completion offers those items. Parameter hints (signature help) find the innermost call open at
+# the cursor, look up the called function's signature among the items, and count the commas typed
+# so far to tell which parameter is next. Positions count bytes, which match the editor's UTF-16
+# columns on ASCII lines.
+
+use base/mem
+use base/text
+use driver/lsp
+use tools/completion
+
+# The deepest nesting of brackets parameter hints follow, and the lines above the cursor they look
+# back over for the start of a call.
+const HintDepth = 64
+const HintLines = 20
+
+fn lsp_name_byte(c: u8) -> bool
+    return c == '_' or c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c >= '0' and c <= '9'
+
+# The byte offset of the request's position in text, and the start and end of its line.
+fn lsp_cursor(params: str, text: str) -> (i64, i64, i64)
+    let position = lsp_json_member(params, "position")
+    let line = lsp_json_int(lsp_json_member(position, "line"))
+    let character = lsp_json_int(lsp_json_member(position, "character"))
+    var line_start: i64 = 0
+    var l: i64 = 0
+    while l < line and line_start < text.len
+        if text[line_start] == '\n': l += 1
+        line_start += 1
+    var line_end = line_start
+    while line_end < text.len and text[line_end] != '\n'
+        line_end += 1
+    return min(line_start + character, line_end), line_start, line_end
+
+# Analyzes the project with the document's bytes start..end replaced by the completion marker and
+# then closers, and the other open documents as they are; the C lines land in lsp_output.
+fn lsp_analyze_marked(d: *LspDoc, p: *LspProject, start: i64, end: i64, closers: str = "")
+    let text = d.text.view()
+    lsp_patched.clear()
+    lsp_patched.add(text[0..start])
+    lsp_patched.add(CompletionMarker)
+    lsp_patched.add(closers)
+    lsp_patched.add(text[end..text.len])
+    lsp_input.clear()
+    lsp_input.add("C\n")
+    for other in lsp_docs
+        if not other.open: continue
+        lsp_add_file(other.path.view(), other == d ? lsp_patched.view() : other.text.view())
+    lsp_run_analysis(p)
+
+# Completion at the request's position: the name around the cursor, whole, is replaced.
+fn lsp_completion(id: str, params: str)
+    let (d, p) = lsp_request_doc(params)
+    if d == null
+        lsp_reply_null(id)
+        return
+    let text = d.text.view()
+    let (cursor, line_start, line_end) = lsp_cursor(params, text)
+    var start = cursor
+    while start > line_start and lsp_name_byte(text[start - 1])
+        start -= 1
+    var end = cursor
+    while end < line_end and lsp_name_byte(text[end])
+        end += 1
+    lsp_analyze_marked(d, p, start, end)
+
+    lsp_begin_result(id)
+    lsp_out.add("{{\"isIncomplete\":false,\"items\":[")
+    let result = lsp_output.view()
+    var at: i64 = 0
+    var first = true
+    loop
+        let (c, found) = lsp_next_record(result, &at, 'C')
+        if not found: break
+        if not first: lsp_out.ch(',')
+        first = false
+        lsp_out.add("{{\"label\":")
+        lsp_unescape(lsp_field(c, 1), &lsp_scratch_text)
+        lsp_json_text(&lsp_out, lsp_scratch_text.view())
+        lsp_out.add(",\"kind\":")
+        lsp_out.add_int(lsp_field_int(c, 2))
+        lsp_out.add(",\"detail\":")
+        lsp_unescape(lsp_field(c, 3), &lsp_scratch_text)
+        lsp_json_text(&lsp_out, lsp_scratch_text.view())
+        lsp_add_documentation(lsp_field(c, 4))
+        lsp_out.ch('}')
+    lsp_out.add("]}}")
+    lsp_end_result()
+
+# Adds ,"documentation":{markdown} for a C line's escaped doc field, when it has one.
+fn lsp_add_documentation(escaped: str)
+    if escaped.len == 0: return
+    lsp_out.add(",\"documentation\":{{\"kind\":\"markdown\",\"value\":")
+    lsp_unescape(escaped, &lsp_scratch_text)
+    lsp_json_text(&lsp_out, lsp_scratch_text.view())
+    lsp_out.ch('}')
+
+# Parameter hints at the request's position. The text from up to HintLines lines above the cursor
+# is read forward, past strings and comments, to find the innermost '(' still open at the cursor
+# and the commas written in it at its own depth. The name before that '(' (past a compile-time
+# argument list in brackets, as in alloc[i32](n)) is the function. Its signature comes from a
+# completion analysis of a copy in which the call, from that name to the end of the cursor's line,
+# is replaced by the marker, and the brackets still open around it are closed: only the function
+# has to be resolved, and its half-typed arguments might not parse.
+fn lsp_signature_help(id: str, params: str)
+    let (d, p) = lsp_request_doc(params)
+    if d == null
+        lsp_reply_null(id)
+        return
+    let text = d.text.view()
+    let (cursor, line_start, line_end) = lsp_cursor(params, text)
+    var from = line_start
+    var lines_back = 0
+    while from > 0 and lines_back < HintLines
+        from -= 1
+        while from > 0 and text[from - 1] != '\n'
+            from -= 1
+        lines_back += 1
+
+    var opens: [HintDepth]i64 = undefined     # where each open bracket is
+    var parens: [HintDepth]bool = undefined   # whether it is '(' rather than '['
+    var commas: [HintDepth]int = undefined
+    var depth = 0
+    var k = from
+    while k < cursor
+        let c = text[k]
+        if c == '"' or c == '\''
+            # A string or character literal; an unterminated one at the cursor gives no hint.
+            k += 1
+            while k < cursor and text[k] != c and text[k] != '\n'
+                if text[k] == '\\': k += 1
+                k += 1
+            if k >= cursor
+                lsp_reply_null(id)
+                return
+        elif c == '#'
+            while k < cursor and text[k] != '\n'
+                k += 1
+            continue
+        elif c == '(' or c == '['
+            if depth < HintDepth
+                opens[depth] = k
+                parens[depth] = c == '('
+                commas[depth] = 0
+            depth += 1
+        elif (c == ')' or c == ']') and depth > 0
+            depth -= 1
+        elif c == ',' and depth > 0 and depth <= HintDepth
+            commas[depth - 1] += 1
+        k += 1
+    if depth == 0 or depth > HintDepth or not parens[depth - 1]
+        lsp_reply_null(id)
+        return
+
+    var name_end = opens[depth - 1]
+    if name_end > 0 and text[name_end - 1] == ']'
+        var nesting = 0
+        while name_end > 0
+            name_end -= 1
+            if text[name_end] == ']': nesting += 1
+            elif text[name_end] == '['
+                nesting -= 1
+                if nesting == 0: break
+    var name_start = name_end
+    while name_start > 0 and lsp_name_byte(text[name_start - 1])
+        name_start -= 1
+    if name_start == name_end
+        lsp_reply_null(id)
+        return
+    let name = text[name_start..name_end]
+    var closers: Text
+    var open = depth - 2
+    while open >= 0
+        closers.ch(parens[open] ? ')' : ']')
+        open -= 1
+    lsp_analyze_marked(d, p, name_start, line_end, closers.view())
+    closers.free_all()
+
+    # The item named like the function, with a parameter list in its detail.
+    let result = lsp_output.view()
+    var at: i64 = 0
+    loop
+        let (c, found) = lsp_next_record(result, &at, 'C')
+        if not found: break
+        if lsp_field(c, 1) != name: continue
+        lsp_unescape(lsp_field(c, 3), &lsp_scratch_text)
+        let label = lsp_scratch_text.view()
+        if index_of(label, '(') < 0: break
+        lsp_begin_result(id)
+        lsp_out.add("{{\"signatures\":[{{\"label\":")
+        lsp_json_text(&lsp_out, label)
+        lsp_out.add(",\"parameters\":[")
+        lsp_add_parameter_ranges(label)
+        lsp_out.ch(']')
+        let doc = lsp_field(c, 4)
+        lsp_add_documentation(doc)
+        lsp_out.add("}],\"activeSignature\":0,\"activeParameter\":")
+        lsp_out.add_int(commas[depth - 1])
+        lsp_out.ch('}')
+        lsp_end_result()
+        return
+    lsp_reply_null(id)
+
+# The parameters of a signature such as "fn Window.square(center: Vec2, size: f32)" as LSP label
+# ranges, [start, end] within it. The parameter list is the first '(' outside the compile-time
+# parameters' brackets, to its match; it is split at the commas outside any brackets, since a
+# parameter's own type may hold them, as extern fn(u64, u64) -> *void does.
+fn lsp_add_parameter_ranges(label: str)
+    var open: i64 = -1
+    var nesting = 0
+    for i in 0..label.len
+        let c = label[i]
+        if c == '[': nesting += 1
+        elif c == ']': nesting -= 1
+        elif c == '(' and nesting == 0
+            open = i
+            break
+    if open < 0: return
+    var close = open
+    nesting = 0
+    while close < label.len
+        if label[close] == '(': nesting += 1
+        elif label[close] == ')'
+            nesting -= 1
+            if nesting == 0: break
+        close += 1
+    if close >= label.len or close == open + 1: return
+    var start = open + 1
+    nesting = 0
+    var first = true
+    for i in open + 1..close + 1
+        let c = label[i]
+        if (c == '(' or c == '[') and i < close: nesting += 1
+        elif (c == ')' or c == ']') and i < close: nesting -= 1
+        elif i == close or c == ',' and nesting == 0
+            var s = start
+            while s < i and label[s] == ' '
+                s += 1
+            if not first: lsp_out.ch(',')
+            first = false
+            lsp_out.add("{{\"label\":[")
+            lsp_out.add_int(s)
+            lsp_out.ch(',')
+            lsp_out.add_int(i)
+            lsp_out.add("]}")
+            start = i + 1
