@@ -82,6 +82,15 @@ full speed: `snailc run -c release examples/hard/regex.snail`.
 | [c_interop](features/c_interop.snail) | Calling `qsort`, `strtol` and `toupper` from C |
 | [gpu_kernel](features/gpu_kernel/main.snail) | A million Collatz chains in a `@kernel` on an NVIDIA GPU (or the CPU without one), then twice as fast with a bit trick |
 
+## Games
+
+Games open a window and use [`lib/game`](../docs/game.md); play them with the keyboard or a
+gamepad.
+
+| Example | What it does | Snail you'll meet |
+|---|---|---|
+| [survivors](games/survivors/main.snail) | Beetles crawl in from every side; your shell shoots by itself; level up and pick upgrades | `use game`, the game loop, a following camera, `for ref`, `swap_remove`, a `SpatialGrid` |
+
 ## Adding an example
 
 - One program per file, or a folder with a `snail.toml` for a program in several files. Keep it
@@ -95,3 +104,6 @@ full speed: `snailc run -c release examples/hard/regex.snail`.
   with the problem, the idea, a **You'll see** list and a **Run it** line, like the others.
 - Save the output next to it with LF line endings, as `name.out` (or `expected.out` in a
   folder). `snailc run tools/test` builds and runs every example and compares the output exactly.
+- A game goes in `games/`, as a folder whose `snail.toml` mounts `game`. It prints nothing, so it
+  has no output file: `tools/test` runs it for 600 frames without a screen and checks that it
+  ends without an error.

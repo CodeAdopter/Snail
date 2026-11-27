@@ -1,0 +1,255 @@
+# Snail Survivors
+#
+# Walk around a big meadow while snail-eating beetles crawl in from every side. You don't aim:
+# your shell fires magic bolts at the nearest beetle by itself. Beetles leave glowing seeds behind;
+# collect enough and you level up and pick an upgrade. How long can you last?
+#
+#   W A S D or the arrow keys (or a gamepad) to move
+#   1, 2, 3 to pick an upgrade when you level up
+#   R to start again, Escape to quit
+#
+# You'll see:
+#   - `use game`: a window, input, shapes and text, with all of lib/math
+#   - `while win.frame()`, the game loop, and `win.dt` to move the same speed on any computer
+#   - a camera that follows the player around a world bigger than the screen
+#   - `for ref`, to change things in a list where they are
+#   - `swap_remove`, to drop dead beetles quickly (the order of a list of beetles doesn't matter)
+#   - a `SpatialGrid`, so a bolt only checks the beetles near it, not all of them
+#   - text with {values} in it handed straight to `win.text`
+#
+# Run it:  snailc run examples/games/survivors
+
+use game
+
+struct Beetle
+    pos: Vec2
+    hp: f32
+    speed: f32
+    size: f32
+
+struct Bolt
+    pos: Vec2
+    vel: Vec2
+    life: f32               # seconds left before it fizzles out
+
+struct Seed
+    pos: Vec2
+
+# Numbers that float up from a hit and fade away.
+struct Popup
+    pos: Vec2
+    text_value: int
+    age: f32
+
+# Everything about one run of the game, so starting again is just making a new one.
+struct Run
+    player: Vec2
+    hp: f32 = 100.0
+    speed: f32 = 220.0
+    fire_every: f32 = 0.6   # seconds between bolts
+    damage: f32 = 10.0
+    bolts_at_once: int = 1
+    level: int = 1
+    xp: int
+    xp_needed: int = 5
+    kills: int
+    time: f32
+    fire_timer: f32
+    spawn_timer: f32
+    hurt_timer: f32         # after being bitten, a short time when beetles can't bite again
+    choosing: bool          # leveled up: waiting for an upgrade to be picked
+    over: bool
+
+const Upgrades = ["faster bolts", "harder bolts", "one more bolt", "quicker feet"]
+
+fn main()
+    var win = window("Snail Survivors", 1280, 720)
+    win.background = rgb(34, 52, 38)
+    var rng = Rng.seeded(2026)
+    var run = Run(player: Vec2(0.0, 0.0))
+    var beetles: [..]Beetle
+    var bolts: [..]Bolt
+    var seeds: [..]Seed
+    var popups: [..]Popup
+    var grid = SpatialGrid.of(64.0)
+    var near: [..]int
+    var offered: [3]int
+
+    while win.frame()
+        if run.over and win.pressed(R)
+            run = Run(player: Vec2(0.0, 0.0))
+            beetles.clear()
+            bolts.clear()
+            seeds.clear()
+            popups.clear()
+        let playing = not run.over and not run.choosing
+        let dt = playing ? win.dt : 0.0
+        run.time += dt
+
+        # ---- The player ---------------------------------------------------------------------
+        run.player += win.move * run.speed * dt
+        run.hurt_timer -= dt
+
+        # ---- Beetles: more of them, and tougher, as time goes on ----------------------------
+        run.spawn_timer -= dt
+        if run.spawn_timer <= 0.0
+            let toughness = 1.0 + run.time / 60.0
+            let big = rng.chance(0.15)
+            let pos = run.player + rng.direction() * 760.0      # just outside the screen
+            let hp = (big ? 60.0 : 18.0) * toughness
+            beetles.push(Beetle(pos, hp, big ? 55.0 : rng.range(80.0, 120.0), big ? 26.0 : 14.0))
+            run.spawn_timer = max(0.08, 0.7 - run.time / 120.0)
+
+        for ref b in beetles
+            b.pos = b.pos.move_toward(run.player, b.speed * dt)
+
+        # Beetles push each other apart a little, so they don't pile into one spot.
+        grid.clear()
+        for i, b in beetles
+            grid.add(i, b.pos)
+        for i, b in beetles
+            near.clear()
+            grid.query(b.pos, b.size * 2.0, &near)
+            for j in near
+                if j != i
+                    beetles[i].pos += circle_push(b.pos, b.size, beetles[j].pos, beetles[j].size) * 0.5
+
+        # ---- Shooting: bolts fly at the nearest beetle --------------------------------------
+        run.fire_timer -= dt
+        if run.fire_timer <= 0.0 and beetles.len > 0
+            let target = grid.nearest(run.player, 600.0)
+            if target >= 0
+                let aim = (beetles[target].pos - run.player).normalized
+                for k in 0..run.bolts_at_once
+                    let spread = (k as f32 - (run.bolts_at_once - 1) as f32 * 0.5) * 0.18
+                    bolts.push(Bolt(run.player, aim.rotated(spread) * 520.0, 1.2))
+                run.fire_timer = run.fire_every
+
+        var i = bolts.len - 1
+        while i >= 0
+            bolts[i].pos += bolts[i].vel * dt
+            bolts[i].life -= dt
+            near.clear()
+            grid.query(bolts[i].pos, 24.0, &near)
+            var hit = false
+            for j in near
+                if not hit and circles_overlap(bolts[i].pos, 6.0, beetles[j].pos, beetles[j].size)
+                    beetles[j].hp -= run.damage
+                    popups.push(Popup(beetles[j].pos, run.damage as int, 0.0))
+                    hit = true
+            if hit or bolts[i].life <= 0.0: bolts.swap_remove(i)
+            i -= 1
+
+        # Beetles with no hp left turn into seeds. Walking backwards, a beetle moved into a
+        # removed one's place has already been looked at.
+        i = beetles.len - 1
+        while i >= 0
+            if beetles[i].hp <= 0.0
+                seeds.push(Seed(beetles[i].pos))
+                beetles.swap_remove(i)
+                run.kills += 1
+            elif playing and run.hurt_timer <= 0.0 and beetles[i].pos.distance(run.player) < beetles[i].size + 14.0
+                run.hp -= 10.0
+                run.hurt_timer = 0.5
+                if run.hp <= 0.0: run.over = true
+            i -= 1
+
+        # ---- Seeds drift to the player once close, and fill up the experience bar ----------
+        i = seeds.len - 1
+        while i >= 0
+            let d = seeds[i].pos.distance(run.player)
+            if d < 120.0: seeds[i].pos = seeds[i].pos.move_toward(run.player, 400.0 * dt)
+            if d < 16.0
+                seeds.swap_remove(i)
+                run.xp += 1
+                if run.xp >= run.xp_needed
+                    run.xp -= run.xp_needed
+                    run.level += 1
+                    run.xp_needed += 4
+                    run.choosing = true
+                    # Three different upgrades: shuffle the list of them, then offer the first three.
+                    var order = [0, 1, 2, 3]
+                    for k in 0..3
+                        let pick = k + rng.below((order.len - k) as u32) as int
+                        let held = order[k]
+                        order[k] = order[pick]
+                        order[pick] = held
+                        offered[k] = order[k]
+            i -= 1
+
+        if run.choosing
+            for k in 0..3
+                if win.pressed(k == 0 ? Num1 : k == 1 ? Num2 : Num3)
+                    match offered[k]
+                        0: run.fire_every *= 0.8
+                        1: run.damage += 6.0
+                        2: run.bolts_at_once += 1
+                        else: run.speed += 30.0
+                    run.choosing = false
+
+        for ref p in popups
+            p.age += win.dt
+            p.pos.y -= 40.0 * win.dt
+        i = popups.len - 1
+        while i >= 0
+            if popups[i].age > 0.6: popups.swap_remove(i)
+            i -= 1
+
+        # ---- Drawing: the world first, through the camera ----------------------------------
+        win.look_at(run.player)
+        draw_meadow(&win)
+        for s in seeds
+            win.circle(s.pos, 5.0, rgb(140, 255, 160))
+        for b in beetles
+            win.circle(b.pos, b.size, rgb(90, 40, 30))
+            win.circle(b.pos + Vec2(0.0, -b.size * 0.5), b.size * 0.45, rgb(150, 70, 50))
+        for b in bolts
+            win.circle(b.pos, 6.0, rgb(255, 240, 140))
+        let flash = run.hurt_timer > 0.0 and fract(run.time * 10.0) < 0.5
+        win.circle(run.player, 16.0, flash ? rgb(255, 255, 255) : rgb(230, 170, 90))
+        win.circle(run.player, 8.0, rgb(160, 100, 50))
+        for p in popups
+            win.text_at(p.pos, "{p.text_value}", rgb(255, 255, 255).with_alpha(1.0 - p.age / 0.6))
+
+        # ---- Then the screen on top: bars, numbers and messages ----------------------------
+        bar(&win, 16.0, 16.0, run.hp / 100.0, rgb(220, 60, 60))
+        bar(&win, 16.0, 40.0, run.xp as f32 / run.xp_needed as f32, rgb(120, 220, 140))
+        let seconds = run.time as int
+        win.text(300.0, 16.0, "level {run.level}   beetles {run.kills}   {seconds / 60}:{seconds % 60:02d}")
+        if run.choosing
+            win.screen_box(win.center, Vec2(560.0, 200.0), rgba(0, 0, 0, 200))
+            win.text_centered(290.0, "Level up! Pick one:", rgb(255, 230, 120), 3.0)
+            for k in 0..3
+                win.text(500.0, 340.0 + k as f32 * 30.0, "{k + 1}  {Upgrades[offered[k]]}")
+        if run.over
+            win.text_centered(320.0, "The beetles got you.", rgb(255, 200, 200), 4.0)
+            win.text_centered(380.0, "press R to try again")
+
+    beetles.free()
+    bolts.free()
+    seeds.free()
+    popups.free()
+    near.free()
+    grid.free_all()
+
+# A bar on the screen that fills from left to right, for health and experience.
+fn bar(win: *Window, x: f32, y: f32, full: f32, c: Color)
+    win.screen_rect(x, y, 240.0, 16.0, rgba(0, 0, 0, 140))
+    win.screen_rect(x, y, 240.0 * saturate(full), 16.0, c)
+
+# Tufts of grass scattered over the visible part of the meadow. Where each tuft grows comes from
+# hashing its cell, so the same tufts are always in the same places without storing any of them.
+fn draw_meadow(win: *Window)
+    let cell: f32 = 48.0
+    let x0 = floor(win.camera.x / cell) as int - 1
+    let y0 = floor(win.camera.y / cell) as int - 1
+    let columns = (win.width / cell) as int + 3
+    let rows = (win.height / cell) as int + 3
+    for cy in y0..y0 + rows
+        for cx in x0..x0 + columns
+            let h = hash2(cx, cy)
+            if h % 3 != 0: continue
+            let offset = Vec2((h >> 8 & 31) as f32, (h >> 16 & 31) as f32)
+            let pos = Vec2(cx as f32 * cell, cy as f32 * cell) + offset
+            let shade = 50 + (h >> 24 & 31) as int
+            win.box(pos, Vec2(3.0, 8.0), rgb(shade, shade + 40, shade))
