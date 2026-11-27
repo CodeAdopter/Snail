@@ -204,8 +204,15 @@ that holds a `snail.toml`, and on `.snail` files anywhere. A click saves the edi
 
 Alt+click runs the release build (`-c release --no-pgo`). A new run stops the project's previous
 one first, so a program waiting for input doesn't pile up. The terminal takes the keyboard, so a
-program reading stdin (a UCI engine) can be typed to. The `snail.compilerPath` setting names
-another `snailc`. **Snail: Run Snail Project** in the command palette does the same.
+program reading stdin (a UCI engine) can be typed to. **Snail: Run Snail Project** in the command
+palette does the same.
+
+The extension finds `snailc` by itself: the one on `PATH`, else the one `snailc setup` installed
+the extension with (recorded beside it, so it works before a changed `PATH` reaches VS Code), else
+`tools/install`'s default location. The `snail.compilerPath` setting names another: `snailc`
+itself, the folder holding it, or the folder a release was unpacked into. When no `snailc` can be
+found, the warning offers **Snail: Locate snailc...**, which takes any of those from a file dialog,
+checks that it runs and saves it as the setting.
 
 ### Language server
 

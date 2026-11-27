@@ -12,6 +12,10 @@
 // Check on save, used when the language server is turned off or cannot start: saving or opening a
 // .snail file or snail.toml runs `snailc check` for its project and shows its errors and notes in
 // the Problems panel, each underlining the name it names.
+//
+// The compiler: snail.compilerPath may name snailc, the folder holding it or the folder a release
+// was unpacked into. Left at its default, the extension finds snailc by itself (compilerPath), and
+// when none is found it offers Snail: Locate snailc, which writes the setting.
 'use strict';
 
 const vscode = require('vscode');
@@ -28,12 +32,15 @@ const reported = new Map();     // target key -> the file URIs its last check re
 const checking = new Map();     // target key -> the snailc check process in flight
 const pending = new Map();      // target key -> the timer of a check about to start
 let missingCompiler = false;    // shown once when snailc cannot be started
+let extensionDir;               // this extension's folder, which snailc setup may record snailc in
 let serverHooked = false;       // the server's event handlers and providers are registered
 
 function activate(context) {
+    extensionDir = context.extensionPath;
     context.subscriptions.push(
         vscode.commands.registerCommand('snail.run', (uri) => run(uri, false)),
         vscode.commands.registerCommand('snail.runRelease', (uri) => run(uri, true)),
+        vscode.commands.registerCommand('snail.locateCompiler', locateCompiler),
     );
     diagnostics = vscode.languages.createDiagnosticCollection('snail');
     context.subscriptions.push(
@@ -118,9 +125,13 @@ async function run(uri, release) {
         return;
     }
     lastTarget = target;
+    const compiler = compilerPath();
+    if (compiler === 'snailc' && !onPath(exeName())) {
+        offerLocate('Snail: snailc is not on PATH, so the project cannot run.');
+        return;
+    }
     await saveSnailFiles();
 
-    const compiler = vscode.workspace.getConfiguration('snail').get('compilerPath') || 'snailc';
     const args = ['run'];
     // A release run skips the profile-guided step a snail.toml may ask for, which trains a
     // second build and is for shipping, not for trying a change.
@@ -211,7 +222,7 @@ function scheduleCheck(document, onlyIfNew) {
 function check(target, key) {
     if (!checkOnSave()) return;
     checking.get(key)?.kill();
-    const compiler = vscode.workspace.getConfiguration('snail').get('compilerPath') || 'snailc';
+    const compiler = compilerPath();
     const args = ['check'];
     if (target.file) args.push(target.file);
     const env = { ...process.env, NO_COLOR: '1' };
@@ -223,7 +234,7 @@ function check(target, key) {
             if (error && error.code === 'ENOENT') {
                 if (!missingCompiler) {
                     missingCompiler = true;
-                    vscode.window.showWarningMessage(`Snail: cannot run '${compiler}' to check the project; set snail.compilerPath.`);
+                    offerLocate(`Snail: cannot run '${compiler}' to check the project.`);
                 }
                 return;
             }
@@ -296,7 +307,7 @@ function isServerDocument(d) {
 }
 
 function startServer(context) {
-    const compiler = vscode.workspace.getConfiguration('snail').get('compilerPath') || 'snailc';
+    const compiler = compilerPath();
     let child;
     try {
         child = childProcess.spawn(compiler, ['lsp'], { windowsHide: true });
@@ -499,6 +510,94 @@ async function hintsOf(d, range) {
 function deactivate() {
     for (const child of checking.values()) child.kill();
     stopServer();
+}
+
+// ---- Finding snailc ------------------------------------------------------------------------------
+
+function exeName() {
+    return process.platform === 'win32' ? 'snailc.exe' : 'snailc';
+}
+
+function onPath(exe) {
+    return (process.env.PATH || '').split(path.delimiter).some((d) => d && fs.existsSync(path.join(d, exe)));
+}
+
+// The snailc to run: a path, or 'snailc' to take it from PATH. A setting other than the default is
+// resolved as snailc itself, the folder holding it, or a release folder with bin/snailc in it.
+// The default takes the snailc on PATH, else the one `snailc setup` installed this extension with
+// (snailc-path.txt beside it), which works before a PATH it changed reaches VS Code, else the one
+// tools/install puts in its default location.
+function compilerPath() {
+    const setting = (vscode.workspace.getConfiguration('snail').get('compilerPath') || '').trim();
+    const exe = exeName();
+    if (setting && setting !== 'snailc') return resolveCompiler(setting, exe) ?? setting;
+    if (onPath(exe)) return 'snailc';
+    for (const candidate of [recordedCompiler(), ...installLocations(exe)]) {
+        if (candidate && fs.existsSync(candidate)) return candidate;
+    }
+    return 'snailc';
+}
+
+function resolveCompiler(setting, exe) {
+    const given = setting.startsWith('~') ? path.join(require('os').homedir(), setting.slice(1)) : setting;
+    for (const candidate of [given, path.join(given, exe), path.join(given, 'bin', exe), `${given}.exe`]) {
+        try {
+            if (fs.statSync(candidate).isFile()) return candidate;
+        } catch {
+            // not this one
+        }
+    }
+    return undefined;
+}
+
+function recordedCompiler() {
+    if (!extensionDir) return undefined;
+    try {
+        return fs.readFileSync(path.join(extensionDir, 'snailc-path.txt'), 'utf8').trim();
+    } catch {
+        return undefined;
+    }
+}
+
+function installLocations(exe) {
+    if (process.platform === 'win32') {
+        const local = process.env.LOCALAPPDATA;
+        return local ? [path.join(local, 'Programs', 'Snail', 'bin', exe)] : [];
+    }
+    return [path.join(require('os').homedir(), '.local', 'bin', exe)];
+}
+
+function offerLocate(message) {
+    vscode.window.showWarningMessage(message, 'Locate snailc...').then((choice) => {
+        if (choice) locateCompiler();
+    });
+}
+
+// Snail: Locate snailc. Accepts snailc itself, its folder or a release folder, checks that it runs,
+// and saves it as the user's snail.compilerPath.
+async function locateCompiler() {
+    const picked = await vscode.window.showOpenDialog({
+        canSelectFiles: true,
+        canSelectFolders: true,
+        canSelectMany: false,
+        openLabel: 'Use this snailc',
+        title: 'snailc, the folder holding it, or the folder a Snail release was unpacked into',
+    });
+    if (!picked || picked.length === 0) return;
+    const found = resolveCompiler(picked[0].fsPath, exeName());
+    if (!found) {
+        vscode.window.showErrorMessage(`Snail: no ${exeName()} in ${picked[0].fsPath} or its bin folder.`);
+        return;
+    }
+    childProcess.execFile(found, ['version'], { windowsHide: true }, async (error, stdout) => {
+        if (error) {
+            vscode.window.showErrorMessage(`Snail: ${found} did not run: ${error.message}`);
+            return;
+        }
+        await vscode.workspace.getConfiguration('snail').update('compilerPath', found, vscode.ConfigurationTarget.Global);
+        missingCompiler = false;
+        vscode.window.showInformationMessage(`Snail: using ${stdout.trim()} at ${found}. Reload the window to restart the language server with it.`);
+    });
 }
 
 module.exports = { activate, deactivate };
