@@ -116,6 +116,18 @@ release build.
 
 ### Build options
 
+`build`, `run` and `serve` report each step on standard error, with how long it took, so the
+lines never mix with the program's own output; on a terminal the step names are colored:
+
+```
+   Checking  mygame: 23 files                                    7 ms
+  Compiling  debug: 1 of 2 parts, linked                       194 ms
+    Running  mygame
+```
+
+A build that finds nothing changed reports `Fresh` and starts the program at once. `-q` (or
+`--quiet`) turns the lines off.
+
 These override `snail.toml`.
 
 | Option | Effect |
@@ -136,6 +148,7 @@ These override `snail.toml`.
 | `--lib folder` | Mount a library. |
 | `--dxc dxc.exe` | The HLSL compiler for `shader()`. |
 | `--gpu-arch sm_NN,...` | The NVIDIA architectures `@kernel` code is compiled for (default `sm_75,sm_80`, see [gpu.md](gpu.md)). |
+| `-q`, `--quiet` | No step lines on standard error; errors are still reported. |
 
 ### Universal builds
 
