@@ -8,7 +8,7 @@ libs = ["sdl3"]
 ```
 
 ```snail
-use sdl3/sdl
+use sdl3
 
 fn main()
     SDL_Init(SDL_INIT_VIDEO)
@@ -33,7 +33,7 @@ under the zlib license (`LICENSE.txt`), which allows shipping it with a program.
 
 | Path | What it is |
 |---|---|
-| `sdl.snail` | The bindings, written by `snailc bind` (see below); do not edit by hand |
+| `sdl3.snail` | The bindings, written by `snailc bind` (see below); do not edit by hand |
 | `include/SDL3/` | The SDL 3.4.18 headers |
 | `windows/SDL3.dll`, `windows/SDL3.lib` | SDL 3.4.18 for x86-64 Windows and its import library |
 | `linux/libSDL3.so.0` | SDL 3.4.18 for x86-64 Linux |
@@ -61,7 +61,7 @@ systems also provide) and ALSA for audio, Vulkan and OpenGL for the GPU API and 
 From this folder:
 
 ```
-snailc bind SDL3/SDL.h --prefix SDL_ --prefix SDLK_ -I include -o sdl.snail
+snailc bind SDL3/SDL.h --prefix SDL_ --prefix SDLK_ -I include -o sdl3.snail
 ```
 
 Run on Windows, the bindings also declare SDL's Windows-only functions; a declaration a program

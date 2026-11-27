@@ -32,9 +32,10 @@ files and build options, see [tooling.md](tooling.md). For calling C libraries, 
 - A `use` path is resolved from the root of the file it is written in: the main file's folder, or
   the root folder of the library the file belongs to. `use math/vec3` reads `math/vec3.snail`
   from that root, wherever the using file sits. When the first segment names a mounted library,
-  the path continues inside that library: `use engine/gpu/device`. A leading `..` steps above the
-  root (`use ../shared/config`), and a file reached that way resolves its own `use` paths from
-  its own folder.
+  the path continues inside that library: `use engine/gpu/device`. A library's name alone reads the
+  library's file of the same name, when it has one: `use math` reads `math/math.snail`, which uses
+  every file of the library. A leading `..` steps above the root (`use ../shared/config`), and a
+  file reached that way resolves its own `use` paths from its own folder.
 
 ## Values and variables
 

@@ -7,8 +7,7 @@ libs = ["math"]
 ```
 
 ```snail
-use math/vec2
-use math/random
+use math                             # all of it; or one file, as in use math/vec2
 
 fn main()
     var rng = Rng.seeded(7)
