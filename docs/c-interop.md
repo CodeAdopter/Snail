@@ -49,7 +49,9 @@ to link come from `link` and `libpath`.
   captures no variables, so it may be stored anywhere: fields, arrays, globals. A pointer converts
   to one with `as`, `null` is the empty value, and it is called like a function. A Snail function
   (not a method, not one with compile-time parameters or `@nosave`) passes where one is expected,
-  for C callbacks. COM interfaces such as Direct3D 12 are called through their vtables this way:
+  for C callbacks, including where a type named over one is expected, such as a callback bound as
+  `extern type SDL_EventFilter = extern fn(*void, *SDL_Event) -> bool`: `SDL_AddEventWatch(on_event,
+  null)`. COM interfaces such as Direct3D 12 are called through their vtables this way:
   `(com_slot(list, 53) as extern fn(*void, *void, u32, u32))(list, heap, 2, i)`.
 - Keywords that never begin an expression or statement (`type`, `packed`, `init`, `use`,
   `static`, `extern`, `extend`, `struct`, `enum`) may name fields, methods, parameters and locals,
@@ -66,4 +68,9 @@ snailc bind SDL3/SDL.h --prefix SDL_ -I vendor/include -o sdl3.snail
 enums, structs and functions from clang's JSON syntax tree. Constants defined as macros are
 compiled into a small C program that prints their values, so each value is the one the C compiler
 computes. Declarations Snail cannot express, such as functions taking `...`, are skipped and
-listed.
+listed. A function pointer, as a callback typedef or a struct field, becomes an `extern fn` type
+when every part of it has a Snail type, and `*void` otherwise. A flag constant takes the typedef
+its name starts with (`SDL_INIT_VIDEO` is an `SDL_InitFlags`) only when its value fits that type,
+so a `-1` among unsigned flags stays an `int`. The header is read as clang sees it on the machine
+running bind, so bindings written on Windows also declare Windows-only functions; such a
+declaration costs nothing on another platform unless a program calls it.
