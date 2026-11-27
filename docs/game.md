@@ -131,7 +131,9 @@ screen, over the world.
 | `win.circle(center, radius, color)`, `win.circle_outline(...)` | Circles |
 | `win.line(a, b, color)` | A line |
 | `win.text(x, y, text)`, `win.text(x, y, text, color, size)` | Text on the screen in an 8 by 8 pixel font, `size` times as large (2) |
+| `win.text_centered(y, text)`, `win.text_width(text)` | Text centered across the screen, and how wide text is |
 | `win.text_at(pos, text)` | Text in the world, centered on `pos` |
+| `win.screen_rect(x, y, w, h, color)`, `win.screen_box(center, size, color)` | Rectangles on the screen, not moved by the camera: health bars, panels, menus |
 | `win.image("player.png")`, `win.sprite(img, center, scale, angle, flip, tint)` | Images from PNG or BMP files, moved, scaled, turned, mirrored and tinted |
 
 Colors come from `rgb(r, g, b)` and `rgba(r, g, b, a)`, each from 0 to 255, or
@@ -145,6 +147,12 @@ win.play(hit)               # or win.play(hit, 0.5) at half the volume
 ```
 
 Sounds are WAV files. Up to 16 play at once; a seventeenth cuts the oldest short.
+
+## Testing a game
+
+`SNAIL_GAME_FRAMES=600 snailc run` runs a game for 600 frames without a screen or speakers, then
+ends it: a quick check that it starts and runs without an error. `tools/test` runs the games in
+`examples/games` this way.
 
 ## Everything else
 
