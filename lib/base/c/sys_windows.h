@@ -395,9 +395,10 @@ static void snc_set_env(const char *name, int len, const char *value, int value_
 }
 
 // ---- Persistent user environment ---------------------------------------------------------------
-// The user's environment variables are values under HKEY_CURRENT_USER\Environment; the installer
-// adds snailc's folder to PATH there. The compiler does not call these functions, and as they are
-// static clang leaves them out of it, so only a program that calls them needs advapi32 and user32.
+// The user's environment variables are values under HKEY_CURRENT_USER\Environment; snailc setup
+// adds snailc's folder to PATH there. As these functions are static, clang leaves them out of a
+// program that does not call them, so only a program that calls them needs advapi32. user32 is
+// loaded only when the change is announced, so no program loads it at startup for this.
 
 __declspec(dllimport) long __stdcall RegOpenKeyExW(void *key, const snc_wchar *subkey, unsigned long options,
                                                    unsigned long access, void **result);
@@ -406,9 +407,11 @@ __declspec(dllimport) long __stdcall RegQueryValueExW(void *key, const snc_wchar
 __declspec(dllimport) long __stdcall RegSetValueExW(void *key, const snc_wchar *name, unsigned long reserved,
                                                     unsigned long type, const unsigned char *data, unsigned long size);
 __declspec(dllimport) long __stdcall RegCloseKey(void *key);
-__declspec(dllimport) long long __stdcall SendMessageTimeoutW(void *window, unsigned message, unsigned long long wparam,
-                                                              long long lparam, unsigned flags, unsigned timeout,
-                                                              unsigned long long *result);
+__declspec(dllimport) void *__stdcall LoadLibraryA(const char *name);
+__declspec(dllimport) void *__stdcall GetProcAddress(void *module, const char *name);
+typedef long long (__stdcall *snc_send_message_timeout)(void *window, unsigned message, unsigned long long wparam,
+                                                        long long lparam, unsigned flags, unsigned timeout,
+                                                        unsigned long long *result);
 
 // HKEY_CURRENT_USER is the predefined handle 0x80000001, sign-extended to pointer width.
 #define SNC_HKEY_CURRENT_USER ((void *)0xFFFFFFFF80000001ULL)
@@ -465,9 +468,12 @@ static int snc_set_user_env(const char *name, int len, const char *value, int va
 // programs they start see the new values. A window that does not respond within 5 s is skipped.
 static void snc_environment_changed(void)
 {
+    void *user32 = LoadLibraryA("user32.dll");
+    snc_send_message_timeout send = user32 ? (snc_send_message_timeout)GetProcAddress(user32, "SendMessageTimeoutW") : 0;
+    if (!send) return;
     unsigned long long result = 0;
     // 0xFFFF is HWND_BROADCAST, 0x001A WM_SETTINGCHANGE and 0x0002 SMTO_ABORTIFHUNG.
-    SendMessageTimeoutW((void *)0xFFFF, 0x001A, 0, (long long)L"Environment", 0x0002, 5000, &result);
+    send((void *)0xFFFF, 0x001A, 0, (long long)L"Environment", 0x0002, 5000, &result);
 }
 
 static int snc_pid(void) { return (int)GetCurrentProcessId(); }

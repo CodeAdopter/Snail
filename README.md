@@ -118,9 +118,18 @@ for 44 runnable programs that teach it step by step, from FizzBuzz to a regex en
 
 Download the archive for Windows or Linux from the
 [releases page](https://github.com/CodeAdopter/Snail/releases), extract it into a folder of its
-own, and put its `bin` folder on your `PATH`. Beside `bin/snailc`, the archive holds the libraries
-that come with Snail in `lib/snail` (`base` and `cuda`), which a program mounts by name:
-`libs = ["cuda"]` in its `snail.toml`.
+own, and run its `snailc` once with `setup`:
+
+```
+snailc-<version>-x86_64-windows\bin\snailc setup      # on Linux: snailc-<version>-x86_64-linux/bin/snailc setup
+```
+
+`setup` adds the `bin` folder to your user `PATH` (on Linux it prints the line to add to your
+shell's startup file), checks that clang is installed and recent enough, and installs the VS Code
+extension when VS Code is present. Open a new terminal afterward. `--no-path` and `--no-editor`
+skip those steps. Without the `PATH` step, `snailc` runs from its full path just the same. Beside
+`bin/snailc`, the archive holds the libraries that come with Snail in `lib/snail` (`base` and
+`cuda`), which a program mounts by name: `libs = ["cuda"]` in its `snail.toml`.
 
 ### Building from source
 
@@ -132,12 +141,13 @@ snailc run tools/install
 ```
 
 This builds `snailc` from its source with the `snailc` on your `PATH`, builds it again with the
-result, checks that both builds generate identical C, and installs the second build, with the
-libraries of `lib/` in `lib/snail` beside its `bin` folder. On Windows it goes to
-`%LOCALAPPDATA%\Programs\Snail\bin`, which is added to your user `PATH`; open a new terminal
-afterward. On Linux it goes to `~/.local/bin`, with the libraries in `~/.local/lib/snail`, and the
-installer prints the line to add to your shell's startup file when that folder is not on `PATH`.
-The VS Code extension (syntax highlighting, a Run button and the `snailc lsp` language server) is installed too when VS Code is present. Other editors can use `snailc lsp` through their own LSP client.
+result, checks that both builds generate identical C, and installs the second build in the layout
+of a release: the libraries of `lib/` in `lib/snail` and the VS Code extension in
+`share/snail/vscode` beside its `bin` folder. On Windows it goes to
+`%LOCALAPPDATA%\Programs\Snail\bin`; on Linux to `~/.local/bin`. It then runs the installed
+`snailc setup`, which adds that folder to your `PATH` (or prints the line to add) and installs the
+VS Code extension (syntax highlighting, a Run button and the `snailc lsp` language server) when VS
+Code is present. Other editors can use `snailc lsp` through their own LSP client.
 
 Options go after `--`, as in `snailc run tools/install -- --prefix <folder>`: `--seed <snailc>`
 builds with another compiler, `--prefix <folder>` installs elsewhere, and `--no-path` and

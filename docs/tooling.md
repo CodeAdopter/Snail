@@ -7,6 +7,7 @@ project files, libraries and build configurations.
 
 | Command | Purpose |
 |---|---|
+| `snailc setup [--no-path] [--no-editor]` | Ready this `snailc` where it was unpacked: add its folder to the user `PATH` (on Linux, print the line to add), report the clang it builds with and the libraries that came with it, and install the VS Code extension that came with it. Exits 1 when no clang is found. |
 | `snailc init [folder]` | Start a project in `folder` (default: the current folder, created if missing): a `snail.toml`, a `main.snail` that prints a greeting, and a `.gitignore` for `build/`. Refuses a folder that already holds a `snail.toml` or `main.snail`. |
 | `snailc build [options] [target]` | Build an executable. A debug build unless `-c release`. |
 | `snailc run [options] [target] [args...]` | Build, then run the program with `args`. |
@@ -184,8 +185,9 @@ colored; output to a pipe or file is plain. `NO_COLOR` set to any value turns co
 
 ## Editor support
 
-`editor/vscode` is the VS Code extension, which `tools/install` installs (see the README). Reload
-the VS Code window after installing. It has syntax highlighting, a Run button and the language
+`editor/vscode` is the VS Code extension. A release archive and `tools/install` place it in
+`share/snail/vscode` beside the `bin` folder, and `snailc setup` installs it from there (see the
+README). Reload the VS Code window after installing. It has syntax highlighting, a Run button and the language
 server described below, or check on save where the server is turned off.
 `editor/vscode/examples/highlighting.snail` is a runnable program that contains every kind of
 token the highlighting colors.

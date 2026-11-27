@@ -15,13 +15,12 @@
 # 1. The seed builds the compiler from source (stage 1); stage 1 builds it again (stage 2).
 # 2. Stage 1 and stage 2 must generate byte-identical C for the compiler. A difference means the
 #    compiler's output depends on how it was built, and the build is not reproducible.
-# 3. Stage 2 is installed to <prefix>/bin. On Windows that folder is added to the user PATH; on
-#    Linux, where each shell sets PATH in its own startup files, the line to add is printed when
-#    the folder is not on PATH already.
-# 4. The libraries in lib/ are copied to <prefix>/lib/snail, where snailc finds them by name
-#    (libs = ["cuda"]).
-# 5. When VS Code is installed, the Snail extension (highlighting, a Run button and a client for
-#    snailc lsp) is copied into its extensions.
+# 3. Stage 2 is installed to <prefix>/bin, the libraries in lib/ to <prefix>/lib/snail, where
+#    snailc finds them by name (libs = ["cuda"]), and the VS Code extension in editor/vscode to
+#    <prefix>/share/snail/vscode: the layout of a release archive.
+# 4. The installed snailc's own `snailc setup` then does what it does for a release: it adds
+#    <prefix>/bin to the user PATH on Windows (on Linux it prints the line to add), checks for
+#    clang, and installs the VS Code extension when VS Code is present.
 
 use base/mem
 use base/text
@@ -82,14 +81,13 @@ fn main()
 
     let installed = install_compiler(stage2, combine(prefix, "bin"))
     install_libraries(root, prefix)
-    if update_path
-        if on_windows()
-            add_to_user_path(directory_name(installed))
-        else
-            check_path(directory_name(installed))
-    if editor
-        install_editor_support(root)
-    run_program(installed, ["version"])
+    install_extension(root, prefix)
+    var setup: [..]str
+    setup.push("setup")
+    if not update_path: setup.push("--no-path")
+    if not editor: setup.push("--no-editor")
+    if run_program(installed, setup) == 2
+        fail_install("the installed snailc did not run its setup")
 
 fn step(text: str)
     print("install: {text}")
@@ -178,64 +176,9 @@ fn install_libraries(root: str, prefix: str)
         fail_install(cat2("cannot copy the libraries to ", target))
     step(cat2("installed the libraries in ", target))
 
-# Appends bin to the user PATH unless it is already there. A PATH that does not exist yet is
-# created as an expandable string, the type Windows itself uses for it.
-fn add_to_user_path(bin: str)
-    let (current, kind, found) = user_env_var("Path")
-    for entry in split_char(current, ';')
-        if same_folder(entry, bin)
-            return
-    var value = bin
-    if current.len > 0
-        value = ends_with(current, ";") ? cat2(current, bin) : cat3(current, ";", bin)
-    if not set_user_env_var("Path", value, found ? kind : 2)
-        fail_install(cat3("cannot add ", bin, " to the user PATH"))
-    announce_environment_change()
-    step(cat3("added ", bin, " to your PATH (open a new terminal to use it)"))
-
-fn same_folder(a: str, b: str) -> bool
-    return same_path(trim_end_seps(trim(a)), trim_end_seps(b))
-
-# On Linux, prints how to add bin to PATH when this process's PATH does not include it. Each shell
-# sets PATH in its own startup files, so the installer does not edit them.
-fn check_path(bin: str)
-    let (current, _) = env_var("PATH")
-    for entry in split_char(current, path_list_sep())
-        if same_folder(entry, bin)
-            return
-    step(cat3("add ", bin, " to your PATH, for example with this line in ~/.profile or ~/.bashrc:"))
-    print("    export PATH=\"{bin}:$PATH\"")
-
-# Installs editor/vscode as a local VS Code extension, which loads after "Developer: Reload
-# Window".
-fn install_editor_support(root: str)
-    let (profile, found) = env_var(on_windows() ? "USERPROFILE" : "HOME")
-    if not found
-        return
-    let extensions = combine3(profile, ".vscode", "extensions")
-    if not dir_exists(extensions)
-        return
-    let source = combine3(root, "editor", "vscode")
-    let (entries, ok) = list_dir(extensions)
-    if ok
-        for e in entries
-            if e.is_dir and starts_with(e.name, "snail.snail-")
-                remove_tree(combine(extensions, e.name))
-    let target = combine(extensions, cat2("snail.snail-", extension_version(source)))
-    if not copy_tree(source, target)
+# Copies editor/vscode to prefix/share/snail/vscode, where the installed snailc's setup finds it.
+fn install_extension(root: str, prefix: str)
+    let target = combine3(prefix, "share", combine("snail", "vscode"))
+    if dir_exists(target): remove_tree(target)
+    if not copy_tree(combine3(root, "editor", "vscode"), target)
         fail_install(cat2("cannot copy the VS Code extension to ", target))
-    step("installed the VS Code extension: highlighting, a Run button and the language server (reload the window to load it)")
-
-# The "version" field of the extension's package.json.
-fn extension_version(source: str) -> str
-    let (data, ok) = read_file(combine(source, "package.json"))
-    if not ok
-        return "0.0.0"
-    let text = data as str
-    let key = "\"version\": \""
-    let at = index_of_text(text, key)
-    if at < 0
-        return "0.0.0"
-    let start = at + key.len
-    let end = index_of(text[start..text.len], '"')
-    return end < 0 ? "0.0.0" : text[start..start + end]
