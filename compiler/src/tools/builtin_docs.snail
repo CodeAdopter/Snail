@@ -1,0 +1,145 @@
+# The built-in functions as docs/builtins.md and docs/gpu.md describe them, for the language
+# server: hover shows a built-in's signature, result and notes, go to definition opens the document
+# at its row, and completion and parameter hints take the signature from it. The documents stay the
+# one source: each table row whose first cell names calls, such as `print(text)`, `min(a, b)`,
+# `max(a, b)` or `alloc[T](count)`, gives each name its row; a cell listing bare names, as in
+# `sqrt sin cos`, one argument, gives each of them a signature with that many arguments. A row has
+# a Result column in builtins.md and none in gpu.md's two-column tables. Rows of methods and
+# operators (`x.count`, `new T`) are not functions and are passed over; a name described twice
+# keeps its first row.
+#
+# The documents are in share/snail/docs beside the bin folder of an installed snailc, or in docs in
+# the Snail source tree a development build was made in.
+
+use base/mem
+use base/text
+use base/map
+use base/sys
+use base/paths
+use base/error
+
+struct BuiltinDoc
+    signature: str      # as a call is written: print(text), alloc[T](count), sqrt(x)
+    result: str         # the Result cell, or empty
+    notes: str          # the Notes cell, markdown
+    file: i32           # the document's file id, for references to it
+    line: int           # the row's line in the document
+
+var builtin_docs: Map           # name -> *BuiltinDoc
+var builtin_docs_loaded: bool
+
+fn builtin_doc(name: str) -> *BuiltinDoc
+    if not builtin_docs_loaded: load_builtin_docs()
+    return builtin_docs.get(name) as *BuiltinDoc
+
+# The folder of the documentation, or "" when this snailc has none.
+fn builtin_docs_folder() -> str
+    let exe_dir = directory_name(self_path())
+    let installed = combine3(directory_name(exe_dir), "share", combine("snail", "docs"))
+    if file_exists(combine(installed, "builtins.md")): return installed
+    var dir = exe_dir
+    for depth in 0..4
+        let docs = combine(dir, "docs")
+        if file_exists(combine(docs, "builtins.md")) and dir_exists(combine(dir, "compiler")): return docs
+        let parent = directory_name(dir)
+        if is_null(parent) or parent == dir: break
+        dir = parent
+    return ""
+
+fn load_builtin_docs()
+    builtin_docs_loaded = true
+    let folder = builtin_docs_folder()
+    if folder.len == 0: return
+    for name in ["builtins.md", "gpu.md"]
+        let path = combine(folder, name)
+        let (data, ok) = read_file(path)
+        if not ok: continue
+        let file = file_id(path)
+        let text = data as str
+        var line = 0
+        var start: i64 = 0
+        while start < text.len
+            var end = start
+            while end < text.len and text[end] != '\n'
+                end += 1
+            line += 1
+            let row = trim(text[start..end])
+            start = end + 1
+            if starts_with(row, "| `"): builtin_row(row, file, line)
+
+# A table row: | names | result | notes |, or | names | notes |. Cells are split at '|' outside
+# backticks.
+fn builtin_row(row: str, file: i32, line: int)
+    var cells: [..]str
+    var at: i64 = 1
+    var in_code = false
+    var cell_start: i64 = 1
+    while at < row.len
+        if row[at] == '`': in_code = not in_code
+        elif row[at] == '|' and not in_code
+            cells.push(trim(row[cell_start..at]))
+            cell_start = at + 1
+        at += 1
+    if cells.len < 2: return
+    let result = cells.len >= 3 ? builtin_ticks_off(cells[1]) : ""
+    let notes = cells[cells.len >= 3 ? 2 : 1]
+    # Each code span of the first cell names calls, or bare names with an argument count after it.
+    let first = cells[0]
+    var k: i64 = 0
+    while k < first.len
+        if first[k] != '`'
+            k += 1
+            continue
+        var close = k + 1
+        while close < first.len and first[close] != '`'
+            close += 1
+        let span = first[k + 1..close]
+        var after = close + 1
+        var next = after
+        while next < first.len and first[next] != '`' and first[next] != ';'
+            next += 1
+        builtin_span(span, first[after..next], result, notes, file, line)
+        k = close + 1
+
+fn builtin_span(span: str, after: str, result: str, notes: str, file: i32, line: int)
+    var n: i64 = 0
+    while n < span.len and builtin_name_byte(span[n])
+        n += 1
+    if n == 0: return
+    if n < span.len and (span[n] == '(' or span[n] == '[')
+        builtin_add(span[0..n], span, result, notes, file, line)
+        return
+    # Bare names, such as sqrt sin cos, take the count of arguments the text after them gives.
+    if n < span.len and span[n] != ' ': return
+    let args = contains_text(after, "three") ? "(a, b, c)" : contains_text(after, "two") ? "(a, b)" : "(x)"
+    var s: i64 = 0
+    for i in 0..span.len + 1
+        if i == span.len or span[i] == ' '
+            if i > s: builtin_add(span[s..i], cat2(span[s..i], args), result, notes, file, line)
+            s = i + 1
+
+fn builtin_add(name: str, signature: str, result: str, notes: str, file: i32, line: int)
+    if builtin_docs.has(name): return
+    let d = take(sizeof(BuiltinDoc)) as *BuiltinDoc
+    d.signature = keep(signature)
+    d.result = keep(result)
+    d.notes = keep(notes)
+    d.file = file
+    d.line = line
+    builtin_docs.set(keep(name), d)
+
+fn builtin_name_byte(c: u8) -> bool
+    return c == '_' or c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c >= '0' and c <= '9'
+
+# A Result cell without its code backticks: `str` reads str.
+fn builtin_ticks_off(cell: str) -> str
+    var t: Text
+    for i in 0..cell.len
+        if cell[i] != '`': t.ch(cell[i])
+    let r = t.done()
+    t.free_all()
+    return r
+
+# A built-in's signature as hover and completion show it: the call, then its result.
+fn builtin_signature(d: *BuiltinDoc) -> str
+    return d.result.len > 0 ? cat3(d.signature, " -> ", d.result) : d.signature
