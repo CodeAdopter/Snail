@@ -11,6 +11,8 @@
 # From each project's last analysis it publishes diagnostics and answers hover, go to definition,
 # document symbols and inlay hints. An analysis that does not check updates the diagnostics but
 # keeps the previous index, so hover and go to definition keep working while code is being typed.
+# Completion runs an analysis of its own, of the document with the name at the cursor replaced by
+# a marker the checker recognizes (tools/completion.snail).
 
 use base/mem
 use base/text
@@ -18,6 +20,7 @@ use base/sys
 use base/paths
 use base/process
 use driver/config
+use tools/completion
 
 struct LspDoc
     uri: Text           # as the editor names it
@@ -45,6 +48,7 @@ var lsp_uri_text: Text      # a URI being built
 var lsp_path_text: Text     # a path being built
 var lsp_input: Text         # the unsaved files sent to an analysis
 var lsp_output: Text        # what an analysis printed
+var lsp_patched: Text       # a document's text with the completion marker at the cursor
 
 # ---- Reading and writing messages --------------------------------------------------------------
 
@@ -442,17 +446,19 @@ fn lsp_line_count(s: str) -> i64
             n += 1
     return n
 
-fn lsp_analyze(p: *LspProject)
-    lsp_input.clear()
-    for d in lsp_docs
-        if not d.open: continue
-        lsp_input.add("F ")
-        lsp_input.add(d.path.view())
-        lsp_input.add("\nL ")
-        lsp_input.add_int(lsp_line_count(d.text.view()))
-        lsp_input.ch('\n')
-        lsp_input.add(d.text.view())
-        lsp_input.ch('\n')
+# Adds an unsaved file to the input of an analysis.
+fn lsp_add_file(path: str, text: str)
+    lsp_input.add("F ")
+    lsp_input.add(path)
+    lsp_input.add("\nL ")
+    lsp_input.add_int(lsp_line_count(text))
+    lsp_input.ch('\n')
+    lsp_input.add(text)
+    lsp_input.ch('\n')
+
+# Runs snailc analyze for the project with lsp_input on its stdin, and keeps what it prints in
+# lsp_output.
+fn lsp_run_analysis(p: *LspProject)
     let command = command_line(self_path(), ["analyze", p.target.view()])
     var result: *u8 = null
     var errors: *u8 = null
@@ -465,6 +471,12 @@ fn lsp_analyze(p: *LspProject)
         snc_free(result)
     if errors != null
         snc_free(errors)
+
+fn lsp_analyze(p: *LspProject)
+    lsp_input.clear()
+    for d in lsp_docs
+        if d.open: lsp_add_file(d.path.view(), d.text.view())
+    lsp_run_analysis(p)
     p.analyzed = true
     let text = lsp_output.view()
     let checked = starts_with(text, "OK")
@@ -707,10 +719,75 @@ fn lsp_inlay_hints(id: str, params: str)
     lsp_out.ch(']')
     lsp_end_result()
 
+fn lsp_name_byte(c: u8) -> bool
+    return c == '_' or c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c >= '0' and c <= '9'
+
+# Completion at the request's position. The name around the cursor, whole, is replaced by the
+# marker in a copy of the document, which is analyzed with the other open documents; the analysis
+# prints what may stand there as C lines. Positions count bytes, which match the editor's UTF-16
+# columns on ASCII lines.
+fn lsp_completion(id: str, params: str)
+    let (d, p) = lsp_request_doc(params)
+    if d == null
+        lsp_reply_null(id)
+        return
+    let position = lsp_json_member(params, "position")
+    let line = lsp_json_int(lsp_json_member(position, "line"))
+    let character = lsp_json_int(lsp_json_member(position, "character"))
+    let text = d.text.view()
+    var line_start: i64 = 0
+    var l: i64 = 0
+    while l < line and line_start < text.len
+        if text[line_start] == '\n': l += 1
+        line_start += 1
+    var line_end = line_start
+    while line_end < text.len and text[line_end] != '\n'
+        line_end += 1
+    let cursor = min(line_start + character, line_end)
+    var start = cursor
+    while start > line_start and lsp_name_byte(text[start - 1])
+        start -= 1
+    var end = cursor
+    while end < line_end and lsp_name_byte(text[end])
+        end += 1
+    lsp_patched.clear()
+    lsp_patched.add(text[0..start])
+    lsp_patched.add(CompletionMarker)
+    lsp_patched.add(text[end..text.len])
+    lsp_input.clear()
+    lsp_input.add("C\n")
+    for other in lsp_docs
+        if not other.open: continue
+        lsp_add_file(other.path.view(), other == d ? lsp_patched.view() : other.text.view())
+    lsp_run_analysis(p)
+
+    lsp_begin_result(id)
+    lsp_out.add("{{\"isIncomplete\":false,\"items\":[")
+    let result = lsp_output.view()
+    var at: i64 = 0
+    var first = true
+    loop
+        let (c, found) = lsp_next_record(result, &at, 'C')
+        if not found: break
+        if not first: lsp_out.ch(',')
+        first = false
+        lsp_out.add("{{\"label\":")
+        lsp_unescape(lsp_field(c, 1), &lsp_scratch_text)
+        lsp_json_text(&lsp_out, lsp_scratch_text.view())
+        lsp_out.add(",\"kind\":")
+        lsp_out.add_int(lsp_field_int(c, 2))
+        lsp_out.add(",\"detail\":")
+        lsp_unescape(lsp_field(c, 3), &lsp_scratch_text)
+        lsp_json_text(&lsp_out, lsp_scratch_text.view())
+        lsp_out.ch('}')
+    lsp_out.add("]}}")
+    lsp_end_result()
+
 fn lsp_initialize(id: str)
     lsp_begin_result(id)
     lsp_out.add("{{\"capabilities\":{{\"textDocumentSync\":{{\"openClose\":true,\"change\":1,\"save\":{{\"includeText\":false}}}},")
-    lsp_out.add("\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"inlayHintProvider\":true}},")
+    lsp_out.add("\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"inlayHintProvider\":true,")
+    lsp_out.add("\"completionProvider\":{{\"triggerCharacters\":[\".\"]}}}},")
     lsp_out.add("\"serverInfo\":{{\"name\":\"snailc\",\"version\":")
     lsp_json_text(&lsp_out, Version)
     lsp_out.add("}}}}")
@@ -756,6 +833,7 @@ fn lsp_handle(message: str) -> bool
     elif method == "textDocument/definition": lsp_definition(id, params)
     elif method == "textDocument/documentSymbol": lsp_document_symbols(id, params)
     elif method == "textDocument/inlayHint": lsp_inlay_hints(id, params)
+    elif method == "textDocument/completion": lsp_completion(id, params)
     elif id.len > 0 and not starts_with(method, "$/"): lsp_method_not_found(id)
     return true
 

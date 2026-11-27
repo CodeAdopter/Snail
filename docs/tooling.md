@@ -236,6 +236,12 @@ any editor with an LSP client can use it, and the VS Code extension starts it it
   structs their size, alignment and offset.
 - **Go to definition**, the **outline** (structs with their fields and methods, enums with their
   members) and **inlay hints** that show each struct's size after its name.
+- **Completion**: after a dot, the fields and methods of the value's type (or the members and
+  static functions of a type named before it); elsewhere, the locals in scope, the fields of the
+  method's struct, and every function, type, global, constant and built-in. For each request the
+  server analyzes the document with the name at the cursor replaced by a marker the checker
+  recognizes, so the code around it must parse; a function body with an error before the cursor
+  offers nothing.
 
 After each change the server runs `snailc analyze` in a child process, with the editor's unsaved
 text on its stdin, so every analysis starts with fresh memory and the server's own memory stays

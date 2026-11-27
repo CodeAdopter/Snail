@@ -1,0 +1,138 @@
+# Completion for the language server (driver/lsp.snail): what may be written where the cursor is.
+#
+# The server sends snailc analyze the editor's text with the name being typed replaced by
+# CompletionMarker, and a "C" record before the files. When the checker reaches the marker it
+# records what could stand there and then fails that function body, as an unknown name would: after
+# a dot (thing.marker) the fields and methods of the thing's type, or the constants and static
+# functions of a type named before the dot; alone, the locals in scope, the fields of the method's
+# struct, and every global name and built-in function. analyze then prints one line per item:
+#
+#   C label kind detail
+#
+# kind is the LSP CompletionItemKind; detail is the item's type or signature.
+
+use base/mem
+use base/text
+use base/map
+use check/types
+use check/builtin_types
+use check/symbols
+use check/scopes
+use check/checker
+
+const CompletionMarker = "__snail_complete__"
+
+const KindMethod = 2
+const KindFunction = 3
+const KindField = 5
+const KindVariable = 6
+const KindEnum = 13
+const KindEnumMember = 20
+const KindConstant = 21
+const KindStruct = 22
+
+struct CompletionItem
+    label: str
+    kind: int
+    detail: str
+
+var completion_wanted: bool         # the analysis is for completion (a C record came first)
+var completion_items: [..]CompletionItem
+var completion_labels: Map          # the labels recorded, so a name is offered once
+
+fn offer(label: str, kind: int, detail: str)
+    if completion_labels.has(label): return
+    completion_labels.add(label)
+    completion_items.push(CompletionItem(label, kind, detail))
+
+fn offer_methods(methods: *Map, statics: bool)
+    for k in 0..methods.entries.len
+        let s = &methods.entries[k]
+        if not s.live(): continue
+        let f = s.ptr as *FnSym
+        if f.is_static == statics: offer(f.name, KindMethod, fn_signature(f))
+
+# What may follow a dot after a value or type of type t.
+fn complete_members(t: *Ty)
+    if t.kind == KMeta
+        let mt = meta_type(t)
+        if mt.kind == KEnum
+            for m in (mt as *EnumTy).members
+                offer(m.name, KindEnumMember, ty_name(mt))
+            offer("count", KindConstant, "int")
+        if is_named(mt): offer_methods(&(mt as *NamedTy).methods, true)
+        if is_prim_int(mt)
+            offer("min", KindConstant, ty_name(mt))
+            offer("max", KindConstant, ty_name(mt))
+        return
+    let value = t.kind == KPtr ? (t as *PtrTy).elem : t
+    if value.kind == KStruct
+        for f in (value as *StructTy).fields
+            offer(f.name, KindField, ty_name(f.ty))
+    elif value.kind == KPacked
+        for f in (value as *PackedTy).fields
+            offer(f.name, KindField, ty_name(f.ty))
+    elif value.kind == KList
+        let item = ty_name((value as *ListTy).elem)
+        for name in ["len", "cap", "ptr"]
+            offer(name, KindField, name == "ptr" ? cat2("*", item) : "i64")
+        offer("push", KindMethod, cat3("push(item: ", item, ")"))
+        offer("pop", KindMethod, cat2("pop() -> ", item))
+        offer("add", KindMethod, cat2("add() -> *", item))
+        offer("remove", KindMethod, cat2("remove(index: i64) -> ", item))
+        offer("swap_remove", KindMethod, cat2("swap_remove(index: i64) -> ", item))
+        offer("clear", KindMethod, "clear()")
+        offer("reserve", KindMethod, "reserve(count: i64)")
+        offer("resize", KindMethod, "resize(count: i64)")
+        offer("free", KindMethod, "free()")
+        offer("sort", KindMethod, "sort()")
+    elif value.kind == KSlice or value.kind == KArray
+        offer("len", KindField, "i64")
+        if value.kind == KSlice: offer("ptr", KindField, cat2("*", ty_name((value as *SliceTy).elem)))
+        offer("sort", KindMethod, "sort()")
+    elif value == ty_str
+        offer("len", KindField, "i64")
+        offer("ptr", KindField, "*u8")
+        offer("split", KindMethod, "split(separator) -> pieces for a for loop")
+    if is_named(value): offer_methods(&(value as *NamedTy).methods, false)
+
+# What may be named where the cursor is, inner names first.
+fn complete_names(scope: *Scope)
+    var s = scope
+    while s != null
+        var i = s.count - 1
+        while i >= 0
+            let l = i < ScopeNames ? s.names[i] : s.more[i - ScopeNames]
+            offer(l.name, KindVariable, ty_name(l.ty))
+            i -= 1
+        s = s.parent
+    let owner = owner_struct(scope)
+    if owner != null
+        for f in owner.fields
+            offer(f.name, KindField, ty_name(f.ty))
+    for k in 0..ck.functions.entries.len
+        let e = &ck.functions.entries[k]
+        if e.live(): offer(e.key, KindFunction, fn_signature(e.ptr as *FnSym))
+    for k in 0..ck.types.entries.len
+        let e = &ck.types.entries[k]
+        if e.live(): offer(e.key, (e.ptr as *Ty).kind == KEnum ? KindEnum : KindStruct, "type")
+    for k in 0..ck.globals.entries.len
+        let e = &ck.globals.entries[k]
+        if e.live(): offer(e.key, KindVariable, ty_name((e.ptr as *GlobalSym).ty))
+    for k in 0..ck.consts.entries.len
+        let e = &ck.consts.entries[k]
+        if e.live()
+            let c = e.ptr as *ConstSym
+            offer(e.key, KindConstant, c.ty != null ? ty_name(c.ty) : "const")
+    for k in 0..ck.builtin_functions.entries.len
+        let e = &ck.builtin_functions.entries[k]
+        if e.live(): offer(e.key, KindFunction, "built-in")
+
+# The C lines of the items recorded, added to analyze's output.
+fn write_completion()
+    for item in completion_items
+        analysis.add("C")
+        add_text(item.label)
+        add_number(item.kind)
+        add_text(item.detail)
+        analysis.ch('\n')

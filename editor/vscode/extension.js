@@ -7,7 +7,8 @@
 //
 // The language server: `snailc lsp`, reached through a client of the Language Server Protocol
 // written here, so the extension needs no packages. It reports errors and hints as code is typed
-// and answers hover, go to definition, the outline and inlay hints.
+// and answers hover, go to definition, the outline, inlay hints and completion (the fields and
+// methods after a dot, and the names in scope).
 //
 // Check on save, used when the language server is turned off or cannot start: saving or opening a
 // .snail file or snail.toml runs `snailc check` for its project and shows its errors and notes in
@@ -351,6 +352,7 @@ function startServer(context) {
         vscode.languages.registerDefinitionProvider(SnailFiles, { provideDefinition: definitionAt }),
         vscode.languages.registerDocumentSymbolProvider(SnailFiles, { provideDocumentSymbols: symbolsOf }),
         vscode.languages.registerInlayHintsProvider(SnailFiles, { provideInlayHints: hintsOf }),
+        vscode.languages.registerCompletionItemProvider(SnailFiles, { provideCompletionItems: completionsAt }, '.'),
         { dispose: stopServer },
     );
 }
@@ -473,6 +475,18 @@ async function hoverAt(d, p) {
     const r = await request('textDocument/hover', position(d, p));
     if (!r) return undefined;
     return new vscode.Hover(new vscode.MarkdownString(r.contents.value), r.range ? toRange(r.range) : undefined);
+}
+
+// LSP numbers completion kinds from 1, VS Code from 0.
+async function completionsAt(d, p) {
+    flush(d);
+    const r = await request('textDocument/completion', position(d, p));
+    if (!r || !r.items) return undefined;
+    return r.items.map((i) => {
+        const item = new vscode.CompletionItem(i.label, (i.kind ?? 1) - 1);
+        item.detail = i.detail;
+        return item;
+    });
 }
 
 async function definitionAt(d, p) {
