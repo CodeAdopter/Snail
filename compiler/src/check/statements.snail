@@ -17,17 +17,22 @@ use check/scopes
 use check/relations
 use check/declarations
 use check/lifetimes
+use check/temp_text
 use check/operators
 use check/control_flow
 
 fn check_block(block: *Block, scope: *Scope)
+    let outer = scope.block
+    scope.block = block
     for stmt in block.stmts
         check_stmt(stmt, scope)
+    scope.block = outer
 
 # Only the innermost scope is searched for a clash, so a local may shadow a name of an outer block.
 fn declare(scope: *Scope, sym: *LocalSym, pos: Pos)
     if scope.has(sym.name): fail(pos, cat(["'", sym.name, "' is already declared in this block"]))
     sym.pos = pos
+    sym.block = enclosing_block(scope)
     sym.cname = cname_local(sym.name)
     scope.set(sym.name, sym)
 
@@ -89,6 +94,7 @@ fn check_stmt(stmt: *Stmt, scope: *Scope)
             # so a character constant stays a byte.
             if a.op == PlusEq and is_text_list(a.target.ty)
                 if a.target.ty.kind != KPtr: require_lvalue(a.target, scope)
+                if a.value.kind == EStr: (a.value as *StrLit).printed = true
                 check_expr(a.value, scope, null)
                 let vt = a.value.ty
                 let is_byte = vt == ty_u8 or a.value.kind == EInt and (a.value as *IntLit).is_char
@@ -106,11 +112,15 @@ fn check_stmt(stmt: *Stmt, scope: *Scope)
                     let values = (a.value as *ListExpr).items
                     for i in 0..targets.len
                         require_kept(targets[i], values[i])
+                        require_lasting_assign(targets[i], values[i], scope)
+                else
+                    require_lasting_assign(a.target, a.value, scope)
                 return
             check_expr(a.value, scope, a.target.ty)
             if a.op == Assign
                 require_assignable(a.value, a.target.ty)
                 require_kept(a.target, a.value)
+                require_lasting_assign(a.target, a.value, scope)
             else
                 let bin_op = compound_op(a.op)
                 if a.target.ty.kind == KStruct or a.value.ty.kind == KStruct
@@ -154,7 +164,9 @@ fn check_stmt(stmt: *Stmt, scope: *Scope)
 
         SWhile
             let w = stmt as *WhileStmt
+            ck.loop_header = true
             check_condition(w.cond, scope)
+            ck.loop_header = false
             let inner = new_scope(scope, null)
             inner.loop_depth += 1
             check_block(w.body, inner)
@@ -176,6 +188,7 @@ fn check_stmt(stmt: *Stmt, scope: *Scope)
                 if ret == ty_void: fail(r.pos, "this function returns nothing")
                 check_expr(r.value, scope, ret)
                 require_assignable(r.value, ret)
+                require_lasting(r.value, "returned")
 
         SBlock: check_block((stmt as *BlockStmt).body, new_scope(scope, null))
 
@@ -227,6 +240,7 @@ fn check_stmt(stmt: *Stmt, scope: *Scope)
             # The let is checked first, so a value with no end method is reported as such before
             # the deferred end() call is checked.
             let inner = new_scope(scope, null)
+            inner.block = lowered
             check_stmt(l as *Stmt, inner)
             let held_ty = l.syms[0].ty
             let st = concrete(held_ty.kind == KPtr ? (held_ty as *PtrTy).elem : held_ty)
@@ -432,7 +446,10 @@ fn check_for(f: *ForStmt, scope: *Scope)
     else
         declare(inner, f.sym, f.pos)
     # The where condition sees the loop's variables, as the body does.
-    if f.filter != null: check_condition(f.filter, inner)
+    if f.filter != null
+        ck.loop_header = true
+        check_condition(f.filter, inner)
+        ck.loop_header = false
     check_block(f.body, inner)
 
 # for ref x in xs names each item where it is stored, so the loop may change it. That needs items

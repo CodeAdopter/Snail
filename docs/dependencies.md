@@ -46,6 +46,13 @@ round identically.
 list operations, it is a macro generic over the item type, so clang sees each comparison where it
 is used.
 
+### `runtime/snail_temp.h`
+
+The per-thread scratch memory that interpolated strings used as values are formatted into, added
+after `snail.h` only when a program makes one. A block that makes such text records the scratch
+position when it starts and restores it at every exit; the first 4 KB are a thread-local array,
+and text beyond it goes into blocks from `malloc` that restoring frees.
+
 ### `runtime/snail_lists.h`
 
 The operations of the built-in list type `[..]T`. They are generic over the element type, and the

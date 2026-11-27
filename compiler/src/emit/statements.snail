@@ -20,15 +20,20 @@ use check/sizes
 use emit/emitter
 
 # A block's statements, then its deferred statements, unless the block ends in a jump, which runs
-# them itself.
+# them itself. A block that makes interpolated text as a value records the scratch position first
+# and restores it at each exit, after the deferred statements, which may still use the text.
 fn emit_block_body(block: *Block)
     let scope = take(sizeof(DeferScope)) as *DeferScope
     scope.loop_body = em.next_is_loop_body
     em.next_is_loop_body = false
+    if block.temp_text
+        em.uses_temp_text = true
+        scope.temp_mark = temp()
+        line(cat3("sn_temp_mark ", scope.temp_mark, " = sn_temp_get();"))
     em.defer_scopes.push(scope)
     for stmt in block.stmts
         emit_stmt(stmt)
-    if scope.stmts.len > 0
+    if scope.stmts.len > 0 or scope.temp_mark != ""
         let n = block.stmts.len
         let jumps_last = n > 0 and (block.stmts[n - 1].kind == SReturn
             or block.stmts[n - 1].kind == SBreak or block.stmts[n - 1].kind == SContinue)
@@ -36,12 +41,13 @@ fn emit_block_body(block: *Block)
             run_defers(scope)
     em.defer_scopes.pop()
 
-# A scope's deferred statements, in reverse order.
+# A scope's deferred statements, in reverse order, then the release of its interpolated text.
 fn run_defers(scope: *DeferScope)
     var i = scope.stmts.len - 1
     while i >= 0
         emit_stmt(scope.stmts[i])
         i -= 1
+    if scope.temp_mark != "": line(cat3("sn_temp_set(", scope.temp_mark, ");"))
 
 # A break or continue runs the deferred statements of every block it leaves, up to and including
 # the loop's body.
@@ -69,7 +75,7 @@ fn emit_stmt(stmt: *Stmt)
 
 fn any_defers() -> bool
     for d in em.defer_scopes
-        if d.stmts.len > 0: return true
+        if d.stmts.len > 0 or d.temp_mark != "": return true
     return false
 
 fn emit_stmt_at(stmt: *Stmt)

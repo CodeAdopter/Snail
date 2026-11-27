@@ -147,8 +147,9 @@ A release build's C file contains, in order:
 
 1. The C headers named by `extern include`, each once, in first-seen order. They come before the
    runtime so its short type names (`i64`, `u8`, `str`) do not affect how the headers parse.
-2. The runtime prelude: `runtime/snail.h`, plus `snail_lists.h`, `snail_simd.h` and
-   `snail_sort.h` when the program uses lists, the SIMD built-ins or `sort`.
+2. The runtime prelude: `runtime/snail.h`, plus `snail_lists.h`, `snail_simd.h`, `snail_sort.h`
+   and `snail_temp.h` when the program uses lists, the SIMD built-ins, `sort` or interpolated
+   strings as values.
 3. Type definitions, preceded by `runtime/snail_half.h` when the program uses `f16` or `bf16`, then
    a `_Static_assert` for each value that Snail declares for a C constant.
 4. Globals, string, array and struct constants, and embedded files and shaders.
