@@ -23,6 +23,16 @@ typedef struct DEMO_Table
     int count;
 } DEMO_Table;
 
+/**
+ * Calls visit for each number from 0 up to n and adds up what it returns.
+ *
+ * \param visit the function called for each number.
+ * \param user passed to visit unchanged.
+ * \param n how many numbers.
+ * \returns the sum of what visit returned.
+ *
+ * \since This line is left out of the binding.
+ */
 static inline int DEMO_Each(DEMO_Visit visit, void *user, int n)
 {
     int sum = 0;

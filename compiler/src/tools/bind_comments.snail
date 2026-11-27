@@ -1,0 +1,102 @@
+# snailc bind: a C declaration's documentation comment as Snail comment lines, so hover, completion
+# and parameter hints show a library's own documentation. clang attaches a /** ... */ or ///
+# comment to the declaration that follows it as a FullComment in the syntax tree; its paragraphs
+# become paragraphs, each \param a list item, \returns a "Returns" sentence, and the notes an editor
+# has no use for (\since, \sa) are left out. Lines are wrapped at 100 columns.
+
+use base/mem
+use base/text
+use base/json
+
+const CommentWidth = 100
+
+# The Snail comment lines for the FullComment among a declaration's inner nodes, ending in a line
+# break, or "" when it has none.
+fn comment_lines(inner: *Json) -> str
+    if inner == null: return ""
+    var full: *Json = null
+    for k in 0..inner.count
+        if inner.item(k).text_of("kind") == "FullComment": full = inner.item(k)
+    if full == null: return ""
+    let parts = full.get("inner")
+    if parts == null: return ""
+    var out: Text
+    var paragraph_before = false
+    for k in 0..parts.count
+        let part = parts.item(k)
+        let kind = part.text_of("kind")
+        if kind == "ParagraphComment"
+            let text = paragraph_text(part)
+            if text.len == 0: continue
+            if out.len > 0: out.add("#\n")
+            wrap_comment(&out, text, "# ", "# ")
+            paragraph_before = true
+        elif kind == "ParamCommandComment"
+            if paragraph_before
+                out.add("#\n")
+                paragraph_before = false
+            let name = part.text_of("param")
+            wrap_comment(&out, cat4("`", name, "`: ", block_text(part)), "# - ", "#   ")
+        elif kind == "BlockCommandComment"
+            let command = part.text_of("name")
+            if command == "since" or command == "sa" or command == "see": continue
+            let text = block_text(part)
+            if text.len == 0: continue
+            if out.len > 0: out.add("#\n")
+            let lead = command == "returns" or command == "return" ? "Returns " : ""
+            wrap_comment(&out, cat2(lead, text), "# ", "# ")
+            paragraph_before = true
+    let r = out.done()
+    out.free_all()
+    return r
+
+# The text of a ParagraphComment: its TextComment pieces, trimmed and joined by single spaces.
+fn paragraph_text(paragraph: *Json) -> str
+    let pieces = paragraph.get("inner")
+    if pieces == null: return ""
+    var t: Text
+    for k in 0..pieces.count
+        let piece = pieces.item(k)
+        if piece.text_of("kind") != "TextComment": continue
+        let words = trim(piece.text_of("text"))
+        if words.len == 0: continue
+        if t.len > 0: t.ch(' ')
+        t.add(words)
+    let r = t.done()
+    t.free_all()
+    return r
+
+# The text of a \param or other block command: that of its paragraphs, joined.
+fn block_text(command: *Json) -> str
+    let inner = command.get("inner")
+    if inner == null: return ""
+    var t: Text
+    for k in 0..inner.count
+        let text = paragraph_text(inner.item(k))
+        if text.len == 0: continue
+        if t.len > 0: t.ch(' ')
+        t.add(text)
+    let r = t.done()
+    t.free_all()
+    return r
+
+# Adds text as comment lines no wider than CommentWidth, broken at spaces: the first line starts
+# with first, the others with rest.
+fn wrap_comment(out: *Text, text: str, first: str, rest: str)
+    var lead = first
+    var start: i64 = 0
+    while start < text.len
+        let room = CommentWidth - lead.len
+        var end = text.len
+        if text.len - start > room
+            end = start + room
+            while end > start and text[end] != ' '
+                end -= 1
+            if end == start: end = start + room
+        out.add(lead)
+        out.add(trim(text[start..end]))
+        out.ch('\n')
+        start = end
+        while start < text.len and text[start] == ' '
+            start += 1
+        lead = rest

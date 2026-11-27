@@ -1,6 +1,7 @@
 # snailc bind: Snail extern declarations for a C library, generated from its headers.
 #
-# Types, enums, structs and functions come from clang's JSON syntax tree. Constants defined as
+# Types, enums, structs and functions come from clang's JSON syntax tree, each with its
+# documentation comment as Snail comment lines (tools/bind_comments.snail). Constants defined as
 # macros are compiled into a small C program that prints their values, so every value is the one
 # the C compiler itself computes. Declarations Snail cannot express are skipped and listed.
 
@@ -20,6 +21,7 @@ use driver/manifest
 use tools/dump_ast
 use tools/bind_types
 use tools/bind_macros
+use tools/bind_comments
 
 struct BindField
     name: str
@@ -30,16 +32,19 @@ struct BindRecord
     is_union: bool
     complete: bool
     fields: [..]BindField
+    doc: str            # its documentation as comment lines, or empty
 
 struct BindFunction
     name: str
     ret: str
     params: [..]BindField
+    doc: str
 
 struct BindTypedef
     qual: str
     desugared: str
     tag: str            # the struct, union or enum it names, or null
+    doc: str
 
 struct BindMember
     name: str
@@ -47,6 +52,7 @@ struct BindMember
 
 struct BindEnum
     members: [..]BindMember
+    doc: str
 
 # A declaration in header order; kind is "typedef", "record", "enum" or "function".
 struct BindOrder
@@ -285,16 +291,16 @@ fn generate() -> str
             if not bd.type_names.has(name) or t.tag == name: continue
             let aliased = is_null(t.tag) ? null : bd.records.get(t.tag) as *BindRecord
             if aliased != null
-                begin_decl(&sb, kind, &last)
+                begin_decl(&sb, kind, &last, t.doc.len > 0 ? t.doc : aliased.doc)
                 write_record(&sb, name, aliased)
             else
-                begin_decl(&sb, kind, &last)
+                begin_decl(&sb, kind, &last, t.doc)
                 sb.add(cat5("extern type ", name, " = ", typedef_target(name), "\n"))
             bd.written.add(name)
         elif kind == "record"
             if not bd.type_names.has(name) or bd.written.has(name): continue
             let record = bd.records.get(name) as *BindRecord
-            begin_decl(&sb, kind, &last)
+            begin_decl(&sb, kind, &last, record.doc)
             if record.complete
                 write_record(&sb, name, record)
             else
@@ -308,7 +314,7 @@ fn generate() -> str
             for m in e.members
                 if m.value > 0x7FFFFFFF
                     big = true
-            begin_decl(&sb, kind, &last)
+            begin_decl(&sb, kind, &last, e.doc)
             sb.add(cat4("extern enum ", name, big ? ": u32" : "", "\n"))
             for m in e.members
                 sb.add(cat5("    ", m.name, " = ", int_text(m.value), "\n"))
@@ -330,7 +336,7 @@ fn generate() -> str
             if bad.len > 0
                 bd.skipped.push(cat3(name, ": no Snail type for ", join_list(", ", &bad)))
                 continue
-            begin_decl(&sb, kind, &last)
+            begin_decl(&sb, kind, &last, f.doc)
             sb.add(cat6("extern fn ", name, "(", join_list(", ", &params), ")",
                 cat2(ret == "void" ? "" : cat2(" -> ", ret), "\n")))
             bd.written.add(name)
@@ -339,10 +345,15 @@ fn generate() -> str
     verify()
     return sb.done()
 
-# Writes the blank line that precedes a declaration of this kind, and records the kind in last.
-fn begin_decl(sb: *Text, kind: str, last: *str)
-    if kind != "function" or last[0] != "function"
+# Writes the blank line that precedes a declaration of this kind, then its documentation, and
+# records the kind in last. A documented declaration stands apart from the ones around it.
+fn begin_decl(sb: *Text, kind: str, last: *str, doc: str = "")
+    if kind != "function" or last[0] != "function" or doc.len > 0
         sb.ch('\n')
+    sb.add(doc)
+    if doc.len > 0
+        last[0] = "documented"
+        return
     last[0] = kind
 
 # Records a typedef and, when it names a struct, union or enum that has a tag name, that tag. A
@@ -366,6 +377,7 @@ fn read_typedef(d: *Json, name: str)
     t.qual = qual
     t.desugared = desugared
     t.tag = tag
+    t.doc = comment_lines(inner)
     bd.typedefs.set(name, t)
 
 # Records a struct or union. A complete definition replaces a forward declaration, and a record
@@ -380,6 +392,7 @@ fn read_record(d: *Json, name: str)
     record.is_union = d.text_of("tagUsed") == "union"
     record.complete = complete
     let inner = inner_of(d)
+    record.doc = comment_lines(inner)
     if inner != null
         for k in 0..inner.count
             let f = inner.item(k)
@@ -402,6 +415,7 @@ fn read_enum(d: *Json, name: str)
     let e = take(sizeof(BindEnum)) as *BindEnum
     var next: i64 = 0
     let inner = inner_of(d)
+    e.doc = comment_lines(inner)
     if inner != null
         for k in 0..inner.count
             let m = inner.item(k)
@@ -427,6 +441,7 @@ fn read_function(d: *Json, name: str)
     f.ret = return_part(signature)
     var index = 0
     let inner = inner_of(d)
+    f.doc = comment_lines(inner)
     if inner != null
         for k in 0..inner.count
             let p = inner.item(k)

@@ -68,7 +68,10 @@ snailc bind SDL3/SDL.h --prefix SDL_ -I vendor/include -o sdl3.snail
 enums, structs and functions from clang's JSON syntax tree. Constants defined as macros are
 compiled into a small C program that prints their values, so each value is the one the C compiler
 computes. Declarations Snail cannot express, such as functions taking `...`, are skipped and
-listed. A function pointer, as a callback typedef or a struct field, becomes an `extern fn` type
+listed. A declaration's documentation comment (`/** ... */` or `///`) is written above it as Snail
+comment lines, its `\param`s as a list and `\returns` as a sentence, so hover, completion and
+parameter hints show the library's own documentation. A function pointer, as a callback typedef or
+a struct field, becomes an `extern fn` type
 when every part of it has a Snail type, and `*void` otherwise. A flag constant takes the typedef
 its name starts with (`SDL_INIT_VIDEO` is an `SDL_InitFlags`) only when its value fits that type,
 so a `-1` among unsigned flags stays an `int`. The header is read as clang sees it on the machine
