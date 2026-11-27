@@ -49,7 +49,10 @@ gpu_arch = "sm_75,sm_80"         # the NVIDIA architectures @kernel code is buil
 ```
 
 On Linux, programs have no extension, so an `output` ending in `.exe` names the same path without
-it; one `snail.toml` then builds `build/app.exe` on Windows and `build/app` on Linux.
+it; one `snail.toml` then builds `build/app.exe` on Windows and `build/app` on Linux. A program
+that copies files next to itself also looks there for shared libraries on Linux (its run path is
+`$ORIGIN`), as Windows looks beside an executable for its DLLs, so `copy = ["libSDL3.so.0"]` works
+like copying `SDL3.dll`.
 
 ### Platform sections
 
