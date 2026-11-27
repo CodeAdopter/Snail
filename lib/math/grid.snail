@@ -1,0 +1,92 @@
+# A spatial grid for finding what is near a point among many moving things, such as the enemies a
+# bullet may hit. Rebuild it as often as things move: clear, add each thing's id and position, then
+# ask for the ids within a distance of a point. A query looks only at the cells the distance
+# reaches, so its cost depends on how crowded the area is, not on how many things there are.
+#
+# Cells are squares of side cell_size, found through a hash of their coordinates, so the grid has
+# no bounds and takes memory only for what is added. A good cell size is about the largest query
+# distance used. Things in different cells whose hashes collide share a chain; each entry keeps its
+# cell, so a query skips them.
+
+use math/vec2
+
+struct GridEntry
+    id: int
+    pos: Vec2
+    cell_x: i32
+    cell_y: i32
+    next: i32           # the next entry in the same chain, or -1
+
+struct SpatialGrid
+    cell_size: f32 = 64.0
+    heads: [..]i32      # the first entry of each chain, or -1; a power of two long
+    entries: [..]GridEntry
+
+    static fn of(cell_size: f32) -> SpatialGrid
+        return SpatialGrid(cell_size: cell_size)
+
+    # Empties the grid and keeps its memory. The table is sized for as many entries as the grid
+    # held before, so a grid rebuilt every frame stops growing once it fits.
+    fn clear()
+        var size = heads.len > 0 ? heads.len : 256
+        while size < entries.len * 2
+            size *= 2
+        if heads.len != size: heads.resize(size)
+        for ref h in heads
+            h = -1
+        entries.clear()
+
+    fn add(id: int, pos: Vec2)
+        if heads.len == 0: clear()
+        let cx = floor(pos.x / cell_size) as i32
+        let cy = floor(pos.y / cell_size) as i32
+        let slot = slot_of(cx, cy)
+        entries.push(GridEntry(id: id, pos: pos, cell_x: cx, cell_y: cy, next: heads[slot]))
+        heads[slot] = (entries.len - 1) as i32
+
+    # Adds to found the ids of everything within radius of center, in no particular order.
+    fn query(center: Vec2, radius: f32, found: *[..]int)
+        if heads.len == 0: return
+        let x0 = floor((center.x - radius) / cell_size) as i32
+        let x1 = floor((center.x + radius) / cell_size) as i32
+        let y0 = floor((center.y - radius) / cell_size) as i32
+        let y1 = floor((center.y + radius) / cell_size) as i32
+        let r2 = radius * radius
+        for cy in y0..y1 + 1
+            for cx in x0..x1 + 1
+                var at = heads[slot_of(cx, cy)]
+                while at >= 0
+                    let e = &entries[at]
+                    if e.cell_x == cx and e.cell_y == cy and e.pos.distance_squared(center) <= r2
+                        found.push(e.id)
+                    at = e.next
+
+    # The id of the nearest thing within radius of center, or -1 when there is none.
+    fn nearest(center: Vec2, radius: f32) -> int
+        if heads.len == 0: return -1
+        let x0 = floor((center.x - radius) / cell_size) as i32
+        let x1 = floor((center.x + radius) / cell_size) as i32
+        let y0 = floor((center.y - radius) / cell_size) as i32
+        let y1 = floor((center.y + radius) / cell_size) as i32
+        var best = -1
+        var best_d2 = radius * radius
+        for cy in y0..y1 + 1
+            for cx in x0..x1 + 1
+                var at = heads[slot_of(cx, cy)]
+                while at >= 0
+                    let e = &entries[at]
+                    if e.cell_x == cx and e.cell_y == cy
+                        let d2 = e.pos.distance_squared(center)
+                        if d2 <= best_d2
+                            best = e.id
+                            best_d2 = d2
+                    at = e.next
+        return best
+
+    fn free_all()
+        heads.free()
+        entries.free()
+
+    fn slot_of(cx: i32, cy: i32) -> int
+        let h = (cx as u32 * 73856093) ^ (cy as u32 * 19349663)
+        return (h & (heads.len - 1) as u32) as int

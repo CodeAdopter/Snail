@@ -1,0 +1,117 @@
+# A rotation as a unit quaternion. a * b turns by b first, then by a, as matrices do.
+
+use math/vec3
+
+struct Quat
+    x: f32
+    y: f32
+    z: f32
+    w: f32
+
+    static fn identity() -> Quat
+        return Quat(0.0, 0.0, 0.0, 1.0)
+
+    # Counterclockwise by angle radians, looking down the unit axis toward the origin.
+    static fn axis_angle(axis: Vec3, angle: f32) -> Quat
+        let s = sin(angle * 0.5)
+        return Quat(axis.x * s, axis.y * s, axis.z * s, cos(angle * 0.5))
+
+    # Roll around z first, then pitch around x, then yaw around y.
+    static fn euler(yaw: f32, pitch: f32, roll: f32) -> Quat
+        return axis_angle(Vec3.up(), yaw) * axis_angle(Vec3.right(), pitch) * axis_angle(Vec3(0.0, 0.0, 1.0), roll)
+
+    # The shortest turn taking unit direction a to unit direction b.
+    static fn between(a: Vec3, b: Vec3) -> Quat
+        let d = a.dot(b)
+        if d < -0.999999
+            # Opposite directions: a half turn around any axis perpendicular to a.
+            var axis = Vec3(0.0, -a.z, a.y)
+            if axis.length_squared < 0.000001: axis = Vec3(a.z, 0.0, -a.x)
+            axis = axis.normalized
+            return Quat(axis.x, axis.y, axis.z, 0.0)
+        let c = a.cross(b)
+        return Quat(c.x, c.y, c.z, 1.0 + d).normalized
+
+    # The rotation whose matrix has these unit columns.
+    static fn from_basis(bx: Vec3, by: Vec3, bz: Vec3) -> Quat
+        let trace = bx.x + by.y + bz.z
+        if trace > 0.0
+            let s = sqrt(trace + 1.0) * 2.0
+            return Quat((by.z - bz.y) / s, (bz.x - bx.z) / s, (bx.y - by.x) / s, 0.25 * s)
+        if bx.x > by.y and bx.x > bz.z
+            let s = sqrt(1.0 + bx.x - by.y - bz.z) * 2.0
+            return Quat(0.25 * s, (by.x + bx.y) / s, (bz.x + bx.z) / s, (by.z - bz.y) / s)
+        if by.y > bz.z
+            let s = sqrt(1.0 + by.y - bx.x - bz.z) * 2.0
+            return Quat((by.x + bx.y) / s, 0.25 * s, (bz.y + by.z) / s, (bz.x - bx.z) / s)
+        let s = sqrt(1.0 + bz.z - bx.x - by.y) * 2.0
+        return Quat((bz.x + bx.z) / s, (bz.y + by.z) / s, 0.25 * s, (bx.y - by.x) / s)
+
+    # Turns the forward direction, -z, to look along direction, keeping up as near up as it can.
+    static fn look_rotation(direction: Vec3, up: Vec3) -> Quat
+        let back = -direction.normalized
+        var side = up.cross(back)
+        if side.length_squared < 0.000001: side = Vec3(0.0, 0.0, 1.0).cross(back)
+        side = side.normalized
+        return from_basis(side, back.cross(side), back)
+
+    fn dot(o: Quat) -> f32
+        return x * o.x + y * o.y + z * o.z + w * o.w
+
+    fn length() -> f32
+        return sqrt(x * x + y * y + z * z + w * w)
+
+    fn normalized() -> Quat
+        let l = sqrt(x * x + y * y + z * z + w * w)
+        return l > 0.0 ? Quat(x / l, y / l, z / l, w / l) : Quat(0.0, 0.0, 0.0, 1.0)
+
+    fn conjugate() -> Quat
+        return Quat(-x, -y, -z, w)
+
+    fn inverse() -> Quat
+        let l2 = x * x + y * y + z * z + w * w
+        return Quat(-x / l2, -y / l2, -z / l2, w / l2)
+
+    # The same rotation with w at least zero, so a turn from it goes the short way round.
+    fn shortest() -> Quat
+        return w < 0.0 ? Quat(-x, -y, -z, -w) : Quat(x, y, z, w)
+
+    fn rotate(v: Vec3) -> Vec3
+        let tx = 2.0 * (y * v.z - z * v.y)
+        let ty = 2.0 * (z * v.x - x * v.z)
+        let tz = 2.0 * (x * v.y - y * v.x)
+        return Vec3(v.x + w * tx + (y * tz - z * ty), v.y + w * ty + (z * tx - x * tz),
+            v.z + w * tz + (x * ty - y * tx))
+
+    # Linear blend, renormalized: cheaper than slerp and close to it for nearby rotations.
+    fn nlerp(o: Quat, t: f32) -> Quat
+        let s: f32 = x * o.x + y * o.y + z * o.z + w * o.w < 0.0 ? -1.0 : 1.0
+        return Quat(x + (s * o.x - x) * t, y + (s * o.y - y) * t, z + (s * o.z - z) * t,
+            w + (s * o.w - w) * t).normalized
+
+    # Turns at a constant rate from this rotation to o as t goes from 0 to 1.
+    fn slerp(o: Quat, t: f32) -> Quat
+        var b = Quat(o.x, o.y, o.z, o.w)
+        var d = x * b.x + y * b.y + z * b.z + w * b.w
+        if d < 0.0
+            d = -d
+            b = Quat(-b.x, -b.y, -b.z, -b.w)
+        var k0 = 1.0 - t
+        var k1 = t
+        # Nearly equal rotations blend linearly, as sin(angle) would divide by almost zero.
+        if d < 0.9995
+            let angle = acos(d)
+            let s = sin(angle)
+            k0 = sin((1.0 - t) * angle) / s
+            k1 = sin(t * angle) / s
+        return Quat(x * k0 + b.x * k1, y * k0 + b.y * k1, z * k0 + b.z * k1, w * k0 + b.w * k1).normalized
+
+fn *(a: Quat, b: Quat) -> Quat
+    return Quat(a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z)
+
+fn *(q: Quat, v: Vec3) -> Vec3
+    return q.rotate(v)
+
+fn ==(a: Quat, b: Quat) -> bool
+    return a.x == b.x and a.y == b.y and a.z == b.z and a.w == b.w
