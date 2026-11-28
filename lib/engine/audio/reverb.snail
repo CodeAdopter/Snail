@@ -1,0 +1,88 @@
+use config
+use math/vec2
+
+# Delay lengths in samples at 44.1 kHz from Jezar's Freeverb, scaled to the mixing rate. The
+# right ear's lines are a little longer, which spreads the room across both ears.
+const CombLengths = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617]
+const AllpassLengths = [556, 441, 341, 225]
+const StereoSpread = 23
+
+# Adding and taking away a tiny number turns values too small to hear into zero, before they fall
+# to the denormals that make a decaying tail slow to compute.
+const Flush = 0.000000000000000001
+
+struct Comb
+    buffer: *f32
+    size: int
+    index: int
+    store: f32
+
+    fn init(length: int)
+        buffer = alloc[f32](length)
+        size = length
+
+    fn process(x: f32, feedback: f32, damp: f32) -> f32
+        let out = buffer[index]
+        store = out * (1.0 - damp) + store * damp + Flush - Flush
+        buffer[index] = x + store * feedback
+        index = index + 1 == size ? 0 : index + 1
+        return out
+
+struct Allpass
+    buffer: *f32
+    size: int
+    index: int
+
+    fn init(length: int)
+        buffer = alloc[f32](length)
+        size = length
+
+    fn process(x: f32) -> f32
+        let held = buffer[index]
+        buffer[index] = x + held * 0.5 + Flush - Flush
+        index = index + 1 == size ? 0 : index + 1
+        return held - x
+
+# A room, after Freeverb, eight damped feedback delays in parallel and four all passes in a row,
+# for each ear. It stands in for a long convolution reverb (audio/convolver) at a fraction of the
+# cost. Room size sets how long it rings, damping how fast its highs die.
+struct Reverb
+    left_combs: [8]Comb
+    right_combs: [8]Comb
+    left_passes: [4]Allpass
+    right_passes: [4]Allpass
+    room_size: f32
+    damping: f32
+
+    fn init()
+        let scale = AudioRate as f32 / 44100.0
+        for i in 0..8
+            left_combs[i].init((CombLengths[i] as f32 * scale) as int)
+            right_combs[i].init(((CombLengths[i] + StereoSpread) as f32 * scale) as int)
+        for i in 0..4
+            left_passes[i].init((AllpassLengths[i] as f32 * scale) as int)
+            right_passes[i].init(((AllpassLengths[i] + StereoSpread) as f32 * scale) as int)
+        room_size = 0.88
+        damping = 0.3
+
+    fn free_all()
+        for i in 0..8
+            free(left_combs[i].buffer)
+            free(right_combs[i].buffer)
+        for i in 0..4
+            free(left_passes[i].buffer)
+            free(right_passes[i].buffer)
+
+    fn process(input: f32) -> Vec2
+        let x = input * 0.015
+        let feedback = room_size * 0.28 + 0.7
+        let damp = damping * 0.4
+        var l = 0.0
+        var r = 0.0
+        for i in 0..8
+            l += left_combs[i].process(x, feedback, damp)
+            r += right_combs[i].process(x, feedback, damp)
+        for i in 0..4
+            l = left_passes[i].process(l)
+            r = right_passes[i].process(r)
+        return Vec2(l, r)

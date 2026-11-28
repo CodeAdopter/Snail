@@ -1,0 +1,114 @@
+use ui/font_file
+
+# A glyph drawn at one pixel size with the exact area of each pixel it covers, for small text that
+# must be as sharp as the screen allows. Each edge adds its signed area to the cells it crosses and
+# a running sum along each row turns that into coverage, as Raph Levien's font-rs does.
+struct GlyphRaster
+    area: [..]f32
+    pixels: [..]u8
+    width: int
+    height: int
+    left: int
+    top: int
+
+    fn free_all()
+        area.free()
+        pixels.free()
+
+    # Draws the outline scale pixels to the font unit, moved right by shift and down by drop, each a
+    # share of a pixel. Left and top place the bitmap's corner from the pen on the baseline, y down.
+    # Gives false when nothing is drawn.
+    fn make(o: *GlyphOutline, scale: f32, shift: f32, drop: f32 = 0.0) -> bool
+        width = 0
+        height = 0
+        if o.edges.len == 0: return false
+        var x0: f32 = 1.0e9
+        var y0: f32 = 1.0e9
+        var x1: f32 = -1.0e9
+        var y1: f32 = -1.0e9
+        for e in o.edges
+            for p in [e.p0, e.p1, e.p2]
+                x0 = min(x0, p.x * scale + shift)
+                x1 = max(x1, p.x * scale + shift)
+                y0 = min(y0, -p.y * scale + drop)
+                y1 = max(y1, -p.y * scale + drop)
+        left = floor(x0) as int
+        top = floor(y0) as int
+        width = ceil(x1) as int - left + 1
+        height = ceil(y1) as int - top + 1
+        let stride = width + 2
+        area.resize(stride * height + 2)
+        for i in 0..area.len: area[i] = 0.0
+        let ox = shift - left as f32
+        let oy = drop - top as f32
+        for e in o.edges
+            let a = Vec2(e.p0.x * scale + ox, -e.p0.y * scale + oy)
+            let c = Vec2(e.p2.x * scale + ox, -e.p2.y * scale + oy)
+            if not e.curved
+                line(a, c, stride)
+                continue
+            let b = Vec2(e.p1.x * scale + ox, -e.p1.y * scale + oy)
+            let bend = Vec2(a.x - 2.0 * b.x + c.x, a.y - 2.0 * b.y + c.y).length
+            let n = clamp(ceil(sqrt(bend / 0.4)) as int, 1, 64)
+            var from = a
+            for k in 1..n + 1
+                let t = k as f32 / n as f32
+                let u = 1.0 - t
+                let to = Vec2(u * u * a.x + 2.0 * u * t * b.x + t * t * c.x, u * u * a.y + 2.0 * u * t * b.y + t * t * c.y)
+                line(from, to, stride)
+                from = to
+        pixels.resize(width * height)
+        for y in 0..height
+            var sum: f32 = 0.0
+            for x in 0..width
+                sum += area[y * stride + x]
+                pixels[y * width + x] = (min(abs(sum), 1.0) * 255.0 + 0.5) as u8
+        return true
+
+    # Adds the signed area a line leaves to each cell of the rows it crosses.
+    fn line(p: Vec2, q: Vec2, stride: int)
+        if p.y == q.y: return
+        let down = p.y < q.y
+        let dir: f32 = down ? 1.0 : -1.0
+        let a = down ? p : q
+        let b = down ? q : p
+        let dxdy = (b.x - a.x) / (b.y - a.y)
+        var x = a.x
+        let first = max(a.y as int, 0)
+        if a.y < 0.0: x -= a.y * dxdy
+        let last = min(ceil(b.y) as int, height)
+        for y in first..last
+            let row = y * stride
+            let dy = min((y + 1) as f32, b.y) - max(y as f32, a.y)
+            let next = x + dxdy * dy
+            let d = dy * dir
+            let lo = min(x, next)
+            let hi = max(x, next)
+            let lo_floor = floor(lo)
+            let lo_i = lo_floor as int
+            let hi_ceil = ceil(hi)
+            let hi_i = hi_ceil as int
+            if lo_i < 0
+                x = next
+                continue
+            if hi_i <= lo_i + 1
+                let mid = 0.5 * (x + next) - lo_floor
+                area[row + lo_i] += d - d * mid
+                area[row + lo_i + 1] += d * mid
+            else
+                let s = 1.0 / (hi - lo)
+                let lo_frac = lo - lo_floor
+                let a0 = 0.5 * s * (1.0 - lo_frac) * (1.0 - lo_frac)
+                let hi_frac = hi - hi_ceil + 1.0
+                let am = 0.5 * s * hi_frac * hi_frac
+                area[row + lo_i] += d * a0
+                if hi_i == lo_i + 2
+                    area[row + lo_i + 1] += d * (1.0 - a0 - am)
+                else
+                    let a1 = s * (1.5 - lo_frac)
+                    area[row + lo_i + 1] += d * (a1 - a0)
+                    for xi in lo_i + 2..hi_i - 1: area[row + xi] += d * s
+                    let a2 = a1 + (hi_i - lo_i - 3) as f32 * s
+                    area[row + hi_i - 1] += d * (1.0 - a2 - am)
+                area[row + hi_i] += d * am
+            x = next

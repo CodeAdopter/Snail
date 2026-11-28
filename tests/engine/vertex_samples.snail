@@ -1,0 +1,74 @@
+use engine/gpu/frame
+use engine/gpu/capture
+use math/vec2
+# A vertex shader that samples an image, drawn with fragment shaders that read no uniform block, one
+# reading nothing and one only an image. SDL makes and draws both pipelines, so a fragment shader
+# needs no block read of its own beside a vertex shader that samples.
+
+const Size = 16
+const Target = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
+
+fn counts(s: ShaderCode)
+    print("{s.entry} samplers {s.samplers} uniforms {s.uniform_buffers}")
+
+# The colours at the middle of the left half of the target and of the right half.
+fn halves(gpu: *Gpu, target: *Texture) -> (u32, u32)
+    var pixels: [Size * Size]u32
+    gpu.read_pixels(target, &pixels[0])
+    let row = Size / 2 * Size
+    return (pixels[row + Size / 4], pixels[row + Size * 3 / 4])
+
+# A square over the left half, moved by the shift image's red, painted by the fragment shader.
+fn draw(gpu: *Gpu, fragment: ShaderCode, shift: *Texture, paint: *Texture, sampler: *SDL_GPUSampler, target: *Texture) -> (u32, u32)
+    var desc: PipelineDesc
+    desc.vertex = shader("shaders/vertex_samples.hlsl", vertex: "lift_vs")
+    desc.fragment = fragment
+    desc.vertices.add(Float2)
+    desc.color_format = Target
+    let pipeline = gpu.pipeline(&desc)
+    var square = [Vec2(-1.0, -1.0), Vec2(0.0, -1.0), Vec2(0.0, 1.0), Vec2(-1.0, -1.0), Vec2(0.0, 1.0), Vec2(-1.0, 1.0)]
+    var buffer = gpu.vertex_buffer(&square[0], sizeof([6]Vec2) as u32)
+    var frame = gpu.begin_frame()
+    var pass = frame.pass_to(target, Color.rgb(0.0, 0.0, 0.0), null)
+    pass.bind(pipeline)
+    pass.vertex_texture(0, shift, sampler)
+    if fragment.samplers > 0: pass.fragment_texture(0, paint, sampler)
+    pass.vertices(&buffer)
+    pass.draw(6)
+    pass.end()
+    frame.submit()
+    let seen = halves(gpu, target)
+    gpu.release_buffer(&buffer)
+    gpu.release_pipeline(pipeline)
+    return seen
+
+fn main()
+    if not SDL_Init(SDL_INIT_VIDEO): fail_sdl("SDL_Init")
+    var gpu: Gpu
+    gpu.open_headless(true)
+    let bare = shader("shaders/vertex_samples.hlsl", fragment: "bare_ps")
+    let painted = shader("shaders/vertex_samples.hlsl", fragment: "painted_ps")
+    counts(shader("shaders/vertex_samples.hlsl", vertex: "lift_vs"))
+    counts(bare)
+    counts(painted)
+    var still_texel: [4]f32 = [0.0, 0.0, 0.0, 1.0]
+    var moved_texel: [4]f32 = [1.0, 0.0, 0.0, 1.0]
+    var still = gpu.texture_from(1, 1, SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, 16, &still_texel[0] as *u8)
+    var moved = gpu.texture_from(1, 1, SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, 16, &moved_texel[0] as *u8)
+    var paint_pixel: u32 = 0xFF3366CC
+    var paint = gpu.texture_rgba8(1, 1, &paint_pixel as *u8)
+    let sampler = gpu.sampler(false, false)
+    var target = gpu.render_target(Size, Size, Target)
+    let (a, b) = draw(&gpu, bare, &still, &paint, sampler, &target)
+    print("bare, still: left {a:08X} right {b:08X}")
+    let (c, d) = draw(&gpu, bare, &moved, &paint, sampler, &target)
+    print("bare, moved: left {c:08X} right {d:08X}")
+    let (e, f) = draw(&gpu, painted, &moved, &paint, sampler, &target)
+    print("painted, moved: left {e:08X} right {f:08X}")
+    gpu.release_texture(&target)
+    gpu.release_texture(&still)
+    gpu.release_texture(&moved)
+    gpu.release_texture(&paint)
+    gpu.release_sampler(sampler)
+    gpu.close()
+    SDL_Quit()

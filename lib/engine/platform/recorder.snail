@@ -1,0 +1,131 @@
+use platform/input
+use platform/clock
+use platform/files
+
+# Raise it when the file layout changes, so old recordings are refused rather than misread.
+const RecordingMagic: u64 = 0x324345524C49414E
+
+const MaxRecordedEvents = 8
+
+# Something the program did in a frame that a replay must do again whatever the pointer meets,
+# such as a UI button pressed or a slider moved: what it was done to, how and to what value.
+struct RecordedEvent
+    id: u32
+    kind: u32
+    value: f32
+
+# What one frame was given and what it did with it, its input, the simulation steps it ran, the
+# alpha it drew at and its events.
+struct RecordedFrame
+    input: Input
+    alpha: f64
+    steps: int
+    events: [MaxRecordedEvents]RecordedEvent
+    event_count: int
+
+struct RecordingHeader
+    magic: u64
+    frame_size: i64
+    count: i64
+    first_step: i64
+
+# Frames of input, kept so a run can be played again exactly. Each replayed frame runs the same
+# steps with the same input as when it was recorded, so the simulation repeats bit for bit
+# however long the frames take now.
+struct Recording
+    frames: *RecordedFrame
+    count: int
+    capacity: int
+    position: int
+    first_step: i64
+
+    fn init(max_frames: int)
+        frames = alloc[RecordedFrame](max_frames)
+        capacity = max_frames
+        count = 0
+        position = 0
+
+    fn free_all()
+        free(frames)
+
+    fn clear()
+        count = 0
+        position = 0
+
+    fn full() -> bool
+        return count == capacity
+
+    # Begins a frame with its input. The gamepad's handle belongs to this run only, so it is not kept.
+    fn capture(input: *Input)
+        if count == capacity: return
+        frames[count].input = *input
+        frames[count].input.pad.handle = null
+        frames[count].alpha = 0.0
+        frames[count].steps = 0
+        frames[count].event_count = 0
+        count += 1
+
+    # Keeps an event with the frame begun last, as many as there is room for.
+    fn keep_event(e: RecordedEvent)
+        if count == 0: return
+        let f = &frames[count - 1]
+        if f.event_count >= MaxRecordedEvents: return
+        f.events[f.event_count] = e
+        f.event_count += 1
+
+    # The events of the frame played last.
+    fn played_events() -> []RecordedEvent
+        if position == 0: return frames[0].events[0..0]
+        let f = &frames[position - 1]
+        return f.events[0..f.event_count]
+
+    # Ends the frame begun last with what the clock did in it.
+    fn close_frame(clock: *Clock)
+        if count == 0: return
+        frames[count - 1].alpha = clock.alpha
+        frames[count - 1].steps = clock.steps_this_frame
+
+    fn finished() -> bool
+        return position >= count
+
+    # Gives the next frame's input, keeping the live gamepad's handle, and has the clock run that
+    # frame's steps. Call it after the clock's tick.
+    fn play(input: *Input, clock: *Clock)
+        let handle = input.pad.handle
+        *input = frames[position].input
+        input.pad.handle = handle
+        clock.replay(frames[position].steps, frames[position].alpha)
+        position += 1
+
+    fn rewind()
+        position = 0
+
+    fn save(path: cstr) -> bool
+        var header = RecordingHeader(RecordingMagic, sizeof(RecordedFrame), count, first_step)
+        let head = sizeof(RecordingHeader)
+        let size = head + count * sizeof(RecordedFrame)
+        let bytes = alloc[u8](size)
+        copy(bytes, &header as *u8, head)
+        copy(&bytes[head], frames as *u8, size - head)
+        let ok = write_file(path, bytes[0..size])
+        free(bytes)
+        return ok
+
+    fn load(path: cstr) -> bool
+        let data = read_file(path)
+        let head = sizeof(RecordingHeader)
+        var header: RecordingHeader
+        if data.len >= head: copy(&header as *u8, data.ptr, head)
+        if data.len < head or header.magic != RecordingMagic or header.frame_size != sizeof(RecordedFrame) or data.len != head + header.count * sizeof(RecordedFrame)
+            free_file(data)
+            return false
+        if header.count > capacity
+            free(frames)
+            frames = alloc[RecordedFrame](header.count)
+            capacity = header.count as int
+        copy(frames as *u8, &data[head], data.len - head)
+        count = header.count as int
+        first_step = header.first_step
+        position = 0
+        free_file(data)
+        return true

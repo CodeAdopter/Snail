@@ -1,0 +1,199 @@
+use gpu/gpu
+
+# Screen is the source plus what is there times one less the source, channel by channel, so what
+# is drawn brightens toward full without passing it.
+# Lighter adds a premultiplied source to what is there, its cover too, as a canvas's lighter does.
+# Brighten lights what is there by the source, what is there times one more the source, as a game
+# lays a pool of firelight over the ground with DstColor and One. Glaze lays the colour
+# over by its alpha as Alpha does but keeps the alpha already there, for marks over a scene that
+# holds something of its own in alpha, such as how far each pixel is for a lens.
+enum Blend: u8
+    Opaque
+    Alpha
+    Premultiplied
+    Additive
+    Screen
+    Lighter
+    Brighten
+    Glaze
+
+# Depth tests use greater, for the engine's reverse-Z projections.
+enum Depth: u8
+    NoDepth
+    TestWrite
+    TestOnly
+    # written whatever was there, as a part of a kept scene is wiped back to nothing
+    Overwrite
+
+enum Cull: u8
+    CullNone
+    CullBack
+    CullFront
+
+# Rgba8 arrives in the shader as four floats from 0 to 1, Bytes4 as four whole numbers, such as
+# the joints a skinned vertex follows.
+enum VertexFormat: u8
+    Float1
+    Float2
+    Float3
+    Float4
+    Rgba8
+    Bytes4
+
+fn vertex_format_size(f: VertexFormat) -> u32
+    match f
+        Float1: return 4
+        Float2: return 8
+        Float3: return 12
+        Float4: return 16
+        else: return 4
+
+fn sdl_vertex_format(f: VertexFormat) -> SDL_GPUVertexElementFormat
+    match f
+        Float1: return SDL_GPU_VERTEXELEMENTFORMAT_FLOAT
+        Float2: return SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2
+        Float3: return SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3
+        Float4: return SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4
+        Bytes4: return SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4
+        else: return SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM
+
+# The values one vertex, or one instance, carries, packed in order. In HLSL they arrive as
+# TEXCOORD0, TEXCOORD1 and on, the instance values numbered after the vertex ones.
+struct VertexLayout
+    formats: [12]VertexFormat
+    count: int
+    stride: u32
+
+    fn add(format: VertexFormat)
+        formats[count] = format
+        count += 1
+        stride += vertex_format_size(format)
+
+# How a draw turns vertices into pixels, and with which shaders. Left at zero, the rest gives opaque
+# triangles with no depth and no culling. Depth clip cuts what falls outside the depth range away
+# rather than squashing it onto its edge.
+struct PipelineDesc
+    vertex: ShaderCode
+    fragment: ShaderCode
+    vertices: VertexLayout
+    instances: VertexLayout
+    blend: Blend
+    depth: Depth
+    cull: Cull
+    wireframe: bool
+    topology: SDL_GPUPrimitiveType
+    color_format: SDL_GPUTextureFormat
+    second_format: SDL_GPUTextureFormat
+    no_color: bool
+    samples: int
+    depth_bias: f32
+    slope_bias: f32
+    depth_clip: bool
+
+# A pipeline and what it was made from, so a shader reload can make it again in place while its
+# owners keep the pointer.
+struct Pipeline
+    handle: *SDL_GPUGraphicsPipeline
+    desc: PipelineDesc
+
+const DepthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT
+
+extend Gpu
+    # Without a colour format the pipeline draws into the window. One asked for while the Gpu builds
+# aside has no handle until its thread has made it.
+    fn pipeline(desc: *PipelineDesc) -> *Pipeline
+        let p = alloc[Pipeline](1)
+        p.desc = *desc
+        if hot_reload: track_pipeline(p)
+        if aside_on
+            aside.add(p)
+            return p
+        p.handle = build_pipeline(&p.desc)
+        if not p.handle: fail_sdl("SDL_CreateGPUGraphicsPipeline")
+        return p
+
+    fn release_pipeline(p: *Pipeline)
+        if aside and not p.handle: aside.finish()
+        if hot_reload: untrack_pipeline(p)
+        SDL_ReleaseGPUGraphicsPipeline(device, p.handle)
+        free(p)
+
+    # Null when the driver refuses it.
+    fn build_pipeline(desc: *PipelineDesc) -> *SDL_GPUGraphicsPipeline
+        var buffers: [2]SDL_GPUVertexBufferDescription
+        var attributes: [24]SDL_GPUVertexAttribute
+        var buffer_count: u32 = 0
+        var attribute_count: u32 = 0
+        for slot in 0..2
+            let layout = slot == 0 ? &desc.vertices : &desc.instances
+            if layout.count == 0: continue
+            buffers[buffer_count] = SDL_GPUVertexBufferDescription(slot: slot as u32, pitch: layout.stride, input_rate: slot == 0 ? SDL_GPU_VERTEXINPUTRATE_VERTEX : SDL_GPU_VERTEXINPUTRATE_INSTANCE)
+            buffer_count += 1
+            var offset: u32 = 0
+            for k in 0..layout.count
+                attributes[attribute_count] = SDL_GPUVertexAttribute(location: attribute_count, buffer_slot: slot as u32, format: sdl_vertex_format(layout.formats[k]), offset: offset)
+                attribute_count += 1
+                offset += vertex_format_size(layout.formats[k])
+
+        var targets: [2]SDL_GPUColorTargetDescription
+        targets[0].format = desc.color_format != SDL_GPU_TEXTUREFORMAT_INVALID ? desc.color_format : swapchain_format
+        targets[0].blend_state = blend_state(desc.blend)
+        targets[1].format = desc.second_format
+        targets[1].blend_state = blend_state(desc.blend)
+        let target_count: u32 = desc.no_color ? 0 : desc.second_format != SDL_GPU_TEXTUREFORMAT_INVALID ? 2 : 1
+
+        var info: SDL_GPUGraphicsPipelineCreateInfo
+        info.vertex_shader = shader(desc.vertex)
+        info.fragment_shader = shader(desc.fragment)
+        info.vertex_input_state = SDL_GPUVertexInputState(vertex_buffer_descriptions: &buffers[0], num_vertex_buffers: buffer_count, vertex_attributes: &attributes[0], num_vertex_attributes: attribute_count)
+        info.primitive_type = desc.topology
+        info.rasterizer_state.fill_mode = desc.wireframe ? SDL_GPU_FILLMODE_LINE : SDL_GPU_FILLMODE_FILL
+        info.rasterizer_state.cull_mode = desc.cull == CullBack ? SDL_GPU_CULLMODE_BACK : desc.cull == CullFront ? SDL_GPU_CULLMODE_FRONT : SDL_GPU_CULLMODE_NONE
+        info.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE
+        info.rasterizer_state.enable_depth_bias = desc.depth_bias != 0.0 or desc.slope_bias != 0.0
+        info.rasterizer_state.enable_depth_clip = desc.depth_clip
+        info.rasterizer_state.depth_bias_constant_factor = desc.depth_bias
+        info.rasterizer_state.depth_bias_slope_factor = desc.slope_bias
+        info.depth_stencil_state.enable_depth_test = desc.depth != NoDepth
+        info.depth_stencil_state.enable_depth_write = desc.depth == TestWrite or desc.depth == Overwrite
+        info.depth_stencil_state.compare_op = desc.depth == Overwrite ? SDL_GPU_COMPAREOP_ALWAYS : SDL_GPU_COMPAREOP_GREATER_OR_EQUAL
+        info.multisample_state.sample_count = sample_count(desc.samples)
+        info.target_info.color_target_descriptions = &targets[0]
+        info.target_info.num_color_targets = target_count
+        info.target_info.has_depth_stencil_target = desc.depth != NoDepth
+        info.target_info.depth_stencil_format = DepthFormat
+        let made = SDL_CreateGPUGraphicsPipeline(device, &info)
+        release_shader(info.vertex_shader)
+        release_shader(info.fragment_shader)
+        return made
+
+fn sample_count(samples: int) -> SDL_GPUSampleCount
+    match samples
+        2: return SDL_GPU_SAMPLECOUNT_2
+        4: return SDL_GPU_SAMPLECOUNT_4
+        8: return SDL_GPU_SAMPLECOUNT_8
+        else: return SDL_GPU_SAMPLECOUNT_1
+
+fn blend_state(blend: Blend) -> SDL_GPUColorTargetBlendState
+    var state: SDL_GPUColorTargetBlendState
+    if blend == Opaque: return state
+    state.enable_blend = true
+    state.color_blend_op = SDL_GPU_BLENDOP_ADD
+    state.alpha_blend_op = SDL_GPU_BLENDOP_ADD
+    if blend == Brighten
+        state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_DST_COLOR
+        state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE
+        state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_DST_ALPHA
+        state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE
+        return state
+    if blend == Screen
+        state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE
+        state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_COLOR
+        state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE
+        state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA
+        return state
+    state.src_color_blendfactor = blend == Premultiplied or blend == Lighter ? SDL_GPU_BLENDFACTOR_ONE : SDL_GPU_BLENDFACTOR_SRC_ALPHA
+    state.dst_color_blendfactor = blend == Additive or blend == Lighter ? SDL_GPU_BLENDFACTOR_ONE : SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA
+    state.src_alpha_blendfactor = blend == Glaze ? SDL_GPU_BLENDFACTOR_ZERO : SDL_GPU_BLENDFACTOR_ONE
+    state.dst_alpha_blendfactor = blend == Additive or blend == Lighter or blend == Glaze ? SDL_GPU_BLENDFACTOR_ONE : SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA
+    return state

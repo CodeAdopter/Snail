@@ -1,0 +1,129 @@
+use audio/oscillator
+
+# Points in each of a wave's tables at 48 kHz, and how many tables, three to an octave, as Chrome
+# builds a PeriodicWave.
+const PeriodicWaveSize = 4096
+const PeriodicWaveRanges = 36
+
+# One period of a wave from its harmonics, as Web Audio's PeriodicWave and its built in oscillator
+# types are made, a table for every third of an octave, each with the harmonics culled that would
+# fold back past half the sample rate at the pitches it serves, all scaled so the fullest one peaks
+# at 1. A pitch reads the two tables around it and blends them, so a sweep never aliases and never
+# steps. Sine, square, sawtooth and triangle start at phase 0 rising, as Web Audio's do.
+struct PeriodicWave
+    tables: *f32
+    built: bool
+
+    # The wave sum of real cos k x plus imag sin k x over harmonics k from 1, as createPeriodicWave
+    # takes them. Normalised unless told not to be.
+    fn build(real: []f32, imag: []f32, normalize: bool = true)
+        let n = PeriodicWaveSize
+        let half = n / 2
+        if not tables: tables = alloc[f32](n * PeriodicWaveRanges)
+        var re = alloc[f64](n)
+        var im = alloc[f64](n)
+        var scale = 1.0
+        let components = max(real.len, imag.len) as int
+        for r in 0..PeriodicWaveRanges
+            let partials = partials_in_range(r)
+            for i in 0..n
+                re[i] = 0.0
+                im[i] = 0.0
+            for k in 1..min(components, half)
+                if k > partials: break
+                re[k] = k < real.len as int ? real[k] as f64 : 0.0
+                im[k] = k < imag.len as int ? -(imag[k] as f64) : 0.0
+            inverse_fft(re, im, n)
+            if r == 0 and normalize
+                var top = 0.0
+                for i in 0..n: top = max(top, abs(re[i]))
+                if top > 0.0: scale = 1.0 / top
+            for i in 0..n: tables[r * n + i] = (re[i] * scale) as f32
+        free(re)
+        free(im)
+        built = true
+
+    # Web Audio's sine, square, sawtooth or triangle.
+    fn build_basic(shape: Wave)
+        let half = PeriodicWaveSize / 2
+        var imag = alloc[f32](half)
+        for k in 1..half
+            let x = k as f64
+            var b = 0.0
+            match shape
+                Sine: b = k == 1 ? 1.0 : 0.0
+                Square: b = k & 1 != 0 ? 4.0 / (x * Pi) : 0.0
+                Saw: b = 2.0 / (x * Pi) * (k & 1 != 0 ? 1.0 : -1.0)
+                else: b = k & 1 != 0 ? 8.0 / (x * x * Pi * Pi) * (((k - 1) >> 1) & 1 != 0 ? -1.0 : 1.0) : 0.0
+            imag[k] = b as f32
+        build(imag[0..0], imag[0..half])
+        free(imag)
+
+    fn free_all()
+        free(tables)
+        tables = null
+        built = false
+
+# How many harmonics range r keeps, a third of an octave fewer for each range up.
+fn partials_in_range(r: int) -> int
+    return (pow(2.0, -(r as f64) / 3.0) * (PeriodicWaveSize / 2) as f64) as int
+
+# Where a pitch reads, the table with more harmonics, the one with fewer, and how far toward it.
+struct WaveRead
+    fuller: int
+    thinner: int
+    blend: f32
+
+fn wave_read_for(frequency: f32) -> WaveRead
+    let lowest = AudioRate as f32 * 0.5 / (PeriodicWaveSize / 2) as f32
+    let f = abs(frequency)
+    let ratio = f > 0.0 ? f / lowest : 0.5
+    var range = 1.0 + log2(ratio) * 1200.0 / 400.0
+    range = clamp(range, 0.0, (PeriodicWaveRanges - 1) as f32)
+    let a = range as int
+    let b = a < PeriodicWaveRanges - 1 ? a + 1 : a
+    return WaveRead(a, b, range - a as f32)
+
+# The inverse transform of re and im in place, radix two, without the one over n.
+fn inverse_fft(re: *f64, im: *f64, n: int)
+    var j = 0
+    for i in 1..n
+        var bit = n >> 1
+        while j & bit != 0
+            j ^= bit
+            bit >>= 1
+        j |= bit
+        if i < j
+            let tr = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti = im[i]
+            im[i] = im[j]
+            im[j] = ti
+    var length = 2
+    while length <= n
+        let half = length / 2
+        let angle = Tau / length as f64
+        for k in 0..half
+            let wr = cos(angle * k as f64)
+            let wi = sin(angle * k as f64)
+            var start = 0
+            while start < n
+                let a = start + k
+                let b = a + half
+                let xr = re[b] * wr - im[b] * wi
+                let xi = re[b] * wi + im[b] * wr
+                re[b] = re[a] - xr
+                im[b] = im[a] - xi
+                re[a] += xr
+                im[a] += xi
+                start += length
+        length *= 2
+
+var basic_waves: [4]PeriodicWave
+
+# The built in wave of a shape, made the first time it is asked for.
+fn basic_wave(shape: Wave) -> *PeriodicWave
+    let w = &basic_waves[shape as int]
+    if not w.built: w.build_basic(shape)
+    return w

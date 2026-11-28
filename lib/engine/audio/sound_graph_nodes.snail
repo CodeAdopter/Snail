@@ -1,0 +1,242 @@
+use audio/sound_graph_life
+
+# What each kind of node does to a block, as Web Audio's nodes do.
+extend SoundGraph
+    # Renders frames, at most GraphBlock, adding its output into mix and its send into send as
+    # left and right pairs, send null when it has no send bus. False once it has ended.
+    fn render_block(mix: *f32, send: *f32, frames: int, s: *GraphScratch) -> bool
+        let n = min(frames, GraphBlock)
+        begin_block()
+        for k in 0..node_count
+            let i = order[k] as int
+            let d = &nodes[i]
+            let l = &s.outs[i * 2 * GraphBlock]
+            let r = &s.outs[(i * 2 + 1) * GraphBlock]
+            if source(d.kind) and not d.off
+                d.silent = d.ended or age + n <= d.start_frame or d.stop_frame <= age
+            match d.kind
+                OscillatorNode: run_oscillator(d, l, n, s)
+                BufferNode: run_player(d, l, r, n, s)
+                ConstantNode
+                    fill(d.param, n, s)
+                    for f in 0..n: l[f] = sounding(d, age + f) ? s.values[f] as f32 : 0.0
+                    d.stereo = false
+                else
+                    gather(d, n, s)
+                    if d.ever and d.stereo != d.was_stereo: start_over(d)
+                    d.was_stereo = d.stereo
+                    d.ever = true
+                    let hushed = d.quiet_in and quiet_long(d)
+                    if not d.quiet_in: d.loud_to = age + n
+                    d.silent = hushed
+                    if hushed
+                        for f in 0..n
+                            l[f] = 0.0
+                            r[f] = 0.0
+                        if d.kind == PannerNode: d.stereo = true
+                        continue
+                    match d.kind
+                        FilterNode
+                            run_filter(d, l, r, n, s)
+                            filter_tail(d, s, n)
+                        GainNode
+                            fill(d.param, n, s)
+                            for f in 0..n
+                                let g = s.values[f] as f32
+                                l[f] = s.in_left[f] * g
+                                r[f] = s.in_right[f] * g
+                        PannerNode: run_panner(d, l, r, n, s)
+                        else
+                            run_shaper(d, l, r, n, s)
+                            shaper_tail(d)
+        for w in 0..wire_count
+            let to = wires[w].to
+            if to != GraphOut and to != GraphSend: continue
+            let into = to == GraphOut ? mix : send
+            if into == null: continue
+            let from = wires[w].from as int
+            if nodes[from].off: continue
+            let l = &s.outs[from * 2 * GraphBlock]
+            let r = nodes[from].stereo ? &s.outs[(from * 2 + 1) * GraphBlock] : l
+            for f in 0..n
+                into[f * 2] += l[f]
+                into[f * 2 + 1] += r[f]
+        end_block(n)
+        age += n
+        return age < end
+
+    # A filter or a shaper whose channel count changed starts over from silence, as Chrome makes
+    # its kernels again.
+    fn start_over(d: *SoundNode)
+        if d.kind == FilterNode
+            d.biquad.clear()
+            d.filter_set = false
+        if d.kind == ShaperNode and d.oversample > 1
+            oversamplers[d.over].clear()
+            oversamplers[d.over + 1].clear()
+
+    # Reads its wave's two tables around the pitch, between points and between tables, from phase
+    # 0 at its start. The pitch is held within half the sample rate.
+    fn run_oscillator(d: *SoundNode, l: *f32, n: int, s: *GraphScratch)
+        d.stereo = false
+        if d.ended or age + n <= d.start_frame
+            for f in 0..n: l[f] = 0.0
+            return
+        fill(d.param, n, s, 0)
+        fill(d.param + SlotDetune, n, s, 1)
+        let size = PeriodicWaveSize
+        let mask = size - 1
+        let to_index = size as f64 / AudioRate as f64
+        let nyquist = AudioRate as f64 * 0.5
+        let tables = d.wave.tables
+        # Chrome reads an oscillator's pitch for the block it starts in from the block's own start,
+        # so the part block it plays has the pitch of the frames before it.
+        let shift = d.start_frame > age and d.start_frame < age + n ? (d.start_frame - age) as int : 0
+        for f in 0..n
+            let frame = age + f
+            if not sounding(d, frame)
+                l[f] = 0.0
+                if frame >= d.stop_frame: d.ended = true
+                continue
+            var hz = s.values[f - shift]
+            let cents = s.values[GraphBlock + f - shift]
+            if cents != 0.0: hz *= pow(2.0, cents / 1200.0)
+            hz = clamp(hz, -nyquist, nyquist)
+            if hz as f32 != d.read_frequency
+                d.read_frequency = hz as f32
+                d.read = wave_read_for(d.read_frequency)
+            let at = d.phase
+            let i0 = floor(at) as int
+            let t = (at - i0 as f64) as f32
+            let a = i0 & mask
+            let b = (i0 + 1) & mask
+            let fuller = &tables[d.read.fuller * size]
+            let thinner = &tables[d.read.thinner * size]
+            let high = fuller[a] + (fuller[b] - fuller[a]) * t
+            let low = thinner[a] + (thinner[b] - thinner[a]) * t
+            l[f] = high + (low - high) * d.read.blend
+            var next = at + hz * to_index
+            next -= floor(next / size as f64) * size as f64
+            d.phase = next
+
+    # Plays its buffer from its offset at its rate, read between frames, looping or stopping at
+    # its end. Its rate and detune are read once a block, as Web Audio reads them.
+    fn run_player(d: *SoundNode, l: *f32, r: *f32, n: int, s: *GraphScratch)
+        let b = d.buffer
+        d.stereo = b.channels > 1
+        if d.ended or age + n <= d.start_frame
+            for f in 0..n
+                l[f] = 0.0
+                r[f] = 0.0
+            return
+        fill(d.param, 1, s, 0)
+        fill(d.param + SlotDetune, 1, s, 1)
+        var speed = s.values[0]
+        if s.values[GraphBlock] != 0.0: speed *= pow(2.0, s.values[GraphBlock] / 1200.0)
+        let frames = b.frames as f64
+        let rate = AudioRate as f64
+        var loop_from = 0.0
+        var loop_to = frames
+        if d.looping and (d.loop_start != 0.0 or d.loop_end != 0.0) and d.loop_start >= 0.0 and d.loop_end > 0.0 and d.loop_start < d.loop_end
+            loop_from = d.loop_start * rate
+            loop_to = min(d.loop_end * rate, frames)
+        let stop_at = d.grain > 0.0 and not d.looping ? min(d.offset * rate + d.grain * rate, frames) : frames
+        for f in 0..n
+            let frame = age + f
+            if d.ended or frame < d.start_frame
+                l[f] = 0.0
+                r[f] = 0.0
+                continue
+            if frame >= d.stop_frame
+                d.ended = true
+                l[f] = 0.0
+                r[f] = 0.0
+                continue
+            if d.looping
+                while d.position >= loop_to: d.position -= loop_to - loop_from
+                while d.position < 0.0: d.position += loop_to - loop_from
+            elif d.position >= stop_at or d.position < 0.0
+                d.ended = true
+                l[f] = 0.0
+                r[f] = 0.0
+                continue
+            let i0 = floor(d.position) as int
+            let t = (d.position - i0 as f64) as f32
+            var i1 = i0 + 1
+            if i1 >= loop_to as int and d.looping: i1 = loop_from as int
+            if i1 >= b.frames: i1 = d.looping ? 0 : i0
+            let c = b.channels
+            let x0 = b.data[i0 * c]
+            l[f] = t == 0.0 ? x0 : x0 + (b.data[i1 * c] - x0) * t
+            if c > 1
+                let y0 = b.data[i0 * c + 1]
+                r[f] = t == 0.0 ? y0 : y0 + (b.data[i1 * c + 1] - y0) * t
+            else
+                r[f] = l[f]
+            d.position += speed
+
+    # A biquad on each ear, its coefficients followed every GraphFilterEvery frames while its
+    # params move and worked out once while they hold.
+    fn run_filter(d: *SoundNode, l: *f32, r: *f32, n: int, s: *GraphScratch)
+        var moving = fill(d.param, n, s, 0)
+        if fill(d.param + SlotQ, n, s, 1): moving = true
+        if fill(d.param + SlotFilterGain, n, s, 2): moving = true
+        if fill(d.param + SlotFilterDetune, n, s, 3): moving = true
+        for f in 0..n
+            if (moving and f % GraphFilterEvery == 0) or not d.filter_set
+                var hz = s.values[f]
+                let cents = s.values[3 * GraphBlock + f]
+                if cents != 0.0: hz *= pow(2.0, cents / 1200.0)
+                d.biquad.set(d.filter, hz, s.values[GraphBlock + f], s.values[2 * GraphBlock + f])
+                d.filter_set = true
+            l[f] = d.biquad.left(s.in_left[f] as f64) as f32
+            if d.stereo: r[f] = d.biquad.right(s.in_right[f] as f64) as f32
+        if moving: d.filter_set = false
+        if not d.stereo
+            for f in 0..n: r[f] = l[f]
+
+    # Web Audio's equal power StereoPannerNode, a mono input placed between the ears, a stereo one
+    # leaned toward one side.
+    fn run_panner(d: *SoundNode, l: *f32, r: *f32, n: int, s: *GraphScratch)
+        let moving = fill(d.param, n, s, 0)
+        let stereo_in = d.stereo
+        d.stereo = true
+        let quarter = Pi * 0.5
+        if not moving and not stereo_in
+            let x = (clamp(s.values[0], -1.0, 1.0) + 1.0) * 0.5
+            let gl = cos(x * quarter) as f32
+            let gr = sin(x * quarter) as f32
+            for f in 0..n
+                l[f] = s.in_left[f] * gl
+                r[f] = s.in_left[f] * gr
+            return
+        for f in 0..n
+            let p = clamp(s.values[f], -1.0, 1.0)
+            let inl = s.in_left[f]
+            let inr = s.in_right[f]
+            if not stereo_in
+                let x = (p + 1.0) * 0.5
+                l[f] = inl * cos(x * quarter) as f32
+                r[f] = inl * sin(x * quarter) as f32
+            elif p <= 0.0
+                let x = p + 1.0
+                l[f] = inl + inr * cos(x * quarter) as f32
+                r[f] = inr * sin(x * quarter) as f32
+            else
+                l[f] = inl * cos(p * quarter) as f32
+                r[f] = inr + inl * sin(p * quarter) as f32
+
+    # Reads the curve at the input, -1 at its first point and 1 at its last, between points, at
+    # the rate or at twice it. Oversampled each ear keeps its own filters going.
+    fn run_shaper(d: *SoundNode, l: *f32, r: *f32, n: int, s: *GraphScratch)
+        let c = d.curve
+        if d.oversample > 1
+            let left = &oversamplers[d.over]
+            let right = &oversamplers[d.over + 1]
+            for f in 0..n
+                l[f] = left.next(s.in_left[f], c)
+                r[f] = d.stereo ? right.next(s.in_right[f], c) : l[f]
+            return
+        for f in 0..n
+            l[f] = shape_curve(c, s.in_left[f])
+            r[f] = d.stereo ? shape_curve(c, s.in_right[f]) : l[f]

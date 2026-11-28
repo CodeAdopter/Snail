@@ -1,0 +1,702 @@
+use ui/ui_scroll
+use ui/ui_text
+use ui/ui_tessellate
+
+# A memory flag set on an element with a tooltip, so the pointer resting on it wakes the UI when the tip is due.
+const UiTipped: u32 = 4096
+# Wrapped text gives way down to its longest word, but a word wider than this many ems, such as a
+# path or a link, breaks where its line ends rather than pushing out past its parent.
+const UiLongWordEms: f32 = 10.0
+
+# What opening an element gives: with it closes the element, or the few opened together, when
+# the block ends.
+struct UiOpen
+    ui: *UiCanvas
+    id: u32
+    index: int
+    closes: int
+
+    fn end()
+        for k in 0..max(closes, 1): ui.close()
+
+# Layout in the manner of Clay: elements are declared in nested with blocks every frame and a
+# root, once it closes, is sized, placed and drawn. Sizes go up from what elements hold, then the
+# room each parent has goes down to its growing children, widths first, then heights once text
+# has wrapped to its width. Shapes drawn straight onto the canvas inside an open root go above the
+# root's own boxes and text, with the rects the elements had the frame before.
+extend UiCanvas
+    # Starts a frame of UI with the canvas's size in its own units and the seconds since the last.
+    # A program that sleeps between frames also gives the seconds it really slept as wall, which
+    # timers such as a tooltip's and a toast's count, while animations step by seconds.
+    fn begin(w: f32, h: f32, seconds: f32, wall: f32 = -1.0)
+        width = w
+        height = h
+        dt = clamp(seconds, 0.0, 0.1)
+        wall_dt = wall >= 0.0 ? wall : dt
+        time += wall_dt
+        wake = UiNoWake
+        frame_number += 1
+
+    fn open(node: UiNode) -> UiOpen
+        let parent = open_stack.len > 0 ? open_stack[open_stack.len - 1] : -1
+        let index = elements.len as int
+        var e: UiElement
+        e.node = node
+        e.node.hidden = node.hidden or (parent >= 0 and elements[parent].node.hidden)
+        e.parent = parent
+        e.first_child = -1
+        e.last_child = -1
+        e.next_sibling = -1
+        e.material = material
+        e.material_values = material_values
+        var seed: u32 = 0x9E3779B9
+        var place = root_count
+        if parent >= 0
+            seed = elements[parent].id
+            place = 0
+            var c = elements[parent].first_child
+            while c >= 0
+                place += 1
+                c = elements[c].next_sibling
+        let named = node.name.len > 0 ? id_hash(node.name) : hash_u32(place as u32 + 0x51ED27)
+        if node.global: seed = 0x7F4A7C15
+        e.id = hash_u32(seed ^ named ^ hash_u32(node.key as u32 * 0x2545F491 + 7))
+        if e.id == 0: e.id = 1
+        if parent < 0
+            # What is drawn straight onto the canvas inside the root starts a batch of its own, so
+            # the root's shapes can go before it once the root closes.
+            root_batch = batches.len as int
+            root_count += 1
+            fresh_batch = true
+        elements.push(e)
+        if parent >= 0
+            let p = &elements[parent]
+            if p.first_child < 0: p.first_child = index
+            else: elements[p.last_child].next_sibling = index
+            elements[parent].last_child = index
+        open_stack.push(index)
+        if node.scroll_x or node.scroll_y: update_scroll(index)
+        return UiOpen(self, elements[index].id, index, 1)
+
+    fn close()
+        if open_stack.len == 0: return
+        let index = open_stack.pop()
+        if index == 0: finish_root()
+
+    fn row(gap: f32 = 0.0, padding: f32 = 0.0) -> UiOpen
+        return open(UiNode(flow: FlowRow, gap: gap, padding: Vec4.splat(padding)))
+
+    fn column(gap: f32 = 0.0, padding: f32 = 0.0) -> UiOpen
+        return open(UiNode(flow: FlowColumn, gap: gap, padding: Vec4.splat(padding)))
+
+    # An element with nothing in it, such as a coloured box. Gives its ID.
+    fn leaf(node: UiNode) -> u32
+        let o = open(node)
+        close()
+        return o.id
+
+    # Takes the room left along its parent's flow.
+    fn spacer(weight: f32 = 1.0)
+        leaf(UiNode(width: UiSize.grow(weight), height: UiSize.grow(weight)))
+
+    # Text on one line, as wide as it is. Gives its ID.
+    fn label(text: str, style: UiTextStyle, node: UiNode = UiNode()) -> u32
+        let o = open(node)
+        hold_text(o.index, text, style, false)
+        close()
+        return o.id
+
+    # Text wrapped to the width its element is given, growing across by default.
+    fn paragraph(text: str, style: UiTextStyle, node: UiNode = UiNode(width: UiSize.grow())) -> u32
+        let o = open(node)
+        hold_text(o.index, text, style, true)
+        close()
+        return o.id
+
+    fn picture(img: UiImage, w: f32, h: f32, tint: Color = Color(1.0, 1.0, 1.0, 1.0), node: UiNode = UiNode()) -> u32
+        var n = node
+        if n.width.sizing == SizeFit and n.width.least == 0.0: n.width = UiSize.fixed(w)
+        if n.height.sizing == SizeFit and n.height.least == 0.0: n.height = UiSize.fixed(h)
+        let o = open(n)
+        let e = &elements[o.index]
+        e.content = HoldsImage
+        e.image = img
+        e.tint = tint
+        close()
+        return o.id
+
+    # The part of a texture between uv's corners, premultiplied as a layer's is, in an element of its
+    # own, so it scrolls and clips as a picture does, such as a layer's drawing in a scrolled list.
+    fn texture_view(t: *Texture, uv: Vec4, w: f32, h: f32, tint: Color = Color(1.0, 1.0, 1.0, 1.0), node: UiNode = UiNode()) -> u32
+        var n = node
+        if n.width.sizing == SizeFit and n.width.least == 0.0: n.width = UiSize.fixed(w)
+        if n.height.sizing == SizeFit and n.height.least == 0.0: n.height = UiSize.fixed(h)
+        let o = open(n)
+        let e = &elements[o.index]
+        e.content = HoldsTexture
+        e.texture = t
+        e.uv = uv
+        e.tint = tint
+        close()
+        return o.id
+
+    # Text is copied, as what it points at may be gone by the time its root is drawn.
+    fn hold_text(index: int, text: str, style: UiTextStyle, wrap: bool)
+        let e = &elements[index]
+        e.content = HoldsText
+        e.text_from = text_pool.len as int
+        e.text_count = text.len as int
+        e.style = style
+        e.wrap = wrap
+        for i in 0..text.len: text_pool.push(text[i])
+
+    fn held_text(e: *UiElement) -> str
+        return str(text_pool[e.text_from..e.text_from + e.text_count])
+
+    # Where the element was laid out last frame, zero size before it first was.
+    fn last_rect(id: u32) -> Vec4
+        return memory(id).rect
+
+    # What the UI remembers of the element, made the first time it is asked for. A full table
+    # takes back the memory of an element not seen for ten seconds at 60 frames.
+    fn memory(id: u32) -> *UiMemory
+        var at = (hash_u32(id) & (MaxUiMemories - 1)) as int
+        for probe in 0..MaxUiMemories
+            let m = &memories[at]
+            if m.id == id: return m
+            if m.id == 0 or m.seen + 600 < frame_number
+                var blank: UiMemory
+                *m = blank
+                m.id = id
+                return m
+            at = (at + 1) & (MaxUiMemories - 1)
+        var blank: UiMemory
+        spare_memory = blank
+        return &spare_memory
+
+    # A critically damped spring per element, four to each, moving toward target. It starts at
+    # target the first time it is asked for. Speed is how quickly it gets there.
+    fn spring(id: u32, slot: int, target: f32, speed: f32 = 14.0) -> f32
+        let m = memory(id)
+        if m.seen == 0 and m.flags & (1 << slot as u32) == 0
+            m.springs[slot] = target
+            m.flags |= 1 << slot as u32
+            return target
+        m.flags |= 1 << slot as u32
+        if still
+            m.springs[slot] = target
+            m.speeds[slot] = 0.0
+            return target
+        let x = m.springs[slot]
+        let v = m.speeds[slot]
+        let f = 1.0 + 2.0 * dt * speed
+        let k = speed * speed
+        let hk = dt * k
+        let inv = 1.0 / (f + dt * hk)
+        m.springs[slot] = (f * x + dt * v + dt * hk * target) * inv
+        m.speeds[slot] = (v + hk * (target - x)) * inv
+        # Close enough to rest is at rest, so a still UI draws the very same picture and can sleep.
+        let near = 0.0005 + abs(target) * 0.00001
+        if abs(m.springs[slot] - target) < near and abs(m.speeds[slot]) < near * 10.0
+            m.springs[slot] = target
+            m.speeds[slot] = 0.0
+        else
+            wake_in(0.0)
+        return m.springs[slot]
+
+    fn finish_root()
+        solve()
+        # The root's shapes go before what was drawn straight onto the canvas inside it.
+        fresh_batch = true
+        let first = batches.len as int
+        emit(0, 0.0, 0.0)
+        fresh_batch = false
+        let ours = batches.len as int - first
+        if ours > 0 and first > root_batch
+            var moved: [..]UiBatch
+            for i in root_batch..batches.len as int: moved.push(batches[i])
+            for i in 0..ours: batches[root_batch + i] = moved[first - root_batch + i]
+            for i in 0..first - root_batch: batches[root_batch + ours + i] = moved[i]
+            moved.free()
+        elements.clear()
+        text_pool.clear()
+
+    fn solve()
+        let n = elements.len as int
+        for i in 0..n
+            let e = &elements[i]
+            if e.content == HoldsText
+                let size = measure(held_text(e), e.style)
+                e.want_w = size.x
+                e.min_w = e.wrap ? min(longest_word(held_text(e), e.style), (e.style.size > 0.0 ? e.style.size : 16.0) * UiLongWordEms) : size.x
+                e.content_w = size.x
+                e.content_h = size.y
+        for k in 0..n: want_size(n - 1 - k, true)
+        let root = &elements[0]
+        root.w = root_size(root.node.width, root.want_w, width - root.node.offset.x)
+        for i in 0..n: share(i, true)
+        for i in 0..n
+            let e = &elements[i]
+            if e.content == HoldsText
+                let inner = e.w - e.node.padding.x - e.node.padding.z
+                let size = measure(held_text(e), e.style, e.wrap ? max(inner, 1.0) : 0.0)
+                e.want_h = size.y
+                e.min_h = e.want_h
+                e.content_w = e.wrap ? inner : size.x
+                e.content_h = size.y
+        for k in 0..n: want_size(n - 1 - k, false)
+        root.h = root_size(root.node.height, root.want_h, height - root.node.offset.y)
+        for i in 0..n: share(i, false)
+        if root.node.floating
+            root.x = width * root.node.anchor.x - root.w * root.node.pivot.x + root.node.offset.x
+            root.y = height * root.node.anchor.y - root.h * root.node.pivot.y + root.node.offset.y
+        else
+            root.x = root.node.offset.x
+            root.y = root.node.offset.y
+        for i in 0..n: place(i)
+
+    fn root_size(size: UiSize, want: f32, room: f32) -> f32
+        let v = match size.sizing
+            SizeFixed: size.value
+            SizeGrow: room
+            SizePart: room * size.value
+            else: want
+        return bounded(v, size)
+
+    # What an element wants along one axis and the least it can take, from what it holds.
+    fn want_size(i: int, across: bool)
+        let e = &elements[i]
+        let size = across ? e.node.width : e.node.height
+        let pad = across ? e.node.padding.x + e.node.padding.z : e.node.padding.y + e.node.padding.w
+        let along = (e.node.flow == FlowRow) == across and e.node.flow != FlowStack
+        var want: f32 = 0.0
+        var least: f32 = 0.0
+        var count = 0
+        var c = e.first_child
+        while c >= 0
+            let child = &elements[c]
+            if not child.node.floating and not child.node.hidden
+                let cw = across ? child.want_w : child.want_h
+                let cm = across ? child.min_w : child.min_h
+                if along
+                    want += cw
+                    least += cm
+                else
+                    want = max(want, cw)
+                    least = max(least, cm)
+                count += 1
+            c = child.next_sibling
+        if along and count > 1
+            want += e.node.gap * (count - 1) as f32
+            least += e.node.gap * (count - 1) as f32
+        if e.first_child < 0 and e.content != HoldsNothing
+            want = across ? e.want_w : e.want_h
+            least = across ? e.min_w : e.min_h
+        # A scrolling axis shows only part of what it holds, so its least is none of it, and an
+        # element that clips may be cut narrower than what it holds, as words in a column too narrow.
+        if across and (e.node.scroll_x or e.node.clip) or not across and e.node.scroll_y: least = 0.0
+        want += pad
+        least += pad
+        if size.sizing == SizeFixed
+            want = size.value
+            least = size.value
+        elif size.sizing == SizePart
+            want = 0.0
+            least = 0.0
+        else
+            want = bounded(want, size)
+            least = max(least, size.least)
+            if size.sizing == SizeGrow: want = max(least, size.least)
+        if across
+            e.want_w = want
+            e.min_w = min(least, want)
+        else
+            e.want_h = want
+            e.min_h = min(least, want)
+
+    # Hands an element's inner room along one axis to its children. Across its flow they fill the
+    # room or keep their own size. Along it, growing children start from nothing and share what is
+    # left by weight, as CSS's flex 1 does, none less than its least nor more than its most, and
+    # when there is too little room the rest give back down to their least, in proportion.
+    fn share(i: int, across: bool)
+        let e = &elements[i]
+        if e.first_child < 0: return
+        let inner = across ? e.w - e.node.padding.x - e.node.padding.z : e.h - e.node.padding.y - e.node.padding.w
+        let along = (e.node.flow == FlowRow) == across and e.node.flow != FlowStack
+        let scrolls = across ? e.node.scroll_x : e.node.scroll_y
+        var total: f32 = 0.0
+        var count = 0
+        var c = e.first_child
+        while c >= 0
+            let child = &elements[c]
+            let size = across ? child.node.width : child.node.height
+            var v = across ? child.want_w : child.want_h
+            if size.sizing == SizePart: v = bounded(inner * size.value, size)
+            elif scrolls and size.sizing != SizeGrow and not child.node.floating: v = v
+            elif along and scrolls and not child.node.floating: v = across ? child.min_w : child.min_h
+            elif along and size.sizing == SizeGrow and not child.node.floating: v = 0.0
+            elif not along and size.sizing == SizeGrow and not child.node.floating: v = bounded(inner, size)
+            elif not along and not child.node.floating and size.sizing == SizeFit: v = max(min(v, inner), across ? child.min_w : child.min_h)
+            elif child.node.floating and size.sizing == SizeGrow: v = bounded(inner, size)
+            if child.node.hidden: v = 0.0
+            set_size(child, across, v)
+            if not child.node.floating and not child.node.hidden
+                total += v
+                count += 1
+            c = child.next_sibling
+        if not along or scrolls: return
+        let free = inner - total - e.node.gap * max(count - 1, 0) as f32
+        # Shares are worked out again while any child is held at its least or its most.
+        var frozen: u64 = 0
+        var left = free
+        for round in 0..8
+            var weights: f32 = 0.0
+            c = e.first_child
+            var k = 0
+            while c >= 0
+                let child = &elements[c]
+                let size = across ? child.node.width : child.node.height
+                if not child.node.floating and not child.node.hidden and size.sizing == SizeGrow and frozen & (1 as u64 << (k & 63) as u64) == 0: weights += max(size.value, 0.0001)
+                c = child.next_sibling
+                k += 1
+            if weights <= 0.0: break
+            var held = false
+            c = e.first_child
+            k = 0
+            while c >= 0
+                let child = &elements[c]
+                let size = across ? child.node.width : child.node.height
+                if not child.node.floating and not child.node.hidden and size.sizing == SizeGrow and frozen & (1 as u64 << (k & 63) as u64) == 0
+                    let want = max(left, 0.0) * max(size.value, 0.0001) / weights
+                    let least = max(across ? child.min_w : child.min_h, size.least)
+                    var fixed_at: f32 = -1.0
+                    if want < least: fixed_at = least
+                    elif size.most > 0.0 and want > size.most: fixed_at = size.most
+                    if fixed_at >= 0.0
+                        set_size(child, across, fixed_at)
+                        frozen |= 1 as u64 << (k & 63) as u64
+                        left -= fixed_at
+                        held = true
+                c = child.next_sibling
+                k += 1
+            if held: continue
+            c = e.first_child
+            k = 0
+            while c >= 0
+                let child = &elements[c]
+                let size = across ? child.node.width : child.node.height
+                if not child.node.floating and not child.node.hidden and size.sizing == SizeGrow and frozen & (1 as u64 << (k & 63) as u64) == 0: set_size(child, across, max(left, 0.0) * max(size.value, 0.0001) / weights)
+                c = child.next_sibling
+                k += 1
+            break
+        var used: f32 = e.node.gap * max(count - 1, 0) as f32
+        c = e.first_child
+        while c >= 0
+            let child = &elements[c]
+            if not child.node.floating and not child.node.hidden: used += across ? child.w : child.h
+            c = child.next_sibling
+        let over = used - inner
+        if over <= 0.01: return
+        var spare: f32 = 0.0
+        c = e.first_child
+        while c >= 0
+            let child = &elements[c]
+            if not child.node.floating and not child.node.hidden: spare += (across ? child.w - child.min_w : child.h - child.min_h)
+            c = child.next_sibling
+        if spare <= 0.0: return
+        let k = min(over / spare, 1.0)
+        c = e.first_child
+        while c >= 0
+            let child = &elements[c]
+            if not child.node.floating and not child.node.hidden
+                if across: child.w -= (child.w - child.min_w) * k
+                else: child.h -= (child.h - child.min_h) * k
+            c = child.next_sibling
+
+    fn set_size(e: *UiElement, across: bool, v: f32)
+        if across: e.w = v
+        else: e.h = v
+
+    # Places an element's children inside its padding by its flow and alignment, and floating
+    # children at their anchors. A scroll moves them by whole pixels, so text and pictures keep
+    # their pixels while it eases rather than shimmering between them.
+    fn place(i: int)
+        let e = &elements[i]
+        if e.first_child < 0: return
+        var shift = Vec2(0.0, 0.0)
+        let scrolls = e.node.scroll_x or e.node.scroll_y
+        if scrolls
+            let s = memory(e.id).scroll
+            shift = Vec2(round(s.x * density) / density, round(s.y * density) / density)
+        let x0 = e.x + e.node.padding.x - shift.x
+        let y0 = e.y + e.node.padding.y - shift.y
+        let iw = e.w - e.node.padding.x - e.node.padding.z
+        let ih = e.h - e.node.padding.y - e.node.padding.w
+        var total: f32 = 0.0
+        var count = 0
+        var c = e.first_child
+        while c >= 0
+            let child = &elements[c]
+            if not child.node.floating and not child.node.hidden
+                total += e.node.flow == FlowRow ? child.w : child.h
+                count += 1
+            c = child.next_sibling
+        total += e.node.gap * max(count - 1, 0) as f32
+        var cursor = e.node.flow == FlowRow ? x0 + (iw - total) * e.node.align.x : y0 + (ih - total) * e.node.align.y
+        c = e.first_child
+        while c >= 0
+            let child = &elements[c]
+            if child.node.floating
+                child.x = e.x + e.w * child.node.anchor.x - child.w * child.node.pivot.x + child.node.offset.x
+                child.y = e.y + e.h * child.node.anchor.y - child.h * child.node.pivot.y + child.node.offset.y
+            elif e.node.flow == FlowRow
+                child.x = cursor
+                child.y = y0 + (ih - child.h) * e.node.align.y
+                cursor += child.w + e.node.gap
+            elif e.node.flow == FlowColumn
+                child.x = x0 + (iw - child.w) * e.node.align.x
+                child.y = cursor
+                cursor += child.h + e.node.gap
+            else
+                child.x = x0 + (iw - child.w) * e.node.align.x
+                child.y = y0 + (ih - child.h) * e.node.align.y
+            c = child.next_sibling
+        if scrolls: settle_scroll(i, total, shift)
+
+    # What a scrolling element holds, for its scroll's ends, and its sticky children kept in view
+    # until the next sticky one pushes them out.
+    fn settle_scroll(i: int, along_total: f32, shift: Vec2)
+        let e = &elements[i]
+        let m = memory(e.id)
+        let iw = e.w - e.node.padding.x - e.node.padding.z
+        let ih = e.h - e.node.padding.y - e.node.padding.w
+        var across: f32 = 0.0
+        var c = e.first_child
+        while c >= 0
+            let child = &elements[c]
+            if not child.node.floating and not child.node.hidden: across = max(across, e.node.flow == FlowRow ? child.h : child.w)
+            c = child.next_sibling
+        m.view = Vec2(iw, ih)
+        m.content = e.node.flow == FlowRow ? Vec2(along_total, across) : Vec2(across, along_total)
+        let top = e.y + e.node.padding.y
+        c = e.first_child
+        while c >= 0
+            let child = &elements[c]
+            if child.node.sticky and e.node.flow == FlowColumn
+                var limit = e.y + e.node.padding.y - shift.y + along_total
+                var n = child.next_sibling
+                while n >= 0
+                    if elements[n].node.sticky
+                        limit = elements[n].y
+                        break
+                    n = elements[n].next_sibling
+                let moved = clamp(top, child.y, max(limit - child.h, child.y)) - child.y
+                if moved != 0.0: move_tree(c, 0.0, moved)
+            c = child.next_sibling
+
+    # Moves an element and everything under it.
+    fn move_tree(i: int, dx: f32, dy: f32)
+        let e = &elements[i]
+        e.x += dx
+        e.y += dy
+        var c = e.first_child
+        while c >= 0
+            move_tree(c, dx, dy)
+            c = elements[c].next_sibling
+
+    # Draws an element and then its children, moved by the glide of the nearest animated element
+    # above, and remembers where each one was laid out. Carried is how far the parent was laid out
+    # from where it was last frame, which an animated element takes at once, so it glides only
+    # within its parent and keeps up as a window is resized or a page scrolled.
+    fn emit(i: int, dx: f32, dy: f32, area: u32 = 0, carried: Vec2 = Vec2(0.0, 0.0))
+        let e = elements[i]
+        if e.node.hidden: return
+        let m = memory(e.id)
+        let target = Vec4(e.x, e.y, e.w, e.h)
+        let fresh = m.seen == 0
+        let moved = fresh ? Vec2(0.0, 0.0) : Vec2(e.x - m.rect.x, e.y - m.rect.y)
+        m.rect = target
+        m.seen = frame_number
+        m.area = area
+        var r = Vec4(e.x + dx, e.y + dy, e.w, e.h)
+        var ox = dx
+        var oy = dy
+        if e.node.animate
+            if fresh: m.drawn = r
+            else: m.drawn = (m.drawn + Vec4(carried.x, carried.y, 0.0, 0.0)).lerp(r, 1.0 - exp(-dt * 14.0))
+            if abs(m.drawn.x - r.x) + abs(m.drawn.y - r.y) + abs(m.drawn.z - r.z) + abs(m.drawn.w - r.w) < 0.01: m.drawn = r
+            else: wake_in(0.0)
+            ox += m.drawn.x - r.x
+            oy += m.drawn.y - r.y
+            r = m.drawn
+        let before = layer
+        if e.node.layer != 0: layer = e.node.layer
+        # An element is shaded by the material that was set when it opened, not when its root closes.
+        let held = material
+        let held_values = material_values
+        shade(e.material, e.material_values)
+        let b = e.node.box
+        let scrolls = e.node.scroll_x or e.node.scroll_y
+        if e.node.hit or e.node.focusable or scrolls or (i == 0 and (b.fill.a.a > 0.0 or b.fill.b.a > 0.0)): register(&elements[i], r, m)
+        if b.fill.a.a > 0.0 or b.fill.b.a > 0.0 or b.border > 0.0 or b.shadow.color.a > 0.0 or b.shadow2.color.a > 0.0 or b.material != 0: box(r.x, r.y, r.z, r.w, b)
+        let px = r.x + e.node.padding.x
+        let py = r.y + e.node.padding.y
+        let iw = r.z - e.node.padding.x - e.node.padding.z
+        let ih = r.w - e.node.padding.y - e.node.padding.w
+        # What an element holds sits in its padding by its own alignment, inside its clip as its
+        # children are, so a label cut narrower than its words never runs on past it.
+        let tx = px + (iw - e.content_w) * e.node.align.x
+        let ty = py + (ih - e.content_h) * e.node.align.y
+        let clips = e.node.clip or scrolls
+        if clips: clip_to(r.x, r.y, r.z, r.w, b.radius.x, e.node.scroll_x ? e.node.fade : 0.0, e.node.scroll_y ? e.node.fade : 0.0)
+        if e.content == HoldsText
+            if e.wrap: text_box(px, ty, iw, ih, held_text(&elements[i]), e.style)
+            # a label cut narrower than its words ends in an ellipsis rather than mid letter
+            elif e.node.clip and e.content_w > iw + 0.5: text_box(px, ty, iw, ih, held_text(&elements[i]), UiTextStyle(max_lines: 1, ellipsis: true, ..e.style))
+            else: text(tx, ty, held_text(&elements[i]), e.style)
+        elif e.content == HoldsImage: image(e.image, px, py, iw, ih, e.tint, e.node.box.radius.x)
+        elif e.content == HoldsMark: draw_mark(e.mark, px, py, iw, ih, e.tint)
+        elif e.content == HoldsTexture: texture(e.texture, px, py, iw, ih, e.tint, e.node.box.radius.x, e.uv, true)
+        elif e.content == HoldsPath: draw_held_path(e.path, e.uv, px, py, iw, ih, e.tint)
+        let inner_area = scrolls ? e.id : area
+        # Sticky children go last, over the rows they stand above.
+        var c = e.first_child
+        while c >= 0
+            if not elements[c].node.sticky: emit(c, ox, oy, inner_area, moved)
+            c = elements[c].next_sibling
+        c = e.first_child
+        while c >= 0
+            if elements[c].node.sticky: emit(c, ox, oy, inner_area, moved)
+            c = elements[c].next_sibling
+        if clips: unclip()
+        if scrolls: draw_bars(&elements[i], r, m)
+        shade(held, held_values)
+        layer = before
+
+    # An element holding a mark, sized to it and drawn in colour.
+    fn mark(m: UiMark, size: f32, color: Color, node: UiNode = UiNode()) -> u32
+        var n = node
+        if n.width.sizing == SizeFit: n.width = UiSize.fixed(size)
+        if n.height.sizing == SizeFit: n.height = UiSize.fixed(size)
+        let o = open(n)
+        let e = &elements[o.index]
+        e.content = HoldsMark
+        e.mark = m
+        e.tint = color
+        close()
+        return o.id
+
+    # An element holding a path drawn in a square of box units, such as an icon, its lines weight
+    # units wide, scaled to the element's size and drawn in colour as the element is, so it never
+    # lags its place. The path must last until the root is drawn.
+    fn drawing(path: *UiPath, box: f32, weight: f32, size: f32, color: Color, node: UiNode = UiNode()) -> u32
+        var n = node
+        if n.width.sizing == SizeFit: n.width = UiSize.fixed(size)
+        if n.height.sizing == SizeFit: n.height = UiSize.fixed(size)
+        let o = open(n)
+        let e = &elements[o.index]
+        e.content = HoldsPath
+        e.path = path
+        e.uv = Vec4(box, weight, 0.0, 0.0)
+        e.tint = color
+        close()
+        return o.id
+
+    fn draw_held_path(path: *UiPath, look: Vec4, x: f32, y: f32, w: f32, h: f32, color: Color)
+        if not path or look.x <= 0.0: return
+        let s = min(w, h) / look.x
+        push(UiTransform.scale(s, s).then(UiTransform.translate(x + (w - look.x * s) * 0.5, y + (h - look.x * s) * 0.5)))
+        stroke_path(path, look.y, color, JoinRound, CapRound)
+        pop()
+
+    fn draw_mark(m: UiMark, x: f32, y: f32, w: f32, h: f32, color: Color)
+        let s = min(w, h)
+        let ox = x + (w - s) * 0.5
+        let oy = y + (h - s) * 0.5
+        let t = max(s * 0.13, 1.25)
+        match m
+            MarkCheck
+                line(ox + s * 0.2, oy + s * 0.53, ox + s * 0.42, oy + s * 0.74, t, color)
+                line(ox + s * 0.42, oy + s * 0.74, ox + s * 0.8, oy + s * 0.3, t, color)
+            MarkDot: circle(ox + s * 0.5, oy + s * 0.5, s * 0.28, color)
+            MarkDown
+                line(ox + s * 0.26, oy + s * 0.38, ox + s * 0.5, oy + s * 0.62, t, color)
+                line(ox + s * 0.5, oy + s * 0.62, ox + s * 0.74, oy + s * 0.38, t, color)
+            MarkRight
+                line(ox + s * 0.38, oy + s * 0.26, ox + s * 0.62, oy + s * 0.5, t, color)
+                line(ox + s * 0.62, oy + s * 0.5, ox + s * 0.38, oy + s * 0.74, t, color)
+            MarkPlus
+                line(ox + s * 0.25, oy + s * 0.5, ox + s * 0.75, oy + s * 0.5, t, color)
+                line(ox + s * 0.5, oy + s * 0.25, ox + s * 0.5, oy + s * 0.75, t, color)
+            MarkMinus: line(ox + s * 0.25, oy + s * 0.5, ox + s * 0.75, oy + s * 0.5, t, color)
+            MarkCross
+                line(ox + s * 0.28, oy + s * 0.28, ox + s * 0.72, oy + s * 0.72, t, color)
+                line(ox + s * 0.72, oy + s * 0.28, ox + s * 0.28, oy + s * 0.72, t, color)
+
+    # The pointer in the current group's units.
+    fn pointer_local() -> Vec2
+        return local(pointer.x, pointer.y)
+
+    # Called as each element is drawn: one taking the pointer becomes the top one under it if it
+    # is, and one taking focus is listed with its box on the screen.
+    fn register(e: *UiElement, r: Vec4, m: *UiMemory)
+        let corners = [screen(Vec2(r.x, r.y)), screen(Vec2(r.x + r.z, r.y)), screen(Vec2(r.x, r.y + r.w)), screen(Vec2(r.x + r.z, r.y + r.w))]
+        var lo = corners[0]
+        var hi = corners[0]
+        for p in corners
+            lo = lo.min(p)
+            hi = hi.max(p)
+        m.screen = Vec4(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y)
+        if e.node.focusable: focusables.push(UiFocusable(e.id, m.screen))
+        let p = pointer_local()
+        let over = p.x >= r.x and p.x < r.x + r.z and p.y >= r.y and p.y < r.y + r.w and pointer_in_clips()
+        if over: m.hovered_for += wall_dt
+        else: m.hovered_for = 0.0
+        # A tip is due after resting 0.45 seconds and fades in over the next eighth of one, read by the
+        # tooltip the frame after, so the frames keep coming until it is whole.
+        if over and m.flags & UiTipped != 0 and m.hovered_for < 0.575: wake_in(0.45 - m.hovered_for)
+        if not over: return
+        m.layer = layer
+        if e.node.scroll_x or e.node.scroll_y: scroll_hits.push(e.id)
+        draw_order += 1
+        if layer > next_hot_layer or (layer == next_hot_layer and draw_order > next_hot_order)
+            next_hot = e.id
+            next_hot_layer = layer
+            next_hot_order = draw_order
+
+    fn pointer_in_clips() -> bool
+        var c = clip
+        while c != 0
+            let cl = clips[c]
+            let t = transforms[cl.group]
+            let q = t.inverse().apply(pointer)
+            if t.g * q.x + t.h * q.y + t.i <= 0.0: return false
+            let inside = q.x >= cl.rect.x and q.y >= cl.rect.y and q.x < cl.rect.x + cl.rect.z and q.y < cl.rect.y + cl.rect.w
+            if inside == (cl.outside > 0.5): return false
+            c = cl.parent
+        return true
+
+    # The widest run of text between spaces, the least a wrapping element can be.
+    fn longest_word(text: str, style: UiTextStyle) -> f32
+        measure(text, style)
+        var widest: f32 = 0.0
+        var start: f32 = -1.0
+        for p in layout.placed
+            if p.code == 32 or p.code == 0x3000
+                start = -1.0
+                continue
+            if start < 0.0: start = p.x
+            widest = max(widest, p.x + p.advance - start)
+            if is_cjk(p.code): start = -1.0
+        return widest
+
+fn bounded(v: f32, size: UiSize) -> f32
+    var r = max(v, size.least)
+    if size.most > 0.0: r = min(r, size.most)
+    return r
+
+# FNV-1a over a name, for the IDs of named elements.
+fn id_hash(s: str) -> u32
+    var h: u32 = 2166136261
+    for i in 0..s.len: h = (h ^ s[i] as u32) * 16777619
+    return h

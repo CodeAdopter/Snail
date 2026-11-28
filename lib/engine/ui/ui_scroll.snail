@@ -1,0 +1,175 @@
+use ui/ui_canvas
+
+# A memory flag for elements that keep a drag for themselves, such as text fields and things to
+# drag, so pressing on them and moving does not scroll the area around them.
+const UiHolds: u32 = 512
+
+# Memory flags for the axes an area scrolls, so the wheel and drags go to areas that move their way.
+const UiScrollsX: u32 = 1024
+const UiScrollsY: u32 = 2048
+# A memory flag for an area the pointer has moved over, which shows its bar while the pointer stays.
+const UiBarAsked: u32 = 8192
+
+# How far in from an area's right edge a press takes its bar, wider than the bar drawn so it is
+# easy to hit.
+const ScrollGrab: f32 = 14.0
+
+# A scrolling list that declares only the rows in view, first up to last of count, each row high.
+# The rows before and after are spacers, so a hundred thousand rows cost what the visible do.
+struct UiVirtual
+    ui: *UiCanvas
+    id: u32
+    first: int
+    last: int
+    count: int
+    row: f32
+
+    fn end()
+        ui.close_virtual(self)
+
+# Scroll areas. The wheel eases toward where it sends them, the innermost area that can still move
+# taking it. A drag moves them with the pointer, past an end at a fraction like a rubber band, and
+# let go they coast and slow. Past an end they spring back inside. The bar shows while they move or
+# the pointer is over them, its thumb dragged to scroll, and focus moved by keys scrolls into view.
+extend UiCanvas
+    fn update_scroll(index: int)
+        let e = &elements[index]
+        let id = e.id
+        let m = memory(id)
+        m.flags = (m.flags & ~(UiScrollsX | UiScrollsY)) | (e.node.scroll_x ? UiScrollsX : 0) | (e.node.scroll_y ? UiScrollsY : 0)
+        let span = Vec2(e.node.scroll_x ? max(m.content.x - m.view.x, 0.0) : 0.0, e.node.scroll_y ? max(m.content.y - m.view.y, 0.0) : 0.0)
+        let p = pointer_local()
+        let inner = Vec4(m.rect.x + e.node.padding.x, m.rect.y + e.node.padding.y, m.view.x, m.view.y)
+        let inside = hot_within(id)
+        if e.node.scroll_y and span.y > 0.0
+            let thumb = max(inner.w * inner.w / max(m.content.y, 1.0), 24.0)
+            let thumb_y = inner.y + m.scroll.y / span.y * (inner.w - thumb)
+            let bar_x = m.rect.x + m.rect.z - ScrollGrab
+            # the bar takes the pointer from the rows it lies over, so they neither light nor click
+            if inside and active == 0 and p.x >= bar_x and p.y >= inner.y and p.y < inner.y + inner.w: hot = id
+            if pointer_pressed and hot == id and p.x >= bar_x and p.y >= inner.y and p.y < inner.y + inner.w
+                scroll_drag = 0
+                active = id
+                m.thumb = true
+                m.fling = Vec2(0.0, 0.0)
+                m.grab = p.y >= thumb_y and p.y < thumb_y + thumb ? p.y - thumb_y : thumb * 0.5
+            if m.thumb and active == id and pointer_down
+                m.scroll.y = clamp((p.y - m.grab - inner.y) / max(inner.w - thumb, 1.0), 0.0, 1.0) * span.y
+                m.target.y = m.scroll.y
+        if not pointer_down: m.thumb = false
+        let held = m.thumb and active == id and pointer_down
+        if not held and wheel_area == id and wheel != 0.0
+            if e.node.scroll_y and not input.shift(): m.target.y -= wheel * 60.0
+            else: m.target.x -= wheel * 60.0
+            m.fling = Vec2(0.0, 0.0)
+        m.target = Vec2(clamp(m.target.x, 0.0, span.x), clamp(m.target.y, 0.0, span.y))
+        if keyboard_nav and focus != 0 and memory(focus).area == id
+            let f = memory(focus).rect
+            let rel = Vec2(f.x - (inner.x - m.scroll.x), f.y - (inner.y - m.scroll.y))
+            if e.node.scroll_y
+                if rel.y < m.target.y + 8.0: m.target.y = max(rel.y - 8.0, 0.0)
+                elif rel.y + f.w > m.target.y + inner.w - 8.0: m.target.y = min(rel.y + f.w - inner.w + 8.0, span.y)
+            if e.node.scroll_x
+                if rel.x < m.target.x + 8.0: m.target.x = max(rel.x - 8.0, 0.0)
+                elif rel.x + f.z > m.target.x + inner.z - 8.0: m.target.x = min(rel.x + f.z - inner.z + 8.0, span.x)
+        if scroll_drag == id
+            if drag_fresh
+                drag_last = p
+                drag_fresh = false
+            let d = p - drag_last
+            drag_last = p
+            # Past an end the content follows the pointer at a third, a rubber band.
+            if e.node.scroll_x: m.scroll.x -= d.x * (m.scroll.x < 0.0 or m.scroll.x > span.x ? 0.35 : 1.0)
+            if e.node.scroll_y: m.scroll.y -= d.y * (m.scroll.y < 0.0 or m.scroll.y > span.y ? 0.35 : 1.0)
+            let v = Vec2(-d.x / max(dt, 1.0e-4), -d.y / max(dt, 1.0e-4))
+            m.fling = m.fling.lerp(v, 0.4)
+            m.target = Vec2(clamp(m.scroll.x, 0.0, span.x), clamp(m.scroll.y, 0.0, span.y))
+        elif not held and m.fling.length > 6.0
+            m.scroll = m.scroll + m.fling * dt
+            m.fling = m.fling * exp(-dt * 3.2)
+            m.target = Vec2(clamp(m.scroll.x, 0.0, span.x), clamp(m.scroll.y, 0.0, span.y))
+        elif not held
+            m.fling = Vec2(0.0, 0.0)
+            m.scroll = m.scroll.lerp(m.target, 1.0 - exp(-dt * 16.0))
+        # reduced motion lands a scroll where it is going, coasting and springing back included
+        if still and scroll_drag != id and not held
+            m.fling = Vec2(0.0, 0.0)
+            m.target = Vec2(clamp(m.target.x, 0.0, span.x), clamp(m.target.y, 0.0, span.y))
+            m.scroll = m.target
+        if scroll_drag != id and not held
+            let k = 1.0 - exp(-dt * 12.0)
+            if m.scroll.x < 0.0 or m.scroll.x > span.x
+                m.scroll.x += (clamp(m.scroll.x, 0.0, span.x) - m.scroll.x) * k
+                m.fling.x *= 0.5
+            if m.scroll.y < 0.0 or m.scroll.y > span.y
+                m.scroll.y += (clamp(m.scroll.y, 0.0, span.y) - m.scroll.y) * k
+                m.fling.y *= 0.5
+            # Easing in, coasting or springing back needs frames until it lands, and then it lands exactly.
+            if m.fling.length <= 6.0 and abs(m.scroll.x - m.target.x) < 0.01 and abs(m.scroll.y - m.target.y) < 0.01: m.scroll = m.target
+            else: wake_in(0.0)
+        if not e.node.scroll_x: m.scroll.x = 0.0
+        if not e.node.scroll_y: m.scroll.y = 0.0
+        # the pointer over an area shows its bar only when there is something to scroll, as easing in
+        # a bar that is never drawn cost two seconds of frames each time the pointer came by
+        # and once the pointer moves there, so one resting where the area came up under it, as a
+        # test holds one, eases nothing in
+        let can_scroll = span.x > 0.5 or span.y > 0.5
+        let over = hot == id and can_scroll
+        if not over: m.flags &= ~UiBarAsked
+        elif input.mouse.dx != 0.0 or input.mouse.dy != 0.0: m.flags |= UiBarAsked
+        let busy = scroll_drag == id or held or m.fling.length > 6.0 or abs(m.scroll.y - m.target.y) > 0.5 or abs(m.scroll.x - m.target.x) > 0.5 or over and m.flags & UiBarAsked != 0
+        m.bar = spring(id, 2, busy ? 1.0 : 0.0, 7.0)
+
+    # Whether the pointer is over this area, on it or on anything inside it.
+    fn hot_within(id: u32) -> bool
+        var at = hot
+        for depth in 0..32
+            if at == 0: return false
+            if at == id: return true
+            at = memory(at).area
+        return false
+
+    # The scroll bars, drawn over what the area holds as it is drawn.
+    fn draw_bars(e: *UiElement, r: Vec4, m: *UiMemory)
+        if m.bar < 0.01: return
+        let inner = Vec4(r.x + e.node.padding.x, r.y + e.node.padding.y, m.view.x, m.view.y)
+        let ink = theme.ink.with_alpha(0.32 * m.bar)
+        if e.node.scroll_y and m.content.y > m.view.y + 0.5
+            let span = m.content.y - m.view.y
+            let thumb = max(inner.w * inner.w / m.content.y, 24.0)
+            let y = inner.y + clamp(m.scroll.y / span, 0.0, 1.0) * (inner.w - thumb)
+            let w = 4.0 + 2.0 * spring(e.id, 3, hot == e.id ? 1.0 : 0.0, 12.0)
+            rect(r.x + r.z - w - 3.0, y, w, thumb, ink, w * 0.5)
+        if e.node.scroll_x and m.content.x > m.view.x + 0.5
+            let span = m.content.x - m.view.x
+            let thumb = max(inner.z * inner.z / m.content.x, 24.0)
+            let x = inner.x + clamp(m.scroll.x / span, 0.0, 1.0) * (inner.z - thumb)
+            rect(x, r.y + r.w - 7.0, thumb, 4.0, ink, 2.0)
+
+    # A virtual list scrolling down through count rows of one height. Declare rows first up to
+    # last under it.
+    fn virtual_list(name: str, count: int, row: f32, node: UiNode = UiNode(width: UiSize.grow(), height: UiSize.grow())) -> UiVirtual
+        var n = node
+        if n.name.len == 0: n.name = name
+        n.scroll_y = true
+        n.flow = FlowColumn
+        n.gap = 0.0
+        let o = open(n)
+        let m = memory(o.id)
+        let first = clamp(floor(m.scroll.y / row) as int - 2, 0, count)
+        let last = clamp(ceil((m.scroll.y + max(m.view.y, row * 4.0)) / row) as int + 2, first, count)
+        if first > 0: leaf(UiNode(width: UiSize.grow(), height: UiSize.fixed(first as f32 * row)))
+        return UiVirtual(self, o.id, first, last, count, row)
+
+    fn close_virtual(v: *UiVirtual)
+        if v.count > v.last: leaf(UiNode(width: UiSize.grow(), height: UiSize.fixed((v.count - v.last) as f32 * v.row)))
+        close()
+
+    # A scroll area down, growing to fill its parent.
+    fn scroll_area(name: str, gap: f32 = 0.0, fade: f32 = 0.0, node: UiNode = UiNode(width: UiSize.grow(), height: UiSize.grow())) -> UiOpen
+        var n = node
+        if n.name.len == 0: n.name = name
+        if not n.scroll_x: n.scroll_y = true
+        n.gap = max(n.gap, gap)
+        if n.fade == 0.0: n.fade = fade
+        return open(n)

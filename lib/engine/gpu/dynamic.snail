@@ -1,0 +1,126 @@
+use gpu/frame
+
+# A GPU buffer refilled every frame, such as instances or debug lines. Its staging memory and the
+# buffer itself are cycled, so writing the next frame's data never waits for the GPU to finish
+# reading the last.
+struct DynamicBuffer
+    buffer: Buffer
+    staging: *SDL_GPUTransferBuffer
+    capacity: u32
+
+extend Gpu
+    fn dynamic_buffer(usage: SDL_GPUBufferUsageFlags, capacity: u32) -> DynamicBuffer
+        let staging_info = SDL_GPUTransferBufferCreateInfo(usage: SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, size: capacity)
+        let staging = SDL_CreateGPUTransferBuffer(device, &staging_info)
+        if not staging: fail_sdl("SDL_CreateGPUTransferBuffer")
+        return DynamicBuffer(make_buffer(usage, capacity), staging, capacity)
+
+    fn release_dynamic(d: *DynamicBuffer)
+        release_buffer(&d.buffer)
+        SDL_ReleaseGPUTransferBuffer(device, d.staging)
+        d.staging = null
+
+    # Copies bytes into the buffer as part of this frame, before its passes draw. Call it before
+    # the first pass of the frame begins.
+    fn update(frame: *Frame, d: *DynamicBuffer, data: *void, bytes: u32)
+        if bytes == 0: return
+        if bytes > d.capacity: fail("dynamic buffer overflow")
+        let mapped = SDL_MapGPUTransferBuffer(device, d.staging, true) as *u8
+        copy(mapped, data as *u8, bytes)
+        SDL_UnmapGPUTransferBuffer(device, d.staging)
+        let pass = SDL_BeginGPUCopyPass(frame.cmd)
+        let from = SDL_GPUTransferBufferLocation(transfer_buffer: d.staging, offset: 0)
+        let to = SDL_GPUBufferRegion(buffer: d.buffer.handle, offset: 0, size: bytes)
+        SDL_UploadToGPUBuffer(pass, &from, &to, true)
+        SDL_EndGPUCopyPass(pass)
+
+# A texture refilled now and then from the CPU, such as the life state of every tree and plant. Its
+# staging memory is cycled, as a dynamic buffer's is, so refilling it never waits on the GPU. A
+# mipped one fills its smaller levels again from the top each time it is refilled.
+struct DynamicTexture
+    texture: Texture
+    staging: *SDL_GPUTransferBuffer
+    bytes: u32
+    mipped: bool
+
+extend Gpu
+    fn dynamic_texture(width: int, height: int, format: SDL_GPUTextureFormat, pixel_bytes: int) -> DynamicTexture
+        let bytes = (width * height * pixel_bytes) as u32
+        let staging_info = SDL_GPUTransferBufferCreateInfo(usage: SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, size: bytes)
+        let staging = SDL_CreateGPUTransferBuffer(device, &staging_info)
+        if not staging: fail_sdl("SDL_CreateGPUTransferBuffer")
+        return DynamicTexture(make_texture(width, height, format, SDL_GPU_TEXTUREUSAGE_SAMPLER), staging, bytes)
+
+    # The same with every smaller level, filled now from pixels as texture_mipped fills one.
+    fn dynamic_texture_mipped(width: int, height: int, format: SDL_GPUTextureFormat, pixel_bytes: int, pixels: *u8) -> DynamicTexture
+        let bytes = (width * height * pixel_bytes) as u32
+        let staging_info = SDL_GPUTransferBufferCreateInfo(usage: SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, size: bytes)
+        let staging = SDL_CreateGPUTransferBuffer(device, &staging_info)
+        if not staging: fail_sdl("SDL_CreateGPUTransferBuffer")
+        return DynamicTexture(texture_mipped(width, height, format, pixel_bytes, pixels), staging, bytes, true)
+
+    fn release_dynamic_texture(d: *DynamicTexture)
+        release_texture(&d.texture)
+        SDL_ReleaseGPUTransferBuffer(device, d.staging)
+        d.staging = null
+
+    # Copies the whole texture's pixels in as part of this frame, before its passes draw.
+    fn update_texture(frame: *Frame, d: *DynamicTexture, pixels: *void)
+        let mapped = SDL_MapGPUTransferBuffer(device, d.staging, true) as *u8
+        copy(mapped, pixels as *u8, d.bytes)
+        SDL_UnmapGPUTransferBuffer(device, d.staging)
+        let pass = SDL_BeginGPUCopyPass(frame.cmd)
+        let from = SDL_GPUTextureTransferInfo(transfer_buffer: d.staging)
+        let to = SDL_GPUTextureRegion(texture: d.texture.handle, w: d.texture.width as u32, h: d.texture.height as u32, d: 1)
+        SDL_UploadToGPUTexture(pass, &from, &to, not d.mipped)
+        SDL_EndGPUCopyPass(pass)
+        if d.mipped: SDL_GenerateMipmapsForGPUTexture(frame.cmd, d.texture.handle)
+
+    # Copies rows from to before to of the texture in as part of this frame, from pixels holding
+    # the whole texture. The texture is written in place, never cycled, as a cycled texture would
+    # keep only the rows sent.
+    fn update_texture_rows(frame: *Frame, d: *DynamicTexture, pixels: *void, from: int, to: int)
+        if to <= from: return
+        let row = d.bytes / d.texture.height as u32
+        let mapped = SDL_MapGPUTransferBuffer(device, d.staging, true) as *u8
+        copy(mapped, (pixels as *u8) + from as u32 * row, (to - from) as u32 * row)
+        SDL_UnmapGPUTransferBuffer(device, d.staging)
+        let pass = SDL_BeginGPUCopyPass(frame.cmd)
+        let src = SDL_GPUTextureTransferInfo(transfer_buffer: d.staging)
+        let dst = SDL_GPUTextureRegion(texture: d.texture.handle, y: from as u32, w: d.texture.width as u32, h: (to - from) as u32, d: 1)
+        SDL_UploadToGPUTexture(pass, &src, &dst, false)
+        SDL_EndGPUCopyPass(pass)
+        if d.mipped: SDL_GenerateMipmapsForGPUTexture(frame.cmd, d.texture.handle)
+
+# Staging memory that grows to whatever goes through it, for parts of buffers refilled now and then,
+# such as rows of a ground's mesh a crater dug into. Mapping it cycles it, so each part sent keeps
+# its own bytes until the GPU has read them.
+struct Staging
+    handle: *SDL_GPUTransferBuffer
+    size: u32
+
+extend Gpu
+    # Copies bytes from data into buffer from offset on as part of this frame, before its passes
+    # draw, the rest of the buffer kept. The buffer is written in place, never cycled, as a cycled
+    # buffer would keep only the bytes sent.
+    fn update_range(frame: *Frame, staging: *Staging, buffer: *Buffer, data: *void, offset: u32, bytes: u32)
+        if bytes == 0: return
+        if staging.size < bytes
+            if staging.handle: SDL_ReleaseGPUTransferBuffer(device, staging.handle)
+            let info = SDL_GPUTransferBufferCreateInfo(usage: SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, size: bytes)
+            staging.handle = SDL_CreateGPUTransferBuffer(device, &info)
+            if not staging.handle: fail_sdl("SDL_CreateGPUTransferBuffer")
+            staging.size = bytes
+        let mapped = SDL_MapGPUTransferBuffer(device, staging.handle, true) as *u8
+        copy(mapped, data as *u8, bytes)
+        SDL_UnmapGPUTransferBuffer(device, staging.handle)
+        let pass = SDL_BeginGPUCopyPass(frame.cmd)
+        let from = SDL_GPUTransferBufferLocation(transfer_buffer: staging.handle, offset: 0)
+        let to = SDL_GPUBufferRegion(buffer: buffer.handle, offset: offset, size: bytes)
+        SDL_UploadToGPUBuffer(pass, &from, &to, false)
+        SDL_EndGPUCopyPass(pass)
+
+    fn release_staging(s: *Staging)
+        if s.handle: SDL_ReleaseGPUTransferBuffer(device, s.handle)
+        s.handle = null
+        s.size = 0

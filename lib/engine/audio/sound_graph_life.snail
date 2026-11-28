@@ -1,0 +1,83 @@
+use audio/sound_graph_play
+use audio/web_filter_tail
+
+# The longest a filter's tail is let ring, Chrome's kMaxTailTime.
+const GraphMostTail: f64 = 30.0
+
+# When each node lets go, as Chrome's AudioHandler does. A source that has finished turns its
+# outputs off, and so does every node downstream fed by nothing else, a filter or a shaper once
+# its tail has rung out under silence. A node turned off no longer counts in what it feeds, so a
+# mix that only a panner made stereo turns mono again and its filters start over, as Chrome's
+# change of channel count clears them. Chrome lets a ringing node go on its main thread, which in
+# practice lands before the next block, so it is let go one block after its tail is done.
+extend SoundGraph
+    # Before a block, the ringing nodes due to go let go and every one rung out marked for after
+    # this block, as Chrome's pre render tasks do.
+    fn begin_block()
+        for i in 0..node_count
+            let d = &nodes[i]
+            if d.ringing and d.off_at >= 0 and d.off_at <= age: let_go(i)
+        mark_rung_out()
+
+    # After a block, the sources that finished in it let go, then the ringing nodes checked again,
+    # as Chrome's post render tasks do.
+    fn end_block(n: int)
+        for i in 0..node_count
+            let d = &nodes[i]
+            if d.off or not source(d.kind) or d.start_time < 0.0: continue
+            if d.ended or d.stop_frame <= age + n: let_go(i)
+        mark_rung_out()
+
+    fn mark_rung_out()
+        for i in 0..node_count
+            let d = &nodes[i]
+            if d.ringing and d.off_at < 0 and quiet_long(d): d.off_at = age + GraphBlock
+
+    # Whether a node fed silence would give silence now, Chrome's PropagatesSilence.
+    fn quiet_long(d: *SoundNode) -> bool
+        return d.loud_to as f64 + d.tail < age as f64
+
+    # Turns a node's outputs off and carries it downstream through every node with no other feed,
+    # a node with a tail left ringing until it is done.
+    fn let_go(i: int)
+        var work: [MaxGraphWires]u8
+        var top = 0
+        nodes[i].off = true
+        nodes[i].ringing = false
+        for w in 0..wire_count
+            if wires[w].from as int == i and wires[w].slot < 0 and wires[w].to < GraphSend and top < MaxGraphWires
+                work[top] = wires[w].to
+                top += 1
+        while top > 0
+            top -= 1
+            let j = work[top] as int
+            let d = &nodes[j]
+            if d.off or d.refs > 1: continue
+            if d.kind == FilterNode or d.kind == ShaperNode
+                if not d.ringing
+                    d.ringing = true
+                    d.off_at = -1
+                continue
+            d.off = true
+            for w in 0..wire_count
+                if wires[w].from as int == j and wires[w].slot < 0 and wires[w].to < GraphSend and top < MaxGraphWires
+                    work[top] = wires[w].to
+                    top += 1
+
+    # A filter's tail in frames from the coefficients of a block's last frame, Chrome's TailTime.
+    fn filter_tail(d: *SoundNode, s: *GraphScratch, n: int)
+        var hz = s.values[n - 1]
+        let cents = s.values[3 * GraphBlock + n - 1]
+        if cents != 0.0: hz *= pow(2.0, cents / 1200.0)
+        var b: WebBiquad
+        b.set(d.filter, hz, s.values[GraphBlock + n - 1], s.values[2 * GraphBlock + n - 1])
+        let most = GraphMostTail * AudioRate as f64
+        d.tail = b.tail_frames(most)
+
+    # A shaper's tail, none when its curve gives silence for silence and endless when not, and its
+    # oversampling's delay.
+    fn shaper_tail(d: *SoundNode)
+        let c = d.curve
+        let zero = c.len > 0 ? shape_curve(c, 0.0) : 0.0
+        d.tail = zero == 0.0 ? 0.0 : GraphMostTail * AudioRate as f64
+        if d.oversample > 1: d.tail += OversampleLatency as f64

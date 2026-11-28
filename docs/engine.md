@@ -1,0 +1,124 @@
+# The engine library
+
+`lib/engine` is for 3D games and games with a rich interface. It draws with the GPU through SDL's
+GPU API: meshes with materials, sun shadows, fog, glass, post passes and upscaling. It has a UI
+canvas with layout, TrueType text, SVG paths and effects, and a mixer with sound layers, sound
+graphs, reverb and streamed music. Around them sit the window, input, a fixed-step clock, recording
+and replay, screenshots and shader hot reload.
+
+Where `lib/game` is the quickest way to a 2D game, `lib/engine` is the layer underneath a bigger
+one. It comes with `snailc`, mounted by name:
+
+```toml
+libs = ["engine"]
+```
+
+It runs on **Windows only** for now: the shaders are compiled to DirectX's format, and a few GPU
+features call Direct3D 12 directly. The library is not yet stable; its interfaces may change
+between releases.
+
+## A turning box
+
+```snail
+use engine
+use engine/mesh/shapes
+
+fn main()
+    var app: App
+    app.open("A turning box", 1280, 720)
+    app.start_audio(1)
+    var renderer: Renderer
+    renderer.init(&app.gpu)
+
+    # A box built on the CPU, sent up to the GPU once, and drawn by its number every frame.
+    var box: Mesh
+    box.init(24, 36)
+    add_box(&box, Vec3.splat(1.0))
+    var box_gpu = app.gpu.upload_mesh(&box)
+    let cube = renderer.add_mesh(&box_gpu)
+
+    # The UI, drawn over the scene by the renderer.
+    var ui: UiCanvas
+    ui.init()
+    var ui_gpu: UiRenderer
+    ui_gpu.init(&app.gpu, &ui, CaptureFormat)
+    renderer.ui = &ui_gpu
+    let face = ui.open_font(embed("assets/font.ttf"))
+
+    var camera: Camera
+    camera.init()
+    camera.position = Vec3(0.0, 1.5, 4.0)
+    camera.look_at(Vec3(0.0, 0.0, 0.0))
+
+    while app.frame()
+        let t = app.clock.time as f32
+        if app.input.pressed(Space): app.mixer.play(Sound.tone(0.3, 440.0))
+        renderer.draw(cube, Mat4.rotation(Quat.axis_angle(Vec3.up(), t)), rgb(230, 160, 60))
+        ui_begin(&ui, &app, &app.input)
+        ui.text(16.0, 16.0, "Space plays a tone, F11 fills the screen", UiTextStyle(face: face, size: 20.0, color: rgb(240, 240, 240)))
+        ui_end(&ui, &app)
+        var frame = app.gpu.begin_frame()
+        renderer.finish(&frame, &camera)
+    app.gpu.wait()
+    ui_gpu.release()
+    renderer.release()
+    app.close()
+```
+
+`use engine` reads the parts most games use: the app, camera, meshes, renderer, UI and mixer. Every
+file can also be used by itself, as `use engine/mesh/shapes` is above. `assets/font.ttf` is any
+TrueType font beside the program.
+
+## What is in it
+
+| Folder | What it holds |
+|---|---|
+| `platform` | `App`: the window, the GPU device, `input` and `live` input, the clock, the mixer, recording and replay. `Clock` steps the simulation at `StepRate` (60) steps a second however long frames take. Keys, mouse and gamepad, files, the command line, and failures shown in a message box |
+| `gpu` | `Gpu` over SDL's GPU API: pipelines from `PipelineDesc` (blend, depth, cull, vertex layout), textures and render targets, buffers refilled every frame, frames and passes, screenshots, GPU timing, variable-rate shading, and shaders compiled again while the program runs (`gpu.hot_reload`) |
+| `render` | `Renderer`: meshes drawn instanced by material in linear light into a half-float target, then tonemapped. Materials from `MaterialDesc` with shaders of their own, soft sun shadow maps, exp2 and height fog, glass that sees what lies behind it, post passes before the tonemap and screen passes after, upscaling, and frames read back for clips |
+| `mesh` | `Mesh` (position, normal, uv and colour a vertex), shapes (`add_plane`, `add_box`, `add_sphere`, `add_cylinder`, `add_cone`, `add_disc`, `add_ring`, `add_torus`, `add_capsule`), meshes rebuilt every frame, and polygons with holes cut into triangles |
+| `scene` | `Camera`, perspective or orthographic, with orbit and fly controls and rays from the screen |
+| `ui` | `UiCanvas`, drawn by `UiRenderer`: boxes, rings and paths with fills, gradients, shadows and borders; layout in rows, columns and stacks with scrolling; TrueType text with kerning, vertical text, outlines and blur; SVG path data; and materials such as `UiMatBar` (a liquid health bar), `UiMatCooldown`, `UiMatGlow`, `UiMatShine`, `UiMatGlass` and a game's own |
+| `audio` | `Mixer`: one-shot `Sound` layers (`noise`, `tone`, `fm`, `clip`, `loop`), placed in 3D or not; looping `Bed`s such as wind or a drone; sound graphs of oscillator, sample, filter, gain, panner, wave shaper and constant nodes, as Web Audio builds them, played on buses with a convolution reverb and a compressor; a reverb; and music decks streaming Ogg Vorbis and MP3 with loops, crossfades and ducking |
+| `core`, `desktop` | Sorting, text helpers, named values a running program can change, and a crash report |
+| `shaders` | The HLSL the renderer and UI are drawn with. A game's own shaders include `engine/shaders/three.hlsli` for the scene's lighting, shadows and fog |
+
+## The app
+
+`app.frame()` runs once a frame and returns false once the window closes or `app.quit()` is
+called. A game that wants to ask before it closes sets `app.hold_close` and is told with
+`app.close_asked` instead.
+
+By default **F11** switches the window to the full screen and back (`app.fullscreen_on_f11 = false`
+leaves the key to the game; `app.window.set_fullscreen(on)` and `toggle_fullscreen()` switch it from
+code), and **F12** saves a screenshot.
+
+Every program using `App` reads these from its command line:
+
+| | |
+|---|---|
+| `--frames N` | Quit after N frames, so a test can run unattended |
+| `--screenshot file.png` | With `--frames`, save a picture of the last frame |
+| `--width W`, `--height H` | The window's size |
+| `--no-vsync` | Draw as fast as the GPU can, for timing |
+| `--gpu-times` | Time each part of the GPU's frame and print the averages at the end |
+| `--remote` | Take commands from a `remote` folder beside the program while it runs |
+| `--hidden` | Keep the window hidden: frames draw into a stand-in of its size and nothing reaches the screen. `SNAIL_ENGINE_HIDDEN=1` in the environment does the same, for test runners |
+
+`App.gpu_debug` turns on the GPU's validation layer and `app.gpu.hot_reload` recompiles shaders when
+their files change. Both are on in `config.snail`'s defaults for development; a release sets them
+off before `app.open`.
+
+## Testing
+
+`tests/engine` holds the library's tests: each `NAME.snail` prints `NAME.out`. `tools/test` builds
+each with `--lib engine` and runs it in a folder of its own with `SNAIL_ENGINE_HIDDEN` set, so no
+window shows. Five of them also write a PNG of what they drew; those pictures are not yet compared
+against reference images.
+
+## Not yet
+
+- Linux: the shaders need compiling to SPIR-V for Vulkan, and the Direct3D 12 calls (GPU timing,
+  variable-rate shading) a fallback.
+- The files that are not Snail, such as the shaders, the music decoders and DXC, are listed in
+  [dependencies.md](dependencies.md).

@@ -12,6 +12,7 @@ to build and test it, and the conventions every change follows.
 | `lib/base/` | Support library shared by the compiler and the tools; `c/sys.h` is its system interface, with a Win32 and a POSIX side. |
 | `lib/cuda/` | An optional library for NVIDIA GPUs through the CUDA driver API. |
 | `lib/game/` | Windows, input, shapes, text, images and sound for 2D games, over `sdl3` and `math` (see `docs/game.md`). |
+| `lib/engine/` | A GPU renderer, a UI canvas with text and layout, a mixer and streamed music for 3D games, over `sdl3` and `math`; Windows only for now (see `docs/engine.md`). |
 | `lib/sdl3/` | SDL 3 bindings, headers and the SDL library for Windows and Linux (see `lib/sdl3/README.md`). |
 | `lib/math/` | Vectors, matrices, colors, random numbers, noise, springs, collision, rays and the view frustum for games (see `docs/math.md`). |
 | `tools/` | Snail programs for developing Snail: `test`, `install`, `profile`. |

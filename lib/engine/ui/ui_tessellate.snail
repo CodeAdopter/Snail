@@ -1,0 +1,329 @@
+use ui/ui_canvas
+
+# Miters longer than this many half widths turn into bevels, as SVG's default miter limit.
+const UiMiterLimit = 4.0
+
+# Paths filled and stroked as triangles, their edges softened over one pixel by a fringe whose
+# outer edge is clear, so a path is as smooth as the shapes drawn by distance.
+extend UiCanvas
+    # Fills the path's first run with its later runs cut out as holes. A soft edge fades over that
+    # many units across the outline, rather than one pixel, for a blurred shape such as a glow. A part
+    # thinner than a pixel pulls the core's rings across each other, so their earcut covers more than
+    # they hold. Then the core keeps the outline itself and only the outer half of the fringe shows,
+    # the shape half a pixel bolder rather than its holes filled.
+    fn fill_path(path: *UiPath, color: Color, soft: f32 = 0.0)
+        let rgba = pack_color(color)
+        let clear = rgba & 0x00FFFFFF
+        let px = max(path_pixel(path), soft)
+        if not gather(path, true): return
+        if not fill_core(px, 1.0): fill_core(px, 0.0)
+        let runs = ranges.len / 2
+        mesh_batch()
+        var t = 0
+        while t + 2 < triangles.len
+            tri(inner[triangles[t]], inner[triangles[t + 1]], inner[triangles[t + 2]], rgba, rgba, rgba)
+            t += 3
+        var base = 0
+        for r in 0..runs
+            let count = ranges[r * 2 + 1]
+            for k in 0..count
+                let i = base + k
+                let j = base + (k + 1) % count
+                tri(inner[i], outer[i], outer[j], rgba, clear, clear)
+                tri(inner[i], outer[j], inner[j], rgba, clear, rgba)
+            base += count
+
+    # The rings of the path's runs half a pixel out and inset times half a pixel in, and the earcut
+    # of the inner ones with the later runs as holes, giving false when the earcut covers more than
+    # the inner rings hold, as when they cross.
+    fn fill_core(px: f32, inset: f32) -> bool
+        let runs = ranges.len / 2
+        flat.clear()
+        holes.clear()
+        inner.clear()
+        outer.clear()
+        var held: f32 = 0.0
+        for r in 0..runs
+            let first = ranges[r * 2]
+            let count = ranges[r * 2 + 1]
+            var area: f32 = 0.0
+            for k in 0..count
+                let a = outline[first + k]
+                let b = outline[first + (k + 1) % count]
+                area += a.x * b.y - b.x * a.y
+            let side: f32 = (area > 0.0 ? 1.0 : -1.0) * (r == 0 ? 1.0 : -1.0)
+            if r > 0: holes.push((flat.len / 2) as int)
+            let start = inner.len as int
+            fill_rim(first, count, side, px, inset)
+            var ring: f32 = 0.0
+            for k in 0..count
+                let a = inner[start + k]
+                let b = inner[start + (k + 1) % count]
+                ring += a.x * b.y - b.x * a.y
+            held += r == 0 ? abs(ring) * 0.5 : -abs(ring) * 0.5
+        triangles.clear()
+        earcut.triangulate(flat, holes, &triangles)
+        if inset == 0.0: return true
+        var covered: f32 = 0.0
+        var t = 0
+        while t + 2 < triangles.len
+            let a = inner[triangles[t]]
+            covered += abs((inner[triangles[t + 1]] - a).cross(inner[triangles[t + 2]] - a)) * 0.5
+            t += 3
+        return covered <= held + max(held * 0.02, px * px)
+
+    # The run's points half a pixel out and inset times half a pixel in, the inner ones also into
+    # flat for the earcut. A sharp inner corner keeps its own point, since its miter reaches far into
+    # the shape and could cross the far side of a thin part, as between the points of a crown.
+    fn fill_rim(first: int, count: int, side: f32, px: f32, inset: f32 = 1.0)
+        for k in 0..count
+            let p = outline[first + k]
+            let next = outline[first + (k + 1) % count]
+            let n0 = outward_normal(outline[first + (k + count - 1) % count], p) * side
+            let n1 = outward_normal(p, next) * side
+            let m = stroke_miter(n0, n1, UiMiterLimit)
+            let keep = m.length > 1.5 and n0.dot(next - p) > 0.0
+            let inside = keep ? p : p - m * (px * 0.5 * inset)
+            inner.push(inside)
+            outer.push(p + m * (px * 0.5))
+            flat.push(inside.x as f64)
+            flat.push(inside.y as f64)
+
+    # Fills each run of the path that lies inside an even number of the others as a shape of its
+    # own, with the runs just inside it as its holes, as SVG fills a path of several parts.
+    fn fill_parts(path: *UiPath, color: Color, soft: f32 = 0.0)
+        let n = path.contours.len as int
+        if n <= 1
+            fill_path(path, color, soft)
+            return
+        for i in 0..n
+            let depth = contour_depth(path, i)
+            if depth % 2 == 1: continue
+            part.clear()
+            part.tolerance = path.tolerance
+            copy_contour(path, i, &part)
+            for j in 0..n
+                if j != i and contour_depth(path, j) == depth + 1 and contour_within(path, j, i): copy_contour(path, j, &part)
+            fill_path(&part, color, soft)
+
+    # Strokes every run of the path, width wide, joined and capped as asked, a miter longer than
+    # miter half widths turning into a bevel, as SVG's stroke miterlimit.
+    fn stroke_path(path: *UiPath, width: f32, color: Color, join: UiJoin = JoinMiter, cap: UiCap = CapButt, miter: f32 = UiMiterLimit)
+        let px = path_pixel(path)
+        var shade = color
+        if width < px: shade.a *= width / px
+        let rgba = pack_color(shade)
+        let clear = rgba & 0x00FFFFFF
+        let half = max(width, px) * 0.5
+        let core = max(half - px * 0.5, 0.0)
+        let edge = half + px * 0.5
+        let bend = 2.0 * acos(clamp(1.0 - 0.25 * px / edge, -1.0, 1.0))
+        if not gather(path, false): return
+        mesh_batch()
+        for r in 0..ranges.len / 2
+            let first = ranges[r * 2]
+            let count = ranges[r * 2 + 1]
+            let closed = path.contours[runs_of[r]].closed and count > 2
+            if count < 2: continue
+            steps.clear()
+            for k in 0..count
+                let p = outline[first + k]
+                if not closed and (k == 0 or k == count - 1)
+                    let d = k == 0 ? (outline[first + 1] - p).normalized : (p - outline[first + k - 1]).normalized
+                    let out = k == 0 ? -d : d
+                    if cap == CapRound
+                        steps.push(UiStrokeStep(p, d.perp, -d.perp))
+                        round_cap(p, out, core, edge, bend, rgba, clear)
+                        continue
+                    # The end's soft edge straddles it, half a pixel in and half out.
+                    let at = (cap == CapSquare ? p + out * half : p) - out * (px * 0.5)
+                    steps.push(UiStrokeStep(at, d.perp, -d.perp))
+                    end_fringe(at, d.perp, out * px, edge, rgba, clear)
+                    continue
+                let e0 = p - outline[first + (k + count - 1) % count]
+                let e1 = outline[first + (k + 1) % count] - p
+                join_steps(p, e0.normalized, e1.normalized, join, bend, miter, min(e0.length, e1.length) / edge)
+            let n = steps.len
+            let last = closed ? n : n - 1
+            for s in 0..last
+                let e = steps[s]
+                let f = steps[(s + 1) % n]
+                band(e, f, true, edge, true, core, clear, rgba)
+                band(e, f, true, core, false, core, rgba, rgba)
+                band(e, f, false, core, false, edge, rgba, clear)
+
+    # The steps of one corner. The inside of the turn takes the miter, the outside the join. Room is
+    # the shorter edge in half widths. A miter reaching further along the edges than that would poke
+    # out past them as a spike, as where a ball meets a body, so the inside bevels instead.
+    fn join_steps(p: Vec2, d0: Vec2, d1: Vec2, join: UiJoin, bend: f32, miter: f32 = UiMiterLimit, room: f32 = 1.0e9)
+        let n0 = d0.perp
+        let n1 = d1.perp
+        let turn = d0.cross(d1)
+        let m = stroke_miter(n0, n1, max(64.0, miter))
+        let long = m.length > miter
+        if abs(turn) < 1.0e-5 and n0.dot(n1) > 0.0
+            steps.push(UiStrokeStep(p, m, -m))
+            return
+        let inside = stroke_miter(n0, n1, miter)
+        let bevel_in = abs(inside.dot(d0)) > room
+        # A turn toward the left side puts the outside of the corner on the right.
+        let left_out = turn < 0.0
+        if join == JoinMiter and not long
+            if not bevel_in: steps.push(UiStrokeStep(p, m, -m))
+            elif left_out
+                steps.push(UiStrokeStep(p, m, -n0))
+                steps.push(UiStrokeStep(p, m, -n1))
+            else
+                steps.push(UiStrokeStep(p, n0, -m))
+                steps.push(UiStrokeStep(p, n1, -m))
+            return
+        let o0 = left_out ? n0 : -n0
+        let o1 = left_out ? n1 : -n1
+        var k = 1
+        if join == JoinRound: k = clamp(ceil(acos(clamp(o0.dot(o1), -1.0, 1.0)) / max(bend, 0.01)) as int, 1, 64)
+        var across = o1 - o0 * o0.dot(o1)
+        if across.length < 1.0e-5: across = d0
+        across = across.normalized
+        let angle = acos(clamp(o0.dot(o1), -1.0, 1.0))
+        for j in 0..k + 1
+            let a = angle * j as f32 / k as f32
+            let ray = o0 * cos(a) + across * sin(a)
+            var held = inside
+            if bevel_in: held = j == 0 ? n0 : n1
+            if left_out: steps.push(UiStrokeStep(p, ray, -held))
+            else: steps.push(UiStrokeStep(p, held, ray))
+
+    # The quad strip between two offsets from step e to step f, each offset on the left or the right.
+    fn band(e: UiStrokeStep, f: UiStrokeStep, a_left: bool, a: f32, b_left: bool, b: f32, ca: u32, cb: u32)
+        let ea = e.p + (a_left ? e.left : e.right) * a
+        let eb = e.p + (b_left ? e.left : e.right) * b
+        let fa = f.p + (a_left ? f.left : f.right) * a
+        let fb = f.p + (b_left ? f.left : f.right) * b
+        tri(ea, eb, fb, ca, cb, cb)
+        tri(ea, fb, fa, ca, cb, ca)
+
+    fn round_cap(p: Vec2, out: Vec2, core: f32, edge: f32, bend: f32, rgba: u32, clear: u32)
+        let side = out.perp
+        let k = clamp(ceil(3.1415927 / max(bend, 0.01)) as int, 2, 64)
+        for j in 0..k
+            let a0 = 3.1415927 * j as f32 / k as f32
+            let a1 = 3.1415927 * (j + 1) as f32 / k as f32
+            let r0 = side * cos(a0) + out * sin(a0)
+            let r1 = side * cos(a1) + out * sin(a1)
+            tri(p, p + r0 * core, p + r1 * core, rgba, rgba, rgba)
+            tri(p + r0 * core, p + r0 * edge, p + r1 * edge, rgba, clear, clear)
+            tri(p + r0 * core, p + r1 * edge, p + r1 * core, rgba, clear, rgba)
+
+    fn end_fringe(p: Vec2, side: Vec2, push: Vec2, edge: f32, rgba: u32, clear: u32)
+        let a = p + side * edge
+        let b = p - side * edge
+        tri(a, b, b + push, rgba, rgba, clear)
+        tri(a, b + push, a + push, rgba, clear, clear)
+
+    # Copies the path's runs into outline without repeated points, as ranges of first and count.
+    fn gather(path: *UiPath, fill: bool) -> bool
+        outline.clear()
+        ranges.clear()
+        runs_of.clear()
+        for c, run in path.contours
+            let first = outline.len as int
+            for k in 0..run.count
+                let p = path.points[run.first + k]
+                if outline.len > first and (outline[outline.len - 1] - p).length_squared < 1.0e-8: continue
+                outline.push(p)
+            var count = outline.len as int - first
+            if (fill or run.closed) and count > 2 and (outline[outline.len - 1] - outline[first]).length_squared < 1.0e-8
+                outline.pop()
+                count -= 1
+            if count < (fill ? 3 : 2)
+                outline.resize(first)
+                if fill and c == 0: return false
+                continue
+            ranges.push(first)
+            ranges.push(count)
+            runs_of.push(c as int)
+        return ranges.len > 0
+
+    # How many of the current group's units a pixel spans over the middle of the path.
+    fn path_pixel(path: *UiPath) -> f32
+        if path.points.len == 0: return 1.0
+        var lo = path.points[0]
+        var hi = path.points[0]
+        for p in path.points
+            lo = lo.min(p)
+            hi = hi.max(p)
+        return transforms[group].units_per_pixel((lo + hi) * 0.5)
+
+    fn mesh_batch()
+        let lit = groups[group].k.x > 0.5
+        if batches.len > 0 and not fresh_batch
+            let b = &batches[batches.len - 1]
+            if b.mesh and b.layer == layer and b.isolation == isolating and b.first + b.count == vertex_count and b.lighter == lit: return
+        fresh_batch = false
+        batches.push(UiBatch(layer, true, vertex_count, 0, null, 0, isolating, 0, lit))
+
+    fn tri(a: Vec2, b: Vec2, c: Vec2, ca: u32, cb: u32, cc: u32)
+        if vertex_count + 3 > vertex_room
+            dropped += 1
+            return
+        let g = group as f32
+        let k = clip as f32
+        vertices[vertex_count] = UiVertex(a, ca, g, k)
+        vertices[vertex_count + 1] = UiVertex(b, cb, g, k)
+        vertices[vertex_count + 2] = UiVertex(c, cc, g, k)
+        vertex_count += 3
+        batches[batches.len - 1].count += 3
+
+# The unit normal of the edge from a to b on its left, which faces out of a run of positive area.
+fn outward_normal(a: Vec2, b: Vec2) -> Vec2
+    let d = (b - a).normalized
+    return Vec2(d.y, -d.x)
+
+# The corner's offset whose reach along both edges' normals is one, no longer than limit.
+fn stroke_miter(n0: Vec2, n1: Vec2, limit: f32) -> Vec2
+    let m = (n0 + n1) * (1.0 / max(1.0 + n0.dot(n1), 1.0e-4))
+    let l = m.length
+    return l > limit ? m * (limit / l) : m
+
+# How many of the path's other runs hold run i.
+fn contour_depth(path: *UiPath, i: int) -> int
+    var depth = 0
+    for j in 0..path.contours.len as int
+        if j != i and contour_within(path, i, j): depth += 1
+    return depth
+
+# Whether run i lies inside run j, judged at the first of its points off the edge of j, since
+# parts often share an edge, as the bands of a rook do.
+fn contour_within(path: *UiPath, i: int, j: int) -> bool
+    let c = path.contours[i]
+    for k in 0..c.count
+        let p = path.points[c.first + k]
+        if not contour_touches(path, j, p): return contour_holds(path, j, p)
+    return false
+
+# Whether the point lies on the edge of run j, within a hair of it.
+fn contour_touches(path: *UiPath, j: int, p: Vec2) -> bool
+    let c = path.contours[j]
+    let hair = max(path.tolerance * 0.01, 1.0e-6)
+    for k in 0..c.count
+        let a = path.points[c.first + k]
+        let ab = path.points[c.first + (k + 1) % c.count] - a
+        let len = ab.length_squared
+        let t = len > 0.0 ? clamp((p - a).dot(ab) / len, 0.0, 1.0) : 0.0
+        if (a + ab * t - p).length_squared <= hair * hair: return true
+    return false
+
+# Whether run j, taken as closed, holds the point, by the even odd rule.
+fn contour_holds(path: *UiPath, j: int, p: Vec2) -> bool
+    let c = path.contours[j]
+    var inside = false
+    for k in 0..c.count
+        let a = path.points[c.first + k]
+        let b = path.points[c.first + (k + 1) % c.count]
+        if (a.y > p.y) != (b.y > p.y) and p.x < a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y): inside = not inside
+    return inside
+
+fn copy_contour(from: *UiPath, i: int, to: *UiPath)
+    let c = from.contours[i]
+    to.contours.push(UiContour(to.points.len as int, c.count, c.closed))
+    for k in 0..c.count: to.points.push(from.points[c.first + k])

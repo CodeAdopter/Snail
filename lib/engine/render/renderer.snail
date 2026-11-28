@@ -1,0 +1,1090 @@
+use render/draw_list
+use render/scene_look
+use render/sun_shadow
+use scene/camera
+use render/material_desc
+use render/upscale
+use render/clip_grab
+use gpu/frame_resume
+use mesh/dynamic_mesh
+use ui/overlay_gpu
+
+const MaxInstances = 131072
+const MaxLineVertices = 131072
+# A game with every world's foe looks and a run world built keeps over eight thousand, and the
+# draw's sort key has room for sixty five thousand.
+const MaxMeshes = 16384
+# A game with many rooms and places built at once keeps well over a thousand, and the draw's sort
+# key has room for four thousand. They live on the heap so a renderer held on the stack stays small.
+const MaxMaterials = 2048
+const MaxPostPasses = 8
+const MaxScreenPosts = 4
+const MaxVertexTextures = 4
+const MaxExtraTextures = 3
+# Images a material's pixels may read past the last shadow map, from t8 space2 up.
+const MaxMoreTextures = 4
+const MaxRowUploads = 8
+const MaxRangeUploads = 16
+const HdrFormat = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT
+
+# One drawn copy of a mesh, with where it is and the sRGB colour it is tinted with.
+struct Instance
+    model: Mat4
+    color: Vec4
+
+struct LineVertex
+    position: Vec3
+    color: u32
+
+# How a surface is shaded, as a fragment shader over the scene's vertices, four values it reads at
+# b1 space3, and an image it may sample at t0 space2. Material 0 is the plain lit one, and
+# two_sided is the same drawn from both sides. Stride is how far apart its meshes' vertices are
+# and cull which faces it leaves out, for its shadows, which a material makes the first time one
+# of its meshes casts. With no_fog it is drawn unfogged. A block of its own, which must outlive
+# the frames it is drawn in, goes to its fragment shader at b2 space3, and to its vertex shader at
+# b2 space1 when that reads one. A block shared by many materials goes to b3 space3. Its order puts
+# its draws after those of every material of a lower order, as three draws its transparent things
+# after the opaque ones and by their renderOrder. A glass one lets light through into a soft
+# shadow map, which keeps how much of what covers a texel is solid. Images its vertex shader reads
+# go from t0 space0 up, as many as it has before the first left empty, and its extra images go to its
+# fragment shader after the first BoundShadowMaps shadow maps. Cast whole, its meshes cast whole
+# into a shadow map with a hole, as a game's ground into every bake. A material wanting more images than
+# its own and its three extra ones gives them in more, which go after the last shadow map from t8
+# space2 up, white where it has none.
+struct Material
+    pipeline: *Pipeline
+    values: [4]Vec4
+    texture: *Texture
+    sampler: *SDL_GPUSampler
+    vertex_textures: [MaxVertexTextures]*Texture
+    vertex_samplers: [MaxVertexTextures]*SDL_GPUSampler
+    extras: [MaxExtraTextures]*Texture
+    extra_samplers: [MaxExtraTextures]*SDL_GPUSampler
+    more: [MaxMoreTextures]*Texture
+    more_samplers: [MaxMoreTextures]*SDL_GPUSampler
+    shadow: *Pipeline
+    stride: u32
+    cull: Cull
+    no_fog: bool
+    block: *void
+    block_bytes: i64
+    shared: *void
+    shared_bytes: i64
+    order: u8
+    glass: bool
+    soft_shadow: *Pipeline
+    depth_alone: *Pipeline
+    holed_shadow: *Pipeline
+    cast_whole: bool
+    borrowed: bool
+
+# Bytes of a buffer to send up with the next frame, from data holding them, which must last until
+# then.
+struct RangeUpload
+    buffer: *Buffer
+    data: *void
+    offset: u32
+    bytes: u32
+
+# Rows of a texture to send up with the next frame, from pixels holding the whole of it.
+struct RowUpload
+    texture: *DynamicTexture
+    pixels: *void
+    from: int
+    to: int
+
+# How many sets of targets a renderer keeps for use_targets
+const KeptSizes = 4
+
+# The scene's targets at one size, as use_targets keeps them
+struct SceneTargets
+    hdr: Texture
+    hdr_other: Texture
+    depth: Texture
+    scene_ms: Texture
+    depth_ms: Texture
+    behind: Texture
+    behind_spare: Texture
+    capture: Texture
+
+# Draws the frame's meshes and lines in linear light into a half float target, then tonemaps it
+# to the window. Every draw of the same mesh goes out in one instanced draw call, whatever order
+# the draws came in. Colours, fog and the sun's shadow maps follow colors, fog and shadows, and a
+# mesh casts into the shadow maps whose bits casts holds for it. With samples above 1 the scene is
+# drawn multisampled, its edges smoothed as WebGL's antialias smooths them, and resolved into the
+# target the posts and the tonemap read. With upscale asking for a smaller scene, the scene is drawn at
+# that size and brought up to the frame before the UI goes over it.
+struct Renderer
+    gpu: *Gpu
+    materials: *Material
+    material_count: int
+    two_sided: int
+    unlit: int
+    posts: [MaxPostPasses]*Pipeline
+    post_blocks: [MaxPostPasses]*void
+    post_bytes: [MaxPostPasses]i64
+    post_off: [MaxPostPasses]bool
+    post_count: int
+    post_settings: Vec4
+    screen_posts: [MaxScreenPosts]*Pipeline
+    screen_posts_capture: [MaxScreenPosts]*Pipeline
+    screen_blocks: [MaxScreenPosts]*void
+    screen_bytes: [MaxScreenPosts]i64
+    screen_off: [MaxScreenPosts]bool
+    screen_count: int
+    screen_in: Texture
+    screen_other: Texture
+    scene: *Pipeline
+    scene_wireframe: *Pipeline
+    lines_pipeline: *Pipeline
+    tonemap: *Pipeline
+    tonemap_capture: *Pipeline
+    plain: *Pipeline
+    plain_capture: *Pipeline
+    photo: *Pipeline
+    linear: *SDL_GPUSampler
+    nearest: *SDL_GPUSampler
+    hdr: Texture
+    hdr_other: Texture
+    depth: Texture
+    samples: int
+    scene_ms: Texture
+    depth_ms: Texture
+    capture: Texture
+    blank: Texture
+    # With behind_order above 0 the scene is drawn in two parts, what is of a lower order first, then
+    # it is kept in behind for what is of that order or higher to read, as glass shows what lies
+    # through it. With behind_layers above 1 each order up to that many past behind_order is kept
+    # again before it is drawn, so glass drawn later shows the glass drawn before it.
+    behind: Texture
+    behind_order: u8
+    behind_layers: u8
+    behind_spare: Texture
+    # The targets render_aside_into draws with, swapped in for it, so a frame drawn at two sizes
+    # never makes its targets again
+    aside_hdr: Texture
+    aside_other: Texture
+    aside_depth: Texture
+    aside_ms: Texture
+    aside_depth_ms: Texture
+    aside_behind: Texture
+    aside_behind_spare: Texture
+    # The sets of targets use_targets keeps, the one in use empty here
+    kept_sets: [KeptSizes]SceneTargets
+    set_in_use: int
+    keeping: bool
+    again: bool
+    # While render_parts_into draws, the parts of the scene's pixels it draws, x0 y0 x1 y1, each wiped
+    # by wipe to the sky and the far depth the rest of the scene's depth is nearer than
+    part_rects: []Vec4
+    wipe: *Pipeline
+    wipe_depth: *Pipeline
+    list: DrawList
+    line_buffer: DynamicBuffer
+    meshes: [MaxMeshes]*GpuMesh
+    casts: [MaxMeshes]u8
+    mesh_count: int
+    # Kept on the heap, as a renderer held in a local would take too much of the stack.
+    dynamics: **DynamicMesh
+    dynamic_count: int
+    row_uploads: [MaxRowUploads]RowUpload
+    row_count: int
+    range_uploads: [MaxRangeUploads]RangeUpload
+    range_count: int
+    range_staging: Staging
+    line_vertices: *LineVertex
+    line_count: int
+    lighting: Lighting
+    colors: SceneColors
+    target_format: SDL_GPUTextureFormat
+    fog: SceneFog
+    height_fog: SceneHeightFog
+    shadows: [MaxShadowMaps]SunShadow
+    sky: Color
+    exposure: f32
+    wireframe: bool
+    width: int
+    height: int
+    screenshot: cstr
+    clip: ClipGrab
+    overlay: Overlay
+    overlay_gpu: OverlayRenderer
+    ui: *UiRenderer
+    draw_calls: int
+    triangles: i64
+    upscale: Upscale
+
+    # Colours are chosen here, as the targets' format follows them. Colours lit as written are drawn
+    # into eight bits a channel, as WebGL draws them, so blending and rounding come out the same.
+    fn init(device: *Gpu, scene_colors: SceneColors = LinearAces, msaa: int = 1, instances: int = MaxInstances)
+        gpu = device
+        colors = scene_colors
+        samples = max(1, msaa)
+        target_format = scene_colors == AsWritten ? CaptureFormat : HdrFormat
+        var desc = scene_desc(shader("../shaders/scene.hlsl", fragment: "scene_ps"))
+        scene = gpu.pipeline(&desc)
+        desc.wireframe = true
+        desc.cull = CullNone
+        scene_wireframe = gpu.pipeline(&desc)
+        materials = alloc[Material](MaxMaterials)
+        materials[0].pipeline = scene
+        materials[0].stride = sizeof(Vertex) as u32
+        materials[0].cull = CullBack
+        material_count = 1
+        two_sided = add_two_sided_material(shader("../shaders/scene.hlsl", fragment: "two_sided_ps"))
+        var unlit_desc = MaterialDesc.three(shader("../shaders/three.hlsl", fragment: "unlit_ps"))
+        unlit = add_material_desc(&unlit_desc)
+
+        var line_desc: PipelineDesc
+        line_desc.vertex = shader("../shaders/scene.hlsl", vertex: "line_vs")
+        line_desc.fragment = shader("../shaders/scene.hlsl", fragment: "line_ps")
+        line_desc.vertices.add(Float3)
+        line_desc.vertices.add(Rgba8)
+        line_desc.topology = SDL_GPU_PRIMITIVETYPE_LINELIST
+        line_desc.depth = TestOnly
+        line_desc.blend = Alpha
+        line_desc.color_format = target_format
+        line_desc.samples = samples
+        lines_pipeline = gpu.pipeline(&line_desc)
+
+        var wipe_desc: PipelineDesc
+        wipe_desc.vertex = shader("../shaders/post.hlsl", vertex: "fullscreen_vs")
+        wipe_desc.fragment = shader("../shaders/post.hlsl", fragment: "wipe_ps")
+        wipe_desc.depth = Overwrite
+        wipe_desc.color_format = target_format
+        wipe_desc.samples = samples
+        wipe = gpu.pipeline(&wipe_desc)
+        wipe_desc.fragment = shader("../shaders/post.hlsl", fragment: "wipe_depth_ps")
+        wipe_desc.no_color = true
+        wipe_desc.samples = 1
+        wipe_depth = gpu.pipeline(&wipe_desc)
+
+        var post: PipelineDesc
+        post.vertex = shader("../shaders/post.hlsl", vertex: "fullscreen_vs")
+        post.fragment = shader("../shaders/post.hlsl", fragment: "tonemap_ps")
+        if gpu.window: tonemap = gpu.pipeline(&post)
+        post.color_format = CaptureFormat
+        tonemap_capture = gpu.pipeline(&post)
+        post.fragment = shader("../shaders/post.hlsl", fragment: "plain_ps")
+        plain_capture = gpu.pipeline(&post)
+        post.color_format = SDL_GPU_TEXTUREFORMAT_INVALID
+        if gpu.window: plain = gpu.pipeline(&post)
+
+        linear = gpu.sampler(true, false)
+        nearest = gpu.sampler(false, false)
+        var white: [4]u8 = [255, 255, 255, 255]
+        blank = gpu.texture_rgba8(1, 1, &white[0])
+        list.init(gpu, instances, sizeof(Instance))
+        line_buffer = gpu.dynamic_buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (MaxLineVertices * sizeof(LineVertex)) as u32)
+        line_vertices = alloc[LineVertex](MaxLineVertices)
+        dynamics = alloc[*DynamicMesh](MaxDynamicMeshes)
+        lighting = Lighting(Vec4.of(Vec3(-0.4, -0.8, -0.45).normalized, 0.0), Vec4(2.2, 2.05, 1.85, 0.0), Vec4(0.32, 0.4, 0.55, 0.0), Vec4(0.1, 0.085, 0.07, 0.0))
+        sky = Color.rgb(0.16, 0.19, 0.24)
+        exposure = 1.0
+        post_settings = Vec4(1.0, 0.0, 0.0, 0.0)
+        overlay.init()
+        overlay_gpu.init(gpu, CaptureFormat)
+        upscale.make(gpu, target_format, CaptureFormat)
+
+    fn release()
+        gpu.wait()
+        clip.release(gpu)
+        if hdr.handle: gpu.release_texture(&hdr)
+        if hdr_other.handle: gpu.release_texture(&hdr_other)
+        if scene_ms.handle: gpu.release_texture(&scene_ms)
+        if depth_ms.handle: gpu.release_texture(&depth_ms)
+        for i in 1..material_count
+            if not materials[i].borrowed: gpu.release_pipeline(materials[i].pipeline)
+        for i in 0..material_count
+            if materials[i].shadow: gpu.release_pipeline(materials[i].shadow)
+            if materials[i].soft_shadow: gpu.release_pipeline(materials[i].soft_shadow)
+            if materials[i].depth_alone: gpu.release_pipeline(materials[i].depth_alone)
+        for i in 0..post_count: gpu.release_pipeline(posts[i])
+        for i in 0..screen_count
+            if screen_posts[i]: gpu.release_pipeline(screen_posts[i])
+            gpu.release_pipeline(screen_posts_capture[i])
+        if screen_in.handle: gpu.release_texture(&screen_in)
+        if screen_other.handle: gpu.release_texture(&screen_other)
+        let using = set_in_use
+        for k in 0..KeptSizes
+            if k == using: continue
+            use_targets(k)
+            drop_targets()
+        use_targets(using)
+        for k in 0..MaxShadowMaps: shadows[k].release(gpu)
+        if depth.handle: gpu.release_texture(&depth)
+        if capture.handle: gpu.release_texture(&capture)
+        if behind.handle: gpu.release_texture(&behind)
+        if behind_spare.handle: gpu.release_texture(&behind_spare)
+        swap_aside()
+        if hdr.handle: gpu.release_texture(&hdr)
+        if hdr_other.handle: gpu.release_texture(&hdr_other)
+        if depth.handle: gpu.release_texture(&depth)
+        if scene_ms.handle: gpu.release_texture(&scene_ms)
+        if depth_ms.handle: gpu.release_texture(&depth_ms)
+        if behind.handle: gpu.release_texture(&behind)
+        if behind_spare.handle: gpu.release_texture(&behind_spare)
+        swap_aside()
+        gpu.release_texture(&blank)
+        list.release(gpu)
+        gpu.release_dynamic(&line_buffer)
+        gpu.release_staging(&range_staging)
+        gpu.release_pipeline(scene)
+        gpu.release_pipeline(scene_wireframe)
+        gpu.release_pipeline(lines_pipeline)
+        gpu.release_pipeline(wipe)
+        gpu.release_pipeline(wipe_depth)
+        if tonemap: gpu.release_pipeline(tonemap)
+        gpu.release_pipeline(tonemap_capture)
+        if plain: gpu.release_pipeline(plain)
+        gpu.release_pipeline(plain_capture)
+        if photo: gpu.release_pipeline(photo)
+        gpu.release_sampler(linear)
+        gpu.release_sampler(nearest)
+        free(line_vertices)
+        free(dynamics)
+        free(materials)
+        overlay_gpu.release(gpu)
+        overlay.free_all()
+        upscale.release(gpu)
+
+    # Meshes are drawn by the number this gives.
+    fn add_mesh(m: *GpuMesh) -> int
+        if mesh_count == MaxMeshes: fail("too many meshes")
+        meshes[mesh_count] = m
+        mesh_count += 1
+        return mesh_count - 1
+
+    # A mesh whose vertices change, drawn by the number this gives like any other. Its vertices go
+    # up with each frame after its refresh.
+    # Rows from to before to of a texture refilled from the CPU, sent up with the next frame drawn,
+    # from pixels holding the whole texture, which must last until then.
+    fn upload_rows(d: *DynamicTexture, pixels: *void, from: int, to: int)
+        if to <= from: return
+        if row_count == MaxRowUploads: fail("too many texture uploads in a frame")
+        row_uploads[row_count] = RowUpload(d, pixels, from, to)
+        row_count += 1
+
+    # Bytes from offset on of a buffer refilled from the CPU, sent up with the next frame drawn, the
+    # rest of the buffer kept, from data holding them, which must last until then.
+    fn upload_range(buffer: *Buffer, data: *void, offset: u32, bytes: u32)
+        if bytes == 0: return
+        if range_count == MaxRangeUploads: fail("too many buffer uploads in a frame")
+        range_uploads[range_count] = RangeUpload(buffer, data, offset, bytes)
+        range_count += 1
+
+    fn add_dynamic_mesh(d: *DynamicMesh) -> int
+        if dynamic_count == MaxDynamicMeshes: fail("too many dynamic meshes")
+        dynamics[dynamic_count] = d
+        dynamic_count += 1
+        return add_mesh(&d.drawn)
+
+    # A material from a fragment shader written against scene.hlsl's SceneOut, lit like the plain one.
+    fn add_material(fragment: ShaderCode) -> int
+        var d = MaterialDesc.of(fragment)
+        return add_material_desc(&d)
+
+    # The same, drawn from both sides. The shader gets SV_IsFrontFace to turn the normal of a back face.
+    fn add_two_sided_material(fragment: ShaderCode) -> int
+        var d = MaterialDesc.of(fragment)
+        d.cull = CullNone
+        return add_material_desc(&d)
+
+    # A material drawn as its description says, with a vertex shader and vertex layout of its own if
+    # it gives them.
+    fn add_material_desc(d: *MaterialDesc) -> int
+        if material_count == MaxMaterials: fail("too many materials")
+        var desc = scene_desc(d.fragment)
+        desc.vertex = d.vertex
+        desc.vertices = d.layout
+        desc.cull = d.cull
+        desc.blend = d.blend
+        desc.depth = d.depth
+        desc.depth_bias = d.depth_bias
+        desc.slope_bias = d.slope_bias
+        let m = &materials[material_count]
+        m.pipeline = gpu.pipeline(&desc)
+        m.stride = d.layout.stride
+        m.cull = d.cull
+        material_count += 1
+        return material_count - 1
+
+    # A copy of material m drawing with its pipeline, for many materials that differ only in their
+    # textures or values without building a pipeline for each. Its shadow pipelines are its own.
+    fn add_material_like(m: int) -> int
+        if material_count == MaxMaterials: fail("too many materials")
+        let c = &materials[material_count]
+        *c = materials[m]
+        c.borrowed = true
+        c.shadow = null
+        c.soft_shadow = null
+        c.depth_alone = null
+        c.holed_shadow = null
+        material_count += 1
+        return material_count - 1
+
+    # A full screen pass run on the scene before the tonemap, in the order added, giving its number.
+    # It reads the scene at t0 space2, post_settings at b0 space3 and its own block, when it has
+    # one, at b1 space3. A pass switched off in post_off is skipped, leaving the scene as it was.
+    fn add_post(fragment: ShaderCode, block: *void = null, bytes: i64 = 0) -> int
+        if post_count == MaxPostPasses: fail("too many post passes")
+        var desc: PipelineDesc
+        desc.vertex = shader("../shaders/post.hlsl", vertex: "fullscreen_vs")
+        desc.fragment = fragment
+        desc.color_format = target_format
+        posts[post_count] = gpu.pipeline(&desc)
+        post_blocks[post_count] = block
+        post_bytes[post_count] = bytes
+        post_count += 1
+        return post_count - 1
+
+    # A full screen pass over the finished frame, the scene with the UI drawn over it, run in the
+    # order added just before the frame is shown or saved, giving its number. It reads the frame in
+    # eight bits a channel at t0 space2, post_settings at b0 space3 and its own block at b1 space3,
+    # as a post pass does. One switched off in screen_off is skipped.
+    fn add_screen_post(fragment: ShaderCode, block: *void = null, bytes: i64 = 0) -> int
+        if screen_count == MaxScreenPosts: fail("too many screen posts")
+        var desc: PipelineDesc
+        desc.vertex = shader("../shaders/post.hlsl", vertex: "fullscreen_vs")
+        desc.fragment = fragment
+        desc.color_format = CaptureFormat
+        screen_posts_capture[screen_count] = gpu.pipeline(&desc)
+        desc.color_format = SDL_GPU_TEXTUREFORMAT_INVALID
+        if gpu.window: screen_posts[screen_count] = gpu.pipeline(&desc)
+        screen_blocks[screen_count] = block
+        screen_bytes[screen_count] = bytes
+        screen_count += 1
+        return screen_count - 1
+
+    fn screen_posts_on() -> bool
+        for i in 0..screen_count
+            if not screen_off[i]: return true
+        return false
+
+    # The scene put into an eight bit texture with the UI over it, as the window would show them.
+    fn compose_into(frame: *Frame, t: *Texture)
+        fit(t, width, height, CaptureFormat)
+        var pass = frame.pass_to(t, Color.rgb(0.0, 0.0, 0.0), null)
+        tonemap_into(&pass, capture_output())
+        if ui and ui.canvas.wants_backdrop and not ui.backdrop_ready: ui.take_backdrop(frame, t)
+        if ui: ui.draw(frame, t.handle, true, width, height)
+
+    # The screen posts over the frame composed in t, each reading the last one's picture. The last
+    # draws into the window's image when to_window, else the result ends up in t.
+    fn run_screen_posts(frame: *Frame, t: *Texture, to_window: bool)
+        var last = -1
+        for i in 0..screen_count
+            if not screen_off[i]: last = i
+        fit(&screen_other, width, height, CaptureFormat)
+        for i in 0..screen_count
+            if screen_off[i]: continue
+            let window = to_window and i == last
+            var pass = window ? frame.pass(Color.rgb(0.0, 0.0, 0.0), null) : frame.pass_to(&screen_other, Color.rgb(0.0, 0.0, 0.0), null)
+            pass.bind(window ? screen_posts[i] : screen_posts_capture[i])
+            pass.fragment_texture(0, t, nearest)
+            pass.fragment_uniforms(0, &post_settings, sizeof(Vec4))
+            if screen_blocks[i]: pass.fragment_uniforms(1, screen_blocks[i], screen_bytes[i])
+            pass.draw(3)
+            pass.end()
+            if window: continue
+            let held = *t
+            *t = screen_other
+            screen_other = held
+
+    fn draw(mesh: int, model: Mat4, color: Color)
+        draw_with(0, mesh, model, color)
+
+    fn draw_with(material: int, mesh: int, model: Mat4, color: Color)
+        var instance = Instance(model, Vec4(color.r, color.g, color.b, color.a))
+        list.add_ordered(materials[material].order, material, mesh, &instance)
+
+    # As draw_with, layer orders past the material's own, for glass in behind_layers
+    fn draw_layered(material: int, mesh: int, model: Mat4, color: Color, layer: int)
+        var instance = Instance(model, Vec4(color.r, color.g, color.b, color.a))
+        list.add_ordered(min(materials[material].order as int + layer, 255), material, mesh, &instance)
+
+    # Draws everything asked for this frame, presents it, saves a screenshot when one is asked for and
+    # copies out a clip's frame when one is.
+    # Headless, it draws at the size set with output_size.
+    fn finish(frame: *Frame, camera: *Camera)
+        if frame.ok
+            width = frame.width
+            height = frame.height
+        if width > 0 and height > 0 and (frame.ok or not gpu.window)
+            upscale.begin(width, height)
+            fit_targets()
+            upload(frame)
+            let (sw, sh) = scene_size()
+            if upscale.can_make(sw, sh): make_frame(frame, camera)
+            else
+                draw_shadows(frame)
+                draw_scene(frame, camera)
+                if upscale.keep: keep_frame(frame, camera)
+                run_posts(frame)
+            bring_up(frame)
+            frame.lap("scene")
+            # World UI hides behind what the scene drew in front of it, which a multisampled depth
+            # or one drawn smaller than the frame cannot be read for.
+            if ui: ui.scene_depth = samples > 1 or upscale.on ? null : &depth
+            let screen = screen_posts_on()
+            if frame.ok and screen
+                compose_into(frame, &screen_in)
+                frame.lap("ui")
+                run_screen_posts(frame, &screen_in, true)
+                frame.lap("screen")
+                overlay_gpu.draw(frame, frame.target, overlay_gpu.window_pipeline, &overlay, width, height)
+                frame.lap("overlay")
+            elif frame.ok
+                if ui and ui.canvas.wants_backdrop
+                    # Glass shows the frame behind it, so the frame goes through a texture first.
+                    fit(&capture, width, height, CaptureFormat)
+                    var behind = frame.pass_to(&capture, Color.rgb(0.0, 0.0, 0.0), null)
+                    tonemap_into(&behind, capture_output())
+                    ui.take_backdrop(frame, &capture)
+                    ui.show_backdrop(frame, frame.target, width, height)
+                else
+                    var pass = frame.pass(Color.rgb(0.0, 0.0, 0.0), null)
+                    tonemap_into(&pass, colors == AsWritten ? plain : tonemap)
+                frame.lap("tonemap")
+                if ui: ui.draw(frame, frame.target, false, width, height)
+                frame.lap("ui")
+                overlay_gpu.draw(frame, frame.target, overlay_gpu.window_pipeline, &overlay, width, height)
+                frame.lap("overlay")
+            if screenshot and screen
+                compose_into(frame, &capture)
+                run_screen_posts(frame, &capture, false)
+                overlay_gpu.draw(frame, capture.handle, overlay_gpu.capture_pipeline, &overlay, width, height)
+            elif screenshot
+                fit(&capture, width, height, CaptureFormat)
+                var pass = frame.pass_to(&capture, Color.rgb(0.0, 0.0, 0.0), null)
+                tonemap_into(&pass, capture_output())
+                if ui and ui.canvas.wants_backdrop and not ui.backdrop_ready: ui.take_backdrop(frame, &capture)
+                if ui: ui.draw(frame, capture.handle, true, width, height)
+                overlay_gpu.draw(frame, capture.handle, overlay_gpu.capture_pipeline, &overlay, width, height)
+            # a clip's frame is the world as the screen shows it, its screen passes and all, without the UI
+            if clip.want and frame.ok
+                fit(&clip.texture, width, height, CaptureFormat)
+                var cp = frame.pass_to(&clip.texture, Color.rgb(0.0, 0.0, 0.0), null)
+                tonemap_into(&cp, capture_output())
+                if screen: run_screen_posts(frame, &clip.texture, false)
+                clip.copy(frame, gpu)
+        clip.want = false
+        clip.submit(frame)
+        if screenshot and capture.handle
+            if not gpu.save_png(&capture, screenshot): print("could not save {screenshot}")
+            screenshot = null
+        list.clear()
+        line_count = 0
+        overlay.clear()
+        upscale.on = false
+        upscale.made = false
+        upscale.keep = false
+        upscale.mover_count = 0
+        if ui: ui.finish_frame()
+
+    # How the scene's meshes draw, instanced with their transforms and colours, through fragment.
+    fn scene_desc(fragment: ShaderCode) -> PipelineDesc
+        var desc: PipelineDesc
+        desc.vertex = shader("../shaders/scene.hlsl", vertex: "scene_vs")
+        desc.fragment = fragment
+        desc.vertices.add(Float3)
+        desc.vertices.add(Float3)
+        desc.vertices.add(Float2)
+        desc.vertices.add(Rgba8)
+        for k in 0..5: desc.instances.add(Float4)
+        desc.depth = TestWrite
+        desc.cull = CullBack
+        desc.color_format = target_format
+        desc.samples = samples
+        # what is nearer than the near plane is cut away, as WebGL cuts it, rather than squashed onto it, so
+        # a camera's oblique near plane cuts too, and the shadow maps keep squashing their casters onto theirs
+        desc.depth_clip = true
+        return desc
+
+    fn output_size(w: int, h: int)
+        width = w
+        height = h
+
+    # The scene's targets at the size it is drawn at, its multisampled ones when it has samples.
+    fn fit_targets()
+        let (w, h) = scene_size()
+        fit(&hdr, w, h, target_format)
+        gpu.fit_depth(&depth, w, h)
+        if samples <= 1: return
+        if scene_ms.handle and scene_ms.width == w and scene_ms.height == h: return
+        if scene_ms.handle: gpu.release_texture(&scene_ms)
+        if depth_ms.handle: gpu.release_texture(&depth_ms)
+        scene_ms = gpu.multisample_target(w, h, target_format, samples)
+        depth_ms = gpu.depth_target(w, h, samples)
+
+    # Draws with the n'th of KeptSizes sets of the scene's targets from here on. Each set is fitted
+    # to the size it draws at and kept while the others draw, so a renderer drawing at a few sizes in
+    # turn, such as a board and the stills of a settings page, makes each set once.
+    fn use_targets(n: int)
+        if n == set_in_use: return
+        swap_set(&kept_sets[set_in_use])
+        swap_set(&kept_sets[n])
+        set_in_use = n
+
+    fn swap_set(t: *SceneTargets)
+        swap_textures(&hdr, &t.hdr)
+        swap_textures(&hdr_other, &t.hdr_other)
+        swap_textures(&depth, &t.depth)
+        swap_textures(&scene_ms, &t.scene_ms)
+        swap_textures(&depth_ms, &t.depth_ms)
+        swap_textures(&behind, &t.behind)
+        swap_textures(&behind_spare, &t.behind_spare)
+        swap_textures(&capture, &t.capture)
+
+    # Releases the set of targets in use
+    fn drop_targets()
+        if hdr.handle: gpu.release_texture(&hdr)
+        if hdr_other.handle: gpu.release_texture(&hdr_other)
+        if depth.handle: gpu.release_texture(&depth)
+        if scene_ms.handle: gpu.release_texture(&scene_ms)
+        if depth_ms.handle: gpu.release_texture(&depth_ms)
+        if behind.handle: gpu.release_texture(&behind)
+        if behind_spare.handle: gpu.release_texture(&behind_spare)
+        if capture.handle: gpu.release_texture(&capture)
+
+    # Swaps the targets the scene is drawn with for render_aside_into's
+    fn swap_aside()
+        swap_textures(&hdr, &aside_hdr)
+        swap_textures(&hdr_other, &aside_other)
+        swap_textures(&depth, &aside_depth)
+        swap_textures(&scene_ms, &aside_ms)
+        swap_textures(&depth_ms, &aside_depth_ms)
+        swap_textures(&behind, &aside_behind)
+        swap_textures(&behind_spare, &aside_behind_spare)
+
+    # The size the scene is drawn at, upscale's while this frame is upscaled, else the frame's.
+    fn scene_size() -> (int, int)
+        if upscale.on: return (upscale.width, upscale.height)
+        return (width, height)
+
+    fn fit(t: *Texture, w: int, h: int, format: SDL_GPUTextureFormat)
+        if t.handle and t.width == w and t.height == h: return
+        if t.handle: gpu.release_texture(t)
+        *t = gpu.render_target(w, h, format)
+
+    fn upload(frame: *Frame)
+        list.upload(gpu, frame)
+        gpu.update(frame, &line_buffer, line_vertices, (line_count * sizeof(LineVertex)) as u32)
+        for i in 0..dynamic_count: gpu.update_dynamic_mesh(frame, dynamics[i])
+        for i in 0..row_count
+            let u = &row_uploads[i]
+            gpu.update_texture_rows(frame, u.texture, u.pixels, u.from, u.to)
+        row_count = 0
+        for i in 0..range_count
+            let u = &range_uploads[i]
+            gpu.update_range(frame, &range_staging, u.buffer, u.data, u.offset, u.bytes)
+        range_count = 0
+        overlay_gpu.upload(gpu, frame, &overlay)
+        if ui: ui.upload(frame)
+
+    fn draw_scene(frame: *Frame, camera: *Camera)
+        let view_projection = camera.projection(width as f32 / height as f32) * camera.view
+        var seen = frame_values(view_projection, camera)
+        var lit = lighting_values(camera)
+        let masked = part_rects.len > 0
+        let parted = not masked and behind_order > 0 and list.count > 0 and (list.keys[list.count - 1] >> 56) as int >= behind_order as int
+        let layers_end = behind_order as int + max(behind_layers as int, 1)
+        if parted
+            let (w, h) = scene_size()
+            fit(&behind, w, h, target_format)
+        # one pass begun, never a second over it, as a pass left open breaks the command buffer
+        var pass: Pass
+        if masked
+            # the depth nearest everywhere, then each part wiped back to the far depth a whole frame
+            # clears to, and only what is drawn in a part passes the depth test
+            pass = samples > 1 ? frame.pass_resolve(&scene_ms, &hdr, sky, &depth_ms, 1.0) : frame.pass_to(&hdr, sky, &depth, 1.0)
+            let clear = Vec4(sky.r, sky.g, sky.b, sky.a)
+            pass.bind(wipe)
+            pass.fragment_uniforms(0, &clear, sizeof(Vec4))
+            var all = part_rects[0]
+            for i in 0..part_rects.len
+                let r = part_rects[i]
+                pass.scissor(r.x as int, r.y as int, (r.z - r.x) as int, (r.w - r.y) as int)
+                pass.draw(3)
+                all = Vec4(min(all.x, r.x), min(all.y, r.y), max(all.z, r.z), max(all.w, r.w))
+            pass.scissor(all.x as int, all.y as int, (all.z - all.x) as int, (all.w - all.y) as int)
+        elif parted: pass = samples > 1 ? frame.pass_kept(&scene_ms, &behind, sky, &depth_ms) : frame.pass_kept(&hdr, null, sky, &depth)
+        elif again: pass = frame.pass_on(&scene_ms, &hdr, &depth_ms)
+        elif keeping: pass = frame.pass_kept(&scene_ms, &hdr, sky, &depth_ms)
+        else: pass = samples > 1 ? frame.pass_resolve(&scene_ms, &hdr, sky, &depth_ms) : frame.pass_to(&hdr, sky, &depth)
+        pass.vertex_uniforms(0, &seen, sizeof(SceneFrame))
+        pass.fragment_uniforms(0, &lit, sizeof(Lighting))
+        pass.vertex_uniforms(1, &lit, sizeof(Lighting))
+        draw_calls = 0
+        triangles = 0
+        if list.count > 0
+            pass.instances(&list.buffer.buffer)
+            var bound = -1
+            var start = 0
+            # the order the next part starts at, and whether the part drawing resolves into the spare
+            var split = parted ? behind_order as int : 256
+            var spared = false
+            while start < list.count
+                let run = list.run(start)
+                let order = (list.keys[start] >> 56) as int
+                if order >= split
+                    # what is drawn so far is kept for the rest to read, then drawing goes on over it,
+                    # kept again before each further layer
+                    pass.end()
+                    if spared: swap_textures(&behind, &behind_spare)
+                    if samples <= 1: frame.copy_texture(&hdr, &behind)
+                    let next = list.order_after(start)
+                    split = next < layers_end ? next : 256
+                    spared = split < 256 and samples > 1
+                    if spared
+                        let (w, h) = scene_size()
+                        fit(&behind_spare, w, h, target_format)
+                    if split < 256: pass = samples > 1 ? frame.pass_on(&scene_ms, &behind_spare, &depth_ms) : frame.pass_on(&hdr, null, &depth)
+                    else: pass = samples > 1 ? frame.pass_again(&scene_ms, &hdr, &depth_ms) : frame.pass_again(&hdr, null, &depth)
+                    pass.vertex_uniforms(0, &seen, sizeof(SceneFrame))
+                    pass.fragment_uniforms(0, &lit, sizeof(Lighting))
+                    pass.vertex_uniforms(1, &lit, sizeof(Lighting))
+                    pass.instances(&list.buffer.buffer)
+                    bound = -1
+                if run.material != bound
+                    let mat = &materials[run.material]
+                    pass.bind(wireframe and mat.stride == sizeof(Vertex) as u32 ? scene_wireframe : mat.pipeline)
+                    var values: [5]Vec4
+                    for k in 0..4: values[k] = mat.values[k]
+                    values[4] = Vec4(mat.no_fog ? 1.0 : 0.0, 0.0, 0.0, 0.0)
+                    pass.fragment_uniforms(1, &values, sizeof([5]Vec4))
+                    if mat.block: pass.fragment_uniforms(2, mat.block, mat.block_bytes)
+                    if mat.shared: pass.fragment_uniforms(3, mat.shared, mat.shared_bytes)
+                    if mat.block and mat.pipeline.desc.vertex.uniform_buffers > 2: pass.vertex_uniforms(2, mat.block, mat.block_bytes)
+                    bind_textures(&pass, mat)
+                    bind_vertex_textures(&pass, mat)
+                    bound = run.material
+                let m = meshes[run.mesh]
+                pass.vertices(&m.vertices)
+                pass.indices(&m.indices)
+                pass.draw_indexed_range(m.index_count, run.count as u32, run.first as u32)
+                draw_calls += 1
+                triangles += (m.index_count / 3) as i64 * run.count as i64
+                start += run.count
+        if line_count > 0
+            pass.bind(lines_pipeline)
+            pass.vertices(&line_buffer.buffer)
+            pass.draw(line_count as u32)
+            draw_calls += 1
+        pass.end()
+
+    # Each pass reads the scene so far and writes the other half float target, then they swap.
+    fn run_posts(frame: *Frame)
+        if post_count == 0: return
+        let (w, h) = scene_size()
+        fit(&hdr_other, w, h, target_format)
+        for i in 0..post_count
+            if post_off[i]: continue
+            var pass = frame.pass_to(&hdr_other, Color.rgb(0.0, 0.0, 0.0), null)
+            pass.bind(posts[i])
+            pass.fragment_texture(0, &hdr, linear)
+            pass.fragment_uniforms(0, &post_settings, sizeof(Vec4))
+            if post_blocks[i]: pass.fragment_uniforms(1, post_blocks[i], post_bytes[i])
+            pass.draw(3)
+            pass.end()
+            let held = hdr
+            hdr = hdr_other
+            hdr_other = held
+
+    fn frame_values(view_projection: Mat4, camera: *Camera) -> SceneFrame
+        var f: SceneFrame
+        f.view_projection = view_projection
+        f.eye = Vec4.of(camera.position, colors == LinearAces ? 1.0 : 0.0)
+        f.ahead = Vec4.of(camera.forward, 0.0)
+        for k in 0..MaxShadowMaps
+            let s = &shadows[k]
+            if not s.on: continue
+            f.shadow_matrix[k] = s.texture_matrix()
+            f.shadow_push[k] = Vec4(s.normal_bias, 0.0, 0.0, 1.0)
+        return f
+
+    # The lighting with this frame's eye, fog and shadow maps in it, the fog's colour turned linear
+    # where the scene is lit linear.
+    fn lighting_values(camera: *Camera) -> Lighting
+        var l = lighting
+        l.eye = Vec4.of(camera.position, 1.0)
+        var c = fog.color
+        if colors == LinearAces: c = Color(srgb_to_linear(c.r), srgb_to_linear(c.g), srgb_to_linear(c.b), c.a)
+        l.fog_color = Vec4(c.r, c.g, c.b, 1.0)
+        l.fog = Vec4(fog.kind as f32, fog.near, fog.far, fog.density)
+        let hf = height_fog
+        var hc = hf.color
+        if colors == LinearAces: hc = Color(srgb_to_linear(hc.r), srgb_to_linear(hc.g), srgb_to_linear(hc.b), hc.a)
+        l.height_fog = Vec4(hf.y, hf.density, hf.h, hf.most)
+        l.height_fog_drift = Vec4(hf.drift_x, hf.drift_z, hf.noise, hf.scale)
+        l.height_fog_color = Vec4(hc.r, hc.g, hc.b, hf.near)
+        for k in 0..MaxShadowMaps
+            let s = &shadows[k]
+            l.shadow[k] = s.on ? Vec4(s.width as f32, s.height as f32, s.bias, s.radius) : Vec4(0.0, 0.0, 0.0, 0.0)
+        let last = &shadows[MaxShadowMaps - 1]
+        if last.on
+            l.last_shadow_matrix = last.texture_matrix()
+            l.last_shadow_push = Vec4(last.normal_bias, 0.0, 0.0, 1.0)
+        return l
+
+    # A shader that samples one image gets the material's. One that samples more gets the
+    # material's image or a white one at t0, then the first BoundShadowMaps shadow maps from t1 up,
+    # then the material's extra images after them, white where it has none, then the last shadow map.
+    fn bind_textures(pass: *Pass, mat: *Material)
+        let count = mat.pipeline.desc.fragment.samplers
+        if count == 0: return
+        # an image given without a sampler is read smoothly, as SDL crashes on a missing one
+        let own = mat.sampler ? mat.sampler : linear
+        if count == 1
+            if mat.texture: pass.fragment_texture(0, mat.texture, own)
+            return
+        pass.fragment_texture(0, mat.texture ? mat.texture : &blank, mat.texture ? own : nearest)
+        for k in 1..count
+            if k > BoundShadowMaps and k - 1 - BoundShadowMaps < MaxExtraTextures
+                let e = k - 1 - BoundShadowMaps
+                let t = mat.extras[e]
+                pass.fragment_texture(k as u32, t ? t : &blank, t and mat.extra_samplers[e] ? mat.extra_samplers[e] : (t ? linear : nearest))
+                continue
+            let at = k > BoundShadowMaps ? k - 1 - MaxExtraTextures : k - 1
+            if at >= MaxShadowMaps and at - MaxShadowMaps < MaxMoreTextures
+                let e = at - MaxShadowMaps
+                let t = mat.more[e]
+                pass.fragment_texture(k as u32, t ? t : &blank, t and mat.more_samplers[e] ? mat.more_samplers[e] : (t ? linear : nearest))
+                continue
+            let s = at < MaxShadowMaps ? &shadows[at] : null
+            pass.fragment_texture(k as u32, s and s.on and s.map.handle ? &s.map : &blank, s and s.soft ? linear : nearest)
+
+    # A vertex shader that samples gets the material's own images from t0 space0 up, then the
+    # shadow maps, as points lit by the sun in the air read them.
+    fn bind_vertex_textures(pass: *Pass, mat: *Material)
+        let count = mat.pipeline.desc.vertex.samplers
+        var own = 0
+        while own < MaxVertexTextures and mat.vertex_textures[own]: own += 1
+        for k in 0..count
+            if k < own
+                pass.vertex_texture(k as u32, mat.vertex_textures[k], mat.vertex_samplers[k] ? mat.vertex_samplers[k] : nearest)
+                continue
+            let s = k - own < MaxShadowMaps ? &shadows[k - own] : null
+            pass.vertex_texture(k as u32, s and s.on and s.map.handle ? &s.map : &blank, nearest)
+
+    # The scene brought up to the frame while it is upscaled, tonemapped first where it is lit linear,
+    # then stretched by EASU, which the tonemap's place sharpens.
+    fn bring_up(frame: *Frame)
+        if not upscale.on: return
+        var src = &hdr
+        if colors != AsWritten
+            upscale.fit(gpu, &upscale.small, hdr.width, hdr.height, CaptureFormat)
+            var pass = frame.pass_to(&upscale.small, Color.rgb(0.0, 0.0, 0.0), null)
+            tonemap_from(&pass, tonemap_capture)
+            src = &upscale.small
+        upscale.stretch(gpu, frame, src, nearest, hdr.width, hdr.height, width, height, CaptureFormat)
+        frame.lap("upscale")
+
+    # A frame made from the last real one, frame gen's, in the scene's target as if it were drawn.
+    fn make_frame(frame: *Frame, camera: *Camera)
+        let view_projection = camera.projection(width as f32 / height as f32) * camera.view
+        upscale.make_frame(gpu, frame, &hdr, samples > 1 ? &upscale.depth : &depth, view_projection, linear, nearest)
+        let held = hdr
+        hdr = upscale.made_target
+        upscale.made_target = held
+        frame.lap("made")
+
+    # What a frame made after this one needs, the view this one was drawn from and its size, and its
+    # depth drawn again alone where the scene's is multisampled and cannot be read.
+    fn keep_frame(frame: *Frame, camera: *Camera)
+        let view_projection = camera.projection(width as f32 / height as f32) * camera.view
+        let (w, h) = scene_size()
+        if samples > 1: draw_depth_alone(frame, camera, view_projection, w, h)
+        upscale.kept_inv = view_projection.inverse()
+        upscale.kept = true
+        upscale.kept_width = w
+        upscale.kept_height = h
+
+    # The depth of everything the scene drew that writes depth, through each material's own vertex
+    # shader, into upscale's depth.
+    fn draw_depth_alone(frame: *Frame, camera: *Camera, view_projection: Mat4, w: int, h: int)
+        gpu.fit_depth(&upscale.depth, w, h)
+        var seen = frame_values(view_projection, camera)
+        var lit = lighting_values(camera)
+        var pass = frame.depth_pass(&upscale.depth)
+        pass.vertex_uniforms(0, &seen, sizeof(SceneFrame))
+        pass.vertex_uniforms(1, &lit, sizeof(Lighting))
+        if list.count > 0: pass.instances(&list.buffer.buffer)
+        var bound = -1
+        var start = 0
+        while start < list.count
+            let run = list.run(start)
+            start += run.count
+            let mat = &materials[run.material]
+            if mat.pipeline.desc.depth != TestWrite: continue
+            if run.material != bound
+                pass.bind(depth_pipeline(run.material))
+                if mat.block and mat.pipeline.desc.vertex.uniform_buffers > 2: pass.vertex_uniforms(2, mat.block, mat.block_bytes)
+                bind_vertex_textures(&pass, mat)
+                bound = run.material
+            let m = meshes[run.mesh]
+            pass.vertices(&m.vertices)
+            pass.indices(&m.indices)
+            pass.draw_indexed_range(m.index_count, run.count as u32, run.first as u32)
+        pass.end()
+        frame.lap("depth alone")
+
+    # A material's draws into a depth target alone, its own vertex shader and culling, no colour.
+    fn depth_pipeline(material: int) -> *Pipeline
+        let mat = &materials[material]
+        if mat.depth_alone: return mat.depth_alone
+        var desc = mat.pipeline.desc
+        desc.fragment = shader("../shaders/three.hlsl", fragment: "shadow_ps")
+        desc.no_color = true
+        desc.second_format = SDL_GPU_TEXTUREFORMAT_INVALID
+        desc.samples = 1
+        desc.blend = Opaque
+        desc.wireframe = false
+        mat.depth_alone = gpu.pipeline(&desc)
+        return mat.depth_alone
+
+    # Draws each shadow map due this frame from what casts into it, the meshes whose casts hold its
+    # bit or the bits it takes casters by, and none of what lies in its hole, a disc round x and y
+    # on the ground z wide when w is 1, or of what lies outside it when w is minus 1, but for the
+    # materials that cast whole and, in a map taking other maps' casters, the meshes holding its own
+    # bit.
+    fn draw_shadows(frame: *Frame)
+        for k in 0..MaxShadowMaps
+            let s = &shadows[k]
+            if not s.on or not (s.every_frame or s.dirty)
+                s.part_count = 0
+                continue
+            s.fit(gpu)
+            var seen: SceneFrame
+            seen.view_projection = s.view_projection()
+            seen.ahead = s.hole
+            if s.soft
+                draw_soft_shadow(frame, s, k, &seen)
+                continue
+            let own = (1 << k) as u8
+            let bits = s.casters != 0 ? s.casters : own
+            # a map made again this frame is drawn whole whatever parts were asked for
+            let part = s.part_count > 0 and not s.dirty
+            let rounds = part ? min(s.part_count, MaxShadowParts) : 1
+            s.part_count = 0
+            var pass = part ? frame.depth_pass_over(&s.map) : frame.depth_pass(&s.map)
+            # each part wiped, then the casters drawn once over all of them: outside the parts every
+            # caster asked for writes the depth already there, so only the parts change. The wipes
+            # come before any buffer is bound, as SDL reads each vertex buffer slot below the highest
+            # bound at a draw.
+            if part
+                var all = [s.parts[0][0], s.parts[0][1], s.parts[0][0] + s.parts[0][2], s.parts[0][1] + s.parts[0][3]]
+                pass.bind(wipe_depth)
+                for n in 0..rounds
+                    let p = s.parts[n]
+                    pass.scissor(p[0], p[1], p[2], p[3])
+                    pass.draw(3)
+                    all = [min(all[0], p[0]), min(all[1], p[1]), max(all[2], p[0] + p[2]), max(all[3], p[1] + p[3])]
+                pass.scissor(all[0], all[1], all[2] - all[0], all[3] - all[1])
+            pass.vertex_uniforms(0, &seen, sizeof(SceneFrame))
+            if list.count > 0: pass.instances(&list.buffer.buffer)
+            var start = 0
+            while start < list.count
+                let run = list.run(start)
+                start += run.count
+                if casts[run.mesh] & bits == 0: continue
+                let whole = materials[run.material].cast_whole or (s.casters != 0 and casts[run.mesh] & own != 0)
+                pass.bind(abs(s.hole.w) > 0.5 and not whole ? holed_shadow_pipeline(run.material) : shadow_pipeline(run.material))
+                let m = meshes[run.mesh]
+                pass.vertices(&m.vertices)
+                pass.indices(&m.indices)
+                pass.draw_indexed_range(m.index_count, run.count as u32, run.first as u32)
+            pass.end()
+            s.dirty = false
+        frame.lap("shadows")
+
+    # A soft map from what casts into it, each texel covered or not, how deep the back of what
+    # covers it lies split over two channels, and whether that is solid, then its smaller levels
+    # made, which average them so a coarser level reads as a wider blur.
+    fn draw_soft_shadow(frame: *Frame, s: *SunShadow, k: int, seen: *SceneFrame)
+        var pass = frame.pass_to(&s.map, Color(0.0, 0.0, 0.0, 0.0), &s.soft_depth)
+        pass.vertex_uniforms(0, seen, sizeof(SceneFrame))
+        if list.count > 0: pass.instances(&list.buffer.buffer)
+        var start = 0
+        while start < list.count
+            let run = list.run(start)
+            start += run.count
+            if casts[run.mesh] & (1 << k) == 0: continue
+            pass.bind(soft_shadow_pipeline(run.material))
+            let m = meshes[run.mesh]
+            pass.vertices(&m.vertices)
+            pass.indices(&m.indices)
+            pass.draw_indexed_range(m.index_count, run.count as u32, run.first as u32)
+        pass.end()
+        SDL_GenerateMipmapsForGPUTexture(frame.cmd, s.map.handle)
+        s.dirty = false
+
+    # How a material's meshes draw into a soft map, their back faces as for a depth map.
+    fn soft_shadow_pipeline(material: int) -> *Pipeline
+        let mat = &materials[material]
+        if mat.soft_shadow: return mat.soft_shadow
+        var desc: PipelineDesc
+        desc.vertex = shader("../shaders/three.hlsl", vertex: "shadow_vs")
+        desc.fragment = mat.glass ? shader("../shaders/three.hlsl", fragment: "soft_glass_ps") : shader("../shaders/three.hlsl", fragment: "soft_solid_ps")
+        desc.vertices.add(Float3)
+        desc.vertices.stride = mat.stride
+        for k in 0..4: desc.instances.add(Float4)
+        desc.instances.stride = sizeof(Instance) as u32
+        desc.depth = TestWrite
+        desc.cull = mat.cull == CullBack ? CullFront : (mat.cull == CullFront ? CullBack : CullNone)
+        desc.color_format = SoftShadowFormat
+        mat.soft_shadow = gpu.pipeline(&desc)
+        return mat.soft_shadow
+
+    # The depth of a material's meshes as three draws its casters, the faces turned away from the
+    # light for a material that culls its back ones, so a lit face never shadows itself.
+    fn shadow_pipeline(material: int) -> *Pipeline
+        let mat = &materials[material]
+        if mat.shadow: return mat.shadow
+        var desc: PipelineDesc
+        desc.vertex = shader("../shaders/three.hlsl", vertex: "shadow_vs")
+        desc.fragment = shader("../shaders/three.hlsl", fragment: "shadow_ps")
+        desc.vertices.add(Float3)
+        desc.vertices.stride = mat.stride
+        for k in 0..4: desc.instances.add(Float4)
+        desc.instances.stride = sizeof(Instance) as u32
+        desc.depth = TestWrite
+        desc.cull = mat.cull == CullBack ? CullFront : (mat.cull == CullFront ? CullBack : CullNone)
+        desc.no_color = true
+        mat.shadow = gpu.pipeline(&desc)
+        return mat.shadow
+
+    # The same leaving out whatever falls in the map's hole.
+    fn holed_shadow_pipeline(material: int) -> *Pipeline
+        let mat = &materials[material]
+        if mat.holed_shadow: return mat.holed_shadow
+        var desc = shadow_pipeline(material).desc
+        desc.vertex = shader("../shaders/three.hlsl", vertex: "holed_shadow_vs")
+        desc.fragment = shader("../shaders/three.hlsl", fragment: "holed_shadow_ps")
+        mat.holed_shadow = gpu.pipeline(&desc)
+        return mat.holed_shadow
+
+    # The pass that puts the scene into an RGBA8 texture, for a screenshot or what the UI shows.
+    fn capture_output() -> *Pipeline
+        return colors == AsWritten ? plain_capture : tonemap_capture
+
+    # The scene through pipeline into the pass, or, upscaled, its stretched picture sharpened into it,
+    # the window's when pipeline draws into the window.
+    fn tonemap_into(pass: *Pass, pipeline: *Pipeline)
+        if upscale.on
+            upscale.sharpen(pass, pipeline == tonemap or pipeline == plain, nearest)
+            return
+        tonemap_from(pass, pipeline)
+
+    fn tonemap_from(pass: *Pass, pipeline: *Pipeline)
+        let settings = Vec4(exposure, post_settings.y, post_settings.z, post_settings.w)
+        pass.bind(pipeline)
+        pass.fragment_texture(0, &hdr, linear)
+        pass.fragment_uniforms(0, &settings, sizeof(Vec4))
+        pass.draw(3)
+        pass.end()
+
+fn swap_textures(a: *Texture, b: *Texture)
+    let held = *a
+    *a = *b
+    *b = held

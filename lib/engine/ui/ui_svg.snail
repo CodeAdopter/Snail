@@ -1,0 +1,186 @@
+use ui/ui_path
+
+# SVG path data, a path's d attribute, added to a path in the data's own units, moves, lines,
+# level and upright lines, cubic and quadratic curves with their smooth forms, elliptical arcs
+# and closes, capitals absolute and small letters relative, numbers run together as SVG allows.
+# Data that cannot be read stops where it went wrong.
+extend UiPath
+    fn svg(d: str)
+        var at = 0
+        var cmd: u8 = 0
+        var cur = Vec2(0.0, 0.0)
+        var start = Vec2(0.0, 0.0)
+        var ctrl = Vec2(0.0, 0.0)
+        var last: u8 = 0
+        loop
+            at = svg_skip(d, at)
+            if at >= d.len: break
+            let c = d[at]
+            if svg_letter(c)
+                cmd = c
+                at += 1
+                if cmd == 'Z' or cmd == 'z'
+                    close()
+                    cur = start
+                    last = 'Z'
+                    continue
+            elif cmd == 0 or cmd == 'Z' or cmd == 'z': break
+            let rel = cmd >= 'a'
+            let base = rel ? cur : Vec2(0.0, 0.0)
+            let up: u8 = cmd >= 'a' ? (cmd - 32) as u8 : cmd
+            var ok = true
+            if up == 'M' or up == 'L' or up == 'T'
+                let (x, a1, o1) = svg_number(d, at)
+                let (y, a2, o2) = svg_number(d, a1)
+                ok = o1 and o2
+                at = a2
+                if not ok: break
+                let p = base + Vec2(x, y)
+                if up == 'M'
+                    move_to(p.x, p.y)
+                    start = p
+                    cmd = rel ? 'l' : 'L'
+                elif up == 'L': line_to(p.x, p.y)
+                else
+                    let c1 = (last == 'Q' or last == 'T') ? cur * 2.0 - ctrl : cur
+                    quad_to(c1.x, c1.y, p.x, p.y)
+                    ctrl = c1
+                cur = p
+                last = up
+            elif up == 'H' or up == 'V'
+                let (v, a1, o1) = svg_number(d, at)
+                at = a1
+                if not o1: break
+                if up == 'H': cur = Vec2(rel ? cur.x + v : v, cur.y)
+                else: cur = Vec2(cur.x, rel ? cur.y + v : v)
+                line_to(cur.x, cur.y)
+                last = up
+            elif up == 'C' or up == 'S'
+                var n: [6]f32
+                let count = up == 'C' ? 6 : 4
+                for k in 0..count
+                    let (v, next, o) = svg_number(d, at)
+                    n[k] = v
+                    at = next
+                    ok = ok and o
+                if not ok: break
+                var c1 = (last == 'C' or last == 'S') ? cur * 2.0 - ctrl : cur
+                var k = 0
+                if up == 'C'
+                    c1 = base + Vec2(n[0], n[1])
+                    k = 2
+                let c2 = base + Vec2(n[k], n[k + 1])
+                let p = base + Vec2(n[k + 2], n[k + 3])
+                cubic_to(c1.x, c1.y, c2.x, c2.y, p.x, p.y)
+                ctrl = c2
+                cur = p
+                last = up
+            elif up == 'Q'
+                var n: [4]f32
+                for k in 0..4
+                    let (v, next, o) = svg_number(d, at)
+                    n[k] = v
+                    at = next
+                    ok = ok and o
+                if not ok: break
+                let c1 = base + Vec2(n[0], n[1])
+                let p = base + Vec2(n[2], n[3])
+                quad_to(c1.x, c1.y, p.x, p.y)
+                ctrl = c1
+                cur = p
+                last = up
+            elif up == 'A'
+                let (rx, a1, o1) = svg_number(d, at)
+                let (ry, a2, o2) = svg_number(d, a1)
+                let (turn, a3, o3) = svg_number(d, a2)
+                let (large, a4, o4) = svg_flag(d, a3)
+                let (sweep, a5, o5) = svg_flag(d, a4)
+                let (x, a6, o6) = svg_number(d, a5)
+                let (y, a7, o7) = svg_number(d, a6)
+                at = a7
+                if not (o1 and o2 and o3 and o4 and o5 and o6 and o7): break
+                let p = base + Vec2(x, y)
+                arc_to(rx, ry, turn, large, sweep, p.x, p.y)
+                cur = p
+                last = up
+            else: break
+
+    # An elliptical arc from where the path is to x, y, as SVG's A draws it, radii rx and ry turned
+    # by turn degrees, the larger of the two arcs or the smaller, swept clockwise or not.
+    fn arc_to(rx0: f32, ry0: f32, turn: f32, large: bool, sweep: bool, x: f32, y: f32)
+        let p0 = current()
+        if p0.x == x and p0.y == y: return
+        var rx = abs(rx0)
+        var ry = abs(ry0)
+        if rx == 0.0 or ry == 0.0
+            line_to(x, y)
+            return
+        let phi = radians(turn)
+        let cp = cos(phi)
+        let sp = sin(phi)
+        let hx = (p0.x - x) * 0.5
+        let hy = (p0.y - y) * 0.5
+        let x1 = cp * hx + sp * hy
+        let y1 = -sp * hx + cp * hy
+        let grow = x1 * x1 / (rx * rx) + y1 * y1 / (ry * ry)
+        if grow > 1.0
+            rx *= sqrt(grow)
+            ry *= sqrt(grow)
+        let num = rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1
+        let den = rx * rx * y1 * y1 + ry * ry * x1 * x1
+        let k = sqrt(max(num / max(den, 1.0e-12), 0.0)) * (large == sweep ? -1.0 : 1.0)
+        let cxp = k * rx * y1 / ry
+        let cyp = -k * ry * x1 / rx
+        let cx = cp * cxp - sp * cyp + (p0.x + x) * 0.5
+        let cy = sp * cxp + cp * cyp + (p0.y + y) * 0.5
+        let u = Vec2((x1 - cxp) / rx, (y1 - cyp) / ry)
+        let v = Vec2((-x1 - cxp) / rx, (-y1 - cyp) / ry)
+        let from = atan2(u.y, u.x)
+        var span = atan2(u.x * v.y - u.y * v.x, u.x * v.x + u.y * v.y)
+        if not sweep and span > 0.0: span -= 6.2831855
+        if sweep and span < 0.0: span += 6.2831855
+        let step = 2.0 * acos(max(1.0 - tol() / max(max(rx, ry), tol()), -1.0))
+        let n = curve_pieces(abs(span) / max(step, 0.001))
+        for i in 1..n + 1
+            let a = from + span * i as f32 / n as f32
+            if i == n: line_to(x, y)
+            else: line_to(cx + rx * cos(a) * cp - ry * sin(a) * sp, cy + rx * cos(a) * sp + ry * sin(a) * cp)
+
+fn svg_letter(c: u8) -> bool
+    return (c >= 'A' and c <= 'Z' or c >= 'a' and c <= 'z') and c != 'e' and c != 'E'
+
+# Past spaces and commas.
+fn svg_skip(d: str, from: int) -> int
+    var at = from
+    while at < d.len and (d[at] == ' ' or d[at] == ',' or d[at] == 9 or d[at] == 10 or d[at] == 13): at += 1
+    return at
+
+# A number from at, as SVG writes them, a sign, digits, a point and an exponent, and where it ends.
+fn svg_number(d: str, from: int) -> (f32, int, bool)
+    var at = svg_skip(d, from)
+    if at < d.len and d[at] == '+': at += 1
+    let begin = at
+    if at < d.len and d[at] == '-': at += 1
+    var digits = 0
+    while at < d.len and d[at] >= '0' and d[at] <= '9'
+        at += 1
+        digits += 1
+    if at < d.len and d[at] == '.'
+        at += 1
+        while at < d.len and d[at] >= '0' and d[at] <= '9'
+            at += 1
+            digits += 1
+    if digits == 0: return 0.0, from, false
+    if at < d.len and (d[at] == 'e' or d[at] == 'E')
+        var e = at + 1
+        if e < d.len and (d[e] == '-' or d[e] == '+'): e += 1
+        if e < d.len and d[e] >= '0' and d[e] <= '9'
+            at = e
+            while at < d.len and d[at] >= '0' and d[at] <= '9': at += 1
+    return parse_float(d[begin..at]) as f32, at, true
+
+# An arc's flag, one 0 or 1, which SVG lets run straight into what follows.
+fn svg_flag(d: str, from: int) -> (bool, int, bool)
+    let at = svg_skip(d, from)
+    if at < d.len and (d[at] == '0' or d[at] == '1'): return d[at] == '1', at + 1, true
+    return false, from, false

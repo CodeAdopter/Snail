@@ -1,0 +1,178 @@
+use gpu/d3d12
+use gpu/sdl_d3d12
+
+const MaxGpuLaps = 96
+const GpuTimerRing = 4
+const GpuFreshFrames = 8
+
+# One frame's timestamps on their way back from the GPU, and the tag it was begun with.
+struct GpuStamps
+    fence: *SDL_GPUFence
+    names: [MaxGpuLaps]cstr
+    count: int
+    tag: int
+
+# What the GPU spends on each named part of a frame. Timestamps are written into SDL's own D3D12
+# command list between the parts and read back a few frames later, once the frame's fence says
+# the GPU is done. A lap is the time since the lap before it. Each frame read back also waits in
+# fresh, its whole time and the tag it was begun with, for a game that steers by the GPU's time to
+# take with take_fresh. A quiet timer prints no report.
+struct GpuTimer
+    device: *SDL_GPUDevice
+    d3d: *void
+    heap: *void
+    readback: *void
+    mapped: *u64
+    ticks: f64
+    broken: bool
+    ring: [GpuTimerRing]GpuStamps
+    next: int
+    list: *void
+    writing: *GpuStamps
+    names: [MaxGpuLaps]cstr
+    total: [MaxGpuLaps]f64
+    smoothed: [MaxGpuLaps]f64
+    lap_count: int
+    frame_total: f64
+    frame_smoothed: f64
+    frames: int
+    tag: int
+    quiet: bool
+    fresh_ms: [GpuFreshFrames]f64
+    fresh_tag: [GpuFreshFrames]int
+    fresh_n: int
+    last_ms: f64
+
+    fn open(gpu_device: *SDL_GPUDevice)
+        device = gpu_device
+        if not sdl_d3d12_known(device)
+            print("gpu times need SDL {SdlD3d12Version} on direct3d12")
+            broken = true
+
+    fn close()
+        for i in 0..GpuTimerRing
+            if ring[i].fence: SDL_ReleaseGPUFence(device, ring[i].fence)
+            ring[i].fence = null
+        if mapped: d3d12_unmap(readback)
+        com_release(readback)
+        com_release(heap)
+        com_release(d3d)
+        mapped = null
+        readback = null
+        heap = null
+        d3d = null
+
+    # The query heap and the buffer read back, made on the device of the first list timed.
+    fn make(found: *void) -> bool
+        var checked = com_query(found, d3d12_command_list_id())
+        if not checked: return false
+        com_release(checked)
+        d3d = d3d12_device_of(found)
+        if not d3d: return false
+        let frequency = d3d12_timestamp_frequency(d3d)
+        if frequency == 0: return false
+        ticks = frequency as f64
+        heap = d3d12_query_heap(d3d, (GpuTimerRing * MaxGpuLaps) as u32)
+        readback = d3d12_readback_buffer(d3d, (GpuTimerRing * MaxGpuLaps * 8) as u64)
+        if not heap or not readback: return false
+        mapped = d3d12_map(readback) as *u64
+        return mapped != null
+
+    # Starts timing a frame's commands, after reading back every frame the GPU has finished.
+    fn begin(cmd: *SDL_GPUCommandBuffer)
+        collect()
+        writing = null
+        if broken: return
+        let found = sdl_command_list(device, cmd)
+        if not found or not d3d and not make(found)
+            print("gpu times are not available here")
+            broken = true
+            return
+        let stamps = &ring[next]
+        if stamps.fence: return
+        list = found
+        stamps.count = 0
+        stamps.tag = tag
+        writing = stamps
+        lap(null)
+
+    # Marks the end of the part of the frame named, which began at the last lap.
+    fn lap(name: cstr)
+        if not writing or writing.count == MaxGpuLaps: return
+        d3d12_timestamp(list, heap, (next * MaxGpuLaps + writing.count) as u32)
+        writing.names[writing.count] = name
+        writing.count += 1
+
+    # Submits the frame's commands, with its timestamps copied out and a fence to say when.
+    fn submit(cmd: *SDL_GPUCommandBuffer)
+        if not writing
+            SDL_SubmitGPUCommandBuffer(cmd)
+            return
+        lap("rest")
+        let first = next * MaxGpuLaps
+        d3d12_resolve_timestamps(list, heap, first as u32, writing.count as u32, readback, (first * 8) as u64)
+        writing.fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd)
+        writing = null
+        next = (next + 1) % GpuTimerRing
+
+    fn collect()
+        for i in 0..GpuTimerRing
+            let stamps = &ring[i]
+            if not stamps.fence or not SDL_QueryGPUFence(device, stamps.fence): continue
+            SDL_ReleaseGPUFence(device, stamps.fence)
+            stamps.fence = null
+            read(i)
+
+    fn read(slot: int)
+        let stamps = &ring[slot]
+        let at = mapped + slot * MaxGpuLaps
+        if stamps.count < 2: return
+        for k in 1..stamps.count
+            let ms = (at[k] - at[k - 1]) as f64 * 1000.0 / ticks
+            let i = lap_index(stamps.names[k])
+            if i < 0: continue
+            total[i] += ms
+            smoothed[i] = frames == 0 ? ms : smoothed[i] * 0.95 + ms * 0.05
+        let whole = (at[stamps.count - 1] - at[0]) as f64 * 1000.0 / ticks
+        frame_total += whole
+        frame_smoothed = frames == 0 ? whole : frame_smoothed * 0.95 + whole * 0.05
+        frames += 1
+        last_ms = whole
+        if fresh_n < GpuFreshFrames
+            fresh_ms[fresh_n] = whole
+            fresh_tag[fresh_n] = stamps.tag
+            fresh_n += 1
+
+    # The frames read back since the last take, in the order read, each's milliseconds and tag.
+    fn take_fresh(ms: *[GpuFreshFrames]f64, tags: *[GpuFreshFrames]int) -> int
+        let n = fresh_n
+        for i in 0..n
+            ms[i] = fresh_ms[i]
+            tags[i] = fresh_tag[i]
+        fresh_n = 0
+        return n
+
+    fn lap_index(name: cstr) -> int
+        for i in 0..lap_count
+            if str(names[i]) == str(name): return i
+        if lap_count == MaxGpuLaps: return -1
+        names[lap_count] = name
+        lap_count += 1
+        return lap_count - 1
+
+    # Forgets what was measured, to time from now on.
+    fn reset()
+        for i in 0..lap_count
+            total[i] = 0.0
+            smoothed[i] = 0.0
+        frame_total = 0.0
+        frames = 0
+
+    # The average milliseconds of every lap over the frames read, in the order they first came.
+    fn report()
+        if frames == 0 or quiet: return
+        let n = frames as f64
+        print("gpu times over {frames} frames, {frame_total / n:.3} ms a frame")
+        for i in 0..lap_count
+            let ms = total[i] / n
+            print("  {str(names[i]):-22} {ms:7.3} ms  {ms * 100.0 / (frame_total / n):5.1}%")

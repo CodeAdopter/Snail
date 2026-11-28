@@ -1,0 +1,77 @@
+use config
+use audio/noise_source
+
+const MaxModes = 6
+
+# A hard thing struck, teeth clacking or a jaw snapping shut, as a few modes ringing at once, each a
+# two pole resonator that falls 60 dB over its own decay seconds. A strike presses on all of them for
+# a contact as long as hardness allows, a hard hit for a fifth of a millisecond, a soft one longer,
+# which is what keeps a soft hit from ringing its highest modes.
+struct ModalBank
+    frequency: [MaxModes]f32
+    decay: [MaxModes]f32
+    level: [MaxModes]f32
+    a1: [MaxModes]f32
+    a2: [MaxModes]f32
+    gain: [MaxModes]f32
+    y1: [MaxModes]f32
+    y2: [MaxModes]f32
+    count: int
+    press: f32
+    contact: int
+    contact_age: int
+    ringing: int
+    grit: f32
+    noise: NoiseSource
+
+    fn init(seed: u64)
+        var blank: ModalBank
+        *self = blank
+        noise.seed(seed)
+
+    fn mode(f: f32, seconds: f32, loudness: f32)
+        if count == MaxModes: return
+        let rate = AudioRate as f32
+        let w = Tau * min(f, rate * 0.45) / rate
+        let r = exp(-6.9078 / (max(seconds, 0.0005) * rate))
+        frequency[count] = f
+        decay[count] = seconds
+        level[count] = loudness
+        a1[count] = 2.0 * r * cos(w)
+        a2[count] = -r * r
+        gain[count] = loudness * sin(w)
+        count += 1
+
+    fn strike(strength: f32, hardness: f32)
+        press = strength
+        contact = max((AudioRate as f32 * lerp(0.0025, 0.0002, clamp(hardness, 0.0, 1.0))) as int, 1)
+        contact_age = 0
+        grit = 0.15 + 0.25 * hardness
+        var longest = 0.0
+        for i in 0..count: longest = max(longest, decay[i])
+        ringing = contact + (longest * AudioRate as f32) as int
+
+    fn ringing_now() -> bool
+        return ringing > 0
+
+    # Once rung out it rests, its resonators cleared, so a silent bank costs nothing.
+    fn next() -> f32
+        if ringing <= 0: return 0.0
+        ringing -= 1
+        if ringing == 0
+            for i in 0..count
+                y1[i] = 0.0
+                y2[i] = 0.0
+            return 0.0
+        var force = 0.0
+        if contact_age < contact
+            let u = (contact_age as f32 + 0.5) / contact as f32
+            force = press * sin(Pi * u) * (1.0 + grit * noise.white()) / contact as f32
+            contact_age += 1
+        var y = 0.0
+        for i in 0..count
+            let v = a1[i] * y1[i] + a2[i] * y2[i] + force * gain[i]
+            y2[i] = y1[i]
+            y1[i] = v
+            y += v
+        return y

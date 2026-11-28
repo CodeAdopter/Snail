@@ -1,0 +1,153 @@
+use platform/files
+use platform/clock
+use core/text
+use core/knobs
+
+# Commands from outside a running program, so a chat or a script can drive it and look at it.
+# With --remote the program keeps a remote folder beside itself. A writer renames commands.txt into
+# place whole, the program takes it and runs its lines in order, and once the last has run it puts
+# everything it had to say into replies.txt the same way, ending with done and the batch's number.
+struct Remote
+    on: bool
+    queue: [..]u8
+    at: int
+    hold_until: f64
+    hold_real: bool
+    batch: int
+    running: bool
+    finished: bool
+    replies: [..]u8
+    knobs: Knobs
+
+    fn open()
+        on = true
+        var p: [512]u8
+        SDL_CreateDirectory(path("", &p))
+        SDL_CreateDirectory(path("shots", &p))
+        SDL_RemovePath(path("commands.txt", &p))
+        say("ready")
+        finished = true
+
+    fn free_all()
+        queue.free()
+        replies.free()
+        knobs.free_all()
+
+    fn path(name: str, buffer: *[512]u8) -> cstr
+        return format(buffer, "{SDL_GetBasePath()}remote/{name}").ptr as cstr
+
+    fn say(text: str)
+        push_text(&replies, text)
+        replies.push('\n')
+
+    # Takes commands that have arrived and sends the replies of a batch that has run to its end. The
+    # App calls it at the top of each frame, so a picture asked for last frame is on disk before done.
+    fn poll()
+        if not on: return
+        if finished: send()
+        var p: [512]u8
+        let name = path("commands.txt", &p)
+        if not file_exists(name): return
+        let text = read_file(name)
+        # a file another program holds open reads as nothing, and is read again next frame rather than lost
+        if text.len == 0: return
+        push_text(&queue, str(text))
+        queue.push('\n')
+        free_file(text)
+        SDL_RemovePath(name)
+
+    # Windows refuses the rename while anything holds the old replies open, so it is tried again
+    # next frame rather than lost.
+    fn send()
+        let said = replies.len as int
+        var line: [32]u8
+        say(format(&line, "done {batch}"))
+        var p: [512]u8
+        var q: [512]u8
+        write_file(path("replies.tmp", &p), replies)
+        if not SDL_RenamePath(path("replies.tmp", &p), path("replies.txt", &q))
+            replies.resize(said)
+            return
+        replies.clear()
+        finished = false
+
+    # The next command for the program to act on, after the remote has run its own. Gives false when
+    # none is due this frame, which ends the frame's commands. A wait counts simulated time, or real
+    # time while the clock is paused.
+    fn next(clock: *Clock) -> (str, bool)
+        if not on: return "", false
+        if (hold_real ? clock.now : clock.time) < hold_until: return "", false
+        loop
+            if at >= queue.len as int
+                queue.clear()
+                at = 0
+                if running
+                    running = false
+                    finished = true
+                return "", false
+            var end = at
+            while end < queue.len as int and queue[end] != '\n': end += 1
+            let line = trim(queue[at..end] as str)
+            at = end + 1
+            var words: [6]str
+            let count = min(split_words(line, words[0..6]), 6)
+            let w = words[0..count]
+            if count == 0 or line[0] == '#': continue
+            if w[0] == "batch"
+                batch = word_number(w, 1, 0.0) as int
+                running = true
+            elif w[0] == "wait"
+                hold_real = clock.paused
+                hold_until = (hold_real ? clock.now : clock.time) + word_number(w, 1, 1.0)
+                return "", false
+            elif w[0] == "frame": return "", false
+            elif w[0] == "pause"
+                if not clock.paused: clock.toggle_pause()
+            elif w[0] == "play"
+                if clock.paused: clock.toggle_pause()
+                clock.scale = 1.0
+            elif w[0] == "step"
+                if not clock.paused: clock.toggle_pause()
+                clock.advance += word_number(w, 1, 1.0) as int
+                return "", false
+            elif w[0] == "speed": clock.scale = word_number(w, 1, 1.0)
+            elif w[0] == "set" and count >= 3: set_knob(w[1], w[2])
+            elif w[0] == "get" and count >= 2: tell_knob(w[1])
+            elif w[0] == "knobs": list_knobs(count > 1 ? w[1] : "")
+            elif w[0] == "say": say(line)
+            else: return line, true
+
+    fn set_knob(name: str, word: str)
+        let i = knobs.named(name)
+        if i < 0
+            no_knob(name)
+            return
+        knobs.set(i, word)
+        tell_knob(name)
+
+    fn tell_knob(name: str)
+        let i = knobs.named(name)
+        if i < 0
+            no_knob(name)
+            return
+        var line: [160]u8
+        var v: [64]u8
+        var was: [64]u8
+        if knobs.changed(i): say(format(&line, "{name} {knobs.show(i, &v)}, was {knobs.show_first(i, &was)}"))
+        else: say(format(&line, "{name} {knobs.show(i, &v)}"))
+
+    fn no_knob(name: str)
+        var line: [160]u8
+        say(format(&line, "no knob {name}, knobs lists them"))
+
+    # Every knob whose name holds part, all of them for an empty part.
+    fn list_knobs(part: str)
+        for i in 0..knobs.list.len
+            if find(knobs.list[i].name, part) >= 0: tell_knob(knobs.list[i].name)
+
+    # Lines that set every knob changed since it was named, for state to give back after a restart.
+    fn keep_knobs()
+        var line: [160]u8
+        var v: [64]u8
+        for i in 0..knobs.list.len
+            if knobs.changed(i as int): say(format(&line, "keep set {knobs.list[i].name} {knobs.show(i as int, &v)}"))

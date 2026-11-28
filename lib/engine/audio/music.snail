@@ -1,0 +1,86 @@
+use audio/music_deck
+
+const MaxMusicDecks = 6
+
+# Names a playing track. It goes stale once the track ends or its deck is taken for another.
+struct MusicHandle
+    index: int
+    serial: u32
+
+# The music, added to the mix before the master: up to MaxMusicDecks tracks at once, each streaming
+# its file, then a mood's low pass and gain over all of them, a duck and the music's own volume,
+# which eases to where the game sets it, all but the tracks set apart. Nothing goes to the reverb.
+# Clock counts the frames it has rendered, so a game knows which frame of a song plays when.
+struct Music
+    decks: [MaxMusicDecks]MusicDeck
+    serial: u32
+    clock: i64
+    volume: f32
+    level: Smoother
+    ducked: f32
+    duck_from: f32
+    duck_low: f32
+    duck_age: int
+    duck_length: int
+    duck_rate: f32
+    mood_gain: Glide
+    mood_cutoff: Glide
+    mood_left: Biquad
+    mood_right: Biquad
+    mood_filtering: bool
+    mood_age: int
+
+    fn init()
+        volume = 1.0
+        level = Smoother.eased(1.0, MusicVolumeEase)
+        ducked = 1.0
+        duck_low = 1.0
+        duck_length = max(round(MusicDuckDip * AudioRate as f32) as int, 1)
+        duck_age = duck_length
+        duck_rate = 1.0 - exp(-1.0 / (MusicDuckRecover * AudioRate as f32))
+        mood_gain = Glide.held(1.0)
+        mood_cutoff = Glide.held(MusicOpenCutoff)
+
+    fn free_all()
+        for i in 0..MaxMusicDecks: decks[i].free_all()
+
+    # Decodes ahead what the next frames will play, before a render, so the render rarely has to.
+    fn prepare(frames: int)
+        for i in 0..MaxMusicDecks
+            let d = &decks[i]
+            if not d.active or d.wait >= frames: continue
+            let fastest = max(d.speed.value, d.speed.to) as f64
+            let need = ((frames as i64 - d.wait) as f64 * d.ratio * fastest) as i64 + 4
+            d.stream.fill(clamp(need, MusicAheadFrames as i64, MusicRingFrames as i64))
+
+    fn next() -> Vec2
+        clock += 1
+        var sum = Vec2(0.0, 0.0)
+        var apart = Vec2(0.0, 0.0)
+        for i in 0..MaxMusicDecks
+            if not decks[i].active: continue
+            let s = decks[i].next()
+            if decks[i].apart: apart = apart + s
+            else: sum = sum + s
+        if mood_filtering
+            if mood_age % SweepEvery == 0
+                mood_left.set(Lowpass, mood_cutoff.value, MusicFilterQ)
+                mood_right.set(Lowpass, mood_cutoff.value, MusicFilterQ)
+            mood_age += 1
+            sum = Vec2(mood_left.next(sum.x), mood_right.next(sum.y))
+            mood_cutoff.next()
+            if not mood_cutoff.moving and mood_cutoff.value >= MusicOpenCutoff
+                mood_filtering = false
+                mood_left.clear()
+                mood_right.clear()
+        level.target = volume
+        return sum * (level.next() * mood_gain.next() * next_duck()) + apart
+
+    # Dips straight down over MusicDuckDip, then eases back up to full.
+    fn next_duck() -> f32
+        if duck_age < duck_length
+            duck_age += 1
+            ducked = duck_from + (duck_low - duck_from) * duck_age as f32 / duck_length as f32
+        else
+            ducked += (1.0 - ducked) * duck_rate
+        return ducked

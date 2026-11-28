@@ -1,0 +1,222 @@
+use config
+
+# What one scheduled change of a SoundParam does, as Web Audio's AudioParam methods schedule them.
+enum ParamEventKind: u8
+    SetValue
+    LinearRamp
+    ExponentialRamp
+    SetTarget
+    ValueCurve
+
+# One scheduled change, its time in seconds from the start of the sound. A ramp ends at its time,
+# coming from the change before it. A target starts at its time and eases toward value by length,
+# its time constant. A curve plays count points over length seconds from its time.
+struct ParamEvent
+    kind: ParamEventKind
+    time: f64
+    value: f64
+    length: f64
+    points: *f32
+    count: int
+
+# How the value moves between two scheduled changes, one step a frame.
+enum ParamPiece: u8
+    Held
+    Straight
+    Ratio
+    Easing
+    Curving
+
+const MaxParamEvents = 10
+
+# A value that changes on a schedule, as a Web Audio AudioParam does, set at a time, ramped to a
+# value straight or by equal ratios, eased toward a target, or read off a curve, every piece where
+# the spec puts it. Before its first change, or with none, it holds value. It is read a frame at a
+# time in order, each frame one add or multiply, and every piece starts from its exact value, so a
+# long ramp never drifts.
+struct SoundParam
+    value: f64
+    events: [MaxParamEvents]ParamEvent
+    count: int
+    frame: i64
+    now: f64
+    piece: ParamPiece
+    step: f64
+    goal: f64
+    until: i64
+    curve: int
+
+    # setValueAtTime.
+    fn set(v: f64, at: f64)
+        add(ParamEvent(SetValue, at, v, 0.0, null, 0))
+
+    # linearRampToValueAtTime.
+    fn linear(v: f64, at: f64)
+        add(ParamEvent(LinearRamp, at, v, 0.0, null, 0))
+
+    # exponentialRampToValueAtTime.
+    fn exponential(v: f64, at: f64)
+        add(ParamEvent(ExponentialRamp, at, v, 0.0, null, 0))
+
+    # setTargetAtTime.
+    fn target(v: f64, at: f64, time_constant: f64)
+        add(ParamEvent(SetTarget, at, v, time_constant, null, 0))
+
+    # setValueCurveAtTime. The points stay with whoever scheduled them for as long as it plays.
+    fn curve_over(points: *f32, n: int, at: f64, seconds: f64)
+        add(ParamEvent(ValueCurve, at, 0.0, seconds, points, n))
+
+    # cancelScheduledValues, every change at or after a time dropped.
+    fn cancel(at: f64)
+        var kept = 0
+        for i in 0..count
+            if events[i].time < at
+                events[kept] = events[i]
+                kept += 1
+        count = kept
+        seek(frame)
+
+    # Drops every change and holds v from at on, as cancelling the schedule and setting a value do
+    # once everything before at has been heard.
+    fn restart(v: f64, at: f64)
+        count = 0
+        add(ParamEvent(SetValue, at, v, 0.0, null, 0))
+
+    # Eases toward a value from wherever it is now, as setTargetAtTime at the current time does. A
+    # schedule that is all behind it folds into where it is, so a value eased every frame never
+    # runs out of room.
+    fn ease(v: f64, time_constant: f64)
+        let t = frame as f64 / AudioRate as f64
+        if count > 0 and events[count - 1].time <= t and not (events[count - 1].kind == ValueCurve and events[count - 1].time + events[count - 1].length > t)
+            let here = now
+            count = 0
+            add(ParamEvent(SetValue, t, here, 0.0, null, 0))
+        add(ParamEvent(SetTarget, t, v, time_constant, null, 0))
+
+    # Kept in time order, a change at the same time as another after it.
+    fn add(e: ParamEvent)
+        if count == MaxParamEvents
+            print("a sound param holds at most {MaxParamEvents} changes")
+            return
+        var i = count
+        while i > 0 and events[i - 1].time > e.time
+            events[i] = events[i - 1]
+            i -= 1
+        events[i] = e
+        count += 1
+        seek(frame)
+
+    fn constant() -> bool
+        return count == 0
+
+    # Holding one value from where it is reading on, with nothing left to change it.
+    fn settled() -> bool
+        return piece == Held and until == 0x7FFFFFFFFFFFFFFF
+
+    # The value at a time from the first upto changes, worked out from the spec's formulas.
+    fn value_at(t: f64, upto: int) -> f64
+        var j = 0
+        while j < upto and events[j].time <= t: j += 1
+        if j < upto and (events[j].kind == LinearRamp or events[j].kind == ExponentialRamp)
+            let (t0, v0) = ramp_start(j)
+            if t >= t0: return ramp_value(events[j], t0, v0, t)
+        if j == 0: return value
+        let p = &events[j - 1]
+        match p.kind
+            SetTarget: return p.value + (value_at(p.time, j - 1) - p.value) * exp(-(t - p.time) / p.length)
+            ValueCurve: return curve_value(p, t)
+            else: return p.value
+
+    # Where ramp j starts from, the change before it, as a time and a value.
+    fn ramp_start(j: int) -> (f64, f64)
+        if j == 0: return 0.0, value
+        let p = &events[j - 1]
+        match p.kind
+            SetTarget: return p.time, value_at(p.time, j - 1)
+            ValueCurve: return p.time + p.length, p.count > 0 ? p.points[p.count - 1] as f64 : value
+            else: return p.time, p.value
+
+    fn ramp_value(e: ParamEvent, t0: f64, v0: f64, t: f64) -> f64
+        let span = e.time - t0
+        if span <= 0.0: return e.value
+        let k = (t - t0) / span
+        if e.kind == LinearRamp: return v0 + (e.value - v0) * k
+        if v0 == 0.0 or v0 * e.value < 0.0: return v0
+        return v0 * pow(e.value / v0, k)
+
+    fn curve_value(e: *ParamEvent, t: f64) -> f64
+        if e.count == 0: return value
+        let n = e.count
+        if t >= e.time + e.length or e.length <= 0.0: return e.points[n - 1] as f64
+        let x = (n - 1) as f64 * (t - e.time) / e.length
+        let k = floor(x) as int
+        if k >= n - 1: return e.points[n - 1] as f64
+        let a = e.points[k] as f64
+        return a + (e.points[k + 1] as f64 - a) * (x - k as f64)
+
+    # Starts reading at a frame, working out its exact value and how the piece it is in moves.
+    fn seek(at: i64)
+        frame = at
+        let rate = AudioRate as f64
+        let t = at as f64 / rate
+        now = value_at(t, count)
+        piece = Held
+        until = 0x7FFFFFFFFFFFFFFF
+        var j = 0
+        while j < count and events[j].time <= t: j += 1
+        if j < count and (events[j].kind == LinearRamp or events[j].kind == ExponentialRamp)
+            let (t0, v0) = ramp_start(j)
+            if t >= t0
+                let e = events[j]
+                let frames = (e.time - t0) * rate
+                until = first_frame_at(e.time)
+                if frames > 0.0
+                    if e.kind == LinearRamp
+                        piece = Straight
+                        step = (e.value - v0) / frames
+                    elif v0 != 0.0 and v0 * e.value > 0.0
+                        piece = Ratio
+                        step = pow(e.value / v0, 1.0 / frames)
+                return
+            until = first_frame_at(t0)
+            curve_piece(j)
+            return
+        if j < count: until = first_frame_at(events[j].time)
+        if j == 0: return
+        let p = &events[j - 1]
+        if p.kind == SetTarget
+            piece = Easing
+            goal = p.value
+            step = exp(-1.0 / (p.length * rate))
+        elif p.kind == ValueCurve and t < p.time + p.length
+            curve_piece(j)
+            until = min(until, first_frame_at(p.time + p.length))
+
+    fn curve_piece(j: int)
+        if j > 0 and events[j - 1].kind == ValueCurve
+            piece = Curving
+            curve = j - 1
+
+    # This frame's value, then on to the next frame.
+    fn next() -> f64
+        if frame >= until: seek(frame)
+        let v = now
+        frame += 1
+        match piece
+            Straight: now += step
+            Ratio: now *= step
+            Easing: now = goal + (now - goal) * step
+            Curving: now = curve_value(&events[curve], frame as f64 / AudioRate as f64)
+            else: return v
+        return v
+
+# The first frame at or after a time. Infinity, NaN and times past any run give a frame no sound
+# reaches, where the loops below would never end.
+fn first_frame_at(t: f64) -> i64
+    if t != t or t >= 1.0e15: return 0x7FFFFFFFFFFFFFFF
+    if t <= -1.0e15: return -0x7FFFFFFFFFFFFFFF
+    let rate = AudioRate as f64
+    var n = ceil(t * rate) as i64
+    while n > 0 and (n - 1) as f64 / rate >= t: n -= 1
+    while n as f64 / rate < t: n += 1
+    return n

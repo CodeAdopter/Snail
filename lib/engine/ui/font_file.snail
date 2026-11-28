@@ -1,0 +1,435 @@
+use math/vec2
+use platform/files
+use ui/font_vertical
+use ui/font_forms
+
+# One piece of a glyph's outline in font units, y up, a line from p0 to p2 or a quadratic curve
+# bent toward p1.
+struct GlyphEdge
+    p0: Vec2
+    p1: Vec2
+    p2: Vec2
+    curved: bool
+
+struct GlyphContour
+    first: int
+    count: int
+
+# A glyph's outline as closed contours of edges, and its box, in font units.
+struct GlyphOutline
+    edges: [..]GlyphEdge
+    contours: [..]GlyphContour
+    x0: f32
+    y0: f32
+    x1: f32
+    y1: f32
+
+    fn clear()
+        edges.clear()
+        contours.clear()
+
+    fn free_all()
+        edges.free()
+        contours.free()
+
+# A TrueType font read straight from its file's bytes, as fonts with glyf outlines keep them:
+# the glyphs for characters, their advances and outlines, and the kerning GPOS pairs give.
+struct TrueTypeFont
+    data: []u8
+    owned: bool
+    glyph_count: int
+    units: f32
+    ascent: f32
+    descent: f32
+    line_gap: f32
+    cap_height: f32
+    x_height: f32
+    win_ascent: f32
+    win_descent: f32
+    typo_wanted: bool
+    loca: int
+    glyf: int
+    long_loca: bool
+    hmtx: int
+    hmetrics: int
+    vmtx: int
+    vmetrics: int
+    cmap: int
+    cmap_format: int
+    pair_tables: [..]int
+    pair_lookup: [..]int
+    vertical_tables: [..]int
+    local_tables: [..]int
+    local_lookup: [..]int
+    local_on: bool
+    ascii: [128]u16
+    ascii_kern: *i16
+
+    # Its lines laid as Chrome lays them on Windows, the typographic ascent and descent only where the
+    # font asks for them and the Windows ones where it does not.
+    fn chrome_lines()
+        if typo_wanted or win_ascent + win_descent <= 0.0: return
+        ascent = win_ascent
+        descent = win_descent
+        line_gap = 0.0
+
+    # Reads a font found among the data files, such as assets/fonts/x.ttf. Gives whether it could.
+    fn load(name: str) -> bool
+        var buffer: [512]u8
+        let path = find_data(name, &buffer)
+        if path.len == 0: return false
+        let bytes = read_file(path.ptr as cstr)
+        if bytes.len == 0: return false
+        if open(bytes)
+            owned = true
+            return true
+        free_file(bytes)
+        return false
+
+    # Reads a font from bytes it keeps, which must last as long as the font, such as embedded ones.
+    fn open(bytes: []u8) -> bool
+        data = bytes
+        if data.len < 12: return false
+        let tables = u16_at(4)
+        var head = 0
+        var hhea = 0
+        var maxp = 0
+        var os2 = 0
+        var vhea = 0
+        var gpos = 0
+        var gsub = 0
+        var cmap_table = 0
+        for i in 0..tables
+            let record = 12 + i * 16
+            let tag = tag_at(record)
+            let at = u32_at(record + 8) as int
+            match tag
+                0x68656164: head = at
+                0x68686561: hhea = at
+                0x6D617870: maxp = at
+                0x4F532F32: os2 = at
+                0x76686561: vhea = at
+                0x47504F53: gpos = at
+                0x47535542: gsub = at
+                0x636D6170: cmap_table = at
+                0x6C6F6361: loca = at
+                0x676C7966: glyf = at
+                0x686D7478: hmtx = at
+                0x766D7478: vmtx = at
+        if head == 0 or hhea == 0 or maxp == 0 or loca == 0 or glyf == 0 or hmtx == 0 or cmap_table == 0: return false
+        units = u16_at(head + 18) as f32
+        long_loca = i16_at(head + 50) != 0
+        glyph_count = u16_at(maxp + 4)
+        hmetrics = u16_at(hhea + 34)
+        ascent = i16_at(hhea + 4) as f32
+        descent = -i16_at(hhea + 6) as f32
+        line_gap = i16_at(hhea + 8) as f32
+        cap_height = units * 0.7
+        x_height = units * 0.5
+        # The typographic metrics put an em's box round the baseline as CSS lays lines, where the
+        # older ones leave room for the tallest accents.
+        if os2 != 0 and data.len > os2 + 78
+            let typo_ascent = i16_at(os2 + 68) as f32
+            let typo_descent = -i16_at(os2 + 70) as f32
+            if typo_ascent + typo_descent > 0.0
+                ascent = typo_ascent
+                descent = typo_descent
+                line_gap = i16_at(os2 + 72) as f32
+            win_ascent = u16_at(os2 + 74) as f32
+            win_descent = u16_at(os2 + 76) as f32
+            typo_wanted = (u16_at(os2 + 62) & 128) != 0
+            if u16_at(os2) >= 2 and data.len > os2 + 90
+                x_height = i16_at(os2 + 86) as f32
+                cap_height = i16_at(os2 + 88) as f32
+        if vhea != 0 and vmtx != 0: vmetrics = u16_at(vhea + 34)
+        if not pick_cmap(cmap_table): return false
+        if gpos != 0: read_kerning(gpos)
+        if gsub != 0
+            read_vertical_forms(gsub)
+            read_local_forms(gsub)
+        ascii_kern = alloc[i16](96 * 96)
+        keep_ascii()
+        return true
+
+    # The ASCII glyphs and the kerning between them kept for the commonest text.
+    fn keep_ascii()
+        let kern = ascii_kern
+        ascii_kern = null
+        for c in 0..128: ascii[c] = glyph(c as u32) as u16
+        ascii_kern = kern
+        for a in 32..128
+            for b in 32..128: ascii_kern[(a - 32) * 96 + b - 32] = pair_kerning(ascii[a], ascii[b]) as i16
+
+    fn free_all()
+        if owned: free_file(data)
+        pair_tables.free()
+        pair_lookup.free()
+        vertical_tables.free()
+        local_tables.free()
+        local_lookup.free()
+        if ascii_kern: free(ascii_kern)
+
+    # The glyph for a character, 0 when the font has none, in the form Latin text takes.
+    fn glyph(c: u32) -> int
+        if c < 128 and ascii_kern: return ascii[c]
+        let g = cmap_glyph(c)
+        return g == 0 or not local_on ? g : local_form(g)
+
+    # The glyph the character map gives a character, 0 when the font has none.
+    fn cmap_glyph(c: u32) -> int
+        if cmap_format == 4
+            if c > 0xFFFF: return 0
+            let segs = u16_at(cmap + 6) / 2
+            let ends = cmap + 14
+            let starts = ends + segs * 2 + 2
+            let deltas = starts + segs * 2
+            let ranges = deltas + segs * 2
+            var lo = 0
+            var hi = segs - 1
+            while lo < hi
+                let mid = (lo + hi) / 2
+                if u16_at(ends + mid * 2) < c as int: lo = mid + 1
+                else: hi = mid
+            let start = u16_at(starts + lo * 2)
+            if c as int < start or c as int > u16_at(ends + lo * 2): return 0
+            let delta = u16_at(deltas + lo * 2)
+            let range = u16_at(ranges + lo * 2)
+            if range == 0: return (c as int + delta) & 0xFFFF
+            let g = u16_at(ranges + lo * 2 + range + (c as int - start) * 2)
+            return g == 0 ? 0 : (g + delta) & 0xFFFF
+        let groups = u32_at(cmap + 12) as int
+        var lo = 0
+        var hi = groups - 1
+        while lo <= hi
+            let mid = (lo + hi) / 2
+            let at = cmap + 16 + mid * 12
+            if c < u32_at(at): hi = mid - 1
+            elif c > u32_at(at + 4): lo = mid + 1
+            else: return (u32_at(at + 8) + (c - u32_at(at))) as int
+        return 0
+
+    fn advance(g: int) -> f32
+        return u16_at(hmtx + 4 * min(g, hmetrics - 1)) as f32
+
+    fn left_bearing(g: int) -> f32
+        if g < hmetrics: return i16_at(hmtx + 4 * g + 2) as f32
+        return i16_at(hmtx + 4 * hmetrics + 2 * (g - hmetrics)) as f32
+
+    # How far down the next glyph goes in vertical text, an em when the font gives no vertical metrics.
+    fn vertical_advance(g: int) -> f32
+        if vmetrics == 0: return units
+        return u16_at(vmtx + 4 * min(g, vmetrics - 1)) as f32
+
+    # How much closer glyph gb sits after ga, in font units, below zero to tuck in. Their
+    # characters find ASCII pairs in a table made when the font was read.
+    fn kerning(ga: int, gb: int, ca: u32, cb: u32) -> f32
+        if ca >= 32 and ca < 128 and cb >= 32 and cb < 128 and ascii_kern: return ascii_kern[(ca - 32) * 96 + cb - 32] as f32
+        return pair_kerning(ga, gb) as f32
+
+    fn outline(g: int, out: *GlyphOutline)
+        out.clear()
+        out.x0 = 0.0
+        out.y0 = 0.0
+        out.x1 = 0.0
+        out.y1 = 0.0
+        if g < 0 or g >= glyph_count: return
+        let at = glyph_at(g)
+        if glyph_at(g + 1) <= at: return
+        out.x0 = i16_at(at + 2) as f32
+        out.y0 = i16_at(at + 4) as f32
+        out.x1 = i16_at(at + 6) as f32
+        out.y1 = i16_at(at + 8) as f32
+        add_glyph(g, out, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0)
+
+    fn glyph_at(g: int) -> int
+        return glyf + (long_loca ? u32_at(loca + 4 * g) as int : u16_at(loca + 2 * g) * 2)
+
+    # Adds glyph g's contours through the 2 by 2 matrix a b c d and the move dx dy, following the
+    # parts a composite glyph is made of.
+    fn add_glyph(g: int, out: *GlyphOutline, a: f32, b: f32, c: f32, d: f32, dx: f32, dy: f32, depth: int)
+        if depth > 8: return
+        let at = glyph_at(g)
+        if glyph_at(g + 1) <= at: return
+        let contours = i16_at(at)
+        if contours >= 0
+            add_simple(at, contours, out, a, b, c, d, dx, dy)
+            return
+        var p = at + 10
+        loop
+            let flags = u16_at(p)
+            let part = u16_at(p + 2)
+            p += 4
+            var ox: f32 = 0.0
+            var oy: f32 = 0.0
+            if flags & 1 != 0
+                ox = i16_at(p) as f32
+                oy = i16_at(p + 2) as f32
+                p += 4
+            else
+                ox = (data[p] as i8) as f32
+                oy = (data[p + 1] as i8) as f32
+                p += 2
+            if flags & 2 == 0
+                ox = 0.0
+                oy = 0.0
+            var ma: f32 = 1.0
+            var mb: f32 = 0.0
+            var mc: f32 = 0.0
+            var md: f32 = 1.0
+            if flags & 8 != 0
+                ma = f2dot14(p)
+                md = ma
+                p += 2
+            elif flags & 0x40 != 0
+                ma = f2dot14(p)
+                md = f2dot14(p + 2)
+                p += 4
+            elif flags & 0x80 != 0
+                ma = f2dot14(p)
+                mb = f2dot14(p + 2)
+                mc = f2dot14(p + 4)
+                md = f2dot14(p + 6)
+                p += 8
+            # The part's own matrix first, then the parent's.
+            let na = a * ma + c * mb
+            let nb = b * ma + d * mb
+            let nc = a * mc + c * md
+            let nd = b * mc + d * md
+            add_glyph(part, out, na, nb, nc, nd, a * ox + c * oy + dx, b * ox + d * oy + dy, depth + 1)
+            if flags & 0x20 == 0: break
+
+    fn add_simple(at: int, contours: int, out: *GlyphOutline, a: f32, b: f32, c: f32, d: f32, dx: f32, dy: f32)
+        if contours == 0: return
+        let ends = at + 10
+        let points = u16_at(ends + (contours - 1) * 2) + 1
+        let code = u16_at(ends + contours * 2)
+        var p = ends + contours * 2 + 2 + code
+        var flags: [..]u8
+        flags.reserve(points)
+        while flags.len < points
+            let f = data[p]
+            p += 1
+            flags.push(f)
+            if f & 8 != 0
+                let repeat = data[p]
+                p += 1
+                for r in 0..repeat: flags.push(f)
+        var xs: [..]f32
+        var ys: [..]f32
+        xs.reserve(points)
+        ys.reserve(points)
+        var x = 0
+        for i in 0..points
+            let f = flags[i]
+            if f & 2 != 0
+                let v = data[p] as int
+                p += 1
+                x += f & 0x10 != 0 ? v : -v
+            elif f & 0x10 == 0
+                x += i16_at(p)
+                p += 2
+            xs.push(x as f32)
+        var y = 0
+        for i in 0..points
+            let f = flags[i]
+            if f & 4 != 0
+                let v = data[p] as int
+                p += 1
+                y += f & 0x20 != 0 ? v : -v
+            elif f & 0x20 == 0
+                y += i16_at(p)
+                p += 2
+            ys.push(y as f32)
+        var start = 0
+        for k in 0..contours
+            let end = u16_at(ends + k * 2)
+            add_contour(out, flags, xs, ys, start, end, a, b, c, d, dx, dy)
+            start = end + 1
+        flags.free()
+        xs.free()
+        ys.free()
+
+    # Turns TrueType's points on and off the curve into edges. Two points off the curve in a row
+    # have an unwritten one on the curve halfway between them.
+    fn add_contour(out: *GlyphOutline, flags: []u8, xs: []f32, ys: []f32, start: int, end: int, a: f32, b: f32, c: f32, d: f32, dx: f32, dy: f32)
+        let n = end - start + 1
+        if n < 2: return
+        let first_edge = out.edges.len as int
+        var first_on = -1
+        for k in 0..n
+            if flags[start + k] & 1 != 0
+                first_on = k
+                break
+        var origin: Vec2
+        if first_on < 0
+            origin = Vec2((xs[start] + xs[start + 1]) * 0.5, (ys[start] + ys[start + 1]) * 0.5)
+            first_on = 0
+        else
+            origin = Vec2(xs[start + first_on], ys[start + first_on])
+        var pen = origin
+        var control = origin
+        var pending = false
+        for step in 1..n + 1
+            let i = start + (first_on + step) % n
+            let q = Vec2(xs[i], ys[i])
+            if flags[i] & 1 != 0
+                if pending: out.edges.push(GlyphEdge(pen, control, q, true))
+                elif q.x != pen.x or q.y != pen.y: out.edges.push(GlyphEdge(pen, q, q, false))
+                pen = q
+                pending = false
+            else
+                if pending
+                    let mid = Vec2((control.x + q.x) * 0.5, (control.y + q.y) * 0.5)
+                    out.edges.push(GlyphEdge(pen, control, mid, true))
+                    pen = mid
+                control = q
+                pending = true
+        if pending: out.edges.push(GlyphEdge(pen, control, origin, true))
+        elif pen.x != origin.x or pen.y != origin.y: out.edges.push(GlyphEdge(pen, origin, origin, false))
+        let count = out.edges.len as int - first_edge
+        if count == 0: return
+        for e in first_edge..out.edges.len as int
+            let edge = &out.edges[e]
+            edge.p0 = Vec2(a * edge.p0.x + c * edge.p0.y + dx, b * edge.p0.x + d * edge.p0.y + dy)
+            edge.p1 = Vec2(a * edge.p1.x + c * edge.p1.y + dx, b * edge.p1.x + d * edge.p1.y + dy)
+            edge.p2 = Vec2(a * edge.p2.x + c * edge.p2.y + dx, b * edge.p2.x + d * edge.p2.y + dy)
+        out.contours.push(GlyphContour(first_edge, count))
+
+    # Prefers the full Unicode table, then the one for the basic plane.
+    fn pick_cmap(table: int) -> bool
+        let count = u16_at(table + 2)
+        var best = 0
+        var rank = 0
+        for i in 0..count
+            let record = table + 4 + i * 8
+            let platform = u16_at(record)
+            let encoding = u16_at(record + 2)
+            let at = table + u32_at(record + 4) as int
+            let format = u16_at(at)
+            var r = 0
+            if format == 12 and (platform == 3 and encoding == 10 or platform == 0): r = 3
+            elif format == 4 and platform == 3 and encoding == 1: r = 2
+            elif format == 4 and platform == 0: r = 1
+            if r > rank
+                rank = r
+                best = at
+        if rank == 0: return false
+        cmap = best
+        cmap_format = u16_at(best)
+        return true
+
+    fn u16_at(at: int) -> int
+        return (data[at] as int) << 8 | data[at + 1] as int
+
+    fn i16_at(at: int) -> int
+        let v = u16_at(at)
+        return v >= 32768 ? v - 65536 : v
+
+    fn u32_at(at: int) -> u32
+        return (data[at] as u32) << 24 | (data[at + 1] as u32) << 16 | (data[at + 2] as u32) << 8 | data[at + 3] as u32
+
+    fn tag_at(at: int) -> u32
+        return u32_at(at)
+
+    fn f2dot14(at: int) -> f32
+        return i16_at(at) as f32 / 16384.0

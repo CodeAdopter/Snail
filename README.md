@@ -129,7 +129,7 @@ shell's startup file), checks that clang is installed and recent enough, and ins
 extension when VS Code is present. Open a new terminal afterward. `--no-path` and `--no-editor`
 skip those steps. Without the `PATH` step, `snailc` runs from its full path just the same. Beside
 `bin/snailc`, the archive holds the libraries that come with Snail in `lib/snail` (`base`, `math`, `game`,
-`sdl3` and `cuda`), which a program mounts by name: `libs = ["math"]` in its `snail.toml`. `sdl3` is
+`engine`, `sdl3` and `cuda`), which a program mounts by name: `libs = ["math"]` in its `snail.toml`. `sdl3` is
 [SDL 3](lib/sdl3/README.md), with the SDL library itself for Windows and Linux: windows, input,
 audio, 2D rendering and the GPU API, with nothing else to install.
 
@@ -207,7 +207,8 @@ for commands, options, libraries and build configurations.
 | [docs/shaders.md](docs/shaders.md) | Embedded files, HLSL shaders and shared layouts |
 | [docs/gpu.md](docs/gpu.md) | Kernels in Snail for NVIDIA GPUs, and the GPU's math |
 | [docs/game.md](docs/game.md) | `lib/game`: a window, input, shapes, text, images and sound, from a moving square to a small game |
-| [docs/math.md](docs/math.md) | `lib/math`: vectors, matrices, colors, random numbers, noise, springs, collision |
+| [docs/math.md](docs/math.md) | `lib/math`: vectors, matrices, colors, random numbers, noise, springs, collision, rays |
+| [docs/engine.md](docs/engine.md) | `lib/engine`: a GPU renderer, a UI canvas, a mixer and music, for 3D games (Windows for now) |
 | [docs/compiler.md](docs/compiler.md) | Compiler internals: stages, data structures and the generated C |
 | [docs/dependencies.md](docs/dependencies.md) | External requirements and the remaining non-Snail files |
 | [docs/known-issues.md](docs/known-issues.md) | Known issues in this release |

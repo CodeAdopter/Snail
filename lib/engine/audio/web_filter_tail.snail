@@ -1,0 +1,51 @@
+use audio/web_filter
+
+# Below this an impulse response counts as gone, under one step of 16 bit sound.
+const BiquadTailAmplitude = 1.0 / 32768.0
+
+extend WebBiquad
+    # How many frames its impulse response takes to fall under BiquadTailAmplitude, at most cap,
+    # as Chrome's Biquad TailFrame works it out from the poles, so a filter left ringing is let go
+    # when Chrome lets it go.
+    fn tail_frames(cap: f64) -> f64
+        if b0 != b0 or b1 != b1 or b2 != b2 or a1 != a1 or a2 != a2: return 0.0
+        let d = a1 * a1 - 4.0 * a2
+        if d > 0.0
+            let plus = (-a1 + sqrt(d)) / 2.0
+            let minus = (-a1 - sqrt(d)) / 2.0
+            let r1 = abs(plus) >= abs(minus) ? plus : minus
+            let r2 = a2 / r1
+            let c1 = (b0 * r1 * r1 + b1 * r1 + b2) / (r2 - r1)
+            let c2 = (b0 * r2 * r2 + b1 * r2 + b2) / (r2 - r1)
+            return min(max(1.0 + log(BiquadTailAmplitude / (abs(c1) + abs(c2))) / log(abs(r1)), 0.0), cap)
+        if d < 0.0
+            let x = -a1 / 2.0
+            let y = sqrt(-d) / 2.0
+            let r = hypot(x, y)
+            if r == 1.0: return cap
+            let re = b0 * (x * x - y * y) + b1 * x + b2
+            let im = b0 * 2.0 * x * y + b1 * y
+            let c = hypot(re, im) / abs(2.0 * y)
+            if c == 0.0: return 0.0
+            return min(max(1.0 + log(BiquadTailAmplitude / (c + c)) / log(r), 0.0), cap)
+        let r = -a1 / 2.0
+        if r == 0.0: return 2.0
+        if abs(r) >= 1.0: return cap
+        let c1 = (b0 * r * r + b1 * r + b2) / (r * r)
+        let c2 = b1 * r + 2.0 * b2
+        if c1 == 0.0 and c2 == 0.0: return 0.0
+        let lr = log(abs(r))
+        let floor_at = log(BiquadTailAmplitude)
+        var low = clamp(-(1.0 + lr) / lr, 1.0, cap - 1.0)
+        var high = cap
+        if repeated_root_response(low, c1, c2, r, floor_at) <= 0.0: return 0.0
+        if repeated_root_response(high, c1, c2, r, floor_at) >= 0.0: return high
+        for k in 0..64
+            let mid = 0.5 * (low + high)
+            if repeated_root_response(mid, c1, c2, r, floor_at) > 0.0: low = mid
+            else: high = mid
+        return high
+
+# How far above the floor a repeated pole's response is n frames in, in log terms.
+fn repeated_root_response(n: f64, c1: f64, c2: f64, r: f64, floor_at: f64) -> f64
+    return log(abs(r)) * (n - 2.0) + log(abs(c1 * (n + 1.0) * r * r + c2)) - floor_at

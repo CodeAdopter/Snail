@@ -1,0 +1,520 @@
+use math/vec2d
+use ui/font_file
+
+# Texels a glyph's em spans in the atlas, and how many texels of distance the field holds across
+# an edge, half inside and half out.
+const MsdfEm = 48.0
+const MsdfRange = 12.0
+const MsdfRed = 1
+const MsdfGreen = 2
+const MsdfBlue = 4
+const MsdfWhite = 7
+
+# One edge in atlas texels, y down, the channels it counts in and its bounds.
+struct MsdfEdge
+    p0: Vec2d
+    p1: Vec2d
+    p2: Vec2d
+    curved: bool
+    color: int
+    lo: Vec2d
+    hi: Vec2d
+
+    fn start_dir() -> Vec2d
+        if not curved or (p1.x == p0.x and p1.y == p0.y): return p2 - p0
+        return p1 - p0
+
+    fn end_dir() -> Vec2d
+        if not curved or (p2.x == p1.x and p2.y == p1.y): return p2 - p0
+        return p2 - p1
+
+    fn at(t: f64) -> Vec2d
+        if not curved: return p0 + (p2 - p0) * t
+        let u = 1.0 - t
+        return p0 * (u * u) + p1 * (2.0 * u * t) + p2 * (t * t)
+
+    # The piece from t0 to t1, still one edge of the same kind.
+    fn part(t0: f64, t1: f64) -> MsdfEdge
+        var e = *self
+        e.p0 = at(t0)
+        e.p2 = at(t1)
+        if curved: e.p1 = e.p0 + ((p1 - p0) * (1.0 - t0) + (p2 - p1) * t0) * (t1 - t0)
+        else: e.p1 = e.p2
+        return e
+
+struct MsdfContour
+    first: int
+    count: int
+    winding: int
+
+# How near an edge comes to a point, signed by the side the point is on, how squarely the point
+# faces the edge, to choose between edges equally near at a corner, and where along the edge.
+struct MsdfNear
+    distance: f64
+    dot: f64
+    edge: int
+    t: f64
+
+# The nearest edge of one contour for each channel, then over all its edges.
+struct MsdfPick
+    near: [4]MsdfNear
+
+fn msdf_nearer(a: MsdfNear, b: MsdfNear) -> bool
+    let da = abs(a.distance)
+    let db = abs(b.distance)
+    return da < db or (da == db and a.dot < b.dot)
+
+fn msdf_far() -> MsdfNear
+    return MsdfNear(1.0e30, 1.0, -1, 0.0)
+
+fn median3(a: f64, b: f64, c: f64) -> f64
+    return max(min(a, b), min(max(a, b), c))
+
+# Makes multi-channel signed distance fields of glyphs, Viktor Chlumsky's MSDF. Edges are coloured
+# so that the two edges at each corner share only one channel. Each channel then holds the distance
+# to its nearest edge, extended past its ends, and the median of the three keeps the corner sharp
+# however far the field is magnified. Overlapping contours are combined as his combiner does, signs
+# follow the outline's winding row by row, and texels whose channels would clash when blended are
+# evened out. Alpha holds the plain distance, for soft edges far out.
+struct MsdfMaker
+    edges: [..]MsdfEdge
+    contours: [..]MsdfContour
+    picks: [..]MsdfPick
+    found: [..]f64
+    last: [..]int
+    crossings: [..]f64
+    field: [..]f64
+    bad: [..]bool
+    rgba: [..]u32
+    width: int
+    height: int
+    plane_x0: f32
+    plane_y0: f32
+    plane_x1: f32
+    plane_y1: f32
+    sign: f64
+
+    fn free_all()
+        edges.free()
+        contours.free()
+        picks.free()
+        found.free()
+        last.free()
+        crossings.free()
+        field.free()
+        bad.free()
+        rgba.free()
+
+    # Makes the glyph's field in rgba, width by height texels, and its box in ems, y up. Gives false
+    # for a glyph with no outline.
+    fn make(o: *GlyphOutline, units: f32) -> bool
+        width = 0
+        height = 0
+        edges.clear()
+        contours.clear()
+        if o.edges.len == 0: return false
+        var lo = o.edges[0].p0
+        var hi = lo
+        for e in o.edges
+            lo = lo.min(e.p0).min(e.p1).min(e.p2)
+            hi = hi.max(e.p0).max(e.p1).max(e.p2)
+        let scale = MsdfEm as f64 / units as f64
+        let pad = MsdfRange as f64 * 0.5 + 1.0
+        width = ceil((hi.x - lo.x) as f64 * scale + pad * 2.0) as int
+        height = ceil((hi.y - lo.y) as f64 * scale + pad * 2.0) as int
+        let ox = pad - lo.x as f64 * scale
+        let oy = pad + hi.y as f64 * scale
+        plane_x0 = (-ox / MsdfEm as f64) as f32
+        plane_x1 = ((width as f64 - ox) / MsdfEm as f64) as f32
+        plane_y1 = (oy / MsdfEm as f64) as f32
+        plane_y0 = ((oy - height as f64) / MsdfEm as f64) as f32
+        var total: f64 = 0.0
+        for c in o.contours
+            let first = edges.len as int
+            var area: f64 = 0.0
+            for k in 0..c.count
+                let g = o.edges[c.first + k]
+                var e: MsdfEdge
+                e.p0 = Vec2d(g.p0.x as f64 * scale + ox, oy - g.p0.y as f64 * scale)
+                e.p1 = Vec2d(g.p1.x as f64 * scale + ox, oy - g.p1.y as f64 * scale)
+                e.p2 = Vec2d(g.p2.x as f64 * scale + ox, oy - g.p2.y as f64 * scale)
+                e.curved = g.curved
+                if (e.p2 - e.p0).length < 1.0e-9 and (not e.curved or (e.p1 - e.p0).length < 1.0e-9): continue
+                area += e.curved ? (2.0 * e.p0.cross(e.p1) + 2.0 * e.p1.cross(e.p2) + e.p0.cross(e.p2)) / 3.0 : e.p0.cross(e.p2)
+                edges.push(e)
+            let count = edges.len as int - first
+            if count == 0: continue
+            contours.push(MsdfContour(first, count, area > 0.0 ? 1 : -1))
+            total += area
+        # Fonts wind their outlines either way round, so the field's sign follows whichever way
+        # holds the most area.
+        sign = total > 0.0 ? -1.0 : 1.0
+        if total < 0.0
+            for i in 0..contours.len: contours[i].winding = -contours[i].winding
+        color_edges()
+        for i in 0..edges.len
+            let e = &edges[i]
+            e.lo = Vec2d(min(min(e.p0.x, e.p1.x), e.p2.x), min(min(e.p0.y, e.p1.y), e.p2.y))
+            e.hi = Vec2d(max(max(e.p0.x, e.p1.x), e.p2.x), max(max(e.p0.y, e.p1.y), e.p2.y))
+        render()
+        return true
+
+    # Colours each contour's edges so that the two edges meeting at a corner share one channel. A
+    # smooth contour is white, and one with a single corner is split into three colours.
+    fn color_edges()
+        var corners: [..]int
+        for ci in 0..contours.len
+            let c = contours[ci]
+            corners.clear()
+            for k in 0..c.count
+                let before = edges[c.first + (k + c.count - 1) % c.count].end_dir().normalized
+                let after = edges[c.first + k].start_dir().normalized
+                if before.dot(after) <= 0.0 or abs(before.cross(after)) > 0.1411200080598672: corners.push(k)
+            if corners.len == 0
+                for k in 0..c.count: edges[c.first + k].color = MsdfWhite
+                continue
+            if corners.len == 1
+                teardrop(ci, corners[0])
+                continue
+            let palette = [MsdfGreen | MsdfBlue, MsdfRed | MsdfBlue, MsdfRed | MsdfGreen]
+            let n = corners.len as int
+            for s in 0..n
+                var color = palette[s % 3]
+                if n % 3 == 1 and s == n - 1: color = palette[1]
+                let from = corners[s]
+                let to = s + 1 < n ? corners[s + 1] : corners[0] + c.count
+                for k in from..to: edges[c.first + k % c.count].color = color
+        corners.free()
+
+    # A contour with one corner gets three runs, magenta, white and yellow from the corner on,
+    # its edges cut in thirds when it has fewer than three.
+    fn teardrop(ci: int, corner: int)
+        let c = contours[ci]
+        let colors = [MsdfRed | MsdfBlue, MsdfWhite, MsdfRed | MsdfGreen]
+        if c.count >= 3
+            for i in 0..c.count
+                let pick = (3.0 + 2.875 * i as f64 / (c.count - 1) as f64 - 1.4375 + 0.5) as int - 2
+                edges[c.first + (corner + i) % c.count].color = colors[clamp(pick, 0, 2)]
+            return
+        var parts: [6]MsdfEdge
+        var made = 0
+        for i in 0..c.count
+            let e = edges[c.first + (corner + i) % c.count]
+            parts[made] = e.part(0.0, 1.0 / 3.0)
+            parts[made + 1] = e.part(1.0 / 3.0, 2.0 / 3.0)
+            parts[made + 2] = e.part(2.0 / 3.0, 1.0)
+            made += 3
+        for i in 0..made: parts[i].color = colors[i * 3 / made]
+        # The parts go at the end of the edge list, and the contour moves there with them.
+        contours[ci].first = edges.len as int
+        contours[ci].count = made
+        for i in 0..made: edges.push(parts[i])
+
+    fn render()
+        let cells = width * height
+        field.resize(cells * 4)
+        bad.resize(cells)
+        rgba.resize(cells)
+        picks.resize(contours.len as int)
+        found.resize(contours.len as int * 4)
+        last.resize(contours.len as int)
+        for i in 0..last.len: last[i] = 0
+        for y in 0..height
+            let row_y = y as f64 + 0.5
+            row_crossings(row_y)
+            var next_crossing = 0
+            var winding = 0
+            for x in 0..width
+                let p = Vec2d(x as f64 + 0.5, row_y)
+                while next_crossing * 2 < crossings.len and crossings[next_crossing * 2] < p.x
+                    winding += crossings[next_crossing * 2 + 1] as int
+                    next_crossing += 1
+                let (r, g, b, a) = texel(p)
+                var d0 = r
+                var d1 = g
+                var d2 = b
+                var d3 = a
+                let inside = winding != 0
+                if (median3(d0, d1, d2) > 0.0) != inside
+                    d0 = -d0
+                    d1 = -d1
+                    d2 = -d2
+                if (d3 > 0.0) != inside: d3 = -d3
+                let at = (y * width + x) * 4
+                field[at] = d0 / MsdfRange as f64 + 0.5
+                field[at + 1] = d1 / MsdfRange as f64 + 0.5
+                field[at + 2] = d2 / MsdfRange as f64 + 0.5
+                field[at + 3] = d3 / MsdfRange as f64 + 0.5
+        correct_clashes()
+        for i in 0..cells
+            var v: u32 = 0
+            for k in 0..4: v |= (clamp(field[i * 4 + k] * 255.0 + 0.5, 0.0, 255.0) as u32) << (k * 8)
+            rgba[i] = v
+
+    # Where the edges cross the row, as x then the way the outline winds there, sorted by x.
+    fn row_crossings(y: f64)
+        crossings.clear()
+        for e in edges
+            if y < e.lo.y or y > e.hi.y: continue
+            if not e.curved
+                let a = e.p0.y
+                let b = e.p2.y
+                if (a <= y and y < b) or (b <= y and y < a): add_crossing(e.p0.x + (y - a) * (e.p2.x - e.p0.x) / (b - a), b > a ? 1.0 : -1.0)
+                continue
+            let qa = e.p0.y - 2.0 * e.p1.y + e.p2.y
+            let qb = 2.0 * (e.p1.y - e.p0.y)
+            let qc = e.p0.y - y
+            var roots: [2]f64
+            var n = 0
+            if abs(qa) < 1.0e-12
+                if abs(qb) > 1.0e-12
+                    roots[0] = -qc / qb
+                    n = 1
+            else
+                let disc = qb * qb - 4.0 * qa * qc
+                if disc >= 0.0
+                    let s = sqrt(disc)
+                    roots[0] = (-qb - s) / (2.0 * qa)
+                    roots[1] = (-qb + s) / (2.0 * qa)
+                    n = 2
+            for k in 0..n
+                let t = roots[k]
+                if t < 0.0 or t >= 1.0: continue
+                let slope = 2.0 * qa * t + qb
+                if slope == 0.0: continue
+                add_crossing(e.at(t).x, slope > 0.0 ? 1.0 : -1.0)
+        # Insertion sort, rows hold a handful of crossings.
+        let n = crossings.len / 2
+        for i in 1..n
+            let x = crossings[i * 2]
+            let w = crossings[i * 2 + 1]
+            var j = i - 1
+            while j >= 0 and crossings[j * 2] > x
+                crossings[j * 2 + 2] = crossings[j * 2]
+                crossings[j * 2 + 3] = crossings[j * 2 + 1]
+                j -= 1
+            crossings[j * 2 + 2] = x
+            crossings[j * 2 + 3] = w
+
+    fn add_crossing(x: f64, way: f64)
+        crossings.push(x)
+        crossings.push(way)
+
+    # The four distances at one point, red, green, blue and plain, combined over the contours.
+    fn texel(p: Vec2d) -> (f64, f64, f64, f64)
+        for ci in 0..contours.len
+            let c = contours[ci]
+            var pick: MsdfPick
+            for k in 0..4: pick.near[k] = msdf_far()
+            for step in 0..c.count
+                let i = c.first + (last[ci] + step) % c.count
+                let e = &edges[i]
+                let dx = max(max(e.lo.x - p.x, p.x - e.hi.x), 0.0)
+                let dy = max(max(e.lo.y - p.y, p.y - e.hi.y), 0.0)
+                let box = sqrt(dx * dx + dy * dy)
+                var reach = abs(pick.near[3].distance)
+                if e.color & MsdfRed != 0: reach = max(reach, abs(pick.near[0].distance))
+                if e.color & MsdfGreen != 0: reach = max(reach, abs(pick.near[1].distance))
+                if e.color & MsdfBlue != 0: reach = max(reach, abs(pick.near[2].distance))
+                if box > reach: continue
+                var near = edge_distance(e, p)
+                near.edge = i
+                if msdf_nearer(near, pick.near[3])
+                    pick.near[3] = near
+                    last[ci] = (i - c.first) as int
+                if e.color & MsdfRed != 0 and msdf_nearer(near, pick.near[0]): pick.near[0] = near
+                if e.color & MsdfGreen != 0 and msdf_nearer(near, pick.near[1]): pick.near[1] = near
+                if e.color & MsdfBlue != 0 and msdf_nearer(near, pick.near[2]): pick.near[2] = near
+            picks[ci] = pick
+            for k in 0..3: found[ci * 4 + k] = pseudo(pick.near[k], pick.near[3], p)
+            found[ci * 4 + 3] = pick.near[3].distance * sign
+        return combine()
+
+    # The channel's distance to its nearest edge, extended straight past the edge's ends, or the
+    # plain distance when no edge of the contour carries the channel.
+    fn pseudo(near: MsdfNear, plain: MsdfNear, p: Vec2d) -> f64
+        if near.edge < 0: return plain.distance * sign
+        # Past the field's range only the plain distance counts. An edge's line extended that far
+        # could pass right through the texel and mark it as on the outline.
+        if abs(near.distance) > MsdfRange as f64 * 0.5 + 1.0: return near.distance * sign
+        let e = &edges[near.edge]
+        var d = near.distance
+        if near.t < 0.0
+            let dir = e.start_dir().normalized
+            let aq = p - e.p0
+            if aq.dot(dir) < 0.0
+                let side = aq.cross(dir)
+                if abs(side) <= abs(d): d = side
+        elif near.t > 1.0
+            let dir = e.end_dir().normalized
+            let bq = p - e.p2
+            if bq.dot(dir) > 0.0
+                let side = bq.cross(dir)
+                if abs(side) <= abs(d): d = side
+        return d * sign
+
+    # Chlumsky's overlapping contour combiner. Inside an outer contour its own edges count, and
+    # outside every hole the hole's, so edges buried inside other contours leave no seam.
+    fn combine() -> (f64, f64, f64, f64)
+        var shape = 0
+        var inner = -1
+        var outer = -1
+        for ci in 0..contours.len
+            if abs(found[ci * 4 + 3]) < abs(found[shape * 4 + 3]): shape = ci
+            let d = resolved(ci)
+            if contours[ci].winding > 0 and d >= 0.0 and (inner < 0 or abs(d) < abs(resolved(inner))): inner = ci
+            if contours[ci].winding < 0 and d <= 0.0 and (outer < 0 or abs(d) < abs(resolved(outer))): outer = ci
+        let inner_d = inner >= 0 ? resolved(inner) : -1.0e30
+        let outer_d = outer >= 0 ? resolved(outer) : 1.0e30
+        var chosen = -1
+        var winding = 0
+        if inner_d >= 0.0 and abs(inner_d) <= abs(outer_d)
+            chosen = inner
+            winding = 1
+            for ci in 0..contours.len
+                if contours[ci].winding > 0 and abs(resolved(ci)) < abs(outer_d) and resolved(ci) > resolved(chosen): chosen = ci
+        elif outer_d <= 0.0 and abs(outer_d) < abs(inner_d)
+            chosen = outer
+            winding = -1
+            for ci in 0..contours.len
+                if contours[ci].winding < 0 and abs(resolved(ci)) < abs(inner_d) and resolved(ci) < resolved(chosen): chosen = ci
+        else
+            return whole(shape)
+        for ci in 0..contours.len
+            if contours[ci].winding != winding and resolved(ci) * resolved(chosen) >= 0.0 and abs(resolved(ci)) < abs(resolved(chosen)): chosen = ci
+        if resolved(chosen) == resolved(shape): chosen = shape
+        return found[chosen * 4], found[chosen * 4 + 1], found[chosen * 4 + 2], found[chosen * 4 + 3]
+
+    # The distances over every contour at once, each channel from its nearest edge anywhere.
+    fn whole(shape: int) -> (f64, f64, f64, f64)
+        var best: [3]int
+        for k in 0..3
+            best[k] = 0
+            for ci in 1..contours.len
+                if msdf_nearer(picks[ci].near[k], picks[best[k]].near[k]): best[k] = ci
+        return found[best[0] * 4], found[best[1] * 4 + 1], found[best[2] * 4 + 2], found[shape * 4 + 3]
+
+    fn resolved(ci: int) -> f64
+        return median3(found[ci * 4], found[ci * 4 + 1], found[ci * 4 + 2])
+
+    # Texels whose channels change so much toward a neighbour that blending them would draw a
+    # false edge take the median in every channel, the older error correction of msdfgen.
+    fn correct_clashes()
+        let threshold = 1.001 / MsdfRange as f64
+        for i in 0..width * height: bad[i] = false
+        for y in 0..height
+            for x in 0..width
+                let i = y * width + x
+                if (x > 0 and clashes(i, i - 1, threshold)) or (x < width - 1 and clashes(i, i + 1, threshold)) or (y > 0 and clashes(i, i - width, threshold)) or (y < height - 1 and clashes(i, i + width, threshold)): bad[i] = true
+        for i in 0..width * height
+            if not bad[i]: continue
+            let m = median3(field[i * 4], field[i * 4 + 1], field[i * 4 + 2])
+            field[i * 4] = m
+            field[i * 4 + 1] = m
+            field[i * 4 + 2] = m
+
+    fn clashes(i: int, j: int, threshold: f64) -> bool
+        var a0 = field[i * 4]
+        var a1 = field[i * 4 + 1]
+        var a2 = field[i * 4 + 2]
+        var b0 = field[j * 4]
+        var b1 = field[j * 4 + 1]
+        var b2 = field[j * 4 + 2]
+        if abs(b0 - a0) < abs(b1 - a1)
+            msdf_swap(ref a0, ref a1)
+            msdf_swap(ref b0, ref b1)
+        if abs(b1 - a1) < abs(b2 - a2)
+            msdf_swap(ref a1, ref a2)
+            msdf_swap(ref b1, ref b2)
+            if abs(b0 - a0) < abs(b1 - a1)
+                msdf_swap(ref a0, ref a1)
+                msdf_swap(ref b0, ref b1)
+        return abs(b1 - a1) >= threshold and not (b0 == b1 and b0 == b2) and abs(a2 - 0.5) >= abs(b2 - 0.5)
+
+# The signed distance from p to the edge as msdfgen measures it, negative on the edge's right.
+fn edge_distance(e: *MsdfEdge, p: Vec2d) -> MsdfNear
+    if not e.curved
+        let aq = p - e.p0
+        let ab = e.p2 - e.p0
+        let t = aq.dot(ab) / ab.dot(ab)
+        let eq = (t > 0.5 ? e.p2 : e.p0) - p
+        let end = eq.length
+        if t > 0.0 and t < 1.0
+            let ortho = aq.cross(ab) / ab.length
+            if abs(ortho) < end: return MsdfNear(ortho, 0.0, 0, t)
+        return MsdfNear(msdf_sign(aq.cross(ab)) * end, abs(ab.normalized.dot(eq.normalized)), 0, t)
+    let qa = e.p0 - p
+    let ab = e.p1 - e.p0
+    let br = e.p2 - e.p1 - ab
+    var roots: [3]f64
+    let n = solve_cubic(&roots, br.dot(br), 3.0 * ab.dot(br), 2.0 * ab.dot(ab) + qa.dot(br), qa.dot(ab))
+    var dir = e.start_dir()
+    var best = msdf_sign(dir.cross(qa)) * qa.length
+    var t = -qa.dot(dir) / dir.dot(dir)
+    let to_end = e.p2 - p
+    let end_dir = e.end_dir()
+    if to_end.length < abs(best)
+        best = msdf_sign(end_dir.cross(to_end)) * to_end.length
+        t = (p - e.p1).dot(end_dir) / end_dir.dot(end_dir)
+    for k in 0..n
+        let r = roots[k]
+        if r <= 0.0 or r >= 1.0: continue
+        let qe = qa + ab * (2.0 * r) + br * (r * r)
+        let d = qe.length
+        if d <= abs(best)
+            best = msdf_sign((ab + br * r).cross(qe)) * d
+            t = r
+    if t >= 0.0 and t <= 1.0: return MsdfNear(best, 0.0, 0, t)
+    if t < 0.5: return MsdfNear(best, abs(e.start_dir().normalized.dot(qa.normalized)), 0, t)
+    return MsdfNear(best, abs(end_dir.normalized.dot(to_end.normalized)), 0, t)
+
+fn msdf_swap(ref a: f64, ref b: f64)
+    let t = a
+    a = b
+    b = t
+
+fn msdf_sign(x: f64) -> f64
+    return x > 0.0 ? 1.0 : -1.0
+
+# The real roots of a t cubed plus b t squared plus c t plus d, falling back to the quadratic when a
+# is too small to trust. Gives how many it found.
+fn solve_cubic(roots: *[3]f64, a: f64, b: f64, c: f64, d: f64) -> int
+    if a != 0.0
+        let bn = b / a
+        if abs(bn) < 1.0e6: return solve_normed_cubic(roots, bn, c / a, d / a)
+    if b == 0.0 or abs(c) > 1.0e12 * abs(b)
+        if c == 0.0: return 0
+        roots[0] = -d / c
+        return 1
+    var disc = c * c - 4.0 * b * d
+    if disc > 0.0
+        disc = sqrt(disc)
+        roots[0] = (-c + disc) / (2.0 * b)
+        roots[1] = (-c - disc) / (2.0 * b)
+        return 2
+    if disc == 0.0
+        roots[0] = -c / (2.0 * b)
+        return 1
+    return 0
+
+fn solve_normed_cubic(roots: *[3]f64, a: f64, b: f64, c: f64) -> int
+    let a2 = a * a
+    var q = (a2 - 3.0 * b) / 9.0
+    let r = (a * (2.0 * a2 - 9.0 * b) + 27.0 * c) / 54.0
+    let r2 = r * r
+    let q3 = q * q * q
+    let third = a / 3.0
+    if r2 < q3
+        let t = acos(clamp(r / sqrt(q3), -1.0, 1.0))
+        q = -2.0 * sqrt(q)
+        roots[0] = q * cos(t / 3.0) - third
+        roots[1] = q * cos((t + 6.283185307179586) / 3.0) - third
+        roots[2] = q * cos((t - 6.283185307179586) / 3.0) - third
+        return 3
+    let u = (r < 0.0 ? 1.0 : -1.0) * pow(abs(r) + sqrt(r2 - q3), 1.0 / 3.0)
+    let v = u == 0.0 ? 0.0 : q / u
+    roots[0] = u + v - third
+    if u == v or abs(u - v) < 1.0e-12 * abs(u + v)
+        roots[1] = -0.5 * (u + v) - third
+        return 2
+    return 1

@@ -1,0 +1,115 @@
+# lib/engine (Windows only for now): each tests/engine/NAME.snail is built with the library mounted
+# by name and run in a folder of its own, where it may write files, its window hidden
+# (SNAIL_ENGINE_HIDDEN), and must print NAME.out. A
+# number may differ from the expected one by float rounding, as the expected outputs come from f64
+# references and GPUs round their own way. SDL reporting an error or a warning fails the test.
+
+use base/mem
+use base/text
+use base/sort
+use base/sys
+use base/paths
+use harness
+
+fn run_engine_suite()
+    if not on_windows()
+        skip("engine/", "lib/engine runs on Windows only for now")
+        return
+    let dir = test_path("engine")
+    let (entries, ok) = list_dir(dir)
+    if not ok
+        record("engine/", "no tests/engine folder")
+        return
+    var names: [..]str
+    for e in entries
+        if not e.is_dir and ends_with(e.name, ".snail")
+            names.push(e.name[0..e.name.len - 6])
+    sort_ordinal(&names)
+    let (saved_assert, _) = env_var("SDL_ASSERT")
+    let (saved_files, _) = env_var("SNAIL_TEST_FILES")
+    let (saved_hidden, _) = env_var("SNAIL_ENGINE_HIDDEN")
+    set_env_var("SDL_ASSERT", "abort")
+    set_env_var("SNAIL_TEST_FILES", dir)
+    set_env_var("SNAIL_ENGINE_HIDDEN", "1")
+    for name in names
+        record(cat3("engine/", name, ".snail"), engine_test(dir, name))
+    set_env_var("SDL_ASSERT", saved_assert)
+    set_env_var("SNAIL_TEST_FILES", saved_files)
+    set_env_var("SNAIL_ENGINE_HIDDEN", saved_hidden)
+
+fn engine_test(dir: str, name: str) -> str
+    let tmp = new_temp_dir()
+    defer remove_tree(tmp)
+    let exe = combine(tmp, cat2(name, ".exe"))
+    let built = snailc(["build", combine(dir, cat2(name, ".snail")), "--lib", "engine", "-o", exe])
+    if built.code != 0
+        return cat2("build failed: ", exit_problem(built))
+    # The test runs from its own folder: a script there moves into it first, as starting a program
+    # in a folder is not something base/process does.
+    let script = combine(tmp, "run.cmd")
+    write_file(script, cat(["@cd /d \"%~dp0\"\r\n@\"%~dp0", name, ".exe\"\r\n"]) as []u8)
+    let (shell, found) = env_var("ComSpec")
+    let r = run(found ? shell : "cmd.exe", ["/d", "/c", script])
+    if r.code != 0
+        return exit_problem(r)
+    if contains_text(r.err, "ERROR:") or contains_text(r.err, "WARN:")
+        return cat2("SDL reported a problem:\n", r.err)
+    return compare_lines(read_text(combine(dir, cat2(name, ".out"))), r.out)
+
+# The first line that differs, beyond float rounding, or none.
+fn compare_lines(expected: str, output: str) -> str
+    let want = lines_of(expected)
+    let got = lines_of(output)
+    let count = max(want.len, got.len)
+    for i in 0..count
+        let w = i < want.len ? want[i] : "<no line>"
+        let g = i < got.len ? got[i] : "<no line>"
+        if i >= want.len or i >= got.len or not same_line(w, g)
+            return cat(["line ", int_text(i + 1), " differs\n  want: ", w, "\n  got:  ", g, "\n--- output ---\n", output])
+    return passed()
+
+# Lines match word for word, except numbers written with a point, which may differ by rounding.
+fn same_line(a: str, b: str) -> bool
+    let wa = words_of(a)
+    let wb = words_of(b)
+    if wa.len != wb.len
+        return false
+    for i in 0..wa.len
+        let x = wa[i]
+        let y = wb[i]
+        if x == y
+            continue
+        if not is_number(x) or not is_number(y) or index_of_text(x, ".") < 0
+            return false
+        let fx = parse_float(x)
+        let fy = parse_float(y)
+        if abs(fx - fy) > 0.0002 + 0.0001 * abs(fx)
+            return false
+    return true
+
+fn words_of(line: str) -> [..]str
+    var words: [..]str
+    for w in split_char(line, ' ')
+        if w.len > 0
+            words.push(w)
+    return words
+
+# A decimal number such as -12, 0.750 or 3.5e-4, and nothing more.
+fn is_number(w: str) -> bool
+    var i = 0
+    if i < w.len and (w[i] == '-' or w[i] == '+')
+        i += 1
+    var digits = 0
+    while i < w.len and ((w[i] >= '0' and w[i] <= '9') or w[i] == '.')
+        if w[i] != '.'
+            digits += 1
+        i += 1
+    if digits == 0
+        return false
+    if i < w.len and (w[i] == 'e' or w[i] == 'E')
+        i += 1
+        if i < w.len and (w[i] == '-' or w[i] == '+')
+            i += 1
+        while i < w.len and w[i] >= '0' and w[i] <= '9'
+            i += 1
+    return i == w.len

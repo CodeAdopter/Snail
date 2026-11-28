@@ -1,0 +1,106 @@
+use engine/gpu/capture
+use engine/gpu/frame
+
+const Size = 16
+const TargetFormat = SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT
+const Half4 = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT
+
+# A 16 bit float's value, for reading back half float targets.
+fn from_half(h: u16) -> f32
+    let exponent = (h >> 10) & 0x1F
+    let fraction = (h & 0x3FF) as f32
+    let sign = h & 0x8000 != 0 ? -1.0 : 1.0
+    if exponent == 0: return sign * fraction * pow(2.0, -24.0)
+    if exponent == 31: return sign * 65504.0
+    return sign * (1.0 + fraction / 1024.0) * pow(2.0, exponent as f32 - 15.0)
+
+fn read(gpu: *Gpu, t: *Texture, values: *[Size * Size * 4]f32)
+    gpu.read_texture(t, &values[0] as *u8, 16)
+
+fn fullscreen(fragment: ShaderCode, blend: Blend, second: SDL_GPUTextureFormat, samples: int) -> PipelineDesc
+    var desc: PipelineDesc
+    desc.vertex = shader("../../lib/engine/shaders/post.hlsl", vertex: "fullscreen_vs")
+    desc.fragment = fragment
+    desc.color_format = TargetFormat
+    desc.second_format = second
+    desc.blend = blend
+    desc.samples = samples
+    return desc
+
+fn main()
+    if not SDL_Init(SDL_INIT_VIDEO): fail_sdl("SDL_Init")
+    var gpu: Gpu
+    gpu.open_headless(true)
+    var values: [Size * Size * 4]f32
+
+    var pair_desc = fullscreen(shader("shaders/targets.hlsl", fragment: "pair_ps"), Opaque, TargetFormat, 1)
+    let pair = gpu.pipeline(&pair_desc)
+    var first = gpu.render_target(Size, Size, TargetFormat)
+    var second = gpu.render_target(Size, Size, TargetFormat)
+    var frame = gpu.begin_frame()
+    var pass = frame.pass_pair(&first, &second, Color(0.0, 0.0, 0.0, 0.0), null)
+    pass.bind(pair)
+    pass.draw(3)
+    pass.end()
+    frame.submit()
+    read(&gpu, &first, &values)
+    print("first target {values[0]:.2} {values[1]:.2} {values[2]:.2} {values[3]:.2}")
+    read(&gpu, &second, &values)
+    print("second target {values[0]:.2} {values[1]:.2} {values[2]:.2} {values[3]:.2}")
+
+    # Half red screened twice over nothing, 0.5, then 0.5 plus 0.5 times what is left, 0.75.
+    var screen_desc = fullscreen(shader("shaders/targets.hlsl", fragment: "half_red_ps"), Screen, SDL_GPU_TEXTUREFORMAT_INVALID, 1)
+    let screen = gpu.pipeline(&screen_desc)
+    frame = gpu.begin_frame()
+    pass = frame.pass_to(&first, Color(0.0, 0.0, 0.0, 0.0), null)
+    pass.bind(screen)
+    pass.draw(3)
+    pass.draw(3)
+    pass.end()
+    frame.submit()
+    read(&gpu, &first, &values)
+    print("screen laid twice {values[0]:.3} alpha {values[3]:.3}")
+
+    # The slanted edge, without multisampling every pixel is in or out, with it some are part
+    # covered. Half floats, which every device multisamples.
+    var halves: [Size * Size * 4]u16
+    var first_half = gpu.render_target(Size, Size, Half4)
+    var second_half = gpu.render_target(Size, Size, Half4)
+    var partly: [2]int
+    var lit: [2]int
+    for k in 0..2
+        let samples = k == 0 ? 1 : 4
+        var slant_desc: PipelineDesc
+        slant_desc.vertex = shader("shaders/targets.hlsl", vertex: "slant_vs")
+        slant_desc.fragment = shader("shaders/targets.hlsl", fragment: "white_ps")
+        slant_desc.color_format = Half4
+        slant_desc.second_format = Half4
+        slant_desc.samples = samples
+        let slant = gpu.pipeline(&slant_desc)
+        var a = samples > 1 ? gpu.multisample_target(Size, Size, Half4, 4) : gpu.render_target(Size, Size, Half4)
+        var b = samples > 1 ? gpu.multisample_target(Size, Size, Half4, 4) : gpu.render_target(Size, Size, Half4)
+        frame = gpu.begin_frame()
+        if samples > 1: pass = frame.pass_pair(&a, &b, Color(0.0, 0.0, 0.0, 0.0), null, &first_half, &second_half)
+        else: pass = frame.pass_pair(&a, &b, Color(0.0, 0.0, 0.0, 0.0), null)
+        pass.bind(slant)
+        pass.draw(3)
+        pass.end()
+        frame.submit()
+        gpu.read_texture(samples > 1 ? &first_half : &a, &halves[0] as *u8, 8)
+        for i in 0..Size * Size
+            let v = from_half(halves[i * 4])
+            if v > 0.05 and v < 0.95: partly[k] += 1
+            if v >= 0.95: lit[k] += 1
+        gpu.release_texture(&a)
+        gpu.release_texture(&b)
+        gpu.release_pipeline(slant)
+    print("the half triangle lights {lit[0]} pixels, part covers {partly[0]} without multisampling and {partly[1]} with four samples, lighting {lit[1]} fully")
+    gpu.release_texture(&first_half)
+    gpu.release_texture(&second_half)
+
+    gpu.release_texture(&first)
+    gpu.release_texture(&second)
+    gpu.release_pipeline(pair)
+    gpu.release_pipeline(screen)
+    gpu.close()
+    SDL_Quit()

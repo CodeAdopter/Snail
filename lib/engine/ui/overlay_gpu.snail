@@ -1,0 +1,66 @@
+use ui/overlay
+use ui/ui_gpu
+
+# What draws an Overlay, the font atlas, the pipelines for the window and for screenshots, and the
+# buffer the quads go up in each frame.
+struct OverlayRenderer
+    window_pipeline: *Pipeline
+    capture_pipeline: *Pipeline
+    atlas: Texture
+    sampler: *SDL_GPUSampler
+    buffer: DynamicBuffer
+    panel_gpu: *UiRenderer
+    format: SDL_GPUTextureFormat
+
+    fn init(gpu: *Gpu, capture_format: SDL_GPUTextureFormat)
+        format = capture_format
+        var pixels = alloc[u32](FontAtlasWidth * FontAtlasHeight)
+        build_font_atlas(pixels)
+        atlas = gpu.texture_rgba8(FontAtlasWidth, FontAtlasHeight, pixels as *u8)
+        free(pixels)
+        sampler = gpu.sampler(false, false)
+        buffer = gpu.dynamic_buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (MaxOverlayQuads * 6 * sizeof(OverlayVertex)) as u32)
+        var desc: PipelineDesc
+        desc.vertex = shader("../shaders/ui.hlsl", vertex: "ui_vs")
+        desc.fragment = shader("../shaders/ui.hlsl", fragment: "ui_ps")
+        desc.vertices.add(Float2)
+        desc.vertices.add(Float2)
+        desc.vertices.add(Rgba8)
+        desc.blend = Alpha
+        if gpu.window: window_pipeline = gpu.pipeline(&desc)
+        desc.color_format = capture_format
+        capture_pipeline = gpu.pipeline(&desc)
+
+    fn release(gpu: *Gpu)
+        if window_pipeline: gpu.release_pipeline(window_pipeline)
+        gpu.release_pipeline(capture_pipeline)
+        gpu.release_texture(&atlas)
+        gpu.release_sampler(sampler)
+        gpu.release_dynamic(&buffer)
+        if panel_gpu
+            panel_gpu.release()
+            free(panel_gpu)
+
+    # Sends the frame's quads up, and the panels' canvas once there is one, its renderer made then.
+    fn upload(gpu: *Gpu, frame: *Frame, overlay: *Overlay)
+        gpu.update(frame, &buffer, overlay.vertices, (overlay.count * sizeof(OverlayVertex)) as u32)
+        if not overlay.panel: return
+        if not panel_gpu
+            panel_gpu = alloc[UiRenderer](1)
+            panel_gpu.init(gpu, overlay.panel, format)
+        panel_gpu.upload(frame)
+
+    # Over what the target already holds, the panels last.
+    fn draw(frame: *Frame, target: *SDL_GPUTexture, pipeline: *Pipeline, overlay: *Overlay, width: int, height: int)
+        overlay.screen_width = width as f32
+        overlay.screen_height = height as f32
+        if overlay.count > 0
+            var pass = begin_pass_over(frame.cmd, target)
+            let screen = Vec4(2.0 / width as f32, 2.0 / height as f32, 0.0, 0.0)
+            pass.bind(pipeline)
+            pass.vertex_uniforms(0, &screen, sizeof(Vec4))
+            pass.fragment_texture(0, &atlas, sampler)
+            pass.vertices(&buffer.buffer)
+            pass.draw(overlay.count as u32)
+            pass.end()
+        if panel_gpu: panel_gpu.draw(frame, target, pipeline == capture_pipeline, width, height)

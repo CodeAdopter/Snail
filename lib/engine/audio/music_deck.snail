@@ -1,0 +1,168 @@
+use audio/music_stream
+use audio/glide
+use audio/sound
+use audio/web_filter
+
+# How many of its last frames a track listened to keeps before its gain, for a game to read its
+# spectrum.
+const MusicTapFrames = 2048
+
+# A track playing: its stream read at the track's own rate times its speed, between frames by a
+# cubic through the four around, and exactly the decoded frames at its own rate and speed 1. Its
+# gain, speed and low pass glide as the game asks, it may wait before it starts, and it may fade
+# out once the track reaches a frame. It stops at the end of its track or of a fade out. Apart, it
+# mixes outside the music's volume, mood and duck. On the web's filters, a high pass and then its
+# low pass are Web Audio's biquads, before its gain, and it may pan as Web Audio's StereoPannerNode.
+# Listened to, its last frames before all of that are kept round taps, made on the heap the first time.
+struct MusicDeck
+    active: bool
+    serial: u32
+    stream: MusicStream
+    head: i64
+    phase: f64
+    ratio: f64
+    wait: i64
+    gain: Glide
+    speed: Glide
+    cutoff: Glide
+    left: Biquad
+    right: Biquad
+    filtering: bool
+    age: int
+    stopping: bool
+    fade_at: i64
+    fade_length: f32
+    fade_sweep: f32
+    apart: bool
+    web: bool
+    web_q: f64
+    high: WebBiquad
+    low: WebBiquad
+    pan: Glide
+    panning: bool
+    taps: *f32
+    tap_at: int
+
+    fn start(t: *MusicTrack, from: i64, fade_in: f32, delay: i64, number: u32) -> bool
+        active = false
+        if not stream.open(t, from): return false
+        active = true
+        serial = number
+        head = 0
+        phase = 0.0
+        ratio = t.rate as f64 / AudioRate as f64
+        wait = max(delay, 0)
+        gain = Glide.held(fade_in > 0.0 ? 0.0 : 1.0)
+        if fade_in > 0.0: gain.go(1.0, fade_in, EqualIn)
+        speed = Glide.held(1.0)
+        cutoff = Glide.held(MusicOpenCutoff)
+        filtering = false
+        left.clear()
+        right.clear()
+        stopping = false
+        fade_at = -1
+        apart = false
+        web = false
+        pan = Glide.held(0.0)
+        panning = false
+        if taps != null
+            for i in 0..MusicTapFrames: taps[i] = 0.0
+        tap_at = 0
+        return true
+
+    fn stop()
+        active = false
+        stream.close()
+
+    fn free_all()
+        stop()
+        stream.free_all()
+        if taps != null
+            free(taps)
+            taps = null
+
+    # Falls to silence over seconds as a cosine and stops there, its low pass closing to sweep_to Hz
+    # on the way when one is given.
+    fn fade_out(seconds: f32, sweep_to: f32 = 0.0)
+        gain.go(0.0, seconds, EqualOut)
+        stopping = true
+        if sweep_to > 0.0: filter(sweep_to, seconds)
+
+    # Moves its low pass to hz over seconds by equal ratios, open again from MusicOpenCutoff.
+    fn filter(hz: f32, seconds: f32, curve: FadeCurve = Exponential)
+        cutoff.go(hz, seconds, curve)
+        filtering = true
+        age = 0
+
+    # The track frame the next frame rendered plays, with how far it is toward the one after.
+    fn position() -> f64
+        return stream.place(head) as f64 + phase
+
+    # Track frames played for each frame rendered.
+    fn step() -> f64
+        return ratio * speed.value as f64
+
+    fn next() -> Vec2
+        if wait > 0
+            wait -= 1
+            return Vec2(0.0, 0.0)
+        if head + 3 > stream.written and not stream.finished: stream.fill(MusicAheadFrames)
+        if head >= stream.written and stream.finished
+            stop()
+            return Vec2(0.0, 0.0)
+        if fade_at >= 0 and stream.place(head) >= fade_at
+            fade_at = -1
+            fade_out(fade_length, fade_sweep)
+        var s = phase == 0.0 ? stream.frame(head) : between()
+        if taps != null
+            taps[tap_at] = (s.x + s.y) * 0.5
+            tap_at = (tap_at + 1) % MusicTapFrames
+        if web: s = web_filtered(s)
+        s = s * gain.next()
+        if filtering and not web
+            if age % SweepEvery == 0
+                left.set(Lowpass, cutoff.value, MusicFilterQ)
+                right.set(Lowpass, cutoff.value, MusicFilterQ)
+            age += 1
+            s = Vec2(left.next(s.x), right.next(s.y))
+            cutoff.next()
+            if not cutoff.moving and cutoff.value >= MusicOpenCutoff
+                filtering = false
+                left.clear()
+                right.clear()
+        phase += ratio * speed.next() as f64
+        if phase >= 1.0
+            let whole = floor(phase)
+            head += whole as i64
+            phase -= whole
+        stream.taken = head - 1
+        if stopping and not gain.moving: stop()
+        return panning ? panned(s) : s
+
+    # Its high pass and then its low pass, the low pass's cutoff moved as it glides.
+    fn web_filtered(s: Vec2) -> Vec2
+        if age % SweepEvery == 0: low.set(WebLowpass, cutoff.value as f64, web_q, 0.0)
+        age += 1
+        cutoff.next()
+        let l = low.left(high.left(s.x as f64))
+        let r = low.right(high.right(s.y as f64))
+        return Vec2(l as f32, r as f32)
+
+    # Web Audio's StereoPannerNode on a stereo sound, the far side's share folded into the near one
+    # by equal power.
+    fn panned(s: Vec2) -> Vec2
+        let p = clamp(pan.next(), -1.0, 1.0)
+        if p <= 0.0
+            let x = (p + 1.0) * Pi * 0.5
+            return Vec2(s.x + s.y * cos(x), s.y * sin(x))
+        let x = p * Pi * 0.5
+        return Vec2(s.x * cos(x), s.y + s.x * sin(x))
+
+    # Catmull and Rom's cubic through the frames before and after, exact on a frame.
+    fn between() -> Vec2
+        let a = stream.frame(head - 1)
+        let b = stream.frame(head)
+        let c = stream.frame(head + 1)
+        let d = stream.frame(head + 2)
+        let t = phase as f32
+        return b + (c - a + (a * 2.0 - b * 5.0 + c * 4.0 - d + ((b - c) * 3.0 + d - a) * t) * t) * (0.5 * t)

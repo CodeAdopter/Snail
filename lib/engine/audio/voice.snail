@@ -1,0 +1,94 @@
+use audio/sound
+use audio/placing
+
+# A sound layer being played, its description and where it has got to. With no pan it is full in
+# both ears, and panned it goes through Web Audio's equal power panner.
+struct Voice
+    sound: Sound
+    active: bool
+    serial: u32
+    wait: int
+    age: int
+    length: int
+    envelope: Envelope
+    gate: Gate
+    post: Biquad
+    sweep: Ramp
+    osc: Oscillator
+    modulator: Oscillator
+    filter: Biquad
+    noise: NoiseSource
+    position: f32
+    placing: Placing
+
+    fn start(s: Sound, seed: u64, number: u32, listener: *Listener)
+        sound = s
+        active = true
+        serial = number
+        wait = (s.delay * AudioRate as f32) as int
+        age = 0
+        length = s.source == Samples and s.looping and s.duration <= 0.0 ? 0x7FFFFFFF : max((s.duration * AudioRate as f32) as int, 1)
+        if s.source == Samples and not s.looping: length = max((s.samples.frames as f32 / max(s.speed, 0.0001)) as int, 1)
+        envelope = Envelope.shaped(s.gain, s.attack, s.duration)
+        gate = Gate.opened(s.gain, s.attack, s.release, s.duration)
+        post.clear()
+        post.set(s.lowpass > 0.0 ? Lowpass : NoFilter, s.lowpass, s.lowpass_q > 0.0 ? s.lowpass_q : 0.7071)
+        let floor = s.source == Tone or s.source == Fm ? 20.0 : 30.0
+        sweep = Ramp.between(max(s.from, floor), max(s.to, floor), length)
+        osc = Oscillator(0.0)
+        modulator = Oscillator(0.0)
+        filter.clear()
+        filter.set(s.filter, s.from, s.q)
+        noise.seed(seed)
+        placing.gains = s.pan == 0.0 ? Vec2(1.0, 1.0) : pan_gains(s.pan)
+        placing.occlusion = s.occlusion
+        position = 0.0
+        if s.placed
+            wait += (s.at.distance(listener.position) / SpeedOfSound * AudioRate as f32) as int
+            placing.start(s.at, s.reach, listener)
+
+    # Where a placed sound is heard now, which its gains ease toward so a moving one never clicks.
+    fn hear(listener: *Listener)
+        placing.hear(sound.at, sound.reach, listener)
+
+    # Samples left before it ends, so the mixer can take the nearest to its end when it runs out.
+    fn left() -> int
+        return wait + length - age
+
+    # The next sample for each ear.
+    fn next() -> Vec2
+        if wait > 0
+            wait -= 1
+            return Vec2(0.0, 0.0)
+        age += 1
+        if age >= length: active = false
+        if not sound.placed: return next_dry()
+        placing.ease()
+        return placing.air(next_dry())
+
+    fn next_dry() -> Vec2
+        if sound.source == Samples: return next_sample()
+        let frequency = sweep.next()
+        var s = 0.0
+        match sound.source
+            WhiteNoise, BrownNoise
+                if age % SweepEvery == 1: filter.set(sound.filter, frequency, sound.q)
+                s = filter.next(sound.source == WhiteNoise ? noise.white() : noise.brown())
+            Tone
+                s = osc.next(sound.wave, frequency)
+            else
+                let swing = modulator.next(Sine, frequency * sound.ratio) * sound.depth
+                s = osc.next(sound.wave, max(frequency + swing, 0.0))
+        s = post.next(s * (sound.gated ? gate.next() : envelope.next()))
+        return placing.gains * s
+
+    # A painted sound at a steady gain after its fade in. A stereo one keeps its two ears and the
+    # pan leans it toward one side.
+    fn next_sample() -> Vec2
+        let b = sound.samples
+        let fade = sound.gain * min(1.0, age as f32 / max(sound.attack * AudioRate as f32, 1.0))
+        let l = b.read(position, 0) * fade
+        let r = b.channels > 1 ? b.read(position, 1) * fade : l
+        position += sound.speed
+        if position >= b.frames as f32: position -= b.frames as f32
+        return Vec2(l * placing.gains.x, r * placing.gains.y)

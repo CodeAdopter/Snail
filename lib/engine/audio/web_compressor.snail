@@ -1,0 +1,177 @@
+use config
+use math/vec2
+
+# Frames the compressor looks ahead, Chrome's fixed 6 ms, in a ring of WebCompressorRing.
+const WebCompressorRing = 1024
+const WebCompressorDivision = 32
+
+# Web Audio's DynamicsCompressorNode as Chrome runs it, the input's peak through a curve that is
+# straight to the threshold, bends over knee decibels and then turns down by ratio, a detector that
+# follows it, a gain that attacks and releases with Chrome's adaptive release, worked out every 32
+# frames, the sound itself 6 ms behind so the gain is down before a hit arrives, and the makeup
+# gain Chrome adds so the full scale stays loud. Levels in decibels, times in seconds. Its ring is
+# taken when it is set up.
+struct WebCompressor
+    threshold: f32
+    knee: f32
+    ratio: f32
+    attack: f32
+    release: f32
+    linear_threshold: f32
+    knee_threshold: f32
+    knee_threshold_db: f32
+    knee_out_db: f32
+    slope: f32
+    k: f32
+    makeup: f32
+    release_a: f32
+    release_b: f32
+    release_c: f32
+    release_d: f32
+    release_e: f32
+    detector: f32
+    gain: f32
+    max_attack_db: f32
+    envelope_rate: f32
+    wanted: f32
+    ring: *f32
+    read: int
+    write: int
+    division: int
+    shown: f32
+
+    static fn made(threshold: f32, knee: f32, ratio: f32, attack: f32, release: f32) -> WebCompressor
+        var c: WebCompressor
+        c.setup(threshold, knee, ratio, attack, release)
+        return c
+
+    fn setup(threshold_db: f32, knee_db: f32, ratio_to_one: f32, attack_seconds: f32, release_seconds: f32)
+        threshold = threshold_db
+        knee = knee_db
+        ratio = ratio_to_one
+        attack = max(attack_seconds, 0.001)
+        release = release_seconds
+        linear_threshold = db_to_linear(threshold)
+        slope = 1.0 / ratio
+        k = k_at_slope(1.0 / ratio)
+        knee_threshold_db = threshold + knee
+        knee_threshold = db_to_linear(knee_threshold_db)
+        knee_out_db = linear_to_db(knee_curve(knee_threshold, k))
+        makeup = pow(1.0 / saturate(1.0, k), 0.6)
+        let frames = AudioRate as f32 * release
+        let y1 = frames * 0.09
+        let y2 = frames * 0.16
+        let y3 = frames * 0.42
+        let y4 = frames * 0.98
+        release_a = 0.9999999999999998 * y1 + 1.8432219684323923e-16 * y2 - 1.9373394351676423e-16 * y3 + 8.824516011816245e-18 * y4
+        release_b = -1.5788320352845888 * y1 + 2.3305837032074286 * y2 - 0.9141194204840429 * y3 + 0.1623677525612032 * y4
+        release_c = 0.5334142869106424 * y1 - 1.272736789213631 * y2 + 0.9258856042207512 * y3 - 0.18656310191776226 * y4
+        release_d = 0.08783463138207234 * y1 - 0.1694162967925622 * y2 + 0.08588057951595272 * y3 - 0.00429891410546283 * y4
+        release_e = -0.042416883008123074 * y1 + 0.1115693827987602 * y2 - 0.09764676325265872 * y3 + 0.028494263462021576 * y4
+        if not ring: ring = alloc[f32](WebCompressorRing * 2)
+        for i in 0..WebCompressorRing * 2: ring[i] = 0.0
+        detector = 0.0
+        gain = 1.0
+        max_attack_db = -1.0
+        read = 0
+        write = (0.006 * AudioRate as f32) as int
+        division = 0
+        shown = 1.0
+
+    # Straight to the threshold, then bending toward threshold plus one over k.
+    fn knee_curve(x: f32, curve: f32) -> f32
+        if x < linear_threshold: return x
+        return linear_threshold + (1.0 - exp(-curve * (x - linear_threshold))) / curve
+
+    fn saturate(x: f32, curve: f32) -> f32
+        if x < knee_threshold: return knee_curve(x, curve)
+        return db_to_linear(knee_out_db + slope * (linear_to_db(x) - knee_threshold_db))
+
+    fn slope_at(x: f32, curve: f32) -> f32
+        if x < linear_threshold: return 1.0
+        let x2 = x * 1.001
+        let x_db = linear_to_db(x)
+        let x2_db = linear_to_db(x2)
+        let y_db = linear_to_db(knee_curve(x, curve))
+        let y2_db = linear_to_db(knee_curve(x2, curve))
+        return (y2_db - y_db) / (x2_db - x_db)
+
+    # The knee's k whose slope at its top is the ratio's, found as Chrome finds it.
+    fn k_at_slope(wanted_slope: f32) -> f32
+        let x = db_to_linear(threshold + knee)
+        var low: f32 = 0.1
+        var high: f32 = 10000.0
+        var guess: f32 = 5.0
+        for i in 0..15
+            if slope_at(x, guess) < wanted_slope: high = guess
+            else: low = guess
+            guess = sqrt(low * high)
+        return guess
+
+    # How fast the gain moves for the next 32 frames, toward where the detector says it should be.
+    fn plan()
+        if not_finite(detector): detector = 1.0
+        let scaled = asin(detector) / (Pi * 0.5)
+        wanted = scaled
+        var diff_db = linear_to_db(gain / scaled)
+        if scaled > gain
+            max_attack_db = -1.0
+            if not_finite(diff_db): diff_db = -1.0
+            let x = 0.25 * (clamp(diff_db, -12.0, 0.0) + 12.0)
+            let x2 = x * x
+            let frames = release_a + release_b * x + release_c * x2 + release_d * x2 * x + release_e * x2 * x2
+            envelope_rate = db_to_linear(5.0 / frames)
+        else
+            if not_finite(diff_db): diff_db = 1.0
+            if max_attack_db == -1.0 or max_attack_db < diff_db: max_attack_db = diff_db
+            let x = 0.25 / max(0.5, max_attack_db)
+            envelope_rate = 1.0 - pow(x, 1.0 / (attack * AudioRate as f32))
+
+    # One frame in, the frame from 6 ms ago out, turned down as it needs.
+    fn process(l: f32, r: f32) -> Vec2
+        if division == 0: plan()
+        division = (division + 1) % WebCompressorDivision
+        ring[write * 2] = l
+        ring[write * 2 + 1] = r
+        let level = max(abs(l), abs(r))
+        let shaped = saturate(level, k)
+        let attenuation = level <= 0.0001 ? 1.0 : shaped / level
+        let attenuation_db = max(2.0, -linear_to_db(attenuation))
+        let sat_rate = db_to_linear(attenuation_db / (0.0025 * AudioRate as f32)) - 1.0
+        detector += (attenuation - detector) * (attenuation > detector ? sat_rate : 1.0)
+        detector = min(1.0, detector)
+        if not_finite(detector): detector = 1.0
+        if envelope_rate < 1.0: gain += (wanted - gain) * envelope_rate
+        else: gain = min(1.0, gain * envelope_rate)
+        let warped = sin(Pi * 0.5 * gain)
+        shown = warped
+        let total = makeup * warped
+        let out = Vec2(ring[read * 2] * total, ring[read * 2 + 1] * total)
+        read = (read + 1) % WebCompressorRing
+        write = (write + 1) % WebCompressorRing
+        return out
+
+    fn free_all()
+        free(ring)
+        ring = null
+
+    # How far it is turning the sound down now, in decibels.
+    fn reduction_db() -> f32
+        return linear_to_db(shown)
+
+    # A block of interleaved left and right samples in place.
+    fn process_all(samples: []f32)
+        for f in 0..samples.len as int / 2
+            let v = process(samples[f * 2], samples[f * 2 + 1])
+            samples[f * 2] = v.x
+            samples[f * 2 + 1] = v.y
+
+fn db_to_linear(db: f32) -> f32
+    return pow(10.0, 0.05 * db)
+
+fn linear_to_db(x: f32) -> f32
+    if x <= 0.0: return -1000.0
+    return 20.0 * log10(x)
+
+fn not_finite(x: f32) -> bool
+    return x != x or abs(x) > 3.4e38

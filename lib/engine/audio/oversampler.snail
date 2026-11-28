@@ -1,0 +1,72 @@
+use math/scalar
+
+# Chrome's kernels for a WaveShaperNode's 2x oversampling: a Blackman windowed sinc of 128 taps
+# placing a sample half way between each pair, and a half band of 256 taps bringing the shaped
+# sound back down, of which only the odd taps and the middle are not zero.
+const UpsampleTaps = 128
+const DownsampleTaps = 256
+# Frames the two together delay what passes through, as Chrome's do.
+const OversampleLatency = 128
+
+var upsample_kernel: [UpsampleTaps]f32
+var downsample_kernel: [DownsampleTaps / 2]f32
+
+init
+    let a0 = 0.5 * (1.0 - 0.16)
+    let a1 = 0.5
+    let a2 = 0.5 * 0.16
+    for i in 0..UpsampleTaps
+        let s = Pi * (i as f64 - (UpsampleTaps / 2) as f64 + 0.5)
+        let sinc = s == 0.0 ? 1.0 : sin(s) / s
+        let x = (i as f64 + 0.5) / UpsampleTaps as f64
+        let window = a0 - a1 * cos(Tau * x) + a2 * cos(Tau * 2.0 * x)
+        upsample_kernel[i] = (sinc * window) as f32
+    var i = 1
+    while i < DownsampleTaps
+        let s = 0.5 * Pi * (i - DownsampleTaps / 2) as f64
+        let sinc = (s == 0.0 ? 1.0 : sin(s) / s) * 0.5
+        let x = i as f64 / DownsampleTaps as f64
+        let window = a0 - a1 * cos(Tau * x) + a2 * cos(Tau * 2.0 * x)
+        downsample_kernel[(i - 1) / 2] = (sinc * window) as f32
+        i += 2
+
+# One ear of a shaper run at twice the rate: its last inputs, then its curve's answers at the
+# doubled rate, the odd ones and the even ones, each in a ring.
+struct Oversampler
+    input: [UpsampleTaps]f32
+    odd: [DownsampleTaps / 2]f32
+    even: [UpsampleTaps]f32
+    at: int
+
+    fn clear()
+        for i in 0..UpsampleTaps
+            input[i] = 0.0
+            even[i] = 0.0
+        for i in 0..DownsampleTaps / 2: odd[i] = 0.0
+        at = 0
+
+    # One sample in, up to two, each through the curve, and back down to one.
+    fn next(x: f32, curve: []f32) -> f32
+        let mask = UpsampleTaps - 1
+        input[at] = x
+        var o: f32 = 0.0
+        for j in 0..UpsampleTaps: o += upsample_kernel[j] * input[(at - j) & mask]
+        let e = input[(at - UpsampleTaps / 2) & mask]
+        var y: f32 = 0.0
+        for j in 0..DownsampleTaps / 2: y += downsample_kernel[j] * odd[(at - 1 - j) & mask]
+        even[at] = shape_curve(curve, e)
+        odd[at] = shape_curve(curve, o)
+        y += 0.5 * even[(at - UpsampleTaps / 2) & mask]
+        at = (at + 1) & mask
+        return y
+
+# Reads a WaveShaperNode's curve at x, minus 1 at its first point and 1 at its last, between points.
+fn shape_curve(c: []f32, x: f32) -> f32
+    let last = c.len as int - 1
+    if last < 0: return x
+    let at = 0.5 * (x as f64 + 1.0) * last as f64
+    if at < 0.0: return c[0]
+    if at >= last as f64: return c[last]
+    let i = at as int
+    let t = at - i as f64
+    return ((1.0 - t) * c[i] as f64 + t * c[i + 1] as f64) as f32

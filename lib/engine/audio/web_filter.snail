@@ -1,0 +1,155 @@
+use config
+use math/vec2d
+
+# Web Audio's BiquadFilterNode types. Unlike Biquad's, a low or high pass takes its Q in decibels,
+# as the spec defines them, so a ported sound keeps its numbers.
+enum WebFilter: u8
+    WebLowpass
+    WebHighpass
+    WebBandpass
+    WebLowshelf
+    WebHighshelf
+    WebPeaking
+    WebNotch
+    WebAllpass
+
+# A Web Audio biquad, its coefficients from the spec's formulas worked in f64 as Chrome works them,
+# and a memory for each ear, so a stereo sound is filtered in both. Frequency is held between 0 and
+# half the sample rate.
+struct WebBiquad
+    b0: f64
+    b1: f64
+    b2: f64
+    a1: f64
+    a2: f64
+    x1: Vec2d
+    x2: Vec2d
+    y1: Vec2d
+    y2: Vec2d
+
+    fn set(kind: WebFilter, frequency: f64, q: f64, gain: f64)
+        let nyquist = AudioRate as f64 * 0.5
+        let f = clamp(frequency, 0.0, nyquist) / nyquist
+        if f <= 0.0 or f >= 1.0
+            edge(kind, f)
+            return
+        let w = Pi * f
+        let c = cos(w)
+        let s = sin(w)
+        let big = pow(10.0, gain / 40.0)
+        var n0 = 1.0
+        var n1 = 0.0
+        var n2 = 0.0
+        var d0 = 1.0
+        var d1 = 0.0
+        var d2 = 0.0
+        match kind
+            WebLowpass, WebHighpass
+                let alpha = s / (2.0 * pow(10.0, q / 20.0))
+                let k = kind == WebLowpass ? (1.0 - c) * 0.5 : (1.0 + c) * 0.5
+                n0 = k
+                n1 = kind == WebLowpass ? 1.0 - c : -(1.0 + c)
+                n2 = k
+                d0 = 1.0 + alpha
+                d1 = -2.0 * c
+                d2 = 1.0 - alpha
+            WebBandpass, WebNotch, WebAllpass
+                if q <= 0.0
+                    b1 = 0.0
+                    b2 = 0.0
+                    a1 = 0.0
+                    a2 = 0.0
+                    b0 = kind == WebBandpass ? 1.0 : kind == WebNotch ? 0.0 : -1.0
+                    return
+                let alpha = s / (2.0 * q)
+                d0 = 1.0 + alpha
+                d1 = -2.0 * c
+                d2 = 1.0 - alpha
+                match kind
+                    WebBandpass
+                        n0 = alpha
+                        n2 = -alpha
+                    WebNotch
+                        n0 = 1.0
+                        n1 = -2.0 * c
+                        n2 = 1.0
+                    else
+                        n0 = 1.0 - alpha
+                        n1 = -2.0 * c
+                        n2 = 1.0 + alpha
+            WebPeaking
+                let alpha = s / (2.0 * max(q, 0.0001))
+                n0 = 1.0 + alpha * big
+                n1 = -2.0 * c
+                n2 = 1.0 - alpha * big
+                d0 = 1.0 + alpha / big
+                d1 = -2.0 * c
+                d2 = 1.0 - alpha / big
+            else
+                let alpha = s * 0.5 * sqrt(2.0)
+                let root = 2.0 * sqrt(big) * alpha
+                if kind == WebLowshelf
+                    n0 = big * ((big + 1.0) - (big - 1.0) * c + root)
+                    n1 = 2.0 * big * ((big - 1.0) - (big + 1.0) * c)
+                    n2 = big * ((big + 1.0) - (big - 1.0) * c - root)
+                    d0 = (big + 1.0) + (big - 1.0) * c + root
+                    d1 = -2.0 * ((big - 1.0) + (big + 1.0) * c)
+                    d2 = (big + 1.0) + (big - 1.0) * c - root
+                else
+                    n0 = big * ((big + 1.0) + (big - 1.0) * c + root)
+                    n1 = -2.0 * big * ((big - 1.0) + (big + 1.0) * c)
+                    n2 = big * ((big + 1.0) + (big - 1.0) * c - root)
+                    d0 = (big + 1.0) - (big - 1.0) * c + root
+                    d1 = 2.0 * ((big - 1.0) - (big + 1.0) * c)
+                    d2 = (big + 1.0) - (big - 1.0) * c - root
+        b0 = n0 / d0
+        b1 = n1 / d0
+        b2 = n2 / d0
+        a1 = d1 / d0
+        a2 = d2 / d0
+
+    # At 0 Hz or at half the sample rate the formulas break down, and Chrome passes all or nothing.
+    fn edge(kind: WebFilter, f: f64)
+        b1 = 0.0
+        b2 = 0.0
+        a1 = 0.0
+        a2 = 0.0
+        let top = f >= 1.0
+        match kind
+            WebLowpass: b0 = top ? 1.0 : 0.0
+            WebHighpass: b0 = top ? 0.0 : 1.0
+            WebBandpass: b0 = 0.0
+            WebNotch, WebAllpass: b0 = 1.0
+            else: b0 = 1.0
+
+    fn clear()
+        x1 = Vec2d(0.0, 0.0)
+        x2 = Vec2d(0.0, 0.0)
+        y1 = Vec2d(0.0, 0.0)
+        y2 = Vec2d(0.0, 0.0)
+
+    # One sample through the left ear's memory.
+    fn left(x: f64) -> f64
+        let y = b0 * x + b1 * x1.x + b2 * x2.x - a1 * y1.x - a2 * y2.x
+        x2.x = x1.x
+        x1.x = x
+        y2.x = y1.x
+        y1.x = y
+        return y
+
+    fn right(x: f64) -> f64
+        let y = b0 * x + b1 * x1.y + b2 * x2.y - a1 * y1.y - a2 * y2.y
+        x2.y = x1.y
+        x1.y = x
+        y2.y = y1.y
+        y1.y = y
+        return y
+
+    # How much it passes at a frequency, for tests.
+    fn response(frequency: f64) -> f64
+        let w = Tau * frequency / AudioRate as f64
+        let re_top = b0 + b1 * cos(w) + b2 * cos(2.0 * w)
+        let im_top = -(b1 * sin(w) + b2 * sin(2.0 * w))
+        let re_bottom = 1.0 + a1 * cos(w) + a2 * cos(2.0 * w)
+        let im_bottom = -(a1 * sin(w) + a2 * sin(2.0 * w))
+        return sqrt((re_top * re_top + im_top * im_top) / (re_bottom * re_bottom + im_bottom * im_bottom))

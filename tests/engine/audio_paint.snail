@@ -1,0 +1,96 @@
+use engine/audio/mixer
+
+const Rate = 48000
+
+# A loop of raindrops painted from grains, rate ticks a second in each ear, each at
+# its own pitch and weight, brought to a quiet loudness.
+fn patter(b: *SampleBuffer, noise: *NoiseSource, rate: f32)
+    var rng: Rng
+    rng.seed(17)
+    for channel in 0..2
+        let ticks = (rate * b.frames as f32 / Rate as f32) as int
+        for k in 0..ticks
+            let at = (rng.float() * b.frames as f32) as int
+            let pitch = 2000.0 * pow(4.0, rng.float())
+            b.grain(channel, at, pitch, rng.range(1.0, 3.0), rng.range(0.002, 0.008), pow(rng.float(), 1.8), 0.0, noise)
+    b.normalize(0.05, 0.95)
+
+fn main()
+    var noise: NoiseSource
+    noise.seed(5)
+
+    var one: SampleBuffer
+    one.init(0.1, 1)
+    one.grain(0, 100, 3000.0, 4.0, 0.004, 1.0, 0.0, &noise)
+    var crossings = 0
+    var early = 0.0
+    var late = 0.0
+    for f in 101..one.frames
+        if one.at(f - 1, 0) < 0.0 and one.at(f, 0) >= 0.0: crossings += 1
+    for f in 100..100 + 192: early = max(early, abs(one.at(f, 0)))
+    for f in 100 + 576..100 + 768: late = max(late, abs(one.at(f, 0)))
+    print("a 3 kHz grain rings near its pitch {crossings > 60 and crossings < 130}, fading by e every 4 ms {late < early * 0.1}")
+
+    var wrapped: SampleBuffer
+    wrapped.init(0.05, 1)
+    wrapped.grain(0, wrapped.frames - 50, 2000.0, 2.0, 0.003, 1.0, 0.0, &noise)
+    var start_energy = 0.0
+    for f in 0..200: start_energy += wrapped.at(f, 0) * wrapped.at(f, 0)
+    print("a grain painted at the end goes on at the start {start_energy > 0.001}")
+
+    var rain: SampleBuffer
+    rain.init(1.0, 2)
+    patter(&rain, &noise, 600.0)
+    var differ = 0
+    for f in 0..rain.frames
+        if rain.at(f, 0) != rain.at(f, 1): differ += 1
+    print("rain loop loudness {rain.rms():.4}, its two ears differ {differ > rain.frames / 2}")
+
+    var tick: SampleBuffer
+    tick.init(0.2, 1)
+    for f in 0..tick.frames: tick.data[f] = sin(f as f32 * 0.05) * 0.5
+    var m: Mixer
+    m.init(1)
+    m.compressing = false
+    m.reverb_level = 0.0
+    m.volume = 1.0
+    m.master.value = 1.0
+    var clip = Sound.clip(&tick)
+    clip.attack = 0.0
+    m.play(clip)
+    var out = alloc[f32](Rate * 4 * 2)
+    m.render(out[0..(Rate / 2) * 2])
+    var exact = true
+    for f in 10..tick.frames - 1
+        if abs(out[f * 2] - tick.data[f]) > 0.000001: exact = false
+    print("a clip plays back sample for sample {exact}, then stops {m.active_voices() == 0}")
+
+    var fast = Sound.clip(&tick)
+    fast.speed = 2.0
+    m.play(fast)
+    m.render(out[0..(tick.frames / 2 + 10) * 2])
+    print("at double speed it ends in half the time {m.active_voices() == 0}")
+
+    m.play(Sound.loop(&tick, 0.5))
+    m.render(out[0..(Rate * 4 / 10) * 2])
+    let looping = m.active_voices()
+    m.render(out[0..(Rate * 2 / 10) * 2])
+    print("a loop keeps going for its duration {looping == 1}, then stops {m.active_voices() == 0}")
+    let forever = m.play(Sound.loop(&tick, 0.0))
+    m.render(out[0..(Rate * 3) * 2])
+    print("a loop with no duration plays until stopped {m.playing(forever)}")
+    m.stop(forever)
+    print("stopped {not m.playing(forever)}")
+
+    let shower = m.add_bed(Bed.painted(&rain))
+    m.beds[shower].level.target = 1.0
+    m.render(out[0..(Rate * 2) * 2])
+    var heard = 0.0
+    for f in Rate..Rate * 2: heard += out[f * 2] * out[f * 2]
+    print("the rain bed eases in and plays its loop {abs(sqrt(heard / Rate as f32) - rain.rms()) < 0.02}")
+    free(out)
+    m.free_all()
+    one.free_all()
+    wrapped.free_all()
+    rain.free_all()
+    tick.free_all()

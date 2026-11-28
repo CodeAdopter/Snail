@@ -1,0 +1,99 @@
+use platform/fail
+use math/color
+use gpu/gpu_timer
+use gpu/coarse_shading
+use config
+
+# The GPU device, and the window it presents to when there is one. Tests open one headless and
+# draw into textures. A hidden window's frames go into a stand-in of its size and format, and none
+# reaches the screen.
+struct Gpu
+    device: *SDL_GPUDevice
+    window: *SDL_Window
+    swapchain_format: SDL_GPUTextureFormat
+    hidden: bool
+    stand_in: *SDL_GPUTexture
+    stand_in_width: int
+    stand_in_height: int
+    reload: *ShaderReload
+    timer: *GpuTimer
+    aside: *PipelineAside
+    aside_on: bool
+    coarse: CoarseShading
+    hot_reload: bool = ShaderHotReload
+
+    fn open(window_handle: *SDL_Window, debug: bool)
+        open_headless(debug)
+        window = window_handle
+        if not SDL_ClaimWindowForGPUDevice(device, window): fail_sdl("SDL_ClaimWindowForGPUDevice")
+        swapchain_format = SDL_GetGPUSwapchainTextureFormat(device, window)
+
+    fn open_headless(debug: bool)
+        device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_DXIL, debug, null)
+        if not device: fail_sdl("SDL_CreateGPUDevice")
+        coarse.open(device)
+
+    fn close()
+        if aside
+            aside.close()
+            free(aside)
+            aside = null
+        SDL_WaitForGPUIdle(device)
+        if timer
+            timer.collect()
+            timer.close()
+            free(timer)
+            timer = null
+        if reload
+            reload.free_all()
+            free(reload)
+            reload = null
+        if stand_in
+            SDL_ReleaseGPUTexture(device, stand_in)
+            stand_in = null
+        if window: SDL_ReleaseWindowFromGPUDevice(device, window)
+        SDL_DestroyGPUDevice(device)
+        device = null
+
+    fn wait()
+        SDL_WaitForGPUIdle(device)
+
+    # Times the GPU's work on every frame from now on, each part named by Frame.lap.
+    fn start_timing()
+        if timer: return
+        timer = alloc[GpuTimer](1)
+        timer.open(device)
+
+    # Times the GPU's work for a game to steer by, printing no report, unless it is timed already.
+    fn start_quiet_timing()
+        if timer: return
+        start_timing()
+        timer.quiet = true
+
+    fn driver() -> cstr
+        return SDL_GetGPUDeviceDriver(device)
+
+    # The graphics card's name as its driver gives it, empty when it gives none
+    fn device_name() -> str
+        return str(SDL_GetStringProperty(SDL_GetGPUDeviceProperties(device), SDL_PROP_GPU_DEVICE_NAME_STRING, ""))
+
+    fn shader(code: ShaderCode) -> *SDL_GPUShader
+        var info: SDL_GPUShaderCreateInfo
+        info.code_size = code.dxil.len as u64
+        info.code = code.dxil.ptr
+        info.entrypoint = code.entry
+        info.format = SDL_GPU_SHADERFORMAT_DXIL
+        info.stage = code.stage == 0 ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT
+        info.num_samplers = code.samplers
+        info.num_storage_textures = code.storage_textures
+        info.num_storage_buffers = code.storage_buffers
+        info.num_uniform_buffers = code.uniform_buffers
+        let made = SDL_CreateGPUShader(device, &info)
+        if not made: fail_sdl("SDL_CreateGPUShader")
+        return made
+
+    fn release_shader(s: *SDL_GPUShader)
+        SDL_ReleaseGPUShader(device, s)
+
+fn sdl_color(c: Color) -> SDL_FColor
+    return SDL_FColor(c.r, c.g, c.b, c.a)

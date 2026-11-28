@@ -1,0 +1,147 @@
+use gpu/pipeline
+
+struct Texture
+    handle: *SDL_GPUTexture
+    width: int
+    height: int
+    format: SDL_GPUTextureFormat
+
+extend Gpu
+    # A multisampled texture can be drawn into but not sampled, so it is resolved into a plain one.
+    fn make_texture(width: int, height: int, format: SDL_GPUTextureFormat, usage: SDL_GPUTextureUsageFlags, samples: int = 1) -> Texture
+        let info = SDL_GPUTextureCreateInfo(type: SDL_GPU_TEXTURETYPE_2D, format: format, usage: usage, width: width as u32, height: height as u32, layer_count_or_depth: 1, num_levels: 1, sample_count: sample_count(samples))
+        let made = SDL_CreateGPUTexture(device, &info)
+        if not made: fail_sdl("SDL_CreateGPUTexture")
+        return Texture(made, width, height, format)
+
+    # A volume to draw into a slice at a time and sample from afterwards.
+    fn volume_texture(width: int, height: int, depth: int, format: SDL_GPUTextureFormat) -> Texture
+        let info = SDL_GPUTextureCreateInfo(type: SDL_GPU_TEXTURETYPE_3D, format: format, usage: SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, width: width as u32, height: height as u32, layer_count_or_depth: depth as u32, num_levels: 1, sample_count: SDL_GPU_SAMPLECOUNT_1)
+        let made = SDL_CreateGPUTexture(device, &info)
+        if not made: fail_sdl("SDL_CreateGPUTexture")
+        return Texture(made, width, height, format)
+
+    # A texture to draw into and sample from afterwards.
+    fn render_target(width: int, height: int, format: SDL_GPUTextureFormat) -> Texture
+        return make_texture(width, height, format, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER)
+
+    # A render target with a chain of ever smaller mip levels, down to about 4 pixels or levels at
+    # most, filled from the top level with SDL_GenerateMipmapsForGPUTexture.
+    fn mipped_target(width: int, height: int, format: SDL_GPUTextureFormat, levels: int = 7) -> Texture
+        var count = 1
+        while count < levels and (max(width, height) >> count) > 4: count += 1
+        let info = SDL_GPUTextureCreateInfo(type: SDL_GPU_TEXTURETYPE_2D, format: format, usage: SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, width: width as u32, height: height as u32, layer_count_or_depth: 1, num_levels: count as u32, sample_count: SDL_GPU_SAMPLECOUNT_1)
+        let made = SDL_CreateGPUTexture(device, &info)
+        if not made: fail_sdl("SDL_CreateGPUTexture")
+        return Texture(made, width, height, format)
+
+    # A render target with every smaller level down to one pixel, filled from the top level with
+    # SDL_GenerateMipmapsForGPUTexture as WebGL's generateMipmap fills one.
+    fn mip_chain_target(width: int, height: int, format: SDL_GPUTextureFormat) -> Texture
+        var levels = 1
+        while (1 << levels) <= max(width, height): levels += 1
+        let info = SDL_GPUTextureCreateInfo(type: SDL_GPU_TEXTURETYPE_2D, format: format, usage: SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, width: width as u32, height: height as u32, layer_count_or_depth: 1, num_levels: levels as u32, sample_count: SDL_GPU_SAMPLECOUNT_1)
+        let made = SDL_CreateGPUTexture(device, &info)
+        if not made: fail_sdl("SDL_CreateGPUTexture")
+        return Texture(made, width, height, format)
+
+    # Drawn into several samples a pixel for smooth edges, then resolved into a render target.
+    fn multisample_target(width: int, height: int, format: SDL_GPUTextureFormat, samples: int) -> Texture
+        return make_texture(width, height, format, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, samples)
+
+    # The most samples a pixel, of 2, 4 and 8 up to most, that a target of format and its depth can
+    # both be drawn with, else 1
+    fn most_samples(format: SDL_GPUTextureFormat, most: int) -> int
+        var n = 1
+        for k in [2, 4, 8]
+            if k > most: break
+            let count = sample_count(k)
+            if not SDL_GPUTextureSupportsSampleCount(device, format, count) or not SDL_GPUTextureSupportsSampleCount(device, DepthFormat, count): break
+            n = k
+        return n
+
+    fn depth_target(width: int, height: int, samples: int = 1) -> Texture
+        let usage = samples > 1 ? SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET : SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER
+        return make_texture(width, height, DepthFormat, usage, samples)
+
+    # Remade at the new size when the window changed, so a depth target always matches what it draws with.
+    fn fit_depth(t: *Texture, width: int, height: int)
+        if t.handle and t.width == width and t.height == height: return
+        if t.handle: release_texture(t)
+        *t = depth_target(width, height)
+
+    # Four bytes a pixel, rows from the top.
+    fn texture_rgba8(width: int, height: int, pixels: *u8) -> Texture
+        return texture_from(width, height, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 4, pixels)
+
+    # One half float a pixel, rows from the top.
+    fn texture_r16f(width: int, height: int, halves: *u16) -> Texture
+        return texture_from(width, height, SDL_GPU_TEXTUREFORMAT_R16_FLOAT, 2, halves as *u8)
+
+    # A texture to sample filled with pixels of so many bytes, rows from the top.
+    fn texture_from(width: int, height: int, format: SDL_GPUTextureFormat, pixel_bytes: int, pixels: *u8) -> Texture
+        var t = make_texture(width, height, format, SDL_GPU_TEXTUREUSAGE_SAMPLER)
+        let size = (width * height * pixel_bytes) as u32
+        let staging_info = SDL_GPUTransferBufferCreateInfo(usage: SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, size: size)
+        let staging = SDL_CreateGPUTransferBuffer(device, &staging_info)
+        let mapped = SDL_MapGPUTransferBuffer(device, staging, false) as *u8
+        copy(mapped, pixels, size)
+        SDL_UnmapGPUTransferBuffer(device, staging)
+        let cmd = SDL_AcquireGPUCommandBuffer(device)
+        let pass = SDL_BeginGPUCopyPass(cmd)
+        let from = SDL_GPUTextureTransferInfo(transfer_buffer: staging)
+        let to = SDL_GPUTextureRegion(texture: t.handle, w: width as u32, h: height as u32, d: 1)
+        SDL_UploadToGPUTexture(pass, &from, &to, false)
+        SDL_EndGPUCopyPass(pass)
+        if not SDL_SubmitGPUCommandBuffer(cmd): fail_sdl("SDL_SubmitGPUCommandBuffer")
+        SDL_ReleaseGPUTransferBuffer(device, staging)
+        return t
+
+    # A texture to sample filled as texture_from fills one, with every smaller level of it made down
+    # to one pixel, so it can be sampled blurred.
+    fn texture_mipped(width: int, height: int, format: SDL_GPUTextureFormat, pixel_bytes: int, pixels: *u8) -> Texture
+        var levels = 1
+        while (1 << levels) <= max(width, height): levels += 1
+        let info = SDL_GPUTextureCreateInfo(type: SDL_GPU_TEXTURETYPE_2D, format: format, usage: SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, width: width as u32, height: height as u32, layer_count_or_depth: 1, num_levels: levels as u32, sample_count: SDL_GPU_SAMPLECOUNT_1)
+        let made = SDL_CreateGPUTexture(device, &info)
+        if not made: fail_sdl("SDL_CreateGPUTexture")
+        let size = (width * height * pixel_bytes) as u32
+        let staging_info = SDL_GPUTransferBufferCreateInfo(usage: SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, size: size)
+        let staging = SDL_CreateGPUTransferBuffer(device, &staging_info)
+        let mapped = SDL_MapGPUTransferBuffer(device, staging, false) as *u8
+        copy(mapped, pixels, size)
+        SDL_UnmapGPUTransferBuffer(device, staging)
+        let cmd = SDL_AcquireGPUCommandBuffer(device)
+        let pass = SDL_BeginGPUCopyPass(cmd)
+        let from = SDL_GPUTextureTransferInfo(transfer_buffer: staging)
+        let to = SDL_GPUTextureRegion(texture: made, w: width as u32, h: height as u32, d: 1)
+        SDL_UploadToGPUTexture(pass, &from, &to, false)
+        SDL_EndGPUCopyPass(pass)
+        SDL_GenerateMipmapsForGPUTexture(cmd, made)
+        if not SDL_SubmitGPUCommandBuffer(cmd): fail_sdl("SDL_SubmitGPUCommandBuffer")
+        SDL_ReleaseGPUTransferBuffer(device, staging)
+        return Texture(made, width, height, format)
+
+    fn release_texture(t: *Texture)
+        SDL_ReleaseGPUTexture(device, t.handle)
+        t.handle = null
+
+    fn sampler(linear: bool, repeat: bool) -> *SDL_GPUSampler
+        let filter = linear ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST
+        let address = repeat ? SDL_GPU_SAMPLERADDRESSMODE_REPEAT : SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE
+        let info = SDL_GPUSamplerCreateInfo(min_filter: filter, mag_filter: filter, mipmap_mode: linear ? SDL_GPU_SAMPLERMIPMAPMODE_LINEAR : SDL_GPU_SAMPLERMIPMAPMODE_NEAREST, address_mode_u: address, address_mode_v: address, address_mode_w: address, max_lod: 1000.0)
+        let made = SDL_CreateGPUSampler(device, &info)
+        if not made: fail_sdl("SDL_CreateGPUSampler")
+        return made
+
+    # A linear sampler clamped at the edges that reads its mip levels along a slant up to k times, as a
+    # texture's anisotropy.
+    fn sampler_aniso(k: f32) -> *SDL_GPUSampler
+        let address = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE
+        let info = SDL_GPUSamplerCreateInfo(min_filter: SDL_GPU_FILTER_LINEAR, mag_filter: SDL_GPU_FILTER_LINEAR, mipmap_mode: SDL_GPU_SAMPLERMIPMAPMODE_LINEAR, address_mode_u: address, address_mode_v: address, address_mode_w: address, max_anisotropy: k, enable_anisotropy: true, max_lod: 1000.0)
+        let made = SDL_CreateGPUSampler(device, &info)
+        if not made: fail_sdl("SDL_CreateGPUSampler")
+        return made
+
+    fn release_sampler(s: *SDL_GPUSampler)
+        SDL_ReleaseGPUSampler(device, s)

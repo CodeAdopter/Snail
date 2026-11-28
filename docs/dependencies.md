@@ -11,7 +11,7 @@ remaining non-Snail file exists.
 | Windows 10 or 11, or Linux, on x86-64 | everything | The compiler's system interface (`lib/base/c/sys.h`) has a Win32 and a POSIX side, and generated programs target x86-64. macOS and ARM64 are on the roadmap. |
 | clang 19 or later (LLVM) | building any program, including `snailc` | Snail compiles to C; clang turns that C into machine code. The generated C uses `#embed`, `__builtin_ctzg` and clang vector extensions. `lld` (shipped with LLVM) links debug builds, and `llvm-objdump`/`llvm-symbolizer` serve `snailc size` and `tools/profile`. |
 | Windows SDK (Windows) or the C library's headers (Linux) | building any program | Provides the C runtime headers (`stdio.h`, `stdlib.h`, ...) and libraries that generated programs include and link against. On Windows they come with Visual Studio or the Visual Studio Build Tools; on Linux with glibc's development package (`libc6-dev`). |
-| DXC | only programs that call `shader()` (Windows only) | Compiles HLSL. The Windows SDK includes a copy; `dxc =`, `--dxc` or `SNAIL_DXC` select another. |
+| DXC | only programs that call `shader()` (Windows only) | Compiles HLSL. The Windows SDK includes a copy; `dxc =`, `--dxc` or `SNAIL_DXC` select another. `lib/engine` ships its own (below). |
 | NVIDIA driver | only running programs that use `lib/cuda` | `lib/cuda` loads the CUDA driver library (`nvcuda.dll`, `libcuda.so.1`) at run time to run GPU code. Building needs no CUDA toolkit; without a driver the program finds no GPU. |
 
 No other runtime, package manager or scripting language is needed to build, test or install
@@ -99,11 +99,35 @@ using it builds and runs with nothing else installed. `sdl3.snail`, the bindings
 
 `tests/bind/demo.h` is a small C header the bind suite generates bindings for.
 
+### `lib/engine`
+
+The engine library is Snail but for these files (see `docs/engine.md`):
+
+- `shaders/*.hlsl` and `*.hlsli`: the shaders the renderer and the UI draw with. SDL's GPU API runs
+  compiled shaders only, written for the GPU in its own language; `shader()` compiles them with DXC
+  as the program builds. The layouts both sides share are written from Snail by `@hlsl`.
+- `vendor/dxc`: DXC 1.9 (`dxc.exe`, `dxcompiler.dll`, `dxil.dll`) with its licenses, named by the
+  library's `library.toml`, so the engine's shaders build the same whichever Windows SDK is
+  installed.
+- `vendor/music`: stb_vorbis and dr_mp3, the Ogg Vorbis and MP3 decoders the music streams through,
+  with `music_codecs.c`, which compiles both into one object, and the prebuilt
+  `lib/music_codecs.lib`. Writing the decoders again in Snail would mean following both formats'
+  specifications to the bit; `vendor/music/README.md` gives the two commands that rebuild the
+  library.
+- `desktop/c/desktop_crash.h`: the crash report, which catches a crash, an abort or a hang, writes
+  a minidump and every thread's stack, and so has to run where the program's own state may be
+  broken: on Win32's unhandled exception filter and a watcher thread, allocating nothing.
+- `assets/fonts`: Latin subsets of Zen Kaku Gothic New, under the SIL Open Font License
+  (`OFL-zenkakugothicnew.txt`), embedded for the overlay's text. `ui/font.txt` is the pixel font's
+  glyphs drawn as text.
+
 ### Test data
 
 `tests/library/shapes/include/cshapes.h` is a C header that the C-interop tests bind to.
 `tests/cuda/kernels.c` holds plain C kernels that the `lib/cuda` tests compile to PTX with clang.
-The `.hlsl` and `.hlsli` files under `tests/` are shaders for the `shader()` and `@hlsl` tests.
+The `.hlsl` and `.hlsli` files under `tests/` are shaders for the `shader()` and `@hlsl` tests and
+the `lib/engine` tests. `tests/engine/fonts` holds Zen Kaku Gothic New and Bangers, under the SIL
+Open Font License, for the text and layout tests.
 
 ### Configuration files
 

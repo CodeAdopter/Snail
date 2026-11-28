@@ -1,0 +1,134 @@
+use platform/files
+use core/text
+
+# Compiles a shader's HLSL file again with the DXC that built it, the way snailc does, into out.
+# Gives false when it does not compile, after printing why unless quiet. The DXIL in out was read
+# from a file, so give it back with free_file.
+fn compile_shader(code: ShaderCode, out: *ShaderCode, quiet: bool) -> bool
+    var dxil_path: [512]u8
+    var listing_path: [512]u8
+    let base = str(SDL_GetBasePath())
+    let dxil_name = format(&dxil_path, "{base}reload.dxil")
+    let listing_name = format(&listing_path, "{base}reload.txt")
+    if not run_dxc(code, dxil_name.ptr as cstr, listing_name.ptr as cstr, quiet): return false
+    *out = code
+    let listing = read_file(listing_name.ptr as cstr)
+    let counted = count_resources(str(listing), out, quiet)
+    free_file(listing)
+    if not counted: return false
+    out.dxil = read_file(dxil_name.ptr as cstr)
+    return out.dxil.len > 0
+
+fn run_dxc(code: ShaderCode, dxil_path: cstr, listing_path: cstr, quiet: bool) -> bool
+    let profile: cstr = code.stage == 0 ? "vs_6_0" : code.stage == 1 ? "ps_6_0" : "cs_6_0"
+    var args: [25]cstr
+    var n = 0
+    let head: [7]cstr = [code.compiler, "-T", profile, "-E", code.entry, "-HV", "2021"]
+    for a in head
+        args[n] = a
+        n += 1
+    # the folders the program's libraries sit in, as snailc gave them, so an include such as
+    # engine/shaders/x.hlsli is found
+    var folders: [2048]u8
+    let named = str(code.includes)
+    let len = min(named.len, 2047)
+    var start = 0
+    for i in 0..len + 1
+        if i < len and named[i] != ';'
+            folders[i] = named[i]
+            continue
+        folders[i] = 0
+        if i > start and n + 8 < 25
+            let folder = &folders[start]
+            args[n] = "-I"
+            args[n + 1] = folder as cstr
+            n += 2
+        start = i + 1
+    let tail: [6]cstr = ["-Fo", dxil_path, "-Fc", listing_path, code.source, null]
+    for a in tail
+        args[n] = a
+        n += 1
+    let props = SDL_CreateProperties()
+    SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, &args[0])
+    SDL_SetNumberProperty(props, SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER, SDL_PROCESS_STDIO_APP as i64)
+    SDL_SetBooleanProperty(props, SDL_PROP_PROCESS_CREATE_STDERR_TO_STDOUT_BOOLEAN, true)
+    let process = SDL_CreateProcessWithProperties(props)
+    SDL_DestroyProperties(props)
+    if not process
+        if not quiet: print("shader reload: cannot run {code.compiler}")
+        return false
+    var size: u64 = 0
+    var exit_code: int = 0
+    let output = SDL_ReadProcess(process, &size, &exit_code) as *u8
+    SDL_DestroyProcess(process)
+    if exit_code != 0 and output and not quiet: print("shader reload: {code.source} {code.entry} does not compile\n{trim(str(output[0..size]))}")
+    if output: SDL_free(output)
+    return exit_code == 0
+
+# The register space SDL binds a resource of this kind in for a shader of the stage, as snailc
+# checks when it builds. A resource anywhere else is in no root signature SDL makes, and the driver
+# refuses the pipeline without naming the shader or the resource.
+fn sdl_space(stage: u32, kind: str) -> int
+    if kind == "cbuffer": return stage == 0 ? 1 : stage == 1 ? 3 : 2
+    if kind == "UAV": return stage == 2 ? 1 : -1
+    return stage == 1 ? 2 : 0
+
+# The space in a binding of DXC's listing, such as cb0,space3, or 0 when it names none.
+fn bound_space(bind: str) -> int
+    let at = find(bind, ",space")
+    if at < 0: return 0
+    let digits = bind[at + 6..bind.len]
+    return is_digits(digits) ? parse_int(digits) as int : -1
+
+# Fills in code's resource counts from the table of bindings in DXC's listing, as snailc does.
+# Gives false, saying why unless quiet, when the listing has no such table or names a resource in
+# a space SDL binds nothing in for the shader's stage.
+fn count_resources(listing: str, code: *ShaderCode, quiet: bool) -> bool
+    code.samplers = 0
+    code.storage_textures = 0
+    code.storage_buffers = 0
+    code.uniform_buffers = 0
+    code.rw_storage_textures = 0
+    code.rw_storage_buffers = 0
+    var textures: u32 = 0
+    var in_table = false
+    var start = 0
+    for i in 0..listing.len + 1
+        if i < listing.len and listing[i] != '\n': continue
+        let line = trim(listing[start..i])
+        start = i + 1
+        if line.len == 0 or line[0] != ';'
+            if in_table: break
+            continue
+        let body = trim(line[1..line.len])
+        if starts_with(body, "Resource Bindings")
+            in_table = true
+            continue
+        if not in_table: continue
+        var columns: [12]str
+        let n = min(split_words(body, columns), 12)
+        if n < 7 or columns[0] == "Name" or starts_with(columns[0], "---"): continue
+        let count: u32 = is_digits(columns[n - 1]) ? parse_int(columns[n - 1]) as u32 : 1
+        let kind = columns[1]
+        let buffer = columns[3] == "r/o" or columns[3] == "r/w" or columns[3] == "buf"
+        let known = kind == "cbuffer" or kind == "sampler" or kind == "texture" or kind == "UAV"
+        if known and bound_space(columns[5]) != sdl_space(code.stage, kind)
+            if not quiet: print("shader reload: {code.source} {code.entry} reads {columns[0]} at {columns[5]}, where SDL binds nothing for its stage")
+            return false
+        # SDL binds uniform buffers and samplers from slot 0 up to the count, so one that skips a
+        # slot DXC dropped as unused still needs the slots below it. DXC lists them in the order
+        # they are declared, so the count is the highest slot reached.
+        var digits = 0
+        while digits < columns[5].len and (columns[5][digits] < '0' or columns[5][digits] > '9'): digits += 1
+        var end = digits
+        while end < columns[5].len and columns[5][end] >= '0' and columns[5][end] <= '9': end += 1
+        let slots: u32 = end > digits ? parse_int(columns[5][digits..end]) as u32 + count : count
+        if kind == "cbuffer": code.uniform_buffers = max(code.uniform_buffers, slots)
+        elif kind == "sampler": code.samplers = max(code.samplers, slots)
+        elif kind == "texture" and buffer: code.storage_buffers += count
+        elif kind == "texture": textures += count
+        elif kind == "UAV" and buffer: code.rw_storage_buffers += count
+        elif kind == "UAV": code.rw_storage_textures += count
+    code.storage_textures = textures > code.samplers ? textures - code.samplers : 0
+    if not in_table and not quiet: print("shader reload: DXC's listing for {code.source} has no resource table")
+    return in_table

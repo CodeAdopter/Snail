@@ -1,0 +1,231 @@
+use ui/ui_layout
+use desktop/crash_report
+
+const UiEventClick = 1
+const UiEventValue = 2
+
+# A memory flag above the four kept for springs, set while an element is a slider.
+const UiSlides: u32 = 256
+
+# What the pointer and the keys did to one element this frame.
+struct UiHit
+    hovered: bool
+    held: bool
+    pressed: bool
+    clicked: bool
+    focused: bool
+
+# The pointer, keys and pad as the UI reads them. Each element taking the pointer is tested as it
+# is drawn, through its group's transform and its clips, so tilted and turned widgets work too,
+# and the topmost, by layer and then by drawing order, owns the pointer the next frame. Focus moves
+# with Tab, the arrows and the pad's D-pad to the nearest element that way, and Enter, Space or
+# the pad's south button act on it. What a widget does goes into events, which a recording keeps,
+# and while a recording replays its events stand in for the pointer, so a replay does the same in
+# a window of any size.
+extend UiCanvas
+    # Takes the frame's input after begin, with the window's pixels to the point.
+    fn take_input(from: *Input, pixels_per_point: f32)
+        input = from
+        density = pixels_per_point
+        hot = next_hot
+        hot_layer = next_hot_layer
+        next_hot = 0
+        next_hot_layer = -1
+        next_hot_order = 0
+        draw_order = 0
+        let held = last_focusables
+        last_focusables = focusables
+        focusables = held
+        focusables.clear()
+        let hits = last_scroll_hits
+        last_scroll_hits = scroll_hits
+        scroll_hits = hits
+        scroll_hits.clear()
+        events.clear()
+        if release_active
+            active = 0
+            dragging = false
+            release_active = false
+        pointer = Vec2(from.mouse.x * density, from.mouse.y * density)
+        pointer_down = from.mouse.down(MouseLeft)
+        pointer_pressed = from.mouse.pressed(MouseLeft)
+        pointer_double = pointer_pressed and from.mouse.doubled(MouseLeft)
+        pointer_released = from.mouse.released(MouseLeft)
+        right_pressed = from.mouse.pressed(MouseRight)
+        wheel = from.mouse.wheel
+        if pointer_released: release_active = true
+        route_scroll(from)
+        if pointer_pressed and hot == 0
+            focus = 0
+            editing = 0
+        for t in 0..toasts.len: toasts[t].life -= wall_dt
+        while toasts.len > 0 and toasts[0].life <= 0.0: toasts.remove(0)
+        # A toast fades through its last third of a second.
+        for t in toasts: wake_in(t.life > 0.34 ? t.life - 0.34 : 0.0)
+        navigate()
+        wants_mouse = hot != 0 or active != 0 or dragging or scroll_drag != 0
+        wants_keys = focus != 0
+        wants_text = editing != 0
+
+    # Hands what the last built frame found under the pointer and in focus on to the next, for a
+    # frame begun and then not built, which registers nothing. Without it the frame after sees
+    # nothing hovered, and a popup shown while its row is hovered blinks out for a frame.
+    fn keep_input()
+        next_hot = hot
+        next_hot_layer = hot_layer
+        let held = last_focusables
+        last_focusables = focusables
+        focusables = held
+        let hits = last_scroll_hits
+        last_scroll_hits = scroll_hits
+        scroll_hits = hits
+
+    # The wheel goes to the innermost scroll area under the pointer that can still move its way,
+    # and a press that moves far enough on an area, or on a widget that only clicks, drags it. An
+    # area under a layer above it, such as the page under a dialog, takes neither.
+    fn route_scroll(from: *Input)
+        wheel_area = 0
+        if wheel != 0.0
+            let sideways = from.shift()
+            var k = last_scroll_hits.len as int - 1
+            while k >= 0
+                let a = last_scroll_hits[k]
+                let m = memory(a)
+                if m.layer >= hot_layer and m.flags & (sideways ? UiScrollsX : UiScrollsY) != 0
+                    let at = sideways ? m.target.x : m.target.y
+                    let end = sideways ? m.content.x - m.view.x : m.content.y - m.view.y
+                    if (wheel < 0.0 and at < end - 0.5) or (wheel > 0.0 and at > 0.5)
+                        wheel_area = a
+                        break
+                k -= 1
+        if pointer_pressed
+            press_hits.clear()
+            for a in last_scroll_hits: press_hits.push(a)
+            scroll_press = press_hits.len > 0 ? press_hits[press_hits.len - 1] : 0
+            press_point = pointer
+        let moved = pointer - press_point
+        if scroll_press != 0 and pointer_down and scroll_drag == 0 and not dragging and moved.length > 8.0 * density
+            # The innermost area moving along the drag's main way takes it.
+            let along = abs(moved.x) > abs(moved.y) ? UiScrollsX : UiScrollsY
+            var chosen: u32 = 0
+            var k = press_hits.len as int - 1
+            while k >= 0
+                let m = memory(press_hits[k])
+                if m.layer >= hot_layer and m.flags & along != 0
+                    chosen = press_hits[k]
+                    break
+                k -= 1
+            if chosen != 0 and (active == 0 or active == chosen or active == scroll_press or memory(active).flags & (UiHolds | UiSlides) == 0)
+                scroll_drag = chosen
+                active = scroll_drag
+                drag_fresh = true
+        if not pointer_down
+            scroll_press = 0
+            scroll_drag = 0
+
+    # Moves focus by the keys and the pad among what could take it last frame.
+    fn navigate()
+        if editing != 0: return
+        var way = Vec2(0.0, 0.0)
+        if input.tapped(Left) or input.pad.pressed(DpadLeft): way = Vec2(-1.0, 0.0)
+        elif input.tapped(Right) or input.pad.pressed(DpadRight): way = Vec2(1.0, 0.0)
+        elif input.tapped(Up) or input.pad.pressed(DpadUp): way = Vec2(0.0, -1.0)
+        elif input.tapped(Down) or input.pad.pressed(DpadDown): way = Vec2(0.0, 1.0)
+        if arrows_kept: way = Vec2(0.0, 0.0)
+        if input.pressed(Escape) or input.pad.pressed(East): focus = 0
+        if input.tapped(Tab)
+            keyboard_nav = true
+            focus = next_in_order(input.shift() ? -1 : 1)
+            return
+        if way.x == 0.0 and way.y == 0.0: return
+        keyboard_nav = true
+        if focus == 0 or not focus_known()
+            if last_focusables.len > 0: focus = last_focusables[0].id
+            return
+        # Values ride on left and right while a slider has focus, so only up and down leave it.
+        if memory(focus).flags & UiSlides != 0 and way.y == 0.0: return
+        focus = nearest(way)
+
+    fn focus_known() -> bool
+        for f in last_focusables
+            if f.id == focus: return true
+        return false
+
+    fn next_in_order(step: int) -> u32
+        let n = last_focusables.len as int
+        if n == 0: return 0
+        for i in 0..n
+            if last_focusables[i].id == focus: return last_focusables[(i + step + n) % n].id
+        return last_focusables[step > 0 ? 0 : n - 1].id
+
+    # The focusable nearest that way, counting a step sideways as two along.
+    fn nearest(way: Vec2) -> u32
+        var from = Vec4(0.0, 0.0, 0.0, 0.0)
+        for f in last_focusables
+            if f.id == focus: from = f.screen
+        let c = Vec2(from.x + from.z * 0.5, from.y + from.w * 0.5)
+        var best = focus
+        var best_score: f32 = 1.0e30
+        for f in last_focusables
+            if f.id == focus: continue
+            let d = Vec2(f.screen.x + f.screen.z * 0.5, f.screen.y + f.screen.w * 0.5) - c
+            let along = d.x * way.x + d.y * way.y
+            if along <= 1.0: continue
+            let aside = abs(d.x * way.y - d.y * way.x)
+            let score = along + aside * 2.0
+            if score < best_score
+                best_score = score
+                best = f.id
+        return best
+
+    # What the pointer and keys do to the element with this ID this frame.
+    fn interact(id: u32, focusable: bool = true) -> UiHit
+        last_widget = id
+        var h: UiHit
+        h.hovered = hot == id and (active == 0 or active == id)
+        h.focused = focus == id
+        if replaying
+            let (found, value) = replayed_value(id, UiEventClick)
+            h.clicked = found
+            return h
+        if h.hovered and pointer_pressed and active == 0
+            active = id
+            h.pressed = true
+            if focusable
+                focus = id
+                keyboard_nav = false
+        h.held = active == id and pointer_down
+        h.clicked = active == id and pointer_released and hot == id
+        if focus == id and editing == 0 and (input.pressed(Enter) or input.pressed(Space) or input.pad.pressed(South)): h.clicked = true
+        if h.clicked
+            events.push(RecordedEvent(id, UiEventClick, 0.0))
+            note_click(id)
+        return h
+
+    # A click goes into a crash report's notes by the name of what was clicked, when it has one.
+    fn note_click(id: u32)
+        for i in 0..elements.len
+            if elements[i].id == id and elements[i].node.name.len > 0
+                crash_note("click", elements[i].node.name)
+                return
+
+    # Whether the replayed frame holds an event of this kind for the element, and its value.
+    fn replayed_value(id: u32, kind: u32) -> (bool, f32)
+        for e in replayed
+            if e.id == id and e.kind == kind: return true, e.value
+        return false, 0.0
+
+    # Has events stand in for the pointer while a recording replays, or not with none.
+    fn replay(from: []RecordedEvent, on: bool)
+        replaying = on
+        replayed.clear()
+        for e in from: replayed.push(e)
+
+    # A note at the top of the screen, gone after its seconds.
+    fn toast(text: str, seconds: f32 = 3.0)
+        if toasts.len >= 5: toasts.remove(0)
+        var t: UiToast
+        t.len = min(text.len, 95) as int
+        for i in 0..t.len: t.text[i] = text[i]
+        t.life = seconds
+        toasts.push(t)

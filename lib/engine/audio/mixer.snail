@@ -1,0 +1,211 @@
+use audio/voice
+use audio/bed
+use audio/reverb
+use audio/compressor
+use audio/music
+use audio/graph_pool
+use audio/master_lowpass
+
+const MaxVoices = 96
+const MaxBeds = 32
+# The hush filter's Q, 0.6 taken as Web Audio takes a low pass's Q, in decibels.
+const MuffleQ: f32 = 1.0715
+
+# Names a playing voice. It goes stale once the voice ends or is taken for another sound.
+struct VoiceHandle
+    index: int
+    serial: u32
+
+# Everything that sounds, one-shot voices, beds, music, a shared reverb and the master's gain, a low
+# pass over all of it that can close to hush the world once muffling is on, and the compressor. Sky
+# sounds go out through a soft knee that rounds off the top of a close boom. It
+# renders into any buffer as interleaved left and right samples, so a test can listen offline, and
+# the same seed renders the same samples every time.
+struct Mixer
+    voices: [MaxVoices]Voice
+    beds: [MaxBeds]Bed
+    bed_count: int
+    reverb: Reverb
+    reverb_level: f32
+    compressor: Compressor
+    compressing: bool
+    master: Smoother
+    volume: f32
+    muted: bool
+    seeds: Rng
+    serial: u32
+    meter_left: f32
+    meter_right: f32
+    listener: Listener
+    muffling: bool
+    muffle: Smoother
+    muffle_left: Biquad
+    muffle_right: Biquad
+    muffle_age: int
+    music: Music
+    graphs: *GraphPool
+    graph_serial: u32
+    effects_compressor: WebCompressor
+    effects_compressing: bool
+    master_lowpass: [2]MasterLowpass
+    lowpassing: bool
+    limiter: WebCompressor
+    limiter_trim: f32
+    limiting: bool
+
+    fn init(seed: u64)
+        reverb.init()
+        reverb_level = 0.4
+        compressor = Compressor.master()
+        compressing = true
+        volume = 0.85
+        master = Smoother.eased(volume, 0.05)
+        seeds.seed(seed)
+        listener = Listener.standard()
+        muffle = Smoother.eased(18000.0, 1.2)
+        muffle_left.set(Lowpass, 18000.0, MuffleQ)
+        muffle_right.set(Lowpass, 18000.0, MuffleQ)
+        music.init()
+
+    fn free_all()
+        reverb.free_all()
+        music.free_all()
+        effects_compressor.free_all()
+        limiter.free_all()
+        if graphs
+            graphs.free_all()
+            free(graphs)
+            graphs = null
+
+
+    # Starts a layer. With every voice busy it takes the one nearest its end.
+    fn play(s: Sound) -> VoiceHandle
+        var chosen = -1
+        for i in 0..MaxVoices
+            if not voices[i].active
+                chosen = i
+                break
+        if chosen < 0
+            chosen = 0
+            for i in 1..MaxVoices
+                if voices[i].left() < voices[chosen].left(): chosen = i
+        serial += 1
+        voices[chosen].start(s, seeds.next() as u64 | (seeds.next() as u64 << 32), serial, &listener)
+        return VoiceHandle(chosen, serial)
+
+    fn playing(h: VoiceHandle) -> bool
+        return voices[h.index].active and voices[h.index].serial == h.serial
+
+    fn stop(h: VoiceHandle)
+        if playing(h): voices[h.index].active = false
+
+    # Places sounds from here on, usually the camera's position and right.
+    fn hear_from(position: Vec3, right: Vec3)
+        listener = Listener(position, right)
+
+    # Moves a placed sound that is still playing.
+    fn move(h: VoiceHandle, at: Vec3)
+        if playing(h): voices[h.index].sound.at = at
+
+    fn add_bed(b: Bed) -> int
+        if bed_count == MaxBeds: fail("too many beds")
+        beds[bed_count] = b
+        beds[bed_count].noise.seed(seeds.next() as u64)
+        beds[bed_count].left_noise.seed(seeds.next() as u64)
+        bed_count += 1
+        return bed_count - 1
+
+    fn active_voices() -> int
+        var n = 0
+        for i in 0..MaxVoices
+            if voices[i].active: n += 1
+        return n
+
+    fn set_muted(on: bool)
+        muted = on
+
+    # Fills out with interleaved left and right samples, half its length in frames.
+    fn render(out: []f32)
+        master.target = muted ? 0.0 : volume
+        for i in 0..MaxVoices
+            if voices[i].active and voices[i].sound.placed: voices[i].hear(&listener)
+        music.prepare(out.len as int / 2)
+        let graphing = graphs != null and (graphs.playing > 0 or graphs.ringing())
+        if graphing: graphs.render(out.len as int / 2, effects_compressing ? &effects_compressor : null, music.clock)
+        for f in 0..out.len as int / 2
+            var l = 0.0
+            var r = 0.0
+            var send = 0.0
+            var sky_l = 0.0
+            var sky_r = 0.0
+            for i in 0..MaxVoices
+                if not voices[i].active: continue
+                let v = &voices[i]
+                let s = v.next()
+                if v.sound.sky
+                    sky_l += s.x
+                    sky_r += s.y
+                else
+                    l += s.x
+                    r += s.y
+                send += (s.x + s.y) * 0.5 * v.sound.wet
+            for i in 0..bed_count
+                let b = &beds[i]
+                let s = b.next()
+                l += s.x
+                r += s.y
+                send += (s.x + s.y) * 0.5 * b.wet
+            l += knee(sky_l)
+            r += knee(sky_r)
+            if graphing
+                l += graphs.pressed[f * 2] + graphs.open[f * 2]
+                r += graphs.pressed[f * 2 + 1] + graphs.open[f * 2 + 1]
+            let tune = music.next()
+            l += tune.x
+            r += tune.y
+            let room = reverb.process(send)
+            let gain = master.next()
+            var l_out = (l + room.x * reverb_level) * gain
+            var r_out = (r + room.y * reverb_level) * gain
+            if muffling
+                let hush = muffle.next()
+                if muffle_age % SweepEvery == 0
+                    muffle_left.set(Lowpass, hush, MuffleQ)
+                    muffle_right.set(Lowpass, hush, MuffleQ)
+                muffle_age += 1
+                l_out = muffle_left.next(l_out)
+                r_out = muffle_right.next(r_out)
+            if lowpassing
+                let first = master_lowpass[0].process(l_out, r_out)
+                let second = master_lowpass[1].process(first.x, first.y)
+                l_out = second.x
+                r_out = second.y
+            if limiting
+                out[f * 2] = l_out * limiter_trim
+                out[f * 2 + 1] = r_out * limiter_trim
+                continue
+            let mixed = compressing ? compressor.process(l_out, r_out) : Vec2(l_out, r_out)
+            let left = clamp(mixed.x, -1.0, 1.0)
+            let right = clamp(mixed.y, -1.0, 1.0)
+            meter_left = max(abs(left), meter_left * 0.9998)
+            meter_right = max(abs(right), meter_right * 0.9998)
+            out[f * 2] = left
+            out[f * 2 + 1] = right
+        if limiting: finish_limited(out)
+
+    # The limiter over a rendered block, then held to full scale and metered.
+    fn finish_limited(out: []f32)
+        limiter.process_all(out)
+        for f in 0..out.len as int / 2
+            let left = clamp(out[f * 2], -1.0, 1.0)
+            let right = clamp(out[f * 2 + 1], -1.0, 1.0)
+            meter_left = max(abs(left), meter_left * 0.9998)
+            meter_right = max(abs(right), meter_right * 0.9998)
+            out[f * 2] = left
+            out[f * 2 + 1] = right
+
+# Thunder's soft knee, straight up to half scale, then rounding off toward 0.9.
+fn knee(x: f32) -> f32
+    let a = abs(x)
+    let y = a < 0.5 ? a : 0.5 + 0.4 * tanh((a - 0.5) / 0.4)
+    return x < 0.0 ? -y : y

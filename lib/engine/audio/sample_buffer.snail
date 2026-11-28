@@ -1,0 +1,61 @@
+use audio/biquad
+use audio/noise_source
+
+# Sound painted by code, one or two channels side by side, such as a loop of raindrops or one boot
+# in snow. Nothing is loaded.
+struct SampleBuffer
+    data: *f32
+    frames: int
+    channels: int
+
+    fn init(seconds: f32, channel_count: int)
+        frames = max((seconds * AudioRate as f32) as int, 1)
+        channels = channel_count
+        data = alloc[f32](frames * channels)
+
+    fn free_all()
+        free(data)
+
+    fn at(frame: int, channel: int) -> f32
+        return data[frame * channels + channel]
+
+    # Between samples, wrapping round the end.
+    fn read(position: f32, channel: int) -> f32
+        let i = floor(position) as int
+        let t = position - i as f32
+        let a = data[(i % frames) * channels + channel]
+        let b = data[((i + 1) % frames) * channels + channel]
+        return a + (b - a) * t
+
+    # A few milliseconds of noise ringing through a band around frequency, fading by e every decay
+    # seconds after rising over attack, added in at frame start and wrapping round the end so a loop
+    # stays seamless. Rain, snow and thunder can be painted from such grains.
+    fn grain(channel: int, start: int, frequency: f32, q: f32, decay: f32, amplitude: f32, attack: f32, noise: *NoiseSource)
+        var band: Biquad
+        band.set(Bandpass, frequency, q)
+        let length = ceil(decay * AudioRate as f32 * 7.0) as int
+        let rise = max(ceil(attack * AudioRate as f32) as int, 1)
+        let fade = exp(-1.0 / (decay * AudioRate as f32))
+        var e = amplitude
+        for i in 0..length
+            let x = noise.white() * e * (i < rise ? i as f32 / rise as f32 : 1.0)
+            data[((start + i) % frames) * channels + channel] += band.next(x)
+            e *= fade
+
+    # Scales it to a loudness, or with rms 0 to a peak, never past the peak.
+    fn normalize(rms: f32, peak: f32)
+        var sum = 0.0
+        var top = 0.0
+        let n = frames * channels
+        for i in 0..n
+            sum += data[i] * data[i]
+            top = max(top, abs(data[i]))
+        if top == 0.0: return
+        var scale = rms > 0.0 ? rms / sqrt(sum / n as f32) : peak / top
+        if top * scale > peak: scale = peak / top
+        for i in 0..n: data[i] *= scale
+
+    fn rms() -> f32
+        var sum = 0.0
+        for i in 0..frames * channels: sum += data[i] * data[i]
+        return sqrt(sum / (frames * channels) as f32)

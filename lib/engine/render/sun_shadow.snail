@@ -1,0 +1,70 @@
+use math/mat4
+use gpu/texture
+
+# What a soft shadow map's texels hold, eight bits for each of coverage, depth twice and solidity.
+const SoftShadowFormat = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
+
+# How many parts of a depth map can be drawn again alone in one draw of it
+const MaxShadowParts = 4
+
+# A shadow map of the sun over a box, as three's DirectionalLightShadow draws one, an orthographic
+# view from position toward target, the box left to right and bottom to top across it and near to
+# far along it, width by height texels. Bias moves the depth compared, normal bias moves the point
+# along its normal first, and radius picks the filter, three's PCF soft at 0 or more and the
+# nearest four texels blended below 0. A map drawn every frame follows what moves. A still one,
+# such as the shadows of a whole world's ground and rocks, is drawn once whenever it is dirty. A
+# soft one is a colour map with every smaller level, read blurred by the game's own shaders, as a
+# soft shadow of one thing whose blur grows with how far behind it a point lies.
+struct SunShadow
+    on: bool
+    every_frame: bool
+    dirty: bool
+    position: Vec3
+    target: Vec3
+    left: f32
+    right: f32
+    bottom: f32
+    top: f32
+    near: f32
+    far: f32
+    width: int
+    height: int
+    bias: f32
+    normal_bias: f32
+    radius: f32
+    soft: bool
+    map: Texture
+    soft_depth: Texture
+    casters: u8
+    hole: Vec4
+    # With part_count above 0, the next time a depth map is drawn it keeps what it held and draws
+    # again only inside each of the first part_count parts, x y w h of its texels, wiped first.
+    # Everything casting there must be asked for, and what is asked for must cast outside them just
+    # as it did when the map was drawn.
+    parts: [MaxShadowParts][4]int
+    part_count: int
+
+    fn view() -> Mat4
+        return Mat4.look_at(position, target, Vec3.up())
+
+    fn view_projection() -> Mat4
+        return Mat4.orthographic(left, right, bottom, top, near, far) * view()
+
+    # From the world to the map's texture, v down as the GPU reads it, and to the depth three keeps,
+    # 0 at the near side and 1 at the far side, where the map holds reverse Z.
+    fn texture_matrix() -> Mat4
+        let to_texture = Mat4.rows(Vec4(0.5, 0.0, 0.0, 0.5), Vec4(0.0, -0.5, 0.0, 0.5), Vec4(0.0, 0.0, -1.0, 1.0), Vec4(0.0, 0.0, 0.0, 1.0))
+        return to_texture * view_projection()
+
+    fn fit(gpu: *Gpu)
+        if map.handle and map.width == width and map.height == height and soft == (soft_depth.handle != null): return
+        release(gpu)
+        if soft
+            map = gpu.mip_chain_target(width, height, SoftShadowFormat)
+            soft_depth = gpu.depth_target(width, height)
+        else: map = gpu.depth_target(width, height)
+        dirty = true
+
+    fn release(gpu: *Gpu)
+        if map.handle: gpu.release_texture(&map)
+        if soft_depth.handle: gpu.release_texture(&soft_depth)

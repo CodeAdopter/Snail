@@ -1,0 +1,160 @@
+use config
+use math/vec2
+use audio/music_decoder
+
+# A track decoded a little ahead into a ring for a deck to play from. Every frame in the ring
+# remembers where in the track it came from, so the deck always knows the place it plays, loops
+# and all. A loop runs from its start to its end and round again. With a seam, its last seam
+# frames fade out as a cosine while the frames just before its start fade in under them as a sine,
+# decoded by a second decoder, so the loop crosses over without a click. Those frames keep the
+# places before the end, as if the loop jumped there, so a song's beats keep their frames. The
+# second decoder walks to the loop's start a step each fill long before it is needed, so neither a
+# seam nor a plain jump ever waits for a seek.
+struct MusicStream
+    decoder: MusicDecoder
+    seam_decoder: MusicDecoder
+    ring: *f32
+    places: *i64
+    scratch: *f32
+    written: i64
+    taken: i64
+    next: i64
+    finished: bool
+    looping: bool
+    crossing: bool
+    seam_ready: bool
+    loop_start: i64
+    loop_end: i64
+    seam: i64
+
+    # Opens a track at a frame. The ring is taken the first time and kept.
+    fn open(t: *MusicTrack, from: i64) -> bool
+        if not ring
+            ring = alloc[f32](MusicRingFrames * 2)
+            places = alloc[i64](MusicRingFrames)
+            scratch = alloc[f32](MusicBlock * 4)
+        written = 0
+        taken = 0
+        finished = false
+        looping = false
+        crossing = false
+        seam_ready = false
+        seam_decoder.close()
+        if not decoder.open(t): return false
+        next = clamp(from, 0, t.frames)
+        return next == 0 or decoder.seek(next)
+
+    fn close()
+        decoder.close()
+        seam_decoder.close()
+
+    fn free_all()
+        decoder.free_all()
+        seam_decoder.free_all()
+        if ring
+            free(ring)
+            free(places)
+            free(scratch)
+        ring = null
+
+    # Loops between two frames, crossing over in the seam frames before the end. A loop whose end
+    # the stream has already passed never comes round.
+    fn loop_between(start: i64, end: i64, seam_frames: i64)
+        loop_end = clamp(end, 1, decoder.track.frames)
+        loop_start = clamp(start, 0, loop_end - 1)
+        seam = clamp(seam_frames, 0, min(loop_start, loop_end - loop_start))
+        looping = true
+        crossing = false
+        seam_ready = false
+
+    fn stop_looping()
+        looping = false
+        crossing = false
+
+    # Decodes until ahead frames wait past what the deck is done with, or the ring is full.
+    fn fill(ahead: i64)
+        if looping and not seam_ready and next < loop_end: ready_seam(MusicSeekFrames)
+        while not finished and written - taken < ahead
+            let room = MusicRingFrames - (written - taken)
+            if room <= 0: return
+            produce(min(room, MusicBlock as i64) as int)
+
+    # Walks the second decoder toward the frames before the loop's start, at most budget frames of
+    # an MP3 at a time or all the way with 0, and says whether it is there. A loop that cannot get
+    # there plays on as no loop.
+    fn ready_seam(budget: i64) -> bool
+        if seam_ready: return true
+        if seam_decoder.track != decoder.track and not seam_decoder.open(decoder.track)
+            looping = false
+            return false
+        seam_ready = seam_decoder.seek_toward(loop_start - seam, budget)
+        if not seam_ready and budget == 0: looping = false
+        return seam_ready
+
+    # Hands over to the second decoder, which goes on from the loop's start.
+    fn swap()
+        let spent = decoder
+        decoder = seam_decoder
+        seam_decoder = spent
+        next = decoder.at
+        crossing = false
+        seam_ready = false
+
+    fn produce(count: int)
+        var n = count
+        if looping and seam == 0 and next == loop_end
+            if not ready_seam(0): return
+            swap()
+        if looping and next < loop_end
+            if seam > 0 and next >= loop_end - seam
+                cross(min(n as i64, loop_end - next) as int)
+                return
+            n = min(n as i64, loop_end - seam - next) as int
+        let got = decoder.read(scratch, n)
+        put(scratch, got)
+        if got < n: finished = true
+
+    # A block of the seam, the end fading out over the frames before the loop's start fading in. A
+    # loop set inside its own seam starts the crossing part of the way.
+    fn cross(count: int)
+        if not crossing
+            if not ready_seam(0): return
+            if not seam_decoder.seek(loop_start - (loop_end - next))
+                looping = false
+                return
+            crossing = true
+        let tail = scratch
+        let head = scratch + MusicBlock * 2
+        let n = decoder.read(tail, count)
+        let m = seam_decoder.read(head, n)
+        let seam_from = loop_end - seam
+        for i in 0..n
+            let k = (next + i - seam_from) as f32 / seam as f32
+            let fading = cos(k * Pi * 0.5)
+            let rising = i < m ? sin(k * Pi * 0.5) : 0.0
+            tail[i * 2] = tail[i * 2] * fading + head[i * 2] * rising
+            tail[i * 2 + 1] = tail[i * 2 + 1] * fading + head[i * 2 + 1] * rising
+        put(tail, n)
+        if n == 0 or next >= loop_end
+            swap()
+            if n == 0 and m == 0: finished = true
+
+    fn put(from: *f32, count: int)
+        for i in 0..count
+            let w = (written & (MusicRingFrames - 1)) as int
+            ring[w * 2] = from[i * 2]
+            ring[w * 2 + 1] = from[i * 2 + 1]
+            places[w] = next
+            written += 1
+            next += 1
+
+    # A frame of the ring by its count from the start, silence before the start and past the end.
+    fn frame(i: i64) -> Vec2
+        if i < 0 or i >= written: return Vec2(0.0, 0.0)
+        let w = (i & (MusicRingFrames - 1)) as int
+        return Vec2(ring[w * 2], ring[w * 2 + 1])
+
+    # Where in the track a frame of the ring came from, counting on past the last one written.
+    fn place(i: i64) -> i64
+        if i >= written: return next + i - written
+        return places[(max(i, 0) & (MusicRingFrames - 1)) as int]

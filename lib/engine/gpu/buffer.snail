@@ -1,0 +1,48 @@
+use gpu/gpu
+
+struct Buffer
+    handle: *SDL_GPUBuffer
+    size: u32
+    wide_indices: bool
+
+extend Gpu
+    fn make_buffer(usage: SDL_GPUBufferUsageFlags, size: u32) -> Buffer
+        let info = SDL_GPUBufferCreateInfo(usage: usage, size: size)
+        let made = SDL_CreateGPUBuffer(device, &info)
+        if not made: fail_sdl("SDL_CreateGPUBuffer")
+        return Buffer(made, size, false)
+
+    # A buffer filled once from memory, which is copied at once. The copy runs on the GPU before
+    # any draw sent after it, and nothing waits for it, while SDL frees the staging buffer once the
+    # copy is done.
+    fn vertex_buffer(data: *void, size: u32) -> Buffer
+        var b = make_buffer(SDL_GPU_BUFFERUSAGE_VERTEX, size)
+        upload(&b, data, size, 0)
+        return b
+
+    # 16-bit indices, or 32-bit when wide.
+    fn index_buffer(data: *void, size: u32, wide: bool) -> Buffer
+        var b = make_buffer(SDL_GPU_BUFFERUSAGE_INDEX, size)
+        b.wide_indices = wide
+        upload(&b, data, size, 0)
+        return b
+
+    fn upload(b: *Buffer, data: *void, size: u32, offset: u32)
+        let staging_info = SDL_GPUTransferBufferCreateInfo(usage: SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, size: size)
+        let staging = SDL_CreateGPUTransferBuffer(device, &staging_info)
+        if not staging: fail_sdl("SDL_CreateGPUTransferBuffer")
+        let mapped = SDL_MapGPUTransferBuffer(device, staging, false) as *u8
+        copy(mapped, data as *u8, size)
+        SDL_UnmapGPUTransferBuffer(device, staging)
+        let cmd = SDL_AcquireGPUCommandBuffer(device)
+        let pass = SDL_BeginGPUCopyPass(cmd)
+        let from = SDL_GPUTransferBufferLocation(transfer_buffer: staging, offset: 0)
+        let to = SDL_GPUBufferRegion(buffer: b.handle, offset: offset, size: size)
+        SDL_UploadToGPUBuffer(pass, &from, &to, false)
+        SDL_EndGPUCopyPass(pass)
+        if not SDL_SubmitGPUCommandBuffer(cmd): fail_sdl("SDL_SubmitGPUCommandBuffer")
+        SDL_ReleaseGPUTransferBuffer(device, staging)
+
+    fn release_buffer(b: *Buffer)
+        SDL_ReleaseGPUBuffer(device, b.handle)
+        b.handle = null

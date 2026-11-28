@@ -1,0 +1,581 @@
+use platform/recorder
+use mesh/three_earcut
+use ui/font
+use ui/text_cache
+use ui/ui_kept
+use ui/ui_glyphs
+use ui/ui_layout_types
+use ui/ui_theme
+
+const MaxUiShapes = 65536
+const MaxUiVertices = 196608
+const MaxUiGroups = 1024
+const MaxUiClips = 1024
+const MaxUiDepth = 32
+const UiLayers = 8
+const MaxUiMemories = 4096
+const MaxUiIsolations = 16
+const MaxUiIsolatedDepth = 8
+# The wake of a frame where nothing drawn changes by itself.
+const UiNoWake: f32 = 1.0e9
+
+enum UiCap: u8
+    CapButt
+    CapRound
+    CapSquare
+
+enum UiJoin: u8
+    JoinMiter
+    JoinRound
+    JoinBevel
+
+# How a box looks, as a CSS box, with its fill, its corners from the top left round, its border and
+# up to two shadows, and the material shading it with its four values. Corners too big for the box
+# shrink together, as CSS shrinks them. Reach is how far past the box a material draws, as drips
+# hanging under it, so its quad grows by that much each way.
+struct UiBox
+    fill: UiFill
+    radius: Vec4
+    border: f32
+    border_color: Color
+    shadow: UiShadow
+    shadow2: UiShadow
+    material: u32
+    values: Vec4
+    reach: f32
+
+# One step along a stroke, its point and how far out each side lies per unit of half width.
+struct UiStrokeStep
+    p: Vec2
+    left: Vec2
+    right: Vec2
+
+# A run of shapes or of path triangles drawn in one call, on one layer, from one texture, the atlas
+# when texture is null. Isolation is the isolated group it draws into, 0 for the frame, and shows the
+# isolated group whose texture it draws from, 0 for none.
+struct UiBatch
+    layer: int
+    mesh: bool
+    first: int
+    count: int
+    texture: *Texture
+    material: u32
+    isolation: int
+    shows: int
+    lighter: bool
+
+# Shapes, paths, images and text for the GPU to draw this frame, in pixels from the top left, drawn
+# over the finished frame in the order added, a layer at a time from layer 0 up. Groups move, turn,
+# scale and tilt what is added inside them and fade it, clips cut it to a rounded rect, and both
+# nest. Everything is drawn once and cleared, so a frame adds all it wants seen.
+struct UiCanvas
+    shapes: *UiShape
+    shape_count: int
+    shape_room: int
+    vertices: *UiVertex
+    vertex_count: int
+    vertex_room: int
+    writes: bool
+    groups: *UiGroup
+    transforms: *UiTransform
+    group_count: int
+    clips: *UiClip
+    clip_count: int
+    batches: [..]UiBatch
+    group_stack: [MaxUiDepth]u32
+    group_depth: int
+    clip_stack: [MaxUiDepth]u32
+    clip_depth: int
+    group: u32
+    clip: u32
+    layer: int
+    atlas: UiAtlas
+    ramps: UiRamps
+    font: UiImage
+    earcut: Earcut
+    triangles: [..]int
+    flat: [..]f64
+    holes: [..]int
+    outline: [..]Vec2
+    ranges: [..]int
+    runs_of: [..]int
+    inner: [..]Vec2
+    outer: [..]Vec2
+    steps: [..]UiStrokeStep
+    part: UiPath
+    faces: [..]UiFace
+    glyphs: UiGlyphs
+    layout: UiTextLayout
+    text_cache: UiTextCache
+    icons: [..]UiImage
+    time: f32
+    dt: f32
+    # Reduced motion: springs and scrolls land at once rather than moving there.
+    still: bool
+    wall_dt: f32
+    wake: f32
+    width: f32
+    height: f32
+    frame_number: u32
+    elements: [..]UiElement
+    open_stack: [..]int
+    text_pool: [..]u8
+    memories: *UiMemory
+    spare_memory: UiMemory
+    root_batch: int
+    root_count: int
+    fresh_batch: bool
+    material: u32
+    material_values: Vec4
+    lights: UiLights
+    wants_backdrop: bool
+    input: *Input
+    density: f32
+    # while the zoom glides, the scale small text was last made at over the scale now, 0 at rest
+    glyph_hold: f32
+    pointer: Vec2
+    pointer_down: bool
+    pointer_pressed: bool
+    # the press is the second of a double click
+    pointer_double: bool
+    pointer_released: bool
+    right_pressed: bool
+    wheel: f32
+    hot: u32
+    active: u32
+    focus: u32
+    last_widget: u32
+    editing: u32
+    keyboard_nav: bool
+    # Set by a program that keeps the arrows for itself, so they move no focus.
+    arrows_kept: bool
+    next_hot: u32
+    next_hot_layer: int
+    # The layer of the top element under the pointer last frame, so the wheel never reaches under it
+    hot_layer: int
+    next_hot_order: int
+    draw_order: int
+    release_active: bool
+    focusables: [..]UiFocusable
+    last_focusables: [..]UiFocusable
+    wants_mouse: bool
+    wants_keys: bool
+    wants_text: bool
+    text_area: Vec4
+    events: [..]RecordedEvent
+    replayed: [..]RecordedEvent
+    replaying: bool
+    theme: UiTheme
+    toasts: [..]UiToast
+    drag_id: u32
+    drag_payload: int
+    drag_start: Vec2
+    dragging: bool
+    scroll_hits: [..]u32
+    last_scroll_hits: [..]u32
+    press_hits: [..]u32
+    wheel_area: u32
+    scroll_press: u32
+    scroll_drag: u32
+    press_point: Vec2
+    drag_last: Vec2
+    drag_fresh: bool
+    spare: UiShape
+    isolating: int
+    isolations: int
+    isolated_from: [MaxUiIsolatedDepth]int
+    isolated_alpha: [MaxUiIsolatedDepth]f32
+    isolated_depth: int
+    dropped: int
+    kept: [..]UiKept
+
+    # Room for MaxUiShapes and MaxUiVertices a frame unless asked for other. A canvas made with no
+    # writing draws no text and no atlas images and leaves out their pages, about 70 MB with its
+    # renderer's, for a layer of shapes and paths alone.
+    fn init(room: int = MaxUiShapes, path_room: int = MaxUiVertices, writing: bool = true)
+        shape_room = room
+        vertex_room = path_room
+        writes = writing
+        shapes = alloc[UiShape](room)
+        vertices = alloc[UiVertex](path_room)
+        groups = alloc[UiGroup](MaxUiGroups)
+        transforms = alloc[UiTransform](MaxUiGroups)
+        clips = alloc[UiClip](MaxUiClips)
+        ramps.init()
+        if writing
+            atlas.init()
+            var pixels = alloc[u32](FontAtlasWidth * FontAtlasHeight)
+            build_font_atlas(pixels)
+            font = atlas.add(FontAtlasWidth, FontAtlasHeight, pixels)
+            free(pixels)
+            glyphs.init()
+            text_cache.init()
+        memories = alloc[UiMemory](MaxUiMemories)
+        density = 1.0
+        next_hot_layer = -1
+        lights.ambient = Vec4(1.0, 1.0, 1.0, 1.0)
+        theme = UiTheme.light(0, 0)
+        clear()
+
+    fn free_all()
+        free(shapes)
+        free(vertices)
+        free(groups)
+        free(transforms)
+        free(clips)
+        atlas.free_all()
+        ramps.free_all()
+        earcut.free_all()
+        batches.free()
+        triangles.free()
+        flat.free()
+        holes.free()
+        outline.free()
+        ranges.free()
+        runs_of.free()
+        inner.free()
+        outer.free()
+        steps.free()
+        part.free_all()
+        for i in 0..faces.len
+            if not faces[i].borrowed: faces[i].file.free_all()
+        faces.free()
+        glyphs.free_all()
+        layout.free_all()
+        text_cache.free_all()
+        icons.free()
+        elements.free()
+        open_stack.free()
+        text_pool.free()
+        free(memories)
+        focusables.free()
+        last_focusables.free()
+        events.free()
+        replayed.free()
+        toasts.free()
+        scroll_hits.free()
+        last_scroll_hits.free()
+        press_hits.free()
+        for k in kept: k.free_all()
+        kept.free()
+
+    # Asks for a frame within seconds, as something drawn moves now or changes then. A program that
+    # draws only when needed sleeps until the soonest ask of the frame, and 0 asks for the next frame.
+    fn wake_in(seconds: f32)
+        wake = min(wake, max(seconds, 0.0))
+
+    # When the frame just built wants the next: the soonest ask, or at once when the pointer has come
+    # onto another element, which takes it from the next frame on.
+    fn next_wake() -> f32
+        return next_hot != hot ? 0.0 : wake
+
+    fn clear()
+        shape_count = 0
+        vertex_count = 0
+        batches.clear()
+        set_group(0, UiTransform.identity(), 1.0)
+        group_count = 1
+        zero(&clips[0])
+        clip_count = 1
+        group_depth = 0
+        clip_depth = 0
+        group = 0
+        clip = 0
+        layer = 0
+        dropped = 0
+        if writes: glyphs.begin_frame()
+        elements.clear()
+        open_stack.clear()
+        text_pool.clear()
+        root_count = 0
+        fresh_batch = false
+        material = 0
+        material_values = Vec4(0.0, 0.0, 0.0, 0.0)
+        wants_backdrop = false
+        isolating = 0
+        isolations = 0
+        isolated_depth = 0
+
+    # Everything added until pop goes through t, then through the groups around it, faded by alpha.
+    # Brightness and saturate filter it as CSS's filters of those names do, multiplied down. Lighter
+    # adds its light to what is under it, as a canvas's lighter composite does, and so does all in it.
+    fn push(t: UiTransform, alpha: f32 = 1.0, brightness: f32 = 1.0, saturate: f32 = 1.0, lighter: bool = false)
+        if group_depth >= MaxUiDepth
+            dropped += 1
+            return
+        group_stack[group_depth] = group
+        group_depth += 1
+        if group_count >= MaxUiGroups
+            dropped += 1
+            return
+        set_group(group_count, t.then(transforms[group]), groups[group].x.w * alpha, groups[group].ix.w * brightness, groups[group].iw.w * saturate)
+        if lighter or groups[group].k.x > 0.5: groups[group_count].k.x = 1.0
+        # A group inside one tested against the scene's depth is tested too, its depth row carried through t.
+        let outer = groups[group]
+        if outer.w.w > 0.5
+            let z = outer.z
+            groups[group_count].w.w = 1.0
+            groups[group_count].z = Vec4(z.x * t.a + z.y * t.d + z.z * t.g, z.x * t.b + z.y * t.e + z.z * t.h, z.x * t.c + z.y * t.f + z.z * t.i, z.w)
+        group = group_count as u32
+        group_count += 1
+
+    fn pop()
+        if group_depth == 0: return
+        group_depth -= 1
+        group = group_stack[group_depth]
+
+    fn set_group(at: int, t: UiTransform, alpha: f32, brightness: f32 = 1.0, saturate: f32 = 1.0)
+        transforms[at] = t
+        let v = t.inverse()
+        groups[at] = UiGroup(Vec4(t.a, t.b, t.c, alpha), Vec4(t.d, t.e, t.f, t.det()), Vec4(t.g, t.h, t.i, 0.0), Vec4(v.a, v.b, v.c, brightness), Vec4(v.d, v.e, v.f, v.det()), Vec4(v.g, v.h, v.i, saturate), Vec4(0.0, 0.0, 0.0, 0.0), Vec4(0.0, 0.0, 0.0, 0.0))
+
+    # What is added until unclip shows only inside this rounded rect of the current group, and inside
+    # the clips around it.
+    fn clip_to(x: f32, y: f32, w: f32, h: f32, radius: f32 = 0.0, fade_x: f32 = 0.0, fade_y: f32 = 0.0)
+        if clip_depth >= MaxUiDepth
+            dropped += 1
+            return
+        clip_stack[clip_depth] = clip
+        clip_depth += 1
+        if clip_count >= MaxUiClips
+            dropped += 1
+            return
+        clips[clip_count] = UiClip(Vec4(x, y, w, h), Vec4.splat(min(radius, min(w, h) * 0.5)), group, clip, fade_x, fade_y, 0.0)
+        clip = clip_count as u32
+        clip_count += 1
+
+    fn unclip()
+        if clip_depth == 0: return
+        clip_depth -= 1
+        clip = clip_stack[clip_depth]
+
+    # Where a screen pixel lands in the current group, for asking what the pointer is over. A pixel
+    # that only meets a panel in the world behind the eye lands nowhere.
+    fn local(screen_x: f32, screen_y: f32) -> Vec2
+        let t = transforms[group]
+        let p = t.inverse().apply(Vec2(screen_x, screen_y))
+        if t.g * p.x + t.h * p.y + t.i <= 0.0: return Vec2(-1e30, -1e30)
+        return p
+
+    fn screen(p: Vec2) -> Vec2
+        return transforms[group].apply(p)
+
+    # A zeroed shape in the current group, clip and layer, joined to the last batch when it can be.
+    fn put(kind: u32, texture: *Texture = null) -> *UiShape
+        var blank: UiShape
+        if shape_count >= shape_room
+            dropped += 1
+            spare = blank
+            return &spare
+        let custom = material >= UiMatCustom ? material : 0
+        let lit = groups[group].k.x > 0.5
+        var join = false
+        if batches.len > 0 and not fresh_batch
+            let b = &batches[batches.len - 1]
+            join = not b.mesh and b.layer == layer and b.texture == texture and b.material == custom and b.isolation == isolating and b.shows == 0 and b.first + b.count == shape_count and b.lighter == lit
+        fresh_batch = false
+        if not join: batches.push(UiBatch(layer, false, shape_count, 0, texture, custom, isolating, 0, lit))
+        batches[batches.len - 1].count += 1
+        let s = &shapes[shape_count]
+        shape_count += 1
+        *s = blank
+        s.kind = kind | (material & 255) << 24
+        s.group = group
+        s.clip = clip
+        s.mat = material_values
+        if material == UiMatGlass: wants_backdrop = true
+        return s
+
+    # What is added until the next call is shaded by material m with its four values. 0 for none.
+    fn shade(m: u32, values: Vec4 = Vec4(0.0, 0.0, 0.0, 0.0))
+        material = m
+        material_values = values
+
+    fn rect(x: f32, y: f32, w: f32, h: f32, color: Color, radius: f32 = 0.0)
+        let s = put(UiKindBox)
+        s.rect = Vec4(x, y, w, h)
+        s.radii = fit_corners(Vec4.splat(radius), w, h)
+        s.fill = pack_color(color)
+
+    fn fill_rect(x: f32, y: f32, w: f32, h: f32, fill: UiFill, radius: f32 = 0.0)
+        var paint = fill
+        let s = put(UiKindBox)
+        s.rect = Vec4(x, y, w, h)
+        s.radii = fit_corners(Vec4.splat(radius), w, h)
+        paint_shape(s, &paint, x, y, w, h)
+
+    # A border alone, inside the rect.
+    fn frame(x: f32, y: f32, w: f32, h: f32, width: f32, color: Color, radius: f32 = 0.0)
+        let s = put(UiKindBox)
+        s.rect = Vec4(x, y, w, h)
+        s.radii = fit_corners(Vec4.splat(radius), w, h)
+        s.stroke = pack_color(color)
+        s.look.x = width
+
+    # A whole CSS box with shadows behind, the fill and border, then shadows inside the border.
+    fn box(x: f32, y: f32, w: f32, h: f32, style: UiBox)
+        var look = style
+        let radii = fit_corners(look.radius, w, h)
+        if look.shadow.color.a > 0.0 and not look.shadow.inset: shadow(x, y, w, h, look.shadow, radii)
+        if look.shadow2.color.a > 0.0 and not look.shadow2.inset: shadow(x, y, w, h, look.shadow2, radii)
+        let held = material
+        let held_values = material_values
+        if look.material != 0: shade(look.material, look.values)
+        let s = put(UiKindBox)
+        shade(held, held_values)
+        s.rect = Vec4(x, y, w, h)
+        s.radii = radii
+        paint_shape(s, &look.fill, x, y, w, h)
+        s.stroke = pack_color(look.border_color)
+        s.look.x = look.border
+        # A glow or a splatter reaches past the box, so its quad does too.
+        if look.material == UiMatGlow: s.look.w = look.values.x * 2.5
+        if look.reach > s.look.w: s.look.w = look.reach
+        let bw = look.border
+        let inner = Vec4(max(radii.x - bw, 0.0), max(radii.y - bw, 0.0), max(radii.z - bw, 0.0), max(radii.w - bw, 0.0))
+        if look.shadow.color.a > 0.0 and look.shadow.inset: shadow(x + bw, y + bw, w - bw * 2.0, h - bw * 2.0, look.shadow, inner)
+        if look.shadow2.color.a > 0.0 and look.shadow2.inset: shadow(x + bw, y + bw, w - bw * 2.0, h - bw * 2.0, look.shadow2, inner)
+
+    fn shadow(x: f32, y: f32, w: f32, h: f32, cast: UiShadow, radii: Vec4)
+        let s = put(UiKindShadow)
+        s.fill = pack_color(cast.color)
+        s.look.z = max(cast.blur * 0.5, 0.0)
+        if cast.inset
+            s.kind |= UiFlagInset
+            s.rect = Vec4(x, y, w, h)
+            s.radii = radii
+            s.geo = Vec4(cast.x, cast.y, 0.0, 0.0)
+            s.look.y = cast.spread
+            return
+        let g = cast.spread
+        let grown = Vec4(radii.x > 0.0 ? max(radii.x + g, 0.0) : 0.0, radii.y > 0.0 ? max(radii.y + g, 0.0) : 0.0, radii.z > 0.0 ? max(radii.z + g, 0.0) : 0.0, radii.w > 0.0 ? max(radii.w + g, 0.0) : 0.0)
+        s.rect = Vec4(x + cast.x - g, y + cast.y - g, w + g * 2.0, h + g * 2.0)
+        s.radii = grown
+        s.geo = Vec4(cast.x, cast.y, 0.0, 0.0)
+        s.look.y = g
+        s.look.w = s.look.z * 3.0
+
+    fn circle(cx: f32, cy: f32, radius: f32, color: Color)
+        ring(cx, cy, radius, radius, color)
+
+    # A ring of width inside radius, from start clockwise for sweep, with round ends or square ones.
+    # A width of radius or more fills the disc, and then a part sweep is a pie slice.
+    fn ring(cx: f32, cy: f32, radius: f32, width: f32, color: Color, start: f32 = 0.0, sweep: f32 = 6.2831855, round: bool = false)
+        fill_ring(cx, cy, radius, width, UiFill.solid(color), start, sweep, round)
+
+    fn fill_ring(cx: f32, cy: f32, radius: f32, width: f32, fill: UiFill, start: f32 = 0.0, sweep: f32 = 6.2831855, round: bool = false)
+        var paint = fill
+        let s = put(UiKindRing)
+        s.rect = Vec4(cx - radius, cy - radius, radius * 2.0, radius * 2.0)
+        let turn = clamp(sweep, -6.2831855, 6.2831855)
+        s.radii = Vec4(max(radius - width, 0.0), turn < 0.0 ? start + turn : start, abs(turn), round ? 1.0 : 0.0)
+        paint_shape(s, &paint, cx - radius, cy - radius, radius * 2.0, radius * 2.0)
+
+    fn pie(cx: f32, cy: f32, radius: f32, color: Color, start: f32, sweep: f32)
+        ring(cx, cy, radius, radius, color, start, sweep)
+
+    fn line(x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: Color, cap: UiCap = CapRound)
+        let s = put(UiKindLine)
+        let reach = cap == CapButt ? width * 0.5 : width * 0.7072
+        s.rect = Vec4(min(x0, x1) - reach, min(y0, y1) - reach, abs(x1 - x0) + reach * 2.0, abs(y1 - y0) + reach * 2.0)
+        s.geo = Vec4(x0, y0, x1, y1)
+        s.look.x = width
+        s.radii.x = cap as f32
+        s.fill = pack_color(color)
+
+    # A curve from the first point to the last, bent toward the middle one.
+    fn curve(x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32, width: f32, color: Color)
+        let s = put(UiKindCurve)
+        let r = width * 0.5
+        s.rect = Vec4(min(min(x0, x1), cx) - r, min(min(y0, y1), cy) - r, max(max(x0, x1), cx) - min(min(x0, x1), cx) + width, max(max(y0, y1), cy) - min(min(y0, y1), cy) + width)
+        s.geo = Vec4(x0, y0, x1, y1)
+        s.radii = Vec4(cx, cy, 0.0, 0.0)
+        s.look.x = width
+        s.fill = pack_color(color)
+
+    # A cubic curve, drawn as enough bent curves that none strays a fifth of a pixel from it.
+    fn cubic(x0: f32, y0: f32, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x1: f32, y1: f32, width: f32, color: Color)
+        let off = Vec2(x1 - 3.0 * c2x + 3.0 * c1x - x0, y1 - 3.0 * c2y + 3.0 * c1y - y0).length
+        let n = clamp(ceil(pow(off * 0.048112522 / 0.2, 1.0 / 3.0)) as int, 1, 16)
+        var p0 = Vec2(x0, y0)
+        for k in 0..n
+            let t0 = k as f32 / n as f32
+            let t1 = (k + 1) as f32 / n as f32
+            let p3 = cubic_point(x0, y0, c1x, c1y, c2x, c2y, x1, y1, t1)
+            let d0 = cubic_slope(x0, y0, c1x, c1y, c2x, c2y, x1, y1, t0) * ((t1 - t0) / 3.0)
+            let d1 = cubic_slope(x0, y0, c1x, c1y, c2x, c2y, x1, y1, t1) * ((t1 - t0) / 3.0)
+            let q1 = p0 + d0
+            let q2 = p3 - d1
+            let c = (q1 * 3.0 + q2 * 3.0 - p0 - p3) * 0.25
+            curve(p0.x, p0.y, c.x, c.y, p3.x, p3.y, width, color)
+            p0 = p3
+
+    fn image(img: UiImage, x: f32, y: f32, w: f32, h: f32, tint: Color = Color(1.0, 1.0, 1.0, 1.0), radius: f32 = 0.0, nearest: bool = false)
+        let s = put(UiKindImage)
+        s.rect = Vec4(x, y, w, h)
+        s.geo = img.uv
+        s.radii = fit_corners(Vec4.splat(radius), w, h)
+        s.fill = pack_color(tint)
+        if nearest: s.kind |= UiFlagNearest
+
+    # A texture drawn whole, such as a 3D view painted into a render target, or the part of it
+    # between uv's corners. Premultiplied says its colours are already times their alpha, as a
+    # canvas drawn into a clear texture leaves them. Corners rounds each corner on its own, top left
+    # first and on round, where radius is left at 0, as a box's radius does.
+    fn texture(t: *Texture, x: f32, y: f32, w: f32, h: f32, tint: Color = Color(1.0, 1.0, 1.0, 1.0), radius: f32 = 0.0, uv: Vec4 = Vec4(0.0, 0.0, 1.0, 1.0), premultiplied: bool = false, corners: Vec4 = Vec4(0.0, 0.0, 0.0, 0.0))
+        let s = put(UiKindImage, t)
+        if premultiplied: s.kind |= UiFlagPremultiplied
+        s.rect = Vec4(x, y, w, h)
+        s.geo = uv
+        s.radii = fit_corners(radius > 0.0 ? Vec4.splat(radius) : corners, w, h)
+        s.fill = pack_color(tint)
+
+    # Text in the 5 by 8 pixel font, each pixel scale wide. Gives the x where it ended.
+    fn pixel_text(x: f32, y: f32, text: str, color: Color, scale: f32 = 2.0) -> f32
+        let rgba = pack_color(color)
+        let u = 1.0 / UiAtlasSize as f32
+        var at = x
+        for i in 0..text.len
+            let c = text[i] as int
+            if c > 32 and c < 127
+                let glyph = c - 32
+                let px = ((glyph % FontColumns) * FontCellWidth) as f32 * u
+                let py = ((glyph / FontColumns) * FontCellHeight) as f32 * u
+                let s = put(UiKindImage)
+                s.rect = Vec4(at, y, 5.0 * scale, 8.0 * scale)
+                s.geo = Vec4(font.uv.x + px, font.uv.y + py, font.uv.x + px + 5.0 * u, font.uv.y + py + 8.0 * u)
+                s.fill = rgba
+                s.kind |= UiFlagNearest
+            at += FontCellWidth as f32 * scale
+        return at
+
+    fn pixel_text_width(text: str, scale: f32 = 2.0) -> f32
+        return text.len as f32 * FontCellWidth as f32 * scale
+
+    # A gradient ramp of any number of stops for UiFill's ramp, baked once and found again after.
+    fn ramp(stops: []UiStop, oklab: bool = false) -> int
+        return ramps.find(stops, oklab)
+
+# Corners shrunk together until each side holds its two, as CSS does.
+fn fit_corners(r: Vec4, w: f32, h: f32) -> Vec4
+    var k: f32 = 1.0
+    if r.x + r.y > w: k = min(k, w / (r.x + r.y))
+    if r.w + r.z > w: k = min(k, w / (r.w + r.z))
+    if r.x + r.w > h: k = min(k, h / (r.x + r.w))
+    if r.y + r.z > h: k = min(k, h / (r.y + r.z))
+    return Vec4(max(r.x * k, 0.0), max(r.y * k, 0.0), max(r.z * k, 0.0), max(r.w * k, 0.0))
+
+fn cubic_point(x0: f32, y0: f32, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x1: f32, y1: f32, t: f32) -> Vec2
+    let u = 1.0 - t
+    let a = u * u * u
+    let b = 3.0 * u * u * t
+    let c = 3.0 * u * t * t
+    let d = t * t * t
+    return Vec2(a * x0 + b * c1x + c * c2x + d * x1, a * y0 + b * c1y + c * c2y + d * y1)
+
+fn cubic_slope(x0: f32, y0: f32, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x1: f32, y1: f32, t: f32) -> Vec2
+    let u = 1.0 - t
+    let a = 3.0 * u * u
+    let b = 6.0 * u * t
+    let c = 3.0 * t * t
+    return Vec2(a * (c1x - x0) + b * (c2x - c1x) + c * (x1 - c2x), a * (c1y - y0) + b * (c2y - c1y) + c * (y1 - c2y))

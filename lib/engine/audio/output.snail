@@ -1,0 +1,50 @@
+use audio/mixer
+
+const PumpBlock = 512
+
+# The mixer's sound going out through an SDL audio stream. Each frame pump renders just enough to
+# keep AudioLatencyFrames queued, from the main thread, so no callback and no lock are needed.
+# Without a device it stays silent and the game goes on. Tap hears every block as it goes out, as
+# a clip being recorded takes the sound.
+struct AudioOut
+    stream: *SDL_AudioStream
+    block: [PumpBlock * 2]f32
+    pumped: bool
+    underruns: int
+    tap: fn([]f32)
+
+    fn open() -> bool
+        if not SDL_InitSubSystem(SDL_INIT_AUDIO)
+            print("no audio: {SDL_GetError()}")
+            return false
+        var spec = SDL_AudioSpec(SDL_AUDIO_F32, 2, AudioRate)
+        stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, null, null)
+        if not stream
+            print("no audio device: {SDL_GetError()}")
+            SDL_QuitSubSystem(SDL_INIT_AUDIO)
+            return false
+        SDL_ResumeAudioStreamDevice(stream)
+        return true
+
+    fn queued_frames() -> int
+        return stream ? SDL_GetAudioStreamQueued(stream) / 8 : 0
+
+    # An empty queue when there was sound before means the speakers heard a gap.
+    fn pump(mixer: *Mixer)
+        if not stream: return
+        let queued = queued_frames()
+        if queued == 0 and pumped: underruns += 1
+        var want = AudioLatencyFrames - queued
+        while want > 0
+            let n = min(want, PumpBlock)
+            mixer.render(block[0..n * 2])
+            SDL_PutAudioStreamData(stream, &block[0], n * 8)
+            if tap != null: tap(block[0..n * 2])
+            want -= n
+        pumped = true
+
+    fn close()
+        if not stream: return
+        SDL_DestroyAudioStream(stream)
+        stream = null
+        SDL_QuitSubSystem(SDL_INIT_AUDIO)

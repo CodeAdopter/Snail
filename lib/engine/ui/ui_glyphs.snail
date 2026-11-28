@@ -1,0 +1,190 @@
+use math/vec4
+use ui/glyph_raster
+use ui/msdf
+
+const UiGlyphPageSize = 2048
+const UiCoveragePageSize = 1024
+const UiGlyphSlots = 16384
+
+# One glyph made into an atlas page. A distance field glyph's box is in ems from the pen on the
+# baseline, y up, and a coverage glyph's in pixels from the pen, y down. Empty glyphs, such as a
+# space, have no box.
+struct UiGlyph
+    uv: Vec4
+    x0: f32
+    y0: f32
+    x1: f32
+    y1: f32
+    empty: bool
+
+# Packs rectangles on shelves into a square page and tracks the rows that changed.
+struct UiShelves
+    size: int
+    shelf_y: int
+    shelf_height: int
+    cursor_x: int
+    dirty_from: int
+    dirty_to: int
+
+    fn reset(page_size: int)
+        size = page_size
+        shelf_y = 0
+        shelf_height = 0
+        cursor_x = 0
+        dirty_from = 0
+        dirty_to = page_size
+
+    # Where a w by h rect goes, with a texel of space round it, or -1 when the page is full.
+    fn place(w: int, h: int) -> (int, int)
+        if cursor_x + w + 1 > size
+            shelf_y += shelf_height
+            shelf_height = 0
+            cursor_x = 0
+        if shelf_y + h + 1 > size or w + 1 > size: return -1, -1
+        let x = cursor_x
+        let y = shelf_y
+        cursor_x += w + 1
+        shelf_height = max(shelf_height, h + 1)
+        dirty_from = min(dirty_from, y)
+        dirty_to = max(dirty_to, y + h)
+        return x, y
+
+    # The rows the rects take, from the top down to the last shelf's foot.
+    fn rows() -> int
+        return shelf_y + shelf_height
+
+# Every glyph the UI has drawn, made once into one of two pages: distance fields in RGBA for text
+# at any size, turn or tilt, and exact coverage in one channel for small text drawn straight. A
+# frame makes glyphs until its time runs out and the rest wait for the next frame. A full page
+# starts over, both pages with it.
+struct UiGlyphs
+    keys: *u64
+    index: *i32
+    glyphs: [..]UiGlyph
+    msdf_pixels: *u32
+    coverage_pixels: *u8
+    msdf_shelves: UiShelves
+    coverage_shelves: UiShelves
+    maker: MsdfMaker
+    raster: GlyphRaster
+    outline: GlyphOutline
+    budget_ns: i64
+    spent_ns: i64
+    made: int
+    waiting: int
+    restarts: int
+
+    fn init()
+        keys = alloc[u64](UiGlyphSlots)
+        index = alloc[i32](UiGlyphSlots)
+        msdf_pixels = alloc[u32](UiGlyphPageSize * UiGlyphPageSize)
+        coverage_pixels = alloc[u8](UiCoveragePageSize * UiCoveragePageSize)
+        budget_ns = 4000000
+        restart()
+
+    fn free_all()
+        free(keys)
+        free(index)
+        free(msdf_pixels)
+        free(coverage_pixels)
+        glyphs.free()
+        maker.free_all()
+        raster.free_all()
+        outline.free_all()
+
+    # The old glyphs are wiped from the rows they used, as a new glyph's edge texels blend with the
+    # space round it, and old ink there drew specks by large text once zooming had filled a page.
+    fn restart()
+        for i in 0..UiGlyphSlots: keys[i] = 0
+        for i in 0..msdf_shelves.rows() * UiGlyphPageSize: msdf_pixels[i] = 0
+        for i in 0..coverage_shelves.rows() * UiCoveragePageSize: coverage_pixels[i] = 0
+        glyphs.clear()
+        msdf_shelves.reset(UiGlyphPageSize)
+        coverage_shelves.reset(UiCoveragePageSize)
+        restarts += 1
+
+    # Each frame starts with its full time to make glyphs.
+    fn begin_frame()
+        spent_ns = 0
+        waiting = 0
+
+    fn find(key: u64) -> int
+        var at = (hash_key(key) & (UiGlyphSlots - 1)) as int
+        loop
+            if keys[at] == key: return index[at]
+            if keys[at] == 0: return -1
+            at = (at + 1) & (UiGlyphSlots - 1)
+
+    fn keep(key: u64, g: UiGlyph) -> int
+        if glyphs.len * 2 > UiGlyphSlots: restart()
+        var at = (hash_key(key) & (UiGlyphSlots - 1)) as int
+        while keys[at] != 0: at = (at + 1) & (UiGlyphSlots - 1)
+        keys[at] = key
+        index[at] = glyphs.len as i32
+        glyphs.push(g)
+        return glyphs.len as int - 1
+
+    fn can_make(now: bool) -> bool
+        if now or spent_ns < budget_ns: return true
+        waiting += 1
+        return false
+
+    # The distance field glyph g of font number f, or -1 while it waits for a later frame.
+    fn msdf(font: *TrueTypeFont, f: int, g: int, now: bool = false) -> int
+        let key = (1 as u64) << 62 | (f as u64) << 32 | g as u64
+        let known = find(key)
+        if known >= 0: return known
+        if not can_make(now): return -1
+        let start = now_ns()
+        font.outline(g, &outline)
+        var made_glyph: UiGlyph
+        made_glyph.empty = true
+        if maker.make(&outline, font.units)
+            let (px, py) = msdf_shelves.place(maker.width, maker.height)
+            var x = px
+            var y = py
+            if x < 0
+                restart()
+                let (rx, ry) = msdf_shelves.place(maker.width, maker.height)
+                x = rx
+                y = ry
+            for row in 0..maker.height
+                for col in 0..maker.width: msdf_pixels[(y + row) * UiGlyphPageSize + x + col] = maker.rgba[row * maker.width + col]
+            let s = 1.0 / UiGlyphPageSize as f32
+            made_glyph = UiGlyph(Vec4(x as f32 * s, y as f32 * s, (x + maker.width) as f32 * s, (y + maker.height) as f32 * s), maker.plane_x0, maker.plane_y0, maker.plane_x1, maker.plane_y1, false)
+        spent_ns += now_ns() - start
+        made += 1
+        return keep(key, made_glyph)
+
+    # The coverage glyph g of font number f at a pixel size, quantised to a quarter pixel, moved
+    # right by phase quarters of a pixel, or -1 while it waits.
+    fn coverage(font: *TrueTypeFont, f: int, g: int, quarters: int, phase: int, now: bool = false) -> int
+        let key = (2 as u64) << 62 | (f as u64) << 48 | (g as u64) << 16 | (quarters as u64) << 2 | phase as u64
+        let known = find(key)
+        if known >= 0: return known
+        if not can_make(now): return -1
+        let start = now_ns()
+        font.outline(g, &outline)
+        var made_glyph: UiGlyph
+        made_glyph.empty = true
+        if raster.make(&outline, quarters as f32 * 0.25 / font.units, phase as f32 * 0.25)
+            let (px, py) = coverage_shelves.place(raster.width, raster.height)
+            var x = px
+            var y = py
+            if x < 0
+                restart()
+                let (rx, ry) = coverage_shelves.place(raster.width, raster.height)
+                x = rx
+                y = ry
+            for row in 0..raster.height
+                for col in 0..raster.width: coverage_pixels[(y + row) * UiCoveragePageSize + x + col] = raster.pixels[row * raster.width + col]
+            let s = 1.0 / UiCoveragePageSize as f32
+            made_glyph = UiGlyph(Vec4(x as f32 * s, y as f32 * s, (x + raster.width) as f32 * s, (y + raster.height) as f32 * s), raster.left as f32, raster.top as f32, (raster.left + raster.width) as f32, (raster.top + raster.height) as f32, false)
+        spent_ns += now_ns() - start
+        made += 1
+        return keep(key, made_glyph)
+
+fn hash_key(key: u64) -> u64
+    var k = key * 0x9E3779B97F4A7C15
+    k ^= k >> 29
+    return k

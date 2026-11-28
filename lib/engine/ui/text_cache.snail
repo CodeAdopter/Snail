@@ -1,0 +1,96 @@
+use ui/text_layout
+
+const UiTextCacheSlots = 4096
+const UiTextCachePlaced = 131072
+const UiTextCacheLines = 16384
+
+# One laid out text: where its glyphs and lines are kept, its size, and the colour its plain
+# glyphs had, so the same text in another colour is found too.
+struct UiTextCacheEntry
+    key: u64
+    color: u32
+    first: int
+    count: int
+    line_first: int
+    line_count: int
+    width: f32
+    height: f32
+
+# Text laid out in earlier frames, found by its bytes and everything in its style that moves its
+# glyphs, so text asked for again is copied rather than laid out, as most text is every frame.
+# When it fills it starts again empty.
+struct UiTextCache
+    entries: *UiTextCacheEntry
+    placed: *UiPlaced
+    lines: *UiTextLine
+    used: int
+    placed_used: int
+    lines_used: int
+    hits: int
+    misses: int
+
+    fn init()
+        entries = alloc[UiTextCacheEntry](UiTextCacheSlots)
+        placed = alloc[UiPlaced](UiTextCachePlaced)
+        lines = alloc[UiTextLine](UiTextCacheLines)
+
+    fn free_all()
+        free(entries)
+        free(placed)
+        free(lines)
+
+    fn clear()
+        for i in 0..UiTextCacheSlots: entries[i].key = 0
+        used = 0
+        placed_used = 0
+        lines_used = 0
+
+    # Fills layout from the cache and gives true when the text was kept, recoloured to color.
+    fn restore(key: u64, color: u32, layout: *UiTextLayout) -> bool
+        var slot = (key % UiTextCacheSlots as u64) as int
+        while entries[slot].key != 0
+            let e = entries[slot]
+            if e.key == key
+                layout.placed.clear()
+                layout.lines.clear()
+                layout.placed.resize(e.count)
+                layout.lines.resize(e.line_count)
+                for i in 0..e.count
+                    var p = placed[e.first + i]
+                    if p.color == e.color: p.color = color
+                    layout.placed[i] = p
+                for i in 0..e.line_count: layout.lines[i] = lines[e.line_first + i]
+                layout.width = e.width
+                layout.height = e.height
+                hits += 1
+                return true
+            slot = (slot + 1) % UiTextCacheSlots
+        misses += 1
+        return false
+
+    fn keep(key: u64, color: u32, layout: *UiTextLayout)
+        let count = layout.placed.len as int
+        let line_count = layout.lines.len as int
+        if count > UiTextCachePlaced / 8 or line_count > UiTextCacheLines / 8: return
+        if used >= UiTextCacheSlots * 3 / 4 or placed_used + count > UiTextCachePlaced or lines_used + line_count > UiTextCacheLines: clear()
+        var slot = (key % UiTextCacheSlots as u64) as int
+        while entries[slot].key != 0: slot = (slot + 1) % UiTextCacheSlots
+        entries[slot] = UiTextCacheEntry(key, color, placed_used, count, lines_used, line_count, layout.width, layout.height)
+        for i in 0..count: placed[placed_used + i] = layout.placed[i]
+        for i in 0..line_count: lines[lines_used + i] = layout.lines[i]
+        placed_used += count
+        lines_used += line_count
+        used += 1
+
+# The key of a text in a style at a wrap and height: FNV-1a over its bytes, then the style.
+fn text_key(text: str, style: UiTextStyle, wrap: f32, tall: f32) -> u64
+    var h: u64 = 14695981039346656037
+    for i in 0..text.len: h = (h ^ text[i] as u64) * 1099511628211
+    let parts = [style.face as u32, f32_bits(style.size), f32_bits(style.line_height), f32_bits(style.tracking), style.align as u32, f32_bits(style.weight), f32_bits(style.slant), style.vertical ? 1 : 0, style.max_lines as u32, style.ellipsis ? 1 : 0, style.cut_middle ? 1 : 0, style.rich ? 1 : 0, f32_bits(wrap), f32_bits(tall), text.len as u32]
+    for p in parts: h = (h ^ p as u64) * 1099511628211
+    return h == 0 ? 1 : h
+
+fn f32_bits(v: f32) -> u32
+    var x = v
+    let at = &x
+    return *(at as *u32)

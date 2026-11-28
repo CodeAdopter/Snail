@@ -1,0 +1,160 @@
+use ui/ui_canvas
+
+# Text on the canvas: fonts read from TrueType files, laid out and drawn as glyph shapes in the
+# same batches as everything else.
+extend UiCanvas
+    # Reads a font among the data files, such as assets/fonts/x.ttf, and gives its face number, or
+    # -1 when it cannot be read.
+    fn load_font(name: str, fallback: int = -1) -> int
+        text_cache.clear()
+        var face: UiFace
+        face.fallback = fallback
+        face.bold = -1
+        if not face.file.load(name): return -1
+        faces.push(face)
+        return faces.len as int - 1
+
+    # The same from bytes that last as long as the canvas, such as embedded ones.
+    fn open_font(bytes: []u8, fallback: int = -1) -> int
+        text_cache.clear()
+        var face: UiFace
+        face.fallback = fallback
+        face.bold = -1
+        if not face.file.open(bytes): return -1
+        faces.push(face)
+        return faces.len as int - 1
+
+    # Draws in the faces of another canvas that outlives this one, numbered as there, so a second
+    # canvas such as a layer's has the same type without reading the fonts again.
+    fn share_fonts(from: *UiCanvas)
+        text_cache.clear()
+        for f in from.faces
+            var face = f
+            face.borrowed = true
+            faces.push(face)
+
+    # Bold text in face takes its glyphs from the bold face instead of thickening its own.
+    fn set_bold(face: int, bold: int)
+        text_cache.clear()
+        faces[face].bold = bold
+
+    # Digits in face take the widest digit's width from now on, each in its middle and unkerned, so
+    # clocks and columns of figures line up in any font.
+    fn even_figures(face: int)
+        text_cache.clear()
+        let file = &faces[face].file
+        var widest: f32 = 0.0
+        for c in 48..58: widest = max(widest, file.advance(file.glyph(c as u32)))
+        faces[face].figures = widest
+
+    fn set_fallback(face: int, fallback: int)
+        text_cache.clear()
+        faces[face].fallback = fallback
+
+    # An image rich text can show inline with [icon=n], n being the number this gives.
+    fn add_icon(img: UiImage) -> int
+        text_cache.clear()
+        icons.push(img)
+        return icons.len as int - 1
+
+    fn measure(text: str, style: UiTextStyle, wrap: f32 = 0.0) -> Vec2
+        lay_text(text, style, wrap, 0.0)
+        return Vec2(layout.width, layout.height)
+
+    # Lays text out into layout, copied from the cache when the same text in the same style was
+    # laid out before.
+    fn lay_text(text: str, style: UiTextStyle, wrap: f32, tall: f32)
+        let key = text_key(text, style, wrap, tall)
+        let color = pack_color(style.color)
+        if text_cache.restore(key, color, &layout): return
+        layout.lay(faces, icons, text, style, wrap, tall)
+        text_cache.keep(key, color, &layout)
+
+    # Makes every glyph the text needs now, rather than over the coming frames.
+    fn prepare_text(text: str, style: UiTextStyle)
+        layout.lay(faces, icons, text, style, 0.0, 0.0)
+        for p in layout.placed
+            if p.glyph >= 0: glyphs.msdf(&faces[p.face].file, p.face, p.glyph, true)
+
+    # Text from its top left, one line unless it holds line breaks. Gives the size it took.
+    fn text(x: f32, y: f32, text: str, style: UiTextStyle) -> Vec2
+        lay_text(text, style, 0.0, 0.0)
+        draw_layout(x, y, style)
+        return Vec2(layout.width, layout.height)
+
+    # Text on one line from its top left, cut to the width with an ellipsis when it runs past it.
+    # Gives the size it took.
+    fn text_line(x: f32, y: f32, w: f32, text: str, style: UiTextStyle) -> Vec2
+        return text_box(x, y, max(w, 1.0), 0.0, text, UiTextStyle(max_lines: 1, ellipsis: true, ..style))
+
+    # Text wrapped to the width, or in columns to the height when vertical, aligned in the box.
+    # Gives the size it took.
+    fn text_box(x: f32, y: f32, w: f32, h: f32, text: str, style: UiTextStyle) -> Vec2
+        lay_text(text, style, w, h)
+        draw_layout(x + (style.vertical and w > 0.0 ? w - layout.width : 0.0), y, style)
+        return Vec2(layout.width, layout.height)
+
+    # Draws what was last laid out, shadows first so no glyph's shadow falls on its neighbour.
+    fn draw_layout(x: f32, y: f32, style: UiTextStyle)
+        if style.shadow.color.a > 0.0
+            for i in 0..layout.placed.len: place_glyph(layout.placed[i], x, y, style, true)
+        for i in 0..layout.placed.len: place_glyph(layout.placed[i], x, y, style, false)
+
+    fn place_glyph(p: UiPlaced, ox: f32, oy: f32, style: UiTextStyle, shadow: bool)
+        var x = ox + p.x
+        var base = oy + p.y
+        if p.glyph < 0
+            if shadow: return
+            image(icons[-1 - p.glyph], x, base - p.size * 0.8, p.advance, p.size)
+            return
+        if p.motion != 0: wake_in(0.0)
+        if p.motion == 1: base += sin(time * 5.0 + x * 0.04) * p.size * 0.08
+        elif p.motion == 2
+            x += sin(time * 37.0 + x * 1.7) * p.size * 0.035
+            base += cos(time * 41.0 + x * 2.3) * p.size * 0.035
+        let face = &faces[p.face]
+        let color = shadow ? pack_color(style.shadow.color) : p.color
+        let weight = p.weight + style.weight + (shadow ? style.shadow.spread : 0.0)
+        let slant = p.slant + style.slant
+        let blur = shadow ? style.shadow.blur * 0.5 : style.blur
+        let effects = weight != 0.0 or slant != 0.0 or style.outline > 0.0 or style.bleed > 0.0 or blur > 0.0 or shadow or p.motion != 0
+        let t = transforms[group]
+        let straight = abs(t.b) < 1.0e-5 and abs(t.d) < 1.0e-5 and t.g == 0.0 and t.h == 0.0 and t.a > 0.0 and abs(t.a - t.e) < t.a * 1.0e-4
+        let small = not style.soft and not effects and straight and p.size * t.a <= 32.0
+        # While the zoom glides small text takes its distance field glyph, and until that is made
+        # the coverage glyph it had at rest, stretched.
+        if small and (glyph_hold == 0.0 or glyphs.msdf(&face.file, p.face, p.glyph) < 0)
+            let held = glyph_hold > 0.0
+            let hold = held ? glyph_hold : 1.0
+            let sx = (t.a * x + t.c) / t.i
+            let sy = (t.e * base + t.f) / t.i
+            let quarters = max((p.size * t.a / t.i * hold * 4.0 + 0.5) as int, 1)
+            let phase = clamp(((sx - floor(sx)) * 4.0) as int, 0, 3)
+            let gi = glyphs.coverage(&face.file, p.face, p.glyph, quarters, phase)
+            if gi < 0: return
+            let g = glyphs.glyphs[gi]
+            if g.empty: return
+            let left = held ? sx + g.x0 / hold : floor(sx) + g.x0
+            let top = held ? sy + g.y0 / hold : floor(sy + 0.5) + g.y0
+            let s = put(UiKindGlyph)
+            s.kind |= UiFlagCoverage
+            let k = t.i / t.a / hold
+            s.rect = Vec4((left * t.i - t.c) / t.a, (top * t.i - t.f) / t.e, (g.x1 - g.x0) * k, (g.y1 - g.y0) * k)
+            s.geo = g.uv
+            s.fill = color
+            return
+        let gi = glyphs.msdf(&face.file, p.face, p.glyph)
+        if gi < 0: return
+        let g = glyphs.glyphs[gi]
+        if g.empty: return
+        let dx = shadow ? style.shadow.x : 0.0
+        let dy = shadow ? style.shadow.y : 0.0
+        let s = put(UiKindGlyph)
+        if style.css_effects: s.kind |= UiFlagCssEffects
+        s.rect = Vec4(x + dx + g.x0 * p.size, base + dy - g.y1 * p.size, (g.x1 - g.x0) * p.size, (g.y1 - g.y0) * p.size)
+        s.geo = g.uv
+        s.fill = color
+        s.stroke = pack_color(style.outline_color)
+        s.radii = Vec4(MsdfRange / MsdfEm * p.size, slant, base + dy, style.bleed)
+        s.look = Vec4(shadow ? 0.0 : style.outline, blur, weight, 0.0)
+        s.seed = p.code

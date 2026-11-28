@@ -1,0 +1,93 @@
+use audio/music_track
+
+# One place in a track, decoding it to interleaved left and right a block at a time. A mono track is
+# heard in both ears, and of more than two channels the first two are kept. Its memory is taken the
+# first time and kept, so opening a track again or jumping about in it allocates nothing, unless a
+# later Vorbis file needs a bigger setup.
+struct MusicDecoder
+    track: *MusicTrack
+    vorbis: *stb_vorbis
+    memory: *u8
+    memory_size: int
+    mp3: *drmp3
+    at: i64
+
+    fn open(t: *MusicTrack) -> bool
+        close()
+        if t.format == Vorbis
+            if memory_size < t.decoder_memory
+                if memory: free(memory)
+                memory = alloc[u8](t.decoder_memory)
+                memory_size = t.decoder_memory
+            var room = stb_vorbis_alloc(memory, memory_size)
+            var error = 0
+            vorbis = stb_vorbis_open_memory(t.bytes.ptr, t.bytes.len as int, &error, &room)
+            if not vorbis: return false
+        elif t.format == Mp3
+            if not mp3: mp3 = alloc[drmp3](1)
+            if drmp3_init_memory(mp3, t.bytes.ptr, t.bytes.len as u64, null) == 0: return false
+        else
+            return false
+        track = t
+        at = 0
+        return true
+
+    fn opened() -> bool
+        return track != null
+
+    # Fills out with up to frames frames and gives how many, fewer only at the end of the track.
+    fn read(out: *f32, frames: int) -> int
+        if not track: return 0
+        var got = 0
+        if track.format == Vorbis
+            got = stb_vorbis_get_samples_float_interleaved(vorbis, 2, out, frames * 2)
+            if track.channels == 1
+                for i in 0..got: out[i * 2 + 1] = out[i * 2]
+        else
+            got = drmp3_read_pcm_frames_f32(mp3, frames as u64, out) as int
+            if track.channels == 1
+                var i = got - 1
+                while i >= 0
+                    out[i * 2] = out[i]
+                    out[i * 2 + 1] = out[i]
+                    i -= 1
+        at += got
+        return got
+
+    # Moves to a frame, sample exact, so what follows is what reading from the top would give there.
+    # Vorbis finds its page. An MP3 is decoded up to the frame, from the top when going back, which
+    # minimp3 does at some 2000 times the speed it plays, so a jump a minute in costs about 25 ms.
+    fn seek(frame: i64) -> bool
+        return seek_toward(frame, 0)
+
+    # The same, but an MP3 decodes at most budget frames toward it, or all the way with budget 0,
+    # so a far jump can be spread over many calls. Says whether it got there.
+    fn seek_toward(frame: i64, budget: i64) -> bool
+        if not track: return false
+        let to = clamp(frame, 0, track.frames)
+        if to == at: return true
+        if track.format == Vorbis
+            if stb_vorbis_seek(vorbis, to as u32) == 0: return false
+            at = to
+            return true
+        if to < at
+            if drmp3_seek_to_pcm_frame(mp3, 0) == 0: return false
+            at = 0
+        let n = budget > 0 ? min(to - at, budget) : to - at
+        let got = drmp3_read_pcm_frames_f32(mp3, n as u64, null) as i64
+        at += got
+        return at == to or got < n
+
+    fn close()
+        if vorbis: stb_vorbis_close(vorbis)
+        if track and track.format == Mp3: drmp3_uninit(mp3)
+        vorbis = null
+        track = null
+
+    fn free_all()
+        close()
+        if memory: free(memory)
+        if mp3: free(mp3)
+        memory = null
+        memory_size = 0
+        mp3 = null

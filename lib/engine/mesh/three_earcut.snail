@@ -1,0 +1,516 @@
+
+const EarFar = 1.0e300
+
+struct EarNode
+    i: int
+    x: f64
+    y: f64
+    prev: int
+    next: int
+    z: int
+    prev_z: int
+    next_z: int
+    steiner: bool
+
+# Triangles of a polygon with holes by ear cutting, after three's port of mapbox's earcut 2.2.4,
+# step for step so the triangles come out in the same order. Points are pairs in data, each hole
+# starts at the point its index names, and every triangle goes to out as three point numbers. Nodes
+# live in a list and link by their place in it, -1 for none. R128 bridges holes as three r128's
+# older earcut does.
+struct Earcut
+    n: [..]EarNode
+    out: *[..]int
+    min_x: f64
+    min_y: f64
+    inv_size: f64
+    r128: bool
+
+    fn free_all()
+        n.free()
+
+    fn triangulate(data: []f64, holes: []int, triangles: *[..]int)
+        n.clear()
+        out = triangles
+        let has_holes = holes.len > 0
+        let outer_len = has_holes ? holes[0] * 2 : data.len as int
+        var outer = linked_list(data, 0, outer_len, true)
+        if outer < 0 or n[outer].next == n[outer].prev: return
+        if has_holes: outer = r128 ? eliminate_holes_128(data, holes, outer) : eliminate_holes(data, holes, outer)
+        inv_size = 0.0
+        if data.len > 160
+            min_x = data[0]
+            min_y = data[1]
+            var max_x = data[0]
+            var max_y = data[1]
+            var i = 2
+            while i < outer_len
+                let x = data[i]
+                let y = data[i + 1]
+                if x < min_x: min_x = x
+                if y < min_y: min_y = y
+                if x > max_x: max_x = x
+                if y > max_y: max_y = y
+                i += 2
+            inv_size = max(max_x - min_x, max_y - min_y)
+            inv_size = inv_size != 0.0 ? 32767.0 / inv_size : 0.0
+        earcut_linked(outer, 0)
+
+    fn linked_list(data: []f64, start: int, end: int, clockwise: bool) -> int
+        var last = -1
+        if clockwise == (signed_area(data, start, end) > 0.0)
+            var i = start
+            while i < end
+                last = insert_node(i, data[i], data[i + 1], last)
+                i += 2
+        else
+            var i = end - 2
+            while i >= start
+                last = insert_node(i, data[i], data[i + 1], last)
+                i -= 2
+        if last >= 0 and equals(last, n[last].next)
+            remove_node(last)
+            last = n[last].next
+        return last
+
+    fn filter_points(start: int, end_at: int = -1) -> int
+        if start < 0: return start
+        var end = end_at < 0 ? start : end_at
+        var p = start
+        while true
+            var again = false
+            if not n[p].steiner and (equals(p, n[p].next) or area(n[p].prev, p, n[p].next) == 0.0)
+                remove_node(p)
+                p = n[p].prev
+                end = p
+                if p == n[p].next: break
+                again = true
+            else: p = n[p].next
+            if not (again or p != end): break
+        return end
+
+    fn earcut_linked(start: int, pass: int)
+        if start < 0: return
+        var ear = start
+        if pass == 0 and inv_size != 0.0: index_curve(ear)
+        var stop = ear
+        while n[ear].prev != n[ear].next
+            let prev = n[ear].prev
+            let next = n[ear].next
+            if inv_size != 0.0 ? is_ear_hashed(ear) : is_ear(ear)
+                out.push(n[prev].i / 2)
+                out.push(n[ear].i / 2)
+                out.push(n[next].i / 2)
+                remove_node(ear)
+                ear = n[next].next
+                stop = n[next].next
+                continue
+            ear = next
+            if ear == stop
+                if pass == 0: earcut_linked(filter_points(ear), 1)
+                elif pass == 1
+                    ear = cure_local_intersections(filter_points(ear))
+                    earcut_linked(ear, 2)
+                elif pass == 2: split_earcut(ear)
+                break
+
+    fn is_ear(ear: int) -> bool
+        let a = n[ear].prev
+        let b = ear
+        let c = n[ear].next
+        if area(a, b, c) >= 0.0: return false
+        let ax = n[a].x
+        let bx = n[b].x
+        let cx = n[c].x
+        let ay = n[a].y
+        let by = n[b].y
+        let cy = n[c].y
+        let x0 = ax < bx ? (ax < cx ? ax : cx) : (bx < cx ? bx : cx)
+        let y0 = ay < by ? (ay < cy ? ay : cy) : (by < cy ? by : cy)
+        let x1 = ax > bx ? (ax > cx ? ax : cx) : (bx > cx ? bx : cx)
+        let y1 = ay > by ? (ay > cy ? ay : cy) : (by > cy ? by : cy)
+        var p = n[c].next
+        while p != a
+            if n[p].x >= x0 and n[p].x <= x1 and n[p].y >= y0 and n[p].y <= y1 and point_in_triangle(ax, ay, bx, by, cx, cy, n[p].x, n[p].y) and area(n[p].prev, p, n[p].next) >= 0.0: return false
+            p = n[p].next
+        return true
+
+    fn blocks(p: int, a: int, c: int, ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> bool
+        return n[p].x >= x0 and n[p].x <= x1 and n[p].y >= y0 and n[p].y <= y1 and p != a and p != c and point_in_triangle(ax, ay, bx, by, cx, cy, n[p].x, n[p].y) and area(n[p].prev, p, n[p].next) >= 0.0
+
+    fn is_ear_hashed(ear: int) -> bool
+        let a = n[ear].prev
+        let b = ear
+        let c = n[ear].next
+        if area(a, b, c) >= 0.0: return false
+        let ax = n[a].x
+        let bx = n[b].x
+        let cx = n[c].x
+        let ay = n[a].y
+        let by = n[b].y
+        let cy = n[c].y
+        let x0 = ax < bx ? (ax < cx ? ax : cx) : (bx < cx ? bx : cx)
+        let y0 = ay < by ? (ay < cy ? ay : cy) : (by < cy ? by : cy)
+        let x1 = ax > bx ? (ax > cx ? ax : cx) : (bx > cx ? bx : cx)
+        let y1 = ay > by ? (ay > cy ? ay : cy) : (by > cy ? by : cy)
+        let min_z = z_order(x0, y0)
+        let max_z = z_order(x1, y1)
+        var p = n[ear].prev_z
+        var q = n[ear].next_z
+        while p >= 0 and n[p].z >= min_z and q >= 0 and n[q].z <= max_z
+            if blocks(p, a, c, ax, ay, bx, by, cx, cy, x0, y0, x1, y1): return false
+            p = n[p].prev_z
+            if blocks(q, a, c, ax, ay, bx, by, cx, cy, x0, y0, x1, y1): return false
+            q = n[q].next_z
+        while p >= 0 and n[p].z >= min_z
+            if blocks(p, a, c, ax, ay, bx, by, cx, cy, x0, y0, x1, y1): return false
+            p = n[p].prev_z
+        while q >= 0 and n[q].z <= max_z
+            if blocks(q, a, c, ax, ay, bx, by, cx, cy, x0, y0, x1, y1): return false
+            q = n[q].next_z
+        return true
+
+    fn cure_local_intersections(first: int) -> int
+        var start = first
+        var p = start
+        while true
+            let a = n[p].prev
+            let b = n[n[p].next].next
+            if not equals(a, b) and intersects(a, p, n[p].next, b) and locally_inside(a, b) and locally_inside(b, a)
+                out.push(n[a].i / 2)
+                out.push(n[p].i / 2)
+                out.push(n[b].i / 2)
+                remove_node(p)
+                remove_node(n[p].next)
+                p = b
+                start = b
+            p = n[p].next
+            if p == start: break
+        return filter_points(p)
+
+    fn split_earcut(start: int)
+        var a = start
+        while true
+            var b = n[n[a].next].next
+            while b != n[a].prev
+                if n[a].i != n[b].i and is_valid_diagonal(a, b)
+                    var c = split_polygon(a, b)
+                    a = filter_points(a, n[a].next)
+                    c = filter_points(c, n[c].next)
+                    earcut_linked(a, 0)
+                    earcut_linked(c, 0)
+                    return
+                b = n[b].next
+            a = n[a].next
+            if a == start: break
+
+    fn eliminate_holes(data: []f64, holes: []int, outer_node: int) -> int
+        var queue: [..]int
+        let count = holes.len as int
+        for h in 0..count
+            let start = holes[h] * 2
+            let end = h < count - 1 ? holes[h + 1] * 2 : data.len as int
+            let list = linked_list(data, start, end, false)
+            if list == n[list].next: n[list].steiner = true
+            queue.push(get_leftmost(list))
+        for k in 1..queue.len as int
+            var m = k
+            while m > 0 and n[queue[m - 1]].x > n[queue[m]].x
+                let t = queue[m]
+                queue[m] = queue[m - 1]
+                queue[m - 1] = t
+                m -= 1
+        var outer = outer_node
+        for q in queue: outer = eliminate_hole(q, outer)
+        queue.free()
+        return outer
+
+    fn eliminate_hole(hole: int, outer: int) -> int
+        let bridge = find_hole_bridge(hole, outer)
+        if bridge < 0: return outer
+        let back = split_polygon(bridge, hole)
+        filter_points(back, n[back].next)
+        return filter_points(bridge, n[bridge].next)
+
+    fn find_hole_bridge(hole: int, outer: int) -> int
+        var p = outer
+        var qx = -EarFar
+        var m = -1
+        let hx = n[hole].x
+        let hy = n[hole].y
+        while true
+            let q = n[p].next
+            if hy <= n[p].y and hy >= n[q].y and n[q].y != n[p].y
+                let x = n[p].x + (hy - n[p].y) * (n[q].x - n[p].x) / (n[q].y - n[p].y)
+                if x <= hx and x > qx
+                    qx = x
+                    m = n[p].x < n[q].x ? p : q
+                    if x == hx: return m
+            p = q
+            if p == outer: break
+        if m < 0: return -1
+        let stop = m
+        let mx = n[m].x
+        let my = n[m].y
+        var tan_min = EarFar
+        p = m
+        while true
+            if hx >= n[p].x and n[p].x >= mx and hx != n[p].x and point_in_triangle(hy < my ? hx : qx, hy, mx, my, hy < my ? qx : hx, hy, n[p].x, n[p].y)
+                let tan = abs(hy - n[p].y) / (hx - n[p].x)
+                if locally_inside(p, hole) and (tan < tan_min or (tan == tan_min and (n[p].x > n[m].x or (n[p].x == n[m].x and sector_contains_sector(m, p)))))
+                    m = p
+                    tan_min = tan
+            p = n[p].next
+            if p == stop: break
+        return m
+
+    fn sector_contains_sector(m: int, p: int) -> bool
+        return area(n[m].prev, m, n[p].prev) < 0.0 and area(n[p].next, m, n[m].next) < 0.0
+
+    fn index_curve(start: int)
+        var p = start
+        while true
+            if n[p].z == 0: n[p].z = z_order(n[p].x, n[p].y)
+            n[p].prev_z = n[p].prev
+            n[p].next_z = n[p].next
+            p = n[p].next
+            if p == start: break
+        n[n[p].prev_z].next_z = -1
+        n[p].prev_z = -1
+        sort_linked(p)
+
+    fn sort_linked(first: int) -> int
+        var list = first
+        var in_size = 1
+        while true
+            var p = list
+            list = -1
+            var tail = -1
+            var merges = 0
+            while p >= 0
+                merges += 1
+                var q = p
+                var p_size = 0
+                for i in 0..in_size
+                    p_size += 1
+                    q = n[q].next_z
+                    if q < 0: break
+                var q_size = in_size
+                while p_size > 0 or (q_size > 0 and q >= 0)
+                    var e = 0
+                    if p_size != 0 and (q_size == 0 or q < 0 or n[p].z <= n[q].z)
+                        e = p
+                        p = n[p].next_z
+                        p_size -= 1
+                    else
+                        e = q
+                        q = n[q].next_z
+                        q_size -= 1
+                    if tail >= 0: n[tail].next_z = e
+                    else: list = e
+                    n[e].prev_z = tail
+                    tail = e
+                p = q
+            n[tail].next_z = -1
+            in_size *= 2
+            if merges <= 1: break
+        return list
+
+    fn z_order(px: f64, py: f64) -> int
+        var x = ((px - min_x) * inv_size) as int
+        var y = ((py - min_y) * inv_size) as int
+        x = (x | (x << 8)) & 0x00FF00FF
+        x = (x | (x << 4)) & 0x0F0F0F0F
+        x = (x | (x << 2)) & 0x33333333
+        x = (x | (x << 1)) & 0x55555555
+        y = (y | (y << 8)) & 0x00FF00FF
+        y = (y | (y << 4)) & 0x0F0F0F0F
+        y = (y | (y << 2)) & 0x33333333
+        y = (y | (y << 1)) & 0x55555555
+        return x | (y << 1)
+
+    fn get_leftmost(start: int) -> int
+        var p = start
+        var left = start
+        while true
+            if n[p].x < n[left].x or (n[p].x == n[left].x and n[p].y < n[left].y): left = p
+            p = n[p].next
+            if p == start: break
+        return left
+
+    fn is_valid_diagonal(a: int, b: int) -> bool
+        let pa = n[a].prev
+        let na = n[a].next
+        let pb = n[b].prev
+        return n[na].i != n[b].i and n[pa].i != n[b].i and not intersects_polygon(a, b) and ((locally_inside(a, b) and locally_inside(b, a) and middle_inside(a, b) and (area(pa, a, pb) != 0.0 or area(a, pb, b) != 0.0)) or (equals(a, b) and area(pa, a, na) > 0.0 and area(pb, b, n[b].next) > 0.0))
+
+    fn area(p: int, q: int, r: int) -> f64
+        return (n[q].y - n[p].y) * (n[r].x - n[q].x) - (n[q].x - n[p].x) * (n[r].y - n[q].y)
+
+    fn equals(p: int, q: int) -> bool
+        return n[p].x == n[q].x and n[p].y == n[q].y
+
+    fn intersects(p1: int, q1: int, p2: int, q2: int) -> bool
+        let o1 = sign_d(area(p1, q1, p2))
+        let o2 = sign_d(area(p1, q1, q2))
+        let o3 = sign_d(area(p2, q2, p1))
+        let o4 = sign_d(area(p2, q2, q1))
+        if o1 != o2 and o3 != o4: return true
+        if o1 == 0.0 and on_segment(p1, p2, q1): return true
+        if o2 == 0.0 and on_segment(p1, q2, q1): return true
+        if o3 == 0.0 and on_segment(p2, p1, q2): return true
+        if o4 == 0.0 and on_segment(p2, q1, q2): return true
+        return false
+
+    fn on_segment(p: int, q: int, r: int) -> bool
+        return n[q].x <= max(n[p].x, n[r].x) and n[q].x >= min(n[p].x, n[r].x) and n[q].y <= max(n[p].y, n[r].y) and n[q].y >= min(n[p].y, n[r].y)
+
+    fn intersects_polygon(a: int, b: int) -> bool
+        var p = a
+        while true
+            let q = n[p].next
+            if n[p].i != n[a].i and n[q].i != n[a].i and n[p].i != n[b].i and n[q].i != n[b].i and intersects(p, q, a, b): return true
+            p = q
+            if p == a: break
+        return false
+
+    fn locally_inside(a: int, b: int) -> bool
+        if area(n[a].prev, a, n[a].next) < 0.0: return area(a, b, n[a].next) >= 0.0 and area(a, n[a].prev, b) >= 0.0
+        return area(a, b, n[a].prev) < 0.0 or area(a, n[a].next, b) < 0.0
+
+    fn middle_inside(a: int, b: int) -> bool
+        var p = a
+        var inside = false
+        let px = (n[a].x + n[b].x) / 2.0
+        let py = (n[a].y + n[b].y) / 2.0
+        while true
+            let q = n[p].next
+            if (n[p].y > py) != (n[q].y > py) and n[q].y != n[p].y and px < (n[q].x - n[p].x) * (py - n[p].y) / (n[q].y - n[p].y) + n[p].x: inside = not inside
+            p = q
+            if p == a: break
+        return inside
+
+    # Joins a to b by a bridge, cutting the polygon in two, and gives the new node at b's side.
+    fn split_polygon(a: int, b: int) -> int
+        let a2 = n.len as int
+        n.push(EarNode(n[a].i, n[a].x, n[a].y, -1, -1, 0, -1, -1, false))
+        let b2 = n.len as int
+        n.push(EarNode(n[b].i, n[b].x, n[b].y, -1, -1, 0, -1, -1, false))
+        let an = n[a].next
+        let bp = n[b].prev
+        n[a].next = b
+        n[b].prev = a
+        n[a2].next = an
+        n[an].prev = a2
+        n[b2].next = a2
+        n[a2].prev = b2
+        n[bp].next = b2
+        n[b2].prev = bp
+        return b2
+
+    fn insert_node(i: int, x: f64, y: f64, last: int) -> int
+        let p = n.len as int
+        n.push(EarNode(i, x, y, -1, -1, 0, -1, -1, false))
+        if last < 0
+            n[p].prev = p
+            n[p].next = p
+        else
+            n[p].next = n[last].next
+            n[p].prev = last
+            n[n[last].next].prev = p
+            n[last].next = p
+        return p
+
+    fn remove_node(p: int)
+        n[n[p].next].prev = n[p].prev
+        n[n[p].prev].next = n[p].next
+        if n[p].prev_z >= 0: n[n[p].prev_z].next_z = n[p].next_z
+        if n[p].next_z >= 0: n[n[p].next_z].prev_z = n[p].prev_z
+
+fn point_in_triangle(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, px: f64, py: f64) -> bool
+    return (cx - px) * (ay - py) >= (ax - px) * (cy - py) and (ax - px) * (by - py) >= (bx - px) * (ay - py) and (bx - px) * (cy - py) >= (cx - px) * (by - py)
+
+fn signed_area(data: []f64, start: int, end: int) -> f64
+    var sum = 0.0
+    var j = end - 2
+    var i = start
+    while i < end
+        sum += (data[j] - data[i]) * (data[i + 1] + data[j + 1])
+        j = i
+        i += 2
+    return sum
+
+# Holes bridged into the outline as three r128's earcut 2.2.2 does, where 2.2.4 filters the two
+# sides of a bridge the other way round and hands back the outline filtered. Each hole joins the
+# outline at its bridge, then both sides of the cut are filtered, the bridge's first, and the
+# outline is filtered from where it started, so the ears are cut in r128's order.
+extend Earcut
+    fn eliminate_holes_128(data: []f64, holes: []int, outer_node: int) -> int
+        var queue: [..]int
+        let count = holes.len as int
+        for h in 0..count
+            let start = holes[h] * 2
+            let end = h < count - 1 ? holes[h + 1] * 2 : data.len as int
+            let list = linked_list(data, start, end, false)
+            if list == n[list].next: n[list].steiner = true
+            queue.push(get_leftmost(list))
+        for k in 1..queue.len as int
+            var m = k
+            while m > 0 and n[queue[m - 1]].x > n[queue[m]].x
+                let t = queue[m]
+                queue[m] = queue[m - 1]
+                queue[m - 1] = t
+                m -= 1
+        var outer = outer_node
+        for q in queue
+            eliminate_hole_128(q, outer)
+            outer = filter_points(outer, n[outer].next)
+        queue.free()
+        return outer
+
+    fn eliminate_hole_128(hole: int, outer: int)
+        let bridge = find_hole_bridge_128(hole, outer)
+        if bridge < 0: return
+        let back = split_polygon(bridge, hole)
+        filter_points(bridge, n[bridge].next)
+        filter_points(back, n[back].next)
+
+    # The outline's point a hole's leftmost point joins, 2.2.2's findHoleBridge, a ray cast left
+    # from the hole meeting an edge at the hole's own height giving the edge's end there.
+    fn find_hole_bridge_128(hole: int, outer: int) -> int
+        var p = outer
+        var qx = -EarFar
+        var m = -1
+        let hx = n[hole].x
+        let hy = n[hole].y
+        while true
+            let q = n[p].next
+            if hy <= n[p].y and hy >= n[q].y and n[q].y != n[p].y
+                let x = n[p].x + (hy - n[p].y) * (n[q].x - n[p].x) / (n[q].y - n[p].y)
+                if x <= hx and x > qx
+                    qx = x
+                    if x == hx
+                        if hy == n[p].y: return p
+                        if hy == n[q].y: return q
+                    m = n[p].x < n[q].x ? p : q
+            p = q
+            if p == outer: break
+        if m < 0: return -1
+        if hx == qx: return m
+        let stop = m
+        let mx = n[m].x
+        let my = n[m].y
+        var tan_min = EarFar
+        p = m
+        while true
+            if hx >= n[p].x and n[p].x >= mx and hx != n[p].x and point_in_triangle(hy < my ? hx : qx, hy, mx, my, hy < my ? qx : hx, hy, n[p].x, n[p].y)
+                let tan = abs(hy - n[p].y) / (hx - n[p].x)
+                if locally_inside(p, hole) and (tan < tan_min or (tan == tan_min and (n[p].x > n[m].x or (n[p].x == n[m].x and sector_contains_sector(m, p)))))
+                    m = p
+                    tan_min = tan
+            p = n[p].next
+            if p == stop: break
+        return m
+
+# The sign of x in f64, 1, minus 1 or 0.
+fn sign_d(x: f64) -> f64
+    return x > 0.0 ? 1.0 : x < 0.0 ? -1.0 : 0.0

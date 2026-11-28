@@ -1,0 +1,249 @@
+use platform/fail
+use audio/sound_param
+use audio/periodic_wave
+use audio/web_filter
+use audio/sample_buffer
+use audio/oversampler
+
+const MaxGraphNodes = 48
+const MaxGraphParams = 112
+const MaxGraphWires = 80
+const MaxNodeInputs = 48
+const MaxParamInputs = 4
+const MaxGraphCurve = 320
+# A wire to GraphOut is the graph's output, and one to GraphSend its send to another bus.
+const GraphOut = 255
+const GraphSend = 254
+
+# What a node of a SoundGraph is, after Web Audio's nodes of the same names.
+enum SoundNodeKind: u8
+    OscillatorNode
+    BufferNode
+    FilterNode
+    GainNode
+    PannerNode
+    ShaperNode
+    ConstantNode
+
+# The params of each kind of node by slot. An oscillator's frequency and detune, a buffer's
+# playback rate and detune, a filter's frequency, Q, gain and detune, a gain's gain, a panner's pan
+# and a constant's offset.
+const SlotFrequency = 0
+const SlotRate = 0
+const SlotGain = 0
+const SlotPan = 0
+const SlotOffset = 0
+const SlotDetune = 1
+const SlotQ = 1
+const SlotFilterGain = 2
+const SlotFilterDetune = 3
+
+# One node, a source, an oscillator on a periodic wave, a buffer played at a rate or a constant,
+# started and stopped at times, or something its inputs pass through, a filter, a gain, an equal
+# power panner or a wave shaper's curve. Then how it lives as Chrome's nodes live, the feeds it has,
+# whether its outputs are off, whether it rings on to let go at off_at, the frame its feed was last
+# heard to, its tail in frames, whether its output was silent this block and its feeds were, and
+# whether it was stereo the block before.
+struct SoundNode
+    kind: SoundNodeKind
+    wave: *PeriodicWave
+    filter: WebFilter
+    param: int
+    params: int
+    start_time: f64
+    stop_time: f64
+    offset: f64
+    grain: f64
+    buffer: *SampleBuffer
+    looping: bool
+    loop_start: f64
+    loop_end: f64
+    curve: []f32
+    inputs: [MaxNodeInputs]u8
+    input_count: int
+    start_frame: i64
+    stop_frame: i64
+    phase: f64
+    position: f64
+    ended: bool
+    biquad: WebBiquad
+    filter_set: bool
+    read: WaveRead
+    read_frequency: f32
+    stereo: bool
+    oversample: int
+    over: int
+    refs: int
+    off: bool
+    ringing: bool
+    off_at: i64
+    loud_to: i64
+    tail: f64
+    silent: bool
+    quiet_in: bool
+    was_stereo: bool
+    ever: bool
+
+# Feeds one node's output into another node, the graph's output, or one of a node's params, which
+# then moves by the signal on top of its own schedule.
+struct GraphWire
+    from: u8
+    to: u8
+    slot: i8
+
+# A sound built as Web Audio builds one, nodes wired together with their params scheduled in
+# seconds from the moment it plays, then played by the mixer as a whole, a block at a time. A graph
+# is built where it will play and never copied, since its curves are kept inside it.
+struct SoundGraph
+    nodes: [MaxGraphNodes]SoundNode
+    node_count: int
+    params: [MaxGraphParams]SoundParam
+    param_count: int
+    mods: [MaxGraphParams][MaxParamInputs]u8
+    mod_count: [MaxGraphParams]u8
+    wires: [MaxGraphWires]GraphWire
+    wire_count: int
+    curves: [MaxGraphCurve]f32
+    curve_used: int
+    order: [MaxGraphNodes]u8
+    oversamplers: [..]Oversampler
+    bus: int
+    send_bus: int
+    age: i64
+    end: i64
+    building: bool
+    active: bool
+    serial: u32
+
+    fn clear()
+        node_count = 0
+        param_count = 0
+        wire_count = 0
+        curve_used = 0
+        age = 0
+        end = 0
+        active = false
+        building = true
+        send_bus = -1
+
+    fn add_node(kind: SoundNodeKind, slots: int) -> int
+        if node_count == MaxGraphNodes: fail("too many nodes in a sound graph")
+        if param_count + slots > MaxGraphParams: fail("too many params in a sound graph")
+        let i = node_count
+        node_count += 1
+        nodes[i] = SoundNode(kind: kind, param: param_count, params: slots, start_time: -1.0, stop_time: -1.0)
+        for s in 0..slots
+            params[param_count + s] = SoundParam(value: 0.0)
+            mod_count[param_count + s] = 0
+        param_count += slots
+        return i
+
+    # An oscillator of one of Web Audio's four shapes.
+    fn oscillator(shape: Wave) -> int
+        return oscillator_on(basic_wave(shape))
+
+    # An oscillator on a wave of its own, createPeriodicWave's.
+    fn oscillator_on(wave: *PeriodicWave) -> int
+        let i = add_node(OscillatorNode, 2)
+        nodes[i].wave = wave
+        params[nodes[i].param].value = 440.0
+        return i
+
+    # A buffer player, AudioBufferSourceNode, looping from loop_start to loop_end seconds, or all of
+    # it when both are 0.
+    fn player(buffer: *SampleBuffer, looping: bool = false, loop_start: f64 = 0.0, loop_end: f64 = 0.0) -> int
+        let i = add_node(BufferNode, 2)
+        nodes[i].buffer = buffer
+        nodes[i].looping = looping
+        nodes[i].loop_start = loop_start
+        nodes[i].loop_end = loop_end
+        params[nodes[i].param].value = 1.0
+        return i
+
+    fn filter(kind: WebFilter) -> int
+        let i = add_node(FilterNode, 4)
+        nodes[i].filter = kind
+        params[nodes[i].param].value = 350.0
+        params[nodes[i].param + SlotQ].value = 1.0
+        return i
+
+    fn amp(value: f64 = 1.0) -> int
+        let i = add_node(GainNode, 1)
+        params[nodes[i].param].value = value
+        return i
+
+    fn panner(pan: f64 = 0.0) -> int
+        let i = add_node(PannerNode, 1)
+        params[nodes[i].param].value = pan
+        return i
+
+    # A wave shaper, read at the rate or at twice it as Chrome oversamples, which delays it by
+    # OversampleLatency frames. The curve stays with whoever made it.
+    fn shaper(curve: []f32, oversample: int = 1) -> int
+        let i = add_node(ShaperNode, 0)
+        nodes[i].curve = curve
+        nodes[i].oversample = oversample >= 2 ? 2 : 1
+        return i
+
+    fn constant(value: f64 = 1.0) -> int
+        let i = add_node(ConstantNode, 1)
+        params[nodes[i].param].value = value
+        return i
+
+    fn wire(from: int, to: int, slot: int)
+        if wire_count == MaxGraphWires: fail("too many wires in a sound graph")
+        wires[wire_count] = GraphWire(from as u8, to as u8, slot as i8)
+        wire_count += 1
+
+    fn connect(from: int, to: int)
+        wire(from, to, -1)
+
+    # Moves a param of another node by this node's signal.
+    fn modulate(from: int, to: int, slot: int)
+        wire(from, to, slot)
+
+    fn output(from: int)
+        wire(from, GraphOut, -1)
+
+    # Feeds a node into the send bus, a reverb shared by many graphs.
+    fn send(from: int)
+        wire(from, GraphSend, -1)
+
+    fn param(node: int, slot: int) -> *SoundParam
+        return &params[nodes[node].param + slot]
+
+    fn frequency(node: int) -> *SoundParam
+        return param(node, SlotFrequency)
+
+    fn detune(node: int) -> *SoundParam
+        return param(node, nodes[node].kind == FilterNode ? SlotFilterDetune : SlotDetune)
+
+    fn q(node: int) -> *SoundParam
+        return param(node, SlotQ)
+
+    fn gain(node: int) -> *SoundParam
+        return param(node, nodes[node].kind == FilterNode ? SlotFilterGain : SlotGain)
+
+    fn pan(node: int) -> *SoundParam
+        return param(node, SlotPan)
+
+    fn rate(node: int) -> *SoundParam
+        return param(node, SlotRate)
+
+    # A source starts at a time, a buffer from offset seconds into it and for grain seconds of it
+    # when grain is given, as start takes a time, an offset and a duration.
+    fn start(node: int, at: f64, offset: f64 = 0.0, grain: f64 = 0.0)
+        nodes[node].start_time = max(at, 0.0)
+        nodes[node].offset = offset
+        nodes[node].grain = grain
+
+    fn stop(node: int, at: f64)
+        nodes[node].stop_time = max(at, 0.0)
+
+    # setValueCurveAtTime, the points kept inside the graph.
+    fn curve(p: *SoundParam, values: []f32, at: f64, seconds: f64)
+        let n = values.len as int
+        if curve_used + n > MaxGraphCurve: fail("too many curve points in a sound graph")
+        for i in 0..n: curves[curve_used + i] = values[i]
+        p.curve_over(&curves[curve_used], n, at, seconds)
+        curve_used += n

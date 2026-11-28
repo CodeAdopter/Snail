@@ -1,0 +1,131 @@
+use render/upscale_block
+use gpu/frame
+
+# RCAS's sharpening at its default, a quarter stop down from the sharpest.
+const UpscaleSharp: f32 = 0.8408964
+
+# A scene drawn at a share of the frame and brought up to it, as boost.js draws the world into a
+# smaller target and upscales it with AMD FSR 1, and frame gen's frames made from the last real
+# one. A game sets width and height to draw the scene at, nought for the frame's own size, and sharp
+# for how hard RCAS sharpens. With keep set, each real frame keeps what frame gen needs, and a frame
+# with made set is made from the last one kept instead of drawn, its movers carried by their own
+# motion. On is whether this frame is upscaled, from the renderer's finish until it ends. Small holds
+# the scene tonemapped at its own size where it is lit linear, wide EASU's picture at the frame's
+# size, made the made frame and depth the last real frame's depth drawn alone where the scene's is
+# multisampled.
+struct Upscale
+    width: int
+    height: int
+    sharp: f32 = UpscaleSharp
+    keep: bool
+    made: bool
+    on: bool
+    kept: bool
+    kept_width: int
+    kept_height: int
+    kept_inv: Mat4
+    movers_c: [WarpMovers]Vec4
+    movers_b: [WarpMovers]Vec4
+    movers_d: [WarpMovers]Vec4
+    mover_count: int
+    easu: *Pipeline
+    rcas_window: *Pipeline
+    rcas_capture: *Pipeline
+    warp: *Pipeline
+    small: Texture
+    wide: Texture
+    made_target: Texture
+    depth: Texture
+    block: UpscaleBlock
+    warp_block: WarpBlock
+
+    # The passes, built with the renderer so the frame a game first asks for them never waits.
+    fn make(gpu: *Gpu, scene_format: SDL_GPUTextureFormat, capture_format: SDL_GPUTextureFormat)
+        var desc: PipelineDesc
+        desc.vertex = shader("../shaders/post.hlsl", vertex: "fullscreen_vs")
+        desc.fragment = shader("../shaders/upscale.hlsl", fragment: "easu_ps")
+        desc.color_format = capture_format
+        easu = gpu.pipeline(&desc)
+        desc.fragment = shader("../shaders/upscale.hlsl", fragment: "rcas_ps")
+        rcas_capture = gpu.pipeline(&desc)
+        if gpu.window
+            desc.color_format = SDL_GPU_TEXTUREFORMAT_INVALID
+            rcas_window = gpu.pipeline(&desc)
+        desc.fragment = shader("../shaders/upscale.hlsl", fragment: "warp_ps")
+        desc.color_format = scene_format
+        warp = gpu.pipeline(&desc)
+
+    fn release(gpu: *Gpu)
+        if not easu: return
+        gpu.release_pipeline(easu)
+        gpu.release_pipeline(rcas_capture)
+        if rcas_window: gpu.release_pipeline(rcas_window)
+        gpu.release_pipeline(warp)
+        for t in [&small, &wide, &made_target, &depth]
+            if t.handle: gpu.release_texture(t)
+
+    # Whether the frame width by height is upscaled, from the size asked for.
+    fn begin(frame_width: int, frame_height: int)
+        on = width > 0 and height > 0 and (width != frame_width or height != frame_height)
+
+    # A frame may be made only from a real one kept at the scene's size.
+    fn can_make(scene_width: int, scene_height: int) -> bool
+        return made and kept and kept_width == scene_width and kept_height == scene_height
+
+    # A thing a made frame carries, its middle or a blade's base at c reaching r round, the blade's
+    # tip at b when cap, moved by d since the frame kept.
+    fn mover(c: Vec3, r: f32, b: Vec3, cap: bool, d: Vec3)
+        if mover_count == WarpMovers: return
+        movers_c[mover_count] = Vec4.of(c, r)
+        movers_b[mover_count] = Vec4.of(b, cap ? 1.0 : 0.0)
+        movers_d[mover_count] = Vec4.of(d, 0.0)
+        mover_count += 1
+
+    # EASU's picture of src, a scene width by height, at the frame's size.
+    fn stretch(gpu: *Gpu, frame: *Frame, src: *Texture, sampler: *SDL_GPUSampler, scene_width: int, scene_height: int, frame_width: int, frame_height: int, capture_format: SDL_GPUTextureFormat)
+        fit(gpu, &wide, frame_width, frame_height, capture_format)
+        let iw = scene_width as f32
+        let ih = scene_height as f32
+        let cw = frame_width as f32
+        let ch = frame_height as f32
+        block.con = Vec4(iw / cw, ih / ch, (0.5 * iw) / cw - 0.5, (0.5 * ih) / ch - 0.5)
+        block.sharp = Vec4(sharp, 0.0, 0.0, 0.0)
+        var pass = frame.pass_to(&wide, Color.rgb(0.0, 0.0, 0.0), null)
+        pass.bind(easu)
+        pass.fragment_texture(0, src, sampler)
+        pass.fragment_uniforms(0, &block, sizeof(UpscaleBlock))
+        pass.draw(3)
+        pass.end()
+
+    # RCAS over the stretched picture into the pass, the window's or a capture's.
+    fn sharpen(pass: *Pass, window: bool, sampler: *SDL_GPUSampler)
+        pass.bind(window ? rcas_window : rcas_capture)
+        pass.fragment_texture(0, &wide, sampler)
+        pass.fragment_uniforms(0, &block, sizeof(UpscaleBlock))
+        pass.draw(3)
+        pass.end()
+
+    # The frame made from the last real one in picture, through its depth, onto the camera's view
+    # now, view_projection, into made.
+    fn make_frame(gpu: *Gpu, frame: *Frame, picture: *Texture, depth_kept: *Texture, view_projection: Mat4, linear: *SDL_GPUSampler, nearest: *SDL_GPUSampler)
+        fit(gpu, &made_target, picture.width, picture.height, picture.format)
+        warp_block.inv = kept_inv
+        warp_block.cur = view_projection
+        for i in 0..mover_count
+            warp_block.c[i] = movers_c[i]
+            warp_block.b[i] = movers_b[i]
+            warp_block.d[i] = movers_d[i]
+        warp_block.n = Vec4(mover_count as f32, 0.0, 0.0, 0.0)
+        var pass = frame.pass_to(&made_target, Color.rgb(0.0, 0.0, 0.0), null)
+        pass.bind(warp)
+        pass.fragment_texture(0, picture, linear)
+        pass.fragment_texture(1, depth_kept, nearest)
+        pass.fragment_uniforms(0, &warp_block, sizeof(WarpBlock))
+        pass.draw(3)
+        pass.end()
+        mover_count = 0
+
+    fn fit(gpu: *Gpu, t: *Texture, w: int, h: int, format: SDL_GPUTextureFormat)
+        if t.handle and t.width == w and t.height == h: return
+        if t.handle: gpu.release_texture(t)
+        *t = gpu.render_target(w, h, format)

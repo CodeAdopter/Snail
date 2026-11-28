@@ -1,0 +1,229 @@
+use platform/window
+use gpu/gpu
+# what a frame needs, and the types of Gpu's reload and aside, declared in files that use gpu/gpu
+use gpu/frame
+use platform/recorder
+use audio/output
+use platform/args
+use platform/remote
+
+# The window, the GPU device that draws into it, the player's input and the clock. A game opens
+# one and calls frame at the top of every frame until it gives false. F11 switches the window to
+# the full screen and back unless fullscreen_on_f11 is turned off, and F12 takes a screenshot.
+#
+# The game reads input, which is a recording's while one plays. Tools such as a debug camera or
+# panel read live, the devices as they are now.
+struct App
+    window: Window
+    gpu: Gpu
+    input: Input
+    live: Input
+    clock: Clock
+    running: bool
+    vsync: bool
+    # Frames a second at most, 0 for no limit, and when the next frame is due under it.
+    frame_cap: f64
+    cap_next_ns: i64
+    frame_limit: u64
+    screenshot: cstr
+    shot_name: [512]u8
+    shot_pending: bool
+    recording: Recording
+    recording_on: bool
+    replaying: bool
+    record_began: bool
+    replay_began: bool
+    record_asked: int
+    replay_asked: bool
+    stop_asked: bool
+    mixer: Mixer
+    speaker: AudioOut
+    sound_on: bool
+    timed_from_ns: i64
+    timed_from_frame: u64
+    remote: Remote
+    hold_close: bool
+    close_asked: bool
+    fullscreen_on_f11: bool = true
+    # A release turns the GPU's validation off, and gpu.hot_reload with it, before open.
+    gpu_debug: bool = GpuDebug
+
+    fn open(title: cstr, width: int, height: int)
+        if not SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD): fail_sdl("SDL_Init")
+        # --hidden, or SNAIL_ENGINE_HIDDEN in the environment as a test runner sets it (but empty or
+        # 0), opens the window hidden: frames draw into a stand-in of its size and nothing reaches
+        # the screen.
+        let quiet = SDL_getenv("SNAIL_ENGINE_HIDDEN")
+        let hidden = has_arg("--hidden") or (quiet != null and str(quiet).len > 0 and str(quiet) != "0")
+        window.open(title, arg_int("--width", width), arg_int("--height", height), hidden)
+        failure_window = window.handle
+        gpu.open(window.handle, gpu_debug)
+        gpu.hidden = hidden
+        vsync = true
+        running = true
+        read_arguments()
+        clock.start(now_ns())
+
+    # --frames N quits after N frames, so tests can run any program unattended, --screenshot
+    # file.png asks for a picture of the last of them, and --no-vsync draws as fast as it can, for
+    # timing.
+    # --gpu-times times each part of the GPU's frame and prints the average at the end, leaving out
+    # the first frames while the scene settles. --width and --height size the window. --remote takes
+    # commands from outside while it runs, through order.
+    fn read_arguments()
+        frame_limit = arg_int("--frames", 0) as u64
+        let shot = arg_word("--screenshot")
+        if shot.len > 0: screenshot = shot.ptr as cstr
+        if has_arg("--no-vsync"): set_vsync(false)
+        if has_arg("--gpu-times"): gpu.start_timing()
+        if has_arg("--remote"): remote.open()
+
+    # A screenshot to take this frame, from --screenshot on the last frame or from F12.
+    fn screenshot_now() -> cstr
+        if shot_pending
+            shot_pending = false
+            return &shot_name[0] as cstr
+        return frame_limit > 0 and clock.frame == frame_limit ? screenshot : null
+
+    # Starts the mixer and sends it to the speakers, pumped every frame from then on. Without a
+    # device the mixer still runs, silently.
+    fn start_audio(seed: u64)
+        mixer.init(seed)
+        speaker.open()
+        sound_on = true
+
+    # Asks for a picture of the next frame drawn, named after the frame.
+    fn take_screenshot()
+        format(&shot_name, "screenshot_{clock.frame}.png")
+        shot_pending = true
+
+    # Keeps every frame's input from the next frame on, up to max_frames. That frame comes with
+    # record_began, and the game saves its world then, before any steps.
+    fn start_recording(max_frames: int)
+        record_asked = max_frames
+
+    fn stop_recording()
+        stop_asked = true
+
+    # Plays the recording from the next frame on instead of live input. That frame comes with
+    # replay_began, and the game puts back the world it saved when recording began.
+    fn start_replay()
+        replay_asked = true
+
+    fn frame() -> bool
+        pace()
+        if recording_on: recording.close_frame(&clock)
+        live.begin_frame()
+        window.resized = false
+        var e: SDL_Event
+        while SDL_PollEvent(&e)
+            live.handle(&e)
+            window.handle_event(&e)
+        # a game that asks before it closes holds the window's close, told of it for the frame instead
+        close_asked = false
+        if live.quit_requested and hold_close
+            live.quit_requested = false
+            close_asked = true
+        if live.quit_requested or frame_limit > 0 and clock.frame >= frame_limit: running = false
+        if fullscreen_on_f11 and live.pressed(F11): window.toggle_fullscreen()
+        if live.pressed(F12): take_screenshot()
+        if not running: return false
+        if gpu.timer and clock.frame == GpuTimesFrom
+            gpu.timer.reset()
+            timed_from_ns = now_ns()
+            timed_from_frame = clock.frame
+        if sound_on: speaker.pump(&mixer)
+        remote.poll()
+        apply_requests()
+        clock.tick(now_ns())
+        if replaying
+            recording.play(&input, &clock)
+        else
+            input = live
+            if recording_on and recording.full: recording_on = false
+            if recording_on: recording.capture(&input)
+        return true
+
+    # Under a frame cap a frame that comes too soon sleeps till its slot, before the input is read so
+    # it is as fresh as it can be. A frame that came late starts the slots over from now rather than
+    # rush to catch up.
+    fn pace()
+        if frame_cap <= 0.0: return
+        let step = (1.0e9 / frame_cap) as i64
+        var now = now_ns()
+        if now < cap_next_ns
+            SDL_DelayPrecise((cap_next_ns - now) as u64)
+            now = now_ns()
+        cap_next_ns = (now - cap_next_ns > step ? now : cap_next_ns) + step
+
+    # The refresh rate of the display the window is on, 0 when it cannot be told.
+    fn refresh_hz() -> f64
+        let mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window.handle))
+        return mode and mode.refresh_rate > 1.0 ? mode.refresh_rate as f64 : 0.0
+
+    fn apply_requests()
+        record_began = false
+        replay_began = false
+        if replaying and recording.finished: replaying = false
+        if stop_asked
+            recording_on = false
+            replaying = false
+            stop_asked = false
+        if record_asked > 0
+            if recording.capacity < record_asked
+                if recording.frames: recording.free_all()
+                recording.init(record_asked)
+            recording.clear()
+            recording.first_step = clock.steps
+            recording_on = true
+            replaying = false
+            record_began = true
+            record_asked = 0
+        if replay_asked and recording.count > 0
+            recording_on = false
+            recording.rewind()
+            clock.rewind_to(recording.first_step)
+            replaying = true
+            replay_began = true
+        replay_asked = false
+
+    fn quit()
+        running = false
+
+    # Text typed on the keyboard, and through input methods for Chinese and Japanese, arrives in
+    # input.typed only while this is on, as a text field wants. The input method's window opens at
+    # the rect given, in window points.
+    fn text_input(on: bool, x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0)
+        if on
+            var area = SDL_Rect(x as int, y as int, w as int, h as int)
+            SDL_SetTextInputArea(window.handle, &area, 0)
+            if not SDL_TextInputActive(window.handle): SDL_StartTextInput(window.handle)
+        elif SDL_TextInputActive(window.handle): SDL_StopTextInput(window.handle)
+
+    # The pointer hides and stays put, and mouse.dx and dy keep counting, as a camera wants.
+    fn set_relative_mouse(on: bool)
+        SDL_SetWindowRelativeMouseMode(window.handle, on)
+
+    # Without vsync, frames go out as fast as they are drawn, tearing. Mailbox in a window that
+    # shares the screen still waits for the display now and then, which is no use for timing.
+    fn set_vsync(on: bool)
+        var mode = SDL_GPU_PRESENTMODE_VSYNC
+        if not on: mode = SDL_WindowSupportsGPUPresentMode(gpu.device, window.handle, SDL_GPU_PRESENTMODE_IMMEDIATE) ? SDL_GPU_PRESENTMODE_IMMEDIATE : SDL_GPU_PRESENTMODE_MAILBOX
+        if SDL_SetGPUSwapchainParameters(gpu.device, window.handle, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, mode): vsync = on
+
+    fn close()
+        if gpu.timer
+            gpu.wait()
+            gpu.timer.collect()
+            gpu.timer.report()
+            let frames = clock.frame - timed_from_frame
+            if timed_from_ns > 0 and frames > 0: print("wall {(now_ns() - timed_from_ns) as f64 / 1000000.0 / frames as f64:.3} ms a frame at {window.width}x{window.height}{vsync ? " with vsync" : ""}")
+        if sound_on
+            speaker.close()
+            mixer.free_all()
+        if live.pad.connected: SDL_CloseGamepad(live.pad.handle)
+        if recording.frames: recording.free_all()
+        remote.free_all()
+        gpu.close()
+        window.close()
+        SDL_Quit()

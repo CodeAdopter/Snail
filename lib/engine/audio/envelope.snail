@@ -1,0 +1,81 @@
+use config
+use math/vec2
+
+# The quietest level an exponential ramp starts from or ends at.
+const Silence = 0.0001
+
+# A value that moves from one level to another over a number of samples by equal ratios each
+# sample, as Web Audio's exponential ramps do, so it sounds even all the way. One multiply a sample.
+struct Ramp
+    value: f32
+    ratio: f32
+    left: int
+
+    static fn between(from: f32, to: f32, samples: int) -> Ramp
+        let n = max(samples, 1)
+        return Ramp(from, pow(max(to, Silence) / max(from, Silence), 1.0 / n as f32), n)
+
+    fn next() -> f32
+        let v = value
+        if left > 0
+            value *= ratio
+            left -= 1
+        return v
+
+# Up from silence to the peak over attack seconds, then back down to silence by the end, both
+# exponential, the shape of a one-shot sound.
+struct Envelope
+    rise: Ramp
+    fall: Ramp
+    attack_samples: int
+
+    static fn shaped(peak: f32, attack: f32, duration: f32) -> Envelope
+        let a = max((attack * AudioRate as f32) as int, 1)
+        let d = max((duration * AudioRate as f32) as int, a + 1)
+        return Envelope(Ramp.between(Silence, max(peak, Silence * 2.0), a), Ramp.between(max(peak, Silence * 2.0), Silence, d - a), a)
+
+    fn next() -> f32
+        if attack_samples > 0
+            attack_samples -= 1
+            return rise.next()
+        return fall.next()
+
+# A gate, straight up to the peak over attack seconds, held, then straight down over release
+# seconds to silence by the end, as a gain scheduled with linear ramps opens and closes.
+struct Gate
+    peak: f32
+    attack: int
+    release: int
+    length: int
+    age: int
+
+    static fn opened(peak: f32, attack: f32, release: f32, duration: f32) -> Gate
+        let rate = AudioRate as f32
+        return Gate(peak, max((attack * rate) as int, 1), max((release * rate) as int, 1), max((duration * rate) as int, 2), 0)
+
+    fn next() -> f32
+        let i = age
+        age += 1
+        if i < attack: return peak * i as f32 / attack as f32
+        let closing = length - release
+        if i < closing: return peak
+        return peak * max(0.0, 1.0 - (i - closing) as f32 / release as f32)
+
+# Eases toward a target, closing the gap by the same share each sample, as Web Audio's
+# setTargetAtTime does. After time_constant seconds a jump is 63 percent done.
+struct Smoother
+    value: f32
+    target: f32
+    rate: f32
+
+    static fn eased(start: f32, time_constant: f32) -> Smoother
+        return Smoother(start, start, 1.0 - exp(-1.0 / (max(time_constant, 0.00001) * AudioRate as f32)))
+
+    fn next() -> f32
+        value += (target - value) * rate
+        return value
+
+# Equal power panning, the same loudness anywhere from -1, all left, to 1, all right.
+fn pan_gains(pan: f32) -> Vec2
+    let angle = (clamp(pan, -1.0, 1.0) + 1.0) * Pi * 0.25
+    return Vec2(cos(angle), sin(angle))

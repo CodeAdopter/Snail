@@ -1,0 +1,232 @@
+use math/fft
+use audio/sample_buffer
+
+# Frames of the impulse response convolved directly, sample by sample, so nothing is late.
+const ConvolverHead = 128
+# The largest partition, after which the rest of a long response is cut in pieces of this size.
+const ConvolverTopPart = 16384
+# Chrome's normalisation, minus 58 dB at 44.1 kHz and the power of a response kept above this.
+const ConvolverCalibration = 0.0012589254117941673
+const ConvolverCalibrationRate = 44100.0
+const ConvolverMinPower: f32 = 0.000125
+
+# A run of equal partitions of the response, parts of them size frames each from offset on, worked
+# by FFT a whole partition of input at a time. Each part's spectrum is kept, and the spectra of the
+# inputs it has seen in a ring, both ears packed into one transform.
+struct ConvolverStage
+    size: int
+    offset: int
+    parts: int
+    plan: FftPlan
+    spectra: *f32
+    seen: *f32
+    newest: int
+
+    # Floats a spectrum of one ear takes, half the transform and its middle.
+    fn bins() -> int
+        return (size + 1) * 2
+
+# Web Audio's ConvolverNode: a sound through an impulse response of one or two channels, left
+# through the first and right through the second, normalised as Chrome normalises it unless told
+# not to be. Its first ConvolverHead frames are worked directly and the rest by FFT in partitions
+# that double in size, each started late enough that its answer is ready before it is heard, so
+# the output is the exact convolution with no latency, as Chrome's. Fed silence for longer than its
+# response it does nothing.
+struct Convolver
+    length: int
+    head_left: [ConvolverHead]f32
+    head_right: [ConvolverHead]f32
+    stages: [..]ConvolverStage
+    in_left: *f32
+    in_right: *f32
+    in_mask: int
+    out_left: *f32
+    out_right: *f32
+    out_mask: int
+    time: i64
+    quiet: i64
+    ready: bool
+    re: *f64
+    im: *f64
+
+    # Takes the response, normalised unless told not to be, and gets ready to play it.
+    fn init(response: *SampleBuffer, normalize: bool = true)
+        free_all()
+        length = response.frames
+        let channels = response.channels
+        var scale: f32 = 1.0
+        if normalize
+            var power: f32 = 0.0
+            for c in 0..channels
+                var sum: f32 = 0.0
+                for i in 0..length: sum += response.at(i, c) * response.at(i, c)
+                power += sum
+            power = sqrt(power / (channels * length) as f32)
+            if not (power >= ConvolverMinPower): power = ConvolverMinPower
+            scale = (1.0 / power) * ConvolverCalibration as f32 * (ConvolverCalibrationRate / AudioRate as f64) as f32
+        let second = channels > 1 ? 1 : 0
+        for i in 0..ConvolverHead
+            head_left[i] = i < length ? response.at(i, 0) * scale : 0.0
+            head_right[i] = i < length ? response.at(i, second) * scale : 0.0
+        var offset = ConvolverHead
+        var size = ConvolverHead
+        var made = 0
+        var top = ConvolverHead
+        var reach = ConvolverHead * 2
+        while offset < length
+            let parts = size == ConvolverTopPart ? (length - offset + size - 1) / size : min(2, (length - offset + size - 1) / size)
+            let s = stages.add()
+            s.size = size
+            s.offset = offset
+            s.parts = parts
+            s.plan.init(size * 2)
+            s.spectra = alloc[f32](parts * 2 * s.bins())
+            s.seen = alloc[f32](parts * 2 * s.bins())
+            top = max(top, size)
+            reach = max(reach, offset + size * 2)
+            fill_stage(s, response, scale, second)
+            offset += parts * size
+            made += 1
+            if size < ConvolverTopPart: size *= 2
+        let in_size = power_of_two_over(top * 2)
+        let out_size = power_of_two_over(reach + ConvolverHead)
+        in_mask = in_size - 1
+        out_mask = out_size - 1
+        in_left = alloc[f32](in_size)
+        in_right = alloc[f32](in_size)
+        out_left = alloc[f32](out_size)
+        out_right = alloc[f32](out_size)
+        re = alloc[f64](top * 2)
+        im = alloc[f64](top * 2)
+        time = 0
+        quiet = 0
+        ready = true
+
+    fn free_all()
+        for i in 0..stages.len
+            let s = &stages[i]
+            s.plan.free_all()
+            free(s.spectra)
+            free(s.seen)
+        stages.free()
+        if ready
+            free(in_left)
+            free(in_right)
+            free(out_left)
+            free(out_right)
+            free(re)
+            free(im)
+        ready = false
+        length = 0
+
+    # Each part's spectrum, left in the first half of its place and right in the second.
+    fn fill_stage(s: *ConvolverStage, response: *SampleBuffer, scale: f32, second: int)
+        let n = s.size * 2
+        let r = alloc[f64](n)
+        let m = alloc[f64](n)
+        for p in 0..s.parts
+            for c in 0..2
+                for i in 0..n
+                    let at = s.offset + p * s.size + i
+                    r[i] = i < s.size and at < response.frames ? (response.at(at, c == 0 ? 0 : second) * scale) as f64 : 0.0
+                    m[i] = 0.0
+                s.plan.forward(r, m)
+                let into = s.spectra + (p * 2 + c) * s.bins()
+                for k in 0..s.size + 1
+                    into[k * 2] = r[k] as f32
+                    into[k * 2 + 1] = m[k] as f32
+        free(r)
+        free(m)
+
+    # Whether it still has something to say, fed or ringing out.
+    fn ringing() -> bool
+        return ready and quiet <= length as i64 + ConvolverTopPart as i64 * 2
+
+    # Convolves a block of interleaved left and right samples in place.
+    fn process(block: []f32)
+        if not ready: return
+        let frames = block.len as int / 2
+        for f in 0..frames
+            let l = block[f * 2]
+            let r = block[f * 2 + 1]
+            quiet = l == 0.0 and r == 0.0 ? quiet + 1 : 0
+            if not ringing()
+                time += 1
+                block[f * 2] = 0.0
+                block[f * 2 + 1] = 0.0
+                continue
+            let at = (time & in_mask as i64) as int
+            in_left[at] = l
+            in_right[at] = r
+            for s in 0..stages.len as int
+                let st = &stages[s]
+                if (time + 1) % st.size as i64 == 0: run_stage(st)
+            var yl: f32 = 0.0
+            var yr: f32 = 0.0
+            let n = min(ConvolverHead, length)
+            for i in 0..n
+                let back = (at - i) & in_mask
+                yl += head_left[i] * in_left[back]
+                yr += head_right[i] * in_right[back]
+            let o = (time & out_mask as i64) as int
+            block[f * 2] = yl + out_left[o]
+            block[f * 2 + 1] = yr + out_right[o]
+            out_left[o] = 0.0
+            out_right[o] = 0.0
+            time += 1
+
+    # A partition of input just completed, its spectrum into the ring, every part's spectrum times
+    # the input it meets summed, and the answer added in from offset frames after its start.
+    fn run_stage(s: *ConvolverStage)
+        let n = s.size * 2
+        let start = time + 1 - s.size as i64
+        for i in 0..n
+            if i < s.size
+                let at = ((start + i as i64) & in_mask as i64) as int
+                re[i] = in_left[at] as f64
+                im[i] = in_right[at] as f64
+            else
+                re[i] = 0.0
+                im[i] = 0.0
+        s.plan.forward(re, im)
+        s.newest = (s.newest + 1) % s.parts
+        let bins = s.bins()
+        let keep_left = s.seen + (s.newest * 2) * bins
+        let keep_right = s.seen + (s.newest * 2 + 1) * bins
+        for k in 0..s.size + 1
+            let j = (n - k) % n
+            keep_left[k * 2] = (0.5 * (re[k] + re[j])) as f32
+            keep_left[k * 2 + 1] = (0.5 * (im[k] - im[j])) as f32
+            keep_right[k * 2] = (0.5 * (im[k] + im[j])) as f32
+            keep_right[k * 2 + 1] = (0.5 * (re[j] - re[k])) as f32
+        for k in 0..s.size + 1
+            var lr = 0.0
+            var li = 0.0
+            var rr = 0.0
+            var ri = 0.0
+            for p in 0..s.parts
+                let slot = (s.newest - p + s.parts) % s.parts
+                let xl = s.seen + (slot * 2) * bins + k * 2
+                let xr = s.seen + (slot * 2 + 1) * bins + k * 2
+                let hl = s.spectra + (p * 2) * bins + k * 2
+                let hr = s.spectra + (p * 2 + 1) * bins + k * 2
+                lr += xl[0] as f64 * hl[0] as f64 - xl[1] as f64 * hl[1] as f64
+                li += xl[0] as f64 * hl[1] as f64 + xl[1] as f64 * hl[0] as f64
+                rr += xr[0] as f64 * hr[0] as f64 - xr[1] as f64 * hr[1] as f64
+                ri += xr[0] as f64 * hr[1] as f64 + xr[1] as f64 * hr[0] as f64
+            re[k] = lr - ri
+            im[k] = li + rr
+            if k > 0 and k < s.size
+                re[n - k] = lr + ri
+                im[n - k] = rr - li
+        s.plan.inverse(re, im)
+        let from = start + s.offset as i64
+        for i in 0..n - 1
+            let o = ((from + i as i64) & out_mask as i64) as int
+            out_left[o] += re[i] as f32
+            out_right[o] += im[i] as f32
+
+fn power_of_two_over(n: int) -> int
+    var p = 1
+    while p < n: p *= 2
+    return p

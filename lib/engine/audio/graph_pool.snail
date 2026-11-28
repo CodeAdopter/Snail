@@ -1,0 +1,170 @@
+use audio/sound_graph_nodes
+use audio/web_compressor
+use audio/convolver
+
+const MaxGraphs = 96
+const MaxGraphBuses = 12
+# Seconds a bus's level eases over when it is moved, as a slider's gain node is eased.
+const GraphBusEase: f64 = 0.03
+
+# What a bus does to what reaches it before its gain, a Web Audio filter and then a convolver, as a
+# shared reverb's return is built, and then a compressor of its own and a make up gain, as a game
+# glues a pile of small sounds together on their own bus. The convolver it had before rings out its
+# tail beside the new one, so a room changing never cuts a sound short.
+struct BusEffect
+    filtering: bool
+    kind: WebFilter
+    frequency: f64
+    q: f64
+    biquad: WebBiquad
+    convolving: bool
+    room: Convolver
+    old_room: Convolver
+    scratch: [..]f32
+    gluing: bool
+    glue: WebCompressor
+    make: f32 = 1.0
+    quiet: int
+
+    fn process(block: []f32)
+        let frames = block.len as int / 2
+        if filtering
+            for f in 0..frames
+                block[f * 2] = biquad.left(block[f * 2] as f64) as f32
+                block[f * 2 + 1] = biquad.right(block[f * 2 + 1] as f64) as f32
+        if convolving
+            if old_room.ready
+                scratch.resize(block.len)
+                for i in 0..block.len as int: scratch[i] = 0.0
+                old_room.process(scratch[0..block.len])
+                room.process(block)
+                for i in 0..block.len as int: block[i] += scratch[i]
+                if not old_room.ringing(): old_room.free_all()
+            else
+                room.process(block)
+        if not gluing: return
+        var heard = false
+        for i in 0..block.len as int
+            if block[i] != 0.0: heard = true
+        quiet = heard ? 0 : quiet + frames
+        for f in 0..frames
+            let o = glue.process(block[f * 2], block[f * 2 + 1])
+            block[f * 2] = o.x * make
+            block[f * 2 + 1] = o.y * make
+
+    # A compressor goes on hearing silence for a second after its last sound, so the sound held in
+    # its look ahead comes out and its gain comes back up as Web Audio's does.
+    fn ringing() -> bool
+        return (convolving and (room.ringing() or old_room.ready)) or (gluing and quiet < AudioRate)
+
+    fn free_all()
+        room.free_all()
+        old_room.free_all()
+        scratch.free()
+        glue.free_all()
+
+# A group of graphs summed and given one gain, an options slider's bus. It goes into another bus,
+# or with no parent through the effects compressor before the master or straight to it. Its gain
+# is a param, eased when a slider moves it and dipped under a big moment. A bus with an effect
+# filters and convolves what reaches it first, as a reverb's return does.
+struct GraphBus
+    level: f32
+    compressed: bool
+    has_parent: bool
+    parent: int
+    gain: SoundParam
+    dip_low: f64
+    dip_at: f64
+    effect: *BusEffect
+
+    static fn made(level: f32, compressed: bool) -> GraphBus
+        var b = GraphBus(level: level, compressed: compressed)
+        b.gain.value = level as f64
+        b.dip_low = 1.0
+        b.dip_at = -9.0
+        return b
+
+# Every graph's place, kept off the stack since it is large, with the room they render in, each
+# bus's sum, and the two sums at the end, the compressed buses' and the rest.
+struct GraphPool
+    graphs: [MaxGraphs]SoundGraph
+    buses: [MaxGraphBuses]GraphBus
+    scratch: GraphScratch
+    sums: [MaxGraphBuses][..]f32
+    pressed: [..]f32
+    open: [..]f32
+    playing: int
+
+    # Every playing graph rendered into its bus, every bus through its effect and gain into its
+    # parent, deepest first, then the compressed buses through the compressor when one is given.
+    # Clock is the frame the block starts on, which the buses' gains are read at.
+    fn render(frames: int, compressor: *WebCompressor, clock: i64)
+        pressed.resize(frames * 2)
+        open.resize(frames * 2)
+        for i in 0..frames * 2
+            pressed[i] = 0.0
+            open[i] = 0.0
+        var used: [MaxGraphBuses]bool
+        for b in 0..MaxGraphBuses
+            used[b] = buses[b].effect != null and buses[b].effect.ringing()
+            sums[b].resize(frames * 2)
+            for i in 0..frames * 2: sums[b][i] = 0.0
+        for i in 0..MaxGraphs
+            let g = &graphs[i]
+            if not g.active: continue
+            used[g.bus] = true
+            let into = sums[g.bus].ptr
+            let sending = g.send_bus >= 0 and g.send_bus < MaxGraphBuses
+            if sending: used[g.send_bus] = true
+            let send = sending ? sums[g.send_bus].ptr : null
+            var done = 0
+            while done < frames and g.active
+                let n = min(frames - done, GraphBlock)
+                if not g.render_block(into + done * 2, send ? send + done * 2 : null, n, &scratch)
+                    g.active = false
+                    playing -= 1
+                done += n
+        var depth: [MaxGraphBuses]int
+        var deepest = 0
+        for b in 0..MaxGraphBuses
+            var d = 0
+            var at = b
+            while buses[at].has_parent and d < MaxGraphBuses
+                at = buses[at].parent
+                d += 1
+            depth[b] = d
+            deepest = max(deepest, d)
+        var level = deepest
+        while level >= 0
+            for b in 0..MaxGraphBuses
+                if depth[b] != level: continue
+                let bus = &buses[b]
+                bus.gain.seek(clock)
+                if not used[b]: continue
+                let x = sums[b]
+                if bus.effect: bus.effect.process(x[0..frames * 2])
+                let into = bus.has_parent ? sums[bus.parent].ptr : bus.compressed ? pressed.ptr : open.ptr
+                if bus.has_parent: used[bus.parent] = true
+                for f in 0..frames
+                    let k = bus.gain.next() as f32
+                    into[f * 2] += x[f * 2] * k
+                    into[f * 2 + 1] += x[f * 2 + 1] * k
+            level -= 1
+        if compressor: compressor.process_all(pressed[0..frames * 2])
+
+    # Whether any bus's effect is still ringing with nothing playing.
+    fn ringing() -> bool
+        for b in 0..MaxGraphBuses
+            if buses[b].effect != null and buses[b].effect.ringing(): return true
+        return false
+
+    fn free_all()
+        for b in 0..MaxGraphBuses
+            sums[b].free()
+            if buses[b].effect
+                buses[b].effect.free_all()
+                free(buses[b].effect)
+                buses[b].effect = null
+        pressed.free()
+        open.free()
+        for i in 0..MaxGraphs: graphs[i].oversamplers.free()

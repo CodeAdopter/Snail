@@ -1,0 +1,109 @@
+use engine/gpu/capture
+use engine/gpu/frame
+
+const Size = 8
+
+fn same_bytes(a: []u8, b: []u8) -> bool
+    if a.len != b.len: return false
+    for i in 0..a.len
+        if a[i] != b[i]: return false
+    return true
+
+fn same_counts(a: ShaderCode, b: ShaderCode) -> bool
+    return a.samplers == b.samplers and a.storage_textures == b.storage_textures and a.storage_buffers == b.storage_buffers and a.uniform_buffers == b.uniform_buffers and a.rw_storage_textures == b.rw_storage_textures and a.rw_storage_buffers == b.rw_storage_buffers
+
+# Writes the test shader to path with its colour swapped for colour.
+fn write_tint(path: cstr, colour: str) -> bool
+    let template = str(embed("shaders/tint.hlsl"))
+    let at = find(template, "1.0, 0.0, 0.0")
+    var text: [1024]u8
+    let hlsl = format(&text, "{template[0..at]}{colour}{template[at + 13..template.len]}")
+    SDL_Delay(30)
+    return write_file(path, text[0..hlsl.len])
+
+# The colour in the middle of a full screen draw through pipeline.
+fn draw(gpu: *Gpu, pipeline: *Pipeline, target: *Texture) -> u32
+    var frame = gpu.begin_frame()
+    var pass = frame.pass_to(target, Color.rgb(0.0, 0.0, 0.0), null)
+    pass.bind(pipeline)
+    pass.draw(3)
+    pass.end()
+    frame.submit()
+    var pixels: [Size * Size]u32
+    gpu.read_pixels(target, &pixels[0])
+    return pixels[Size * Size / 2 + Size / 2]
+
+fn watches(reload: *ShaderReload, path: str) -> bool
+    for i in 0..reload.file_count
+        if reload.file_path(i) == path: return true
+    return false
+
+fn check_now(gpu: *Gpu)
+    gpu.reload.next_check = 0
+    gpu.reload_shaders()
+
+fn main()
+    if not SDL_Init(SDL_INIT_VIDEO): fail_sdl("SDL_Init")
+    var gpu: Gpu
+    gpu.open_headless(true)
+
+    let built = [shader("../../lib/engine/shaders/scene.hlsl", fragment: "scene_ps"), shader("../../lib/engine/shaders/scene.hlsl", vertex: "scene_vs"), shader("../../lib/engine/shaders/ui.hlsl", fragment: "ui_ps"), shader("../../lib/engine/shaders/post.hlsl", fragment: "vignette_ps")]
+    for code in built
+        var again: ShaderCode
+        let compiled = compile_shader(code, &again, false)
+        print("{code.entry} compiles {compiled} same code {same_bytes(code.dxil, again.dxil)} same counts {same_counts(code, again)}")
+        free_file(again.dxil)
+
+    var path_text: [512]u8
+    let path = format(&path_text, "{str(SDL_GetBasePath())}tint_copy.hlsl")
+    write_tint(path.ptr as cstr, "1.0, 0.0, 0.0")
+    var other_text: [512]u8
+    let other = format(&other_text, "{str(SDL_GetBasePath())}other_copy.hlsl")
+    write_tint(other.ptr as cstr, "1.0, 1.0, 0.0")
+    var tint = shader("shaders/tint.hlsl", fragment: "tint_ps")
+    tint.source = path.ptr as cstr
+    var desc: PipelineDesc
+    desc.vertex = shader("../../lib/engine/shaders/post.hlsl", vertex: "fullscreen_vs")
+    desc.fragment = tint
+    desc.color_format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
+    let pipeline = gpu.pipeline(&desc)
+    var target = gpu.render_target(Size, Size, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM)
+    gpu.reload.quiet = true
+    print("first {draw(&gpu, pipeline, &target):08X} watching the copy {watches(gpu.reload, path)}")
+
+    check_now(&gpu)
+    print("unchanged {draw(&gpu, pipeline, &target):08X} reloads {gpu.reload.reloads}")
+
+    write_tint(other.ptr as cstr, "0.0, 1.0, 1.0")
+    check_now(&gpu)
+    print("a neighbour it does not include changed {draw(&gpu, pipeline, &target):08X} reloads {gpu.reload.reloads}")
+
+    write_tint(path.ptr as cstr, "0.0, 0.0, 1.0")
+    check_now(&gpu)
+    print("changed to blue {draw(&gpu, pipeline, &target):08X} reloads {gpu.reload.reloads}")
+
+    write_tint(path.ptr as cstr, "oops(")
+    check_now(&gpu)
+    print("broken keeps {draw(&gpu, pipeline, &target):08X} reloads {gpu.reload.reloads} failures {gpu.reload.failures}")
+
+    write_tint(path.ptr as cstr, "0.0, 1.0, 0.0")
+    check_now(&gpu)
+    print("fixed to green {draw(&gpu, pipeline, &target):08X} reloads {gpu.reload.reloads}")
+
+    let later = gpu.pipeline(&desc)
+    print("made later from the old code {draw(&gpu, later, &target):08X} tracked {gpu.reload.pipeline_count}")
+
+    # a fragment shader reading a vertex block is refused before any pipeline is made of it
+    var wrong_text: [512]u8
+    let wrong_path = format(&wrong_text, "{str(SDL_GetBasePath())}wrong_copy.hlsl")
+    write_file(wrong_path.ptr as cstr, embed("shaders/wrong_space.hlsl"))
+    var wrong = tint
+    wrong.source = wrong_path.ptr as cstr
+    var refused: ShaderCode
+    print("a fragment shader reading b0 space1 compiles {compile_shader(wrong, &refused, true)}")
+    gpu.release_pipeline(later)
+    gpu.release_pipeline(pipeline)
+    print("released, tracked {gpu.reload.pipeline_count}")
+    gpu.release_texture(&target)
+    gpu.close()
+    SDL_Quit()

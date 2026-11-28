@@ -1,0 +1,160 @@
+use gpu/pipeline
+use gpu/shader_compile
+
+const MaxReloadShaders = 256
+const MaxReloadPipelines = 1024
+const MaxWatchedFiles = 256
+const ReloadCheckNs = 500000000
+
+struct WatchedFile
+    path: [512]u8
+    modified: i64
+    changed: bool
+
+# What a dev build needs to make pipelines again when their shaders change. It keeps the newest
+# code of every shader a pipeline was made from, the pipelines, and the HLSL files to watch. Those
+# are all the files in the shaders' folders, since snailc counts them as what a shader may include.
+struct ShaderReload
+    shaders: [MaxReloadShaders]ShaderCode
+    owned: [MaxReloadShaders]bool
+    shader_count: int
+    pipelines: [MaxReloadPipelines]*Pipeline
+    pipeline_count: int
+    files: [MaxWatchedFiles]WatchedFile
+    file_count: int
+    next_check: i64
+    reloads: int
+    failures: int
+    quiet: bool
+
+    fn free_all()
+        for i in 0..shader_count
+            if owned[i]: free_file(shaders[i].dxil)
+
+    # The newest code of the same shader, remembered from now on if it is new.
+    fn newest(code: ShaderCode) -> ShaderCode
+        for i in 0..shader_count
+            if same_shader(shaders[i], code): return shaders[i]
+        if shader_count == MaxReloadShaders: return code
+        shaders[shader_count] = code
+        shader_count += 1
+        watch_folder(code.source)
+        return code
+
+    fn add_pipeline(p: *Pipeline)
+        if pipeline_count == MaxReloadPipelines: return
+        pipelines[pipeline_count] = p
+        pipeline_count += 1
+
+    fn remove_pipeline(p: *Pipeline)
+        for i in 0..pipeline_count
+            if pipelines[i] == p
+                pipeline_count -= 1
+                pipelines[i] = pipelines[pipeline_count]
+                return
+
+    # Paths are joined with the source's own slash, so they read the same as the source.
+    fn watch_folder(source: cstr)
+        let folder = folder_of(str(source))
+        let prefix = str(source)[0..min(folder.len + 1, str(source).len)]
+        var folder_text: [512]u8
+        let folder_name = format(&folder_text, "{folder}")
+        var n: int = 0
+        let names = SDL_GlobDirectory(folder_name.ptr as cstr, "*.hlsl*", 0, &n)
+        if not names: return
+        for i in 0..n
+            var full: [512]u8
+            watch(format(&full, "{prefix}{names[i] as cstr}"))
+        SDL_free(names)
+
+    fn watch(path: str)
+        for i in 0..file_count
+            if same_path(file_path(i), path): return
+        if file_count == MaxWatchedFiles: return
+        format(&files[file_count].path, "{path}")
+        files[file_count].modified = modified_time(&files[file_count].path[0] as cstr)
+        file_count += 1
+
+    fn file_path(i: int) -> str
+        return str(&files[i].path[0] as cstr)
+
+    # Whether any watched file changed since the last look, marking the ones that did.
+    fn look() -> bool
+        var any = false
+        for i in 0..file_count
+            let t = modified_time(&files[i].path[0] as cstr)
+            files[i].changed = t != files[i].modified
+            files[i].modified = t
+            if files[i].changed: any = true
+        return any
+
+    # Whether source changed, or includes other files and one in its folder changed.
+    fn touched(source: cstr) -> bool
+        let folder = folder_of(str(source))
+        var neighbour = false
+        for i in 0..file_count
+            if not files[i].changed: continue
+            if same_path(file_path(i), str(source)): return true
+            if same_path(folder_of(file_path(i)), folder): neighbour = true
+        return neighbour and includes_files(source)
+
+fn includes_files(path: cstr) -> bool
+    let text = read_file(path)
+    let found = find(str(text), "#include") >= 0
+    free_file(text)
+    return found
+
+fn same_shader(a: ShaderCode, b: ShaderCode) -> bool
+    return a.stage == b.stage and SDL_strcmp(a.entry, b.entry) == 0 and SDL_strcmp(a.source, b.source) == 0
+
+extend Gpu
+    fn track_pipeline(p: *Pipeline)
+        if not reload: reload = alloc[ShaderReload](1)
+        p.desc.vertex = reload.newest(p.desc.vertex)
+        p.desc.fragment = reload.newest(p.desc.fragment)
+        reload.add_pipeline(p)
+
+    fn untrack_pipeline(p: *Pipeline)
+        if reload: reload.remove_pipeline(p)
+
+    # Twice a second, looks for changed HLSL files and makes their shaders and pipelines again.
+    fn reload_shaders()
+        if not reload or now_ns() < reload.next_check: return
+        reload.next_check = now_ns() + ReloadCheckNs
+        if reload.look(): reload_changed()
+
+    # Compiles again every shader from a folder where a watched file changed, then makes each
+    # pipeline that uses one again in place. A pipeline the driver refuses keeps working as it was.
+    fn reload_changed() -> int
+        var stale: [MaxReloadShaders][]u8
+        var fresh = 0
+        for i in 0..reload.shader_count
+            if not reload.touched(reload.shaders[i].source): continue
+            var code: ShaderCode
+            if not compile_shader(reload.shaders[i], &code, reload.quiet)
+                reload.failures += 1
+                continue
+            if reload.owned[i]: stale[fresh] = reload.shaders[i].dxil
+            reload.shaders[i] = code
+            reload.owned[i] = true
+            fresh += 1
+        if fresh == 0: return 0
+        wait()
+        for k in 0..reload.pipeline_count
+            let p = reload.pipelines[k]
+            let vertex = reload.newest(p.desc.vertex)
+            let fragment = reload.newest(p.desc.fragment)
+            if vertex.dxil.ptr == p.desc.vertex.dxil.ptr and fragment.dxil.ptr == p.desc.fragment.dxil.ptr: continue
+            p.desc.vertex = vertex
+            p.desc.fragment = fragment
+            let made = build_pipeline(&p.desc)
+            if not made
+                reload.failures += 1
+                if not reload.quiet: print("shader reload: the driver refused the pipeline of {fragment.source} {fragment.entry}, {SDL_GetError()}")
+                continue
+            SDL_ReleaseGPUGraphicsPipeline(device, p.handle)
+            p.handle = made
+        for i in 0..fresh: free_file(stale[i])
+        reload.reloads += 1
+        if not reload.quiet: print("shader reload: {fresh} shaders compiled again")
+        return fresh

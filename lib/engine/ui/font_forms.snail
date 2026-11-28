@@ -1,0 +1,63 @@
+use ui/font_kerning
+
+# The glyphs a shaper puts in place of some for Latin text, the single substitutions of the GSUB
+# table's locl feature under the latn script's default language. Chrome draws a canvas's text with
+# them and a page's without, so a font's letter swapped there for a copy its kerning pairs leave out
+# is kerned on a page and not on a canvas. A font takes them once asked to, use_local_forms.
+extend TrueTypeFont
+    fn use_local_forms()
+        if local_on or local_tables.len == 0: return
+        local_on = true
+        if ascii_kern: keep_ascii()
+
+    fn read_local_forms(gsub: int)
+        let scripts = gsub + u16_at(gsub + 4)
+        let features = gsub + u16_at(gsub + 6)
+        let lookups = gsub + u16_at(gsub + 8)
+        var lang = 0
+        for i in 0..u16_at(scripts)
+            let record = scripts + 2 + i * 6
+            if tag_at(record) != 0x6C61746E: continue
+            let script = scripts + u16_at(record + 4)
+            if u16_at(script) != 0: lang = script + u16_at(script)
+        if lang == 0: return
+        var wanted: [..]int
+        for k in 0..u16_at(lang + 4)
+            let record = features + 2 + u16_at(lang + 6 + k * 2) * 6
+            if tag_at(record) != 0x6C6F636C: continue
+            let feature = features + u16_at(record + 4)
+            for j in 0..u16_at(feature + 2): wanted.push(u16_at(feature + 4 + j * 2))
+        # the shaper runs a feature's lookups in the order the lookup list holds them
+        for index in 0..u16_at(lookups)
+            var used = false
+            for w in wanted
+                if w == index: used = true
+            if not used: continue
+            let at = lookups + u16_at(lookups + 2 + index * 2)
+            let kind = u16_at(at)
+            for s in 0..u16_at(at + 4)
+                var table = at + u16_at(at + 6 + s * 2)
+                var sub_kind = kind
+                if kind == 7
+                    sub_kind = u16_at(table + 2)
+                    table += u32_at(table + 4) as int
+                if sub_kind == 1
+                    local_tables.push(table)
+                    local_lookup.push(index)
+        wanted.free()
+
+    # The glyph g becomes, each lookup in turn, the first of its subtables to hold it deciding.
+    fn local_form(g: int) -> int
+        var o = g
+        var i = 0
+        while i < local_tables.len as int
+            let t = local_tables[i]
+            let c = coverage_index(t + u16_at(t + 2), o)
+            if c < 0
+                i += 1
+                continue
+            if u16_at(t) == 1: o = (o + i16_at(t + 4)) & 0xFFFF
+            elif c < u16_at(t + 4): o = u16_at(t + 6 + c * 2)
+            let l = local_lookup[i]
+            while i < local_tables.len as int and local_lookup[i] == l: i += 1
+        return o

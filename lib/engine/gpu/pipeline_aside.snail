@@ -1,0 +1,83 @@
+use gpu/pipeline
+
+const AsideRoom = 1024
+
+# The SDL event the builder pushes to wake the window once all it was given is built, made once.
+var aside_wake_event: u32
+# Draws passes skipped because their pipeline was still being built, counted up for good, so a
+# program reads it before and after drawing to learn whether the picture came out whole.
+var aside_missed: int
+
+# Pipelines built on a thread of their own, because a driver can take most of a second over one it
+# has not compiled before. While a Gpu builds aside, pipeline gives one with no handle yet and this
+# thread makes it, and a pass skips the draws of a pipeline still waiting. Whoever drew can see
+# that in aside_missed and draw again once waiting is back to 0, as the wake event says.
+struct PipelineAside
+    gpu: *Gpu
+    queue: [AsideRoom]*Pipeline
+    pushed: int
+    taken: int
+    waiting: int
+    guard: int
+    stop: int
+    ready: *SDL_Semaphore
+    thread: u64
+
+    fn open(g: *Gpu)
+        gpu = g
+        ready = SDL_CreateSemaphore(0)
+        if aside_wake_event == 0: aside_wake_event = SDL_RegisterEvents(1)
+        thread = spawn(aside_worker, self)
+
+    # Hands p to the thread, or builds it here when the queue is full.
+    fn add(p: *Pipeline)
+        if atomic_load(&waiting) >= AsideRoom
+            p.handle = gpu.build_pipeline(&p.desc)
+            if not p.handle: fail_sdl("SDL_CreateGPUGraphicsPipeline")
+            return
+        atomic_add(&waiting, 1)
+        lock(&guard)
+        queue[pushed % AsideRoom] = p
+        pushed += 1
+        unlock(&guard)
+        SDL_SignalSemaphore(ready)
+
+    # Waits until every pipeline handed over is built.
+    fn finish()
+        while atomic_load(&waiting) > 0: SDL_Delay(1)
+
+    fn close()
+        finish()
+        atomic_store(&stop, 1)
+        SDL_SignalSemaphore(ready)
+        join(thread)
+        SDL_DestroySemaphore(ready)
+
+fn aside_worker(a: *PipelineAside)
+    while true
+        SDL_WaitSemaphore(a.ready)
+        if atomic_load(&a.stop) != 0: return
+        lock(&a.guard)
+        let p = a.queue[a.taken % AsideRoom]
+        a.taken += 1
+        unlock(&a.guard)
+        let made = a.gpu.build_pipeline(&p.desc)
+        if not made: fail_sdl("SDL_CreateGPUGraphicsPipeline")
+        atomic_cas(&p.handle, null, made)
+        if atomic_add(&a.waiting, -1) == 1
+            var e: SDL_Event
+            e.type = aside_wake_event
+            SDL_PushEvent(&e)
+
+extend Gpu
+    # Builds the pipelines asked for from here on aside on a thread of their own, or at once again.
+    # A program turns it on round what it draws while it opens, so no frame waits on the driver.
+    fn build_aside(on: bool)
+        if on and not aside
+            aside = alloc[PipelineAside](1)
+            aside.open(self)
+        aside_on = on
+
+    # How many pipelines asked for aside are not built yet
+    fn aside_waiting() -> int
+        return aside ? atomic_load(&aside.waiting) : 0

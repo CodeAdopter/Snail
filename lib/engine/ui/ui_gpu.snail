@@ -1,0 +1,300 @@
+use gpu/dynamic
+use ui/ui_canvas
+
+# A game's own material, drawn through its own pipelines.
+struct UiCustomMaterial
+    id: u32
+    window: *Pipeline
+    capture: *Pipeline
+
+# A canvas drawn into a texture of its own before the frame while dirty says, such as a UiLayer's.
+struct UiChild
+    renderer: *UiRenderer
+    texture: *Texture
+    clear: Color
+    dirty: *bool
+
+# What draws a UiCanvas over a finished frame, the shape and path pipelines for the window and for
+# screenshots, the buffers the frame's shapes, groups, clips and path triangles go up in, and the
+# atlas and gradient ramps, sent again only where they changed. A renderer given one draws it after
+# the frame and before the debug overlay, then clears the canvas. When the canvas holds glass, the
+# renderer hands over the finished frame first, and its mip chain is what the glass blurs.
+struct UiRenderer
+    gpu: *Gpu
+    canvas: *UiCanvas
+    shapes_window: *Pipeline
+    shapes_capture: *Pipeline
+    mesh_window: *Pipeline
+    mesh_capture: *Pipeline
+    lit_shapes_window: *Pipeline
+    lit_shapes_capture: *Pipeline
+    lit_mesh_window: *Pipeline
+    lit_mesh_capture: *Pipeline
+    shape_buffer: DynamicBuffer
+    group_buffer: DynamicBuffer
+    clip_buffer: DynamicBuffer
+    vertex_buffer: DynamicBuffer
+    atlas: DynamicTexture
+    ramps: DynamicTexture
+    glyph_page: DynamicTexture
+    coverage_page: DynamicTexture
+    linear: *SDL_GPUSampler
+    nearest: *SDL_GPUSampler
+    backdrop: Texture
+    backdrop_ready: bool
+    scene_depth: *Texture
+    custom: [..]UiCustomMaterial
+    children: [..]UiChild
+    isolated: [..]Texture
+    capture_format: SDL_GPUTextureFormat
+    draw_calls: int
+
+    fn init(device: *Gpu, ui: *UiCanvas, format: SDL_GPUTextureFormat)
+        gpu = device
+        canvas = ui
+        capture_format = format
+        let storage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ
+        shape_buffer = gpu.dynamic_buffer(storage, (ui.shape_room * sizeof(UiShape)) as u32)
+        group_buffer = gpu.dynamic_buffer(storage, (MaxUiGroups * sizeof(UiGroup)) as u32)
+        clip_buffer = gpu.dynamic_buffer(storage, (MaxUiClips * sizeof(UiClip)) as u32)
+        vertex_buffer = gpu.dynamic_buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (ui.vertex_room * sizeof(UiVertex)) as u32)
+        ramps = gpu.dynamic_texture(UiRampWidth, UiRampRows, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_UNORM, 8)
+        canvas.ramps.dirty = true
+        # a canvas that writes nothing still binds pages, so it gets pages of one pixel
+        let page = ui.writes ? UiGlyphPageSize : 1
+        let cover = ui.writes ? UiCoveragePageSize : 1
+        let images = ui.writes ? UiAtlasSize : 1
+        atlas = gpu.dynamic_texture(images, images, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 4)
+        glyph_page = gpu.dynamic_texture(page, page, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 4)
+        coverage_page = gpu.dynamic_texture(cover, cover, SDL_GPU_TEXTUREFORMAT_R8_UNORM, 1)
+        if ui.writes
+            canvas.glyphs.msdf_shelves.dirty_from = 0
+            canvas.glyphs.msdf_shelves.dirty_to = UiGlyphPageSize
+            canvas.glyphs.coverage_shelves.dirty_from = 0
+            canvas.glyphs.coverage_shelves.dirty_to = UiCoveragePageSize
+            canvas.atlas.dirty_from = 0
+            canvas.atlas.dirty_to = UiAtlasSize
+        linear = gpu.sampler(true, false)
+        nearest = gpu.sampler(false, false)
+        var shapes: PipelineDesc
+        shapes.vertex = shader("../shaders/ui_shapes.hlsl", vertex: "shape_vs")
+        shapes.fragment = shader("../shaders/ui_shapes.hlsl", fragment: "shape_ps")
+        shapes.blend = Premultiplied
+        if gpu.window: shapes_window = gpu.pipeline(&shapes)
+        shapes.blend = Lighter
+        if gpu.window: lit_shapes_window = gpu.pipeline(&shapes)
+        shapes.color_format = format
+        lit_shapes_capture = gpu.pipeline(&shapes)
+        shapes.blend = Premultiplied
+        shapes_capture = gpu.pipeline(&shapes)
+        var mesh: PipelineDesc
+        mesh.vertex = shader("../shaders/ui_mesh.hlsl", vertex: "mesh_vs")
+        mesh.fragment = shader("../shaders/ui_mesh.hlsl", fragment: "mesh_ps")
+        mesh.vertices.add(Float2)
+        mesh.vertices.add(Rgba8)
+        mesh.vertices.add(Float2)
+        mesh.blend = Premultiplied
+        if gpu.window: mesh_window = gpu.pipeline(&mesh)
+        mesh.blend = Lighter
+        if gpu.window: lit_mesh_window = gpu.pipeline(&mesh)
+        mesh.color_format = format
+        lit_mesh_capture = gpu.pipeline(&mesh)
+        mesh.blend = Premultiplied
+        mesh_capture = gpu.pipeline(&mesh)
+
+    fn release()
+        if shapes_window: gpu.release_pipeline(shapes_window)
+        if mesh_window: gpu.release_pipeline(mesh_window)
+        if lit_shapes_window: gpu.release_pipeline(lit_shapes_window)
+        if lit_mesh_window: gpu.release_pipeline(lit_mesh_window)
+        gpu.release_pipeline(shapes_capture)
+        gpu.release_pipeline(mesh_capture)
+        gpu.release_pipeline(lit_shapes_capture)
+        gpu.release_pipeline(lit_mesh_capture)
+        gpu.release_dynamic(&shape_buffer)
+        gpu.release_dynamic(&group_buffer)
+        gpu.release_dynamic(&clip_buffer)
+        gpu.release_dynamic(&vertex_buffer)
+        gpu.release_dynamic_texture(&atlas)
+        gpu.release_dynamic_texture(&ramps)
+        gpu.release_dynamic_texture(&glyph_page)
+        gpu.release_dynamic_texture(&coverage_page)
+        gpu.release_sampler(linear)
+        gpu.release_sampler(nearest)
+        if backdrop.handle: gpu.release_texture(&backdrop)
+        for m in custom
+            if m.window: gpu.release_pipeline(m.window)
+            gpu.release_pipeline(m.capture)
+        custom.free()
+        children.free()
+        for i in 0..isolated.len
+            if isolated[i].handle: gpu.release_texture(&isolated[i])
+        isolated.free()
+
+    # A game's own material from its HLSL, written over ui_material.hlsli. Gives the number shapes
+    # are shaded with, UiMatCustom and up.
+    fn add_material(fragment: ShaderCode) -> u32
+        var desc: PipelineDesc
+        desc.vertex = shader("../shaders/ui_shapes.hlsl", vertex: "shape_vs")
+        desc.fragment = fragment
+        desc.blend = Premultiplied
+        var m: UiCustomMaterial
+        m.id = UiMatCustom + custom.len as u32
+        if gpu.window: m.window = gpu.pipeline(&desc)
+        desc.color_format = capture_format
+        m.capture = gpu.pipeline(&desc)
+        custom.push(m)
+        return m.id
+
+    # Takes the finished frame for glass to show blurred, copied into a texture with a chain of
+    # ever smaller mip levels. Call it after the frame is drawn and before the UI is.
+    fn take_backdrop(frame: *Frame, from: *Texture)
+        if not backdrop.handle or backdrop.width != from.width or backdrop.height != from.height
+            if backdrop.handle: gpu.release_texture(&backdrop)
+            backdrop = gpu.mipped_target(from.width, from.height, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM)
+        var blit: SDL_GPUBlitInfo
+        blit.source = SDL_GPUBlitRegion(texture: from.handle, w: from.width as u32, h: from.height as u32)
+        blit.destination = SDL_GPUBlitRegion(texture: backdrop.handle, w: backdrop.width as u32, h: backdrop.height as u32)
+        blit.load_op = SDL_GPU_LOADOP_DONT_CARE
+        blit.filter = SDL_GPU_FILTER_LINEAR
+        SDL_BlitGPUTexture(frame.cmd, &blit)
+        SDL_GenerateMipmapsForGPUTexture(frame.cmd, backdrop.handle)
+        backdrop_ready = true
+
+    # Sends the frame's canvas up, after drawing the children that changed into their textures.
+    # Call it before the frame's first pass.
+    fn upload(frame: *Frame)
+        for c in children
+            if not *c.dirty: continue
+            c.renderer.upload(frame)
+            c.renderer.draw_into(frame, c.texture, c.clear, true)
+            c.renderer.finish_frame()
+            *c.dirty = false
+        let ui = canvas
+        gpu.update(frame, &shape_buffer, ui.shapes, (ui.shape_count * sizeof(UiShape)) as u32)
+        gpu.update(frame, &group_buffer, ui.groups, (ui.group_count * sizeof(UiGroup)) as u32)
+        gpu.update(frame, &clip_buffer, ui.clips, (ui.clip_count * sizeof(UiClip)) as u32)
+        gpu.update(frame, &vertex_buffer, ui.vertices, (ui.vertex_count * sizeof(UiVertex)) as u32)
+        if ui.atlas.dirty_to > ui.atlas.dirty_from
+            gpu.update_texture_rows(frame, &atlas, ui.atlas.pixels, ui.atlas.dirty_from, ui.atlas.dirty_to)
+            ui.atlas.dirty_from = UiAtlasSize
+            ui.atlas.dirty_to = 0
+        if ui.ramps.dirty
+            gpu.update_texture(frame, &ramps, ui.ramps.pixels)
+            ui.ramps.dirty = false
+        let msdf = &ui.glyphs.msdf_shelves
+        if msdf.dirty_to > msdf.dirty_from
+            gpu.update_texture_rows(frame, &glyph_page, ui.glyphs.msdf_pixels, msdf.dirty_from, msdf.dirty_to)
+            msdf.dirty_from = UiGlyphPageSize
+            msdf.dirty_to = 0
+        let cover = &ui.glyphs.coverage_shelves
+        if cover.dirty_to > cover.dirty_from
+            gpu.update_texture_rows(frame, &coverage_page, ui.glyphs.coverage_pixels, cover.dirty_from, cover.dirty_to)
+            cover.dirty_from = UiCoveragePageSize
+            cover.dirty_to = 0
+
+    # Over what the target holds, layer by layer, each batch in one draw call. Isolated groups are
+    # drawn first into pictures of their own, the innermost first, which their composites then show.
+    fn draw(frame: *Frame, target: *SDL_GPUTexture, capture: bool, width: int, height: int)
+        let ui = canvas
+        draw_calls = 0
+        if ui.batches.len == 0: return
+        fit_isolated(ui.isolations, width, height)
+        var k = ui.isolations
+        while k >= 1
+            var inside = begin_pass(frame.cmd, isolated[k - 1].handle, Color(0.0, 0.0, 0.0, 0.0), null)
+            draw_batches(&inside, k, true, width, height)
+            inside.end()
+            k -= 1
+        var pass = begin_pass_over(frame.cmd, target)
+        draw_batches(&pass, 0, capture, width, height)
+        pass.end()
+
+    # A picture the size of the target for each isolated group.
+    fn fit_isolated(count: int, width: int, height: int)
+        while isolated.len < count
+            var none: Texture
+            isolated.push(none)
+        for i in 0..count
+            if isolated[i].handle and isolated[i].width == width and isolated[i].height == height: continue
+            if isolated[i].handle: gpu.release_texture(&isolated[i])
+            isolated[i] = gpu.render_target(width, height, capture_format)
+
+    # The batches drawing into one isolated group, or into the frame for 0.
+    fn draw_batches(pass: *Pass, isolation: int, capture: bool, width: int, height: int)
+        let ui = canvas
+        var shape_reads: [3]*SDL_GPUBuffer = [shape_buffer.buffer.handle, group_buffer.buffer.handle, clip_buffer.buffer.handle]
+        var mesh_reads: [2]*SDL_GPUBuffer = [group_buffer.buffer.handle, clip_buffer.buffer.handle]
+        var lights = ui.lights
+        lights.clock = Vec4(ui.time, width as f32, height as f32, lights.clock.w)
+        lights.scene = Vec4(scene_depth ? 1.0 : 0.0, 0.0, 0.0, 0.0)
+        let behind = backdrop_ready ? &backdrop : &atlas.texture
+        let depth = scene_depth ? scene_depth : &atlas.texture
+        var bound: i64 = -1
+        for layer in 0..UiLayers
+            for b in ui.batches
+                if b.layer != layer or b.count == 0 or b.isolation != isolation: continue
+                var screen = Vec4(2.0 / width as f32, 2.0 / height as f32, b.first as f32, 0.0)
+                if b.mesh
+                    let key: i64 = b.lighter ? -3 : -2
+                    if bound != key
+                        if b.lighter: pass.bind(capture ? lit_mesh_capture : lit_mesh_window)
+                        else: pass.bind(capture ? mesh_capture : mesh_window)
+                        pass.vertex_storage(0, shape_reads[1..2])
+                        pass.fragment_storage(0, mesh_reads)
+                        pass.vertices(&vertex_buffer.buffer)
+                        pass.fragment_texture(0, depth, nearest)
+                        pass.fragment_uniforms(0, &lights, sizeof(UiLights))
+                        bound = key
+                    pass.vertex_uniforms(0, &screen, sizeof(Vec4))
+                    SDL_DrawGPUPrimitives(pass.handle, b.count as u32, 1, b.first as u32, 0)
+                else
+                    # a lighter batch of the built in shapes adds its light, a game's own material does not
+                    let lit = b.lighter and b.material == 0
+                    let key = b.material as i64 * 2 + (lit ? 1 : 0)
+                    if bound != key
+                        if lit: pass.bind(capture ? lit_shapes_capture : lit_shapes_window)
+                        else: pass.bind(shape_pipeline(b.material, capture))
+                        pass.vertex_storage(0, shape_reads[0..2])
+                        pass.fragment_storage(0, shape_reads)
+                        bound = key
+                    let t = b.shows > 0 ? &isolated[b.shows - 1] : (b.texture ? b.texture : &atlas.texture)
+                    pass.fragment_texture(0, t, linear)
+                    pass.fragment_texture(1, t, nearest)
+                    pass.fragment_texture(2, &ramps.texture, linear)
+                    pass.fragment_texture(3, &glyph_page.texture, linear)
+                    pass.fragment_texture(4, &coverage_page.texture, nearest)
+                    pass.fragment_texture(5, behind, linear)
+                    pass.fragment_texture(6, depth, nearest)
+                    pass.vertex_uniforms(0, &screen, sizeof(Vec4))
+                    pass.fragment_uniforms(0, &lights, sizeof(UiLights))
+                    pass.draw_instanced(6, b.count as u32)
+                draw_calls += 1
+
+    # Draws the canvas into a texture of the capture format cleared to clear, such as a stele's face
+    # for a material to show, then fills its smaller mip levels when it has them.
+    fn draw_into(frame: *Frame, target: *Texture, clear: Color, mips: bool = false)
+        var pass = frame.pass_to(target, clear, null)
+        pass.end()
+        draw(frame, target.handle, true, target.width, target.height)
+        if mips: SDL_GenerateMipmapsForGPUTexture(frame.cmd, target.handle)
+
+    # Copies the finished frame the backdrop took to the target, such as the window's image.
+    fn show_backdrop(frame: *Frame, target: *SDL_GPUTexture, width: int, height: int)
+        var blit: SDL_GPUBlitInfo
+        blit.source = SDL_GPUBlitRegion(texture: backdrop.handle, w: backdrop.width as u32, h: backdrop.height as u32)
+        blit.destination = SDL_GPUBlitRegion(texture: target, w: width as u32, h: height as u32)
+        blit.load_op = SDL_GPU_LOADOP_DONT_CARE
+        blit.filter = SDL_GPU_FILTER_NEAREST
+        SDL_BlitGPUTexture(frame.cmd, &blit)
+
+    # The frame is done: the canvas starts empty, and the backdrop and the scene's depth are let go.
+    fn finish_frame()
+        canvas.clear()
+        backdrop_ready = false
+        scene_depth = null
+
+    fn shape_pipeline(material: u32, capture: bool) -> *Pipeline
+        for m in custom
+            if m.id == material: return capture ? m.capture : m.window
+        return capture ? shapes_capture : shapes_window
