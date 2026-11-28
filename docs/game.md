@@ -135,6 +135,7 @@ screen, over the world.
 | `win.text_at(pos, text)` | Text in the world, centered on `pos` |
 | `win.screen_rect(x, y, w, h, color)`, `win.screen_box(center, size, color)` | Rectangles on the screen, not moved by the camera: health bars, panels, menus |
 | `win.image("player.png")`, `win.sprite(img, center, scale, angle, flip, tint)` | Images from PNG or BMP files, moved, scaled, turned, mirrored and tinted |
+| `img.cell(n, w, h)`, `img.part(x, y, w, h)` | Frame `n` of a sprite sheet cut into `w` by `h` cells, counted left to right and then down, and any part of an image, each drawn with `win.sprite`: `sheet.cell((win.time * 8.0) as int % 4, 16.0, 16.0)` plays four frames, eight a second |
 
 Colors come from `rgb(r, g, b)` and `rgba(r, g, b, a)`, each from 0 to 255, or
 `Color.hex(0x336699)`; `color.with_alpha(0.5)` makes one see-through.
