@@ -12,16 +12,24 @@ use syntax/ast_exprs
 use check/checker
 use check/scopes
 use check/relations
+use syntax/parser
 
-fn declare_methods(methods: []*FnDecl, owner: *NamedTy)
-    for m in methods
+# Declares a type's methods. For an instance of a generic struct, each is parsed again from its
+# kept tokens, so the instance has a tree of its own, and its body waits for a call.
+fn declare_methods(methods: []*FnDecl, owner: *NamedTy, instance: bool)
+    for written in methods
+        let m = instance ? reparse_fn(written) : written
         if owner.methods.has(m.name)
             let first = owner.methods.get(m.name) as *FnSym
             let at = first.decl != null ? first.decl.pos : Pos()
             fail(m.pos, twice_message(cat3("method '", m.name, "' is declared twice"), at))
         if owner.kind == KStruct and (owner as *StructTy).find(m.name) != null
             fail(m.pos, cat(["method '", m.name, "' has the name of a field of ", owner.type_name]))
+        ck.lazy_methods = instance
         m.sym = declare_fn(m, owner)
+        ck.lazy_methods = false
+        if instance and m.sym.generic == null
+            m.sym.type_env = ck.type_env
         if (m as *Decl).has_attr("display")
             if m.is_static or m.params.len > 0 or m.cparams.len > 0 or m.sym.ret != ty_str
                 fail(m.pos, "a @display method takes no arguments and gives a str: fn name() -> str")
@@ -46,6 +54,8 @@ fn display_method(t: *Ty) -> *FnSym
 fn check_free_name(name: str, pos: Pos)
     if ck.functions.has(name) or ck.globals.has(name) or ck.consts.has(name)
         fail(pos, twice_message(cat3("'", name, "' is declared twice"), first_free_declaration(name)))
+    if ck.struct_templates.has(name)
+        fail(pos, twice_message(cat3("'", name, "' is already a type"), struct_template(name).decl.pos))
     if ck.types.has(name)
         let t = named_type(name)
         fail(pos, twice_message(cat3("'", name, "' is already a type"), t.decl != null ? t.decl.pos : Pos()))
@@ -272,7 +282,9 @@ fn declare_concrete(f: *FnDecl, owner: *NamedTy) -> *FnSym
         let self_ty = owner.kind == KStruct ? ptr_of(owner as *Ty) : owner as *Ty
         let s = new_local("self", self_ty)
         sym.self = s
-    if not f.is_extern
+    if ck.lazy_methods
+        sym.lazy = true
+    elif not f.is_extern
         ck.all_functions.push(sym)
     return sym
 
@@ -299,7 +311,22 @@ fn resolve_type(te: *TypeExpr) -> *Ty
                 return named as *Ty
             let vec = parse_vec(name)
             if vec != null: return vec
+            # Inside a generic struct's methods its name alone is the instance being checked.
+            let own = env_owner(ck.type_env, name)
+            if own != null: return own as *Ty
+            if ck.struct_templates.has(name)
+                fail(te.pos, cat(["'", name, "' is generic: give its type arguments, as in ", name, "[int]"]))
             fail(te.pos, cat(["unknown type '", name, "'"]))
+        TGeneric
+            let g = te as *GenericTypeExpr
+            let tmpl = struct_template(g.name)
+            if tmpl == null
+                fail(te.pos, cat(["'", g.name, "' is not a generic struct, so it takes no type arguments"]))
+            let args = take(g.args.len * sizeof(*Ty) + 8) as **Ty
+            for i, a in g.args
+                args[i] = resolve_type(a)
+            refer(te.pos, tmpl.decl.pos, true, g.name)
+            return struct_instance(tmpl, args[0..g.args.len], te.pos) as *Ty
         TPointer: return ptr_of(resolve_type((te as *ElemTypeExpr).elem))
         TSlice: return slice_of(resolve_type((te as *ElemTypeExpr).elem))
         TList: return list_of(resolve_type((te as *ElemTypeExpr).elem))

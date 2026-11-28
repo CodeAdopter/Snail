@@ -462,6 +462,41 @@ apply(21, |x| x * 2)        # T is int, and U is int from the lambda's body
   expected type: `xs.sort(less)` with `fn less[T](a: T, b: T) -> bool`.
 - Methods may be generic too: `fn get[T](key: str) -> T`.
 
+### Generic structs
+
+```snail
+struct Stack[T]
+    items: [..]T
+
+    fn push(x: T)
+        items.push(x)
+
+    fn map[U](f: fn(T) -> U) -> Stack[U]
+        var out: Stack[U]
+        for x in items
+            out.push(f(x))
+        return out
+
+var s: Stack[int]
+s.push(3)
+let halves = s.map(|x| x / 2.0)     # a Stack[f64]
+let p = Pair(1, "one")              # a Pair[int, str], from struct Pair[A, B]
+let q: Pair[f32, bool] = Pair(0.5, true)
+```
+
+- A struct with type parameters, `struct Pair[A, B]`, is written `Pair[int, str]` as a type and
+  makes one struct type per list of type arguments. Its fields and methods use the parameters.
+  Inside its methods, `Stack` alone is the instance being checked.
+- A struct literal infers the type arguments from the type expected there, from a `..base` value,
+  or from its values matched against the fields' types; `Pair[int, str](1, "one")` gives them.
+  `Stack[int].of(3)` calls a static method of an instance.
+- Each instance's methods are checked only once something calls them, so a type argument needs to
+  support only the methods used: a `Stack[Enemy]` compiles while its `total()` would need a `+`
+  for `Enemy`, until it is called. Errors in a method name the instance, as in
+  `in Stack[Enemy].total, called at line 15`.
+- A field may point to its own instance: `next: *Node[T]`.
+- An `extend` block cannot add methods to a generic struct; they go in its declaration.
+
 ## Compile-time code
 
 ```snail

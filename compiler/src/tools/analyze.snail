@@ -270,7 +270,7 @@ fn local_hover(l: *LocalSym) -> str
     elif l.is_param: word = "param"
     if l.is_cparam: word = "compile-time param"
     elif l.is_const and not l.is_param: word = "const"
-    let note = indexing_instance != null ? cat3("as in ", indexing_instance.display(), ", the first instance") : ""
+    let note = indexing_env != null ? cat3("as in ", indexing_label, ", the first instance") : ""
     return hover(cat([word, " ", l.name, ": ", ty_name(l.ty)]), "", note)
 
 fn fn_signature(f: *FnSym) -> str
@@ -309,7 +309,7 @@ fn type_hover(n: *NamedTy) -> str
     let t = n as *Ty
     var code = cat2("type ", n.type_name)
     match t.kind
-        KStruct: code = cat2(struct_is_union(t as *StructTy) ? "union " : "struct ", n.type_name)
+        KStruct: code = cat2(struct_is_union(t as *StructTy) ? "union " : "struct ", ty_name(t))
         KEnum: code = cat(["enum ", n.type_name, ": ", ty_name((t as *EnumTy).base)])
         KPacked: code = cat(["packed ", n.type_name, ": ", ty_name((t as *PackedTy).base)])
         KDistinct: code = cat(["type ", n.type_name, " = ", ty_name((t as *DistinctTy).base)])
@@ -343,7 +343,7 @@ fn field_hover(st: *StructTy, f: *FieldInfo) -> str
     if st != null
         let at = field_offset(st, f.name)
         let (size, _) = size_of(f.ty)
-        note = cat(["offset ", int_text(at), " in ", st.type_name, ", ", bytes_text(size)])
+        note = cat(["offset ", int_text(at), " in ", ty_name(st as *Ty), ", ", bytes_text(size)])
     let d = field_decl_of(st, f.name)
     return hover(cat3(f.name, ": ", ty_name(f.ty)), d != null ? doc_comment(d.pos) : "", note)
 
@@ -423,11 +423,14 @@ fn member_ref(m: *MemberExpr)
         else: return
 
 fn named_type_ref(t: *NamedTypeExpr)
-    if indexing_instance != null
-        for tp in indexing_instance.decl.tparams
+    if indexing_env != null
+        var k = indexing_tparams.len - 1
+        while k >= 0
+            let tp = indexing_tparams[k]
             if tp.name == t.name
                 reference(t.pos, t.name.len, tp.pos, type_param_hover(t.name))
                 return
+            k -= 1
     let s = ck.types.find(t.name)
     if s == null or s.ptr == null: return
     let n = s.ptr as *NamedTy
@@ -460,6 +463,15 @@ fn walk_type(t: *TypeExpr)
         TTuple
             for e in (t as *TupleTypeExpr).elems
                 walk_type(e)
+        TGeneric
+            let g = t as *GenericTypeExpr
+            let tmpl = struct_template(g.name)
+            if tmpl != null
+                let at = name_at(tmpl.decl.pos, g.name)
+                reference(g.pos, g.name.len, at, hover(cat2("struct ", template_name_text(tmpl.decl)),
+                    doc_comment(tmpl.decl.pos), ""))
+            for a in g.args
+                walk_type(a)
 
 fn walk_exprs(list: []*Expr)
     for e in list
@@ -650,7 +662,7 @@ fn template_signature(f: *FnSym) -> str
     var t: Text
     t.add("fn ")
     if f.owner != null
-        t.add(f.owner.type_name)
+        t.add(ty_name(f.owner as *Ty))
         t.ch('.')
     t.add(f.name)
     t.ch('[')
@@ -677,9 +689,25 @@ fn template_signature(f: *FnSym) -> str
 
 # A type parameter, with its type in the instance being indexed.
 fn type_param_hover(name: str) -> str
-    let bound = env_type(indexing_instance.type_env, name)
-    return hover(cat2("type parameter ", name), "", cat(["the first instance, ", indexing_instance.display(), ", has ",
+    let bound = env_type(indexing_env, name)
+    return hover(cat2("type parameter ", name), "", cat(["the first instance, ", indexing_label, ", has ",
         name, " = ", ty_name(bound)]))
+
+# Indexes the type parameters tparams, declared by a generic function or struct whose first
+# instance is described by env and label, and makes them the ones type names resolve to.
+fn enter_instance(tparams: []*Param, env: *TypeEnv, label: str) -> IndexingState
+    let saved = IndexingState(indexing_env, indexing_label, indexing_tparams.len)
+    indexing_env = env
+    indexing_label = label
+    for tp in tparams
+        indexing_tparams.push(tp)
+        reference(tp.pos, tp.name.len, tp.pos, type_param_hover(tp.name))
+    return saved
+
+fn leave_instance(saved: IndexingState)
+    indexing_env = saved.env
+    indexing_label = saved.label
+    indexing_tparams.resize(saved.tparams)
 
 # The first instance made of a generic function, or null when nothing calls it.
 fn first_instance(f: *FnSym) -> *FnSym
@@ -715,11 +743,9 @@ fn index_fn(f: *FnDecl, parent_line: int)
         symbol(at, kind, f.name, last_line(f.body, f.pos.line), parent_line)
         let first = first_instance(f.sym)
         if first == null: return
-        indexing_instance = first
-        for tp in first.decl.tparams
-            reference(tp.pos, tp.name.len, tp.pos, type_param_hover(tp.name))
+        let saved = enter_instance(first.decl.tparams, first.type_env, first.display())
         index_fn_parts(first.decl)
-        indexing_instance = null
+        leave_instance(saved)
         return
     if f.sym != null
         reference(at, f.name.len, at, fn_hover(f.sym))
@@ -727,8 +753,16 @@ fn index_fn(f: *FnDecl, parent_line: int)
     symbol(at, kind, f.name, last_line(f.body, f.pos.line), parent_line)
     copy_hints(f)
 
-# The instance whose tree is being indexed in place of its generic function's, which hovers name.
-var indexing_instance: *FnSym
+# While a generic declaration is indexed through its first instance's tree: that instance's type
+# arguments, its name for hovers, and the type parameters in scope, innermost last.
+var indexing_env: *TypeEnv
+var indexing_label: str
+var indexing_tparams: [..]*Param
+
+struct IndexingState
+    env: *TypeEnv
+    label: str
+    tparams: i64
 
 # A function's parameters, signature types and body.
 fn index_fn_parts(f: *FnDecl)
@@ -795,7 +829,7 @@ fn padding_hint(sd: *StructDecl, at: Pos)
     let (size, _) = size_of(st as *Ty)
     let best = packed_order_size(st)
     if best >= size: return
-    diagnostic(at, SeverityHint, cat([st.type_name, " is ", int_text(size), " bytes, ", int_text(size - best),
+    diagnostic(at, SeverityHint, cat([ty_name(st as *Ty), " is ", int_text(size), " bytes, ", int_text(size - best),
         " of them padding between fields; listed from the largest alignment to the smallest, its fields take ",
         int_text(best)]))
 
@@ -803,12 +837,63 @@ fn index_methods(methods: []*FnDecl, parent_line: int)
     for m in methods
         index_fn(m, parent_line)
 
+# A generic struct, indexed through its first instance: the instance's fields, and those of its
+# methods that something calls, whose trees are checked. Without an instance only the names are.
+fn index_struct_template(sd: *StructDecl, at: Pos)
+    var first: *StructTy = null
+    let tmpl = struct_template(sd.name)
+    if tmpl != null
+        for i in 0..tmpl.instances.entries.len
+            let e = &tmpl.instances.entries[i]
+            if e.live()
+                first = e.ptr as *StructTy
+                break
+    var last = sd.pos.line
+    for m in sd.methods
+        last = max(last, last_line(m.body, m.pos.line))
+    for f in sd.fields
+        last = max(last, f.pos.line)
+    symbol(at, SymStruct, sd.name, last, 0)
+    if first == null
+        for f in sd.fields
+            symbol(name_at(f.pos, f.name), SymField, f.name, f.pos.line, sd.pos.line)
+        for m in sd.methods
+            symbol(name_at(m.pos, m.name), SymMethod, m.name, last_line(m.body, m.pos.line), sd.pos.line)
+        return
+    let saved = enter_instance(sd.tparams, first.type_env, ty_name(first as *Ty))
+    reference(at, sd.name.len, at, hover(cat2("struct ", template_name_text(sd)), doc_comment(sd.pos),
+        cat3(ty_name(first as *Ty), ", the first instance: ", layout_note(first as *Ty))))
+    for f in sd.fields
+        walk_type(f.type)
+        let fat = name_at(f.pos, f.name)
+        let info = first.find(f.name)
+        if info != null: reference(fat, f.name.len, fat, field_hover(first, info))
+        symbol(fat, SymField, f.name, f.pos.line, sd.pos.line)
+    current_struct = first
+    for m in sd.methods
+        let inst = first.methods.get(m.name) as *FnSym
+        if inst != null and inst.decl != null and (inst.checked or inst.generic != null)
+            index_fn(inst.decl, sd.pos.line)
+        else
+            symbol(name_at(m.pos, m.name), SymMethod, m.name, last_line(m.body, m.pos.line), sd.pos.line)
+    current_struct = null
+    leave_instance(saved)
+
+fn template_name_text(sd: *StructDecl) -> str
+    var r = cat2(sd.name, "[")
+    for i, p in sd.tparams
+        r = cat3(r, i > 0 ? ", " : "", p.name)
+    return cat2(r, "]")
+
 fn index_decl(d: *Decl)
     let at = declared_at(d)
     match d.kind
         DFn: index_fn(d as *FnDecl, 0)
         DStruct
             let sd = d as *StructDecl
+            if sd.tparams.len > 0
+                index_struct_template(sd, at)
+                return
             var last = sd.pos.line
             if sd.ty != null
                 reference(at, d.name.len, at, type_hover(sd.ty))

@@ -1,10 +1,14 @@
-# Generic functions: templates, their instances, and the type arguments a call infers.
+# Generic functions and structs: templates, their instances, and the type arguments a call or a
+# struct literal infers.
 #
 # A function with type parameters, fn largest[T](xs: []T) -> T, is a template. A template is never
 # checked or emitted itself. Each list of type arguments its calls need makes an instance: the
 # template's declaration parsed again from the tokens it kept, so that the instance has a syntax
 # tree of its own, then declared and checked as an ordinary function with the type parameters
-# bound to the arguments. The emitter sees only ordinary functions.
+# bound to the arguments. A generic struct, struct Stack[T], is a template in the same way: each
+# list of type arguments makes a struct type of its own, whose fields are resolved and methods
+# declared with the parameters bound, each method body checked only once something calls it. The
+# emitter sees only ordinary functions and structs.
 
 use base/mem
 use base/text
@@ -25,6 +29,7 @@ use check/declarations
 use check/expressions
 use check/names
 use check/calls
+use check/constructors
 
 fn declare_template(f: *FnDecl, owner: *NamedTy) -> *FnSym
     let sym = new_fn_sym(f.name)
@@ -178,6 +183,13 @@ fn infer(inf: *Inference, te: *TypeExpr, actual: *Ty)
                 if tt.elems.len == at.elems.len
                     for i, e in tt.elems
                         infer(inf, e, at.elems[i])
+        TGeneric
+            let g = te as *GenericTypeExpr
+            if actual.kind == KStruct and (actual as *StructTy).generic_name == g.name
+                let args = (actual as *StructTy).type_env.types
+                if args.len == g.args.len
+                    for i, a in g.args
+                        infer(inf, a, args[i])
 
 # Whether te names a type parameter whose argument is not known yet.
 fn unknown_in(inf: *Inference, te: *TypeExpr) -> bool
@@ -199,6 +211,10 @@ fn unknown_in(inf: *Inference, te: *TypeExpr) -> bool
             for e in (te as *TupleTypeExpr).elems
                 if unknown_in(inf, e): return true
             return false
+        TGeneric
+            for a in (te as *GenericTypeExpr).args
+                if unknown_in(inf, a): return true
+            return false
     return false
 
 # The type te stands for with the type arguments known so far; null while it names one not known.
@@ -214,6 +230,13 @@ fn resolved_with(inf: *Inference, outer: *TypeEnv, te: *TypeExpr) -> *Ty
     ck.type_env = saved
     return t
 
+# A call giving count type arguments, for messages: name[int, int](...).
+fn example_args(name: str, count: i64) -> str
+    var r = cat2(name, "[int")
+    for i in 1..count
+        r = cat2(r, ", int")
+    return cat2(r, "](...)")
+
 # A type given as a compile-time argument, as in largest[f32](xs): a type's name, or a pointer to
 # one written *T.
 fn carg_type(e: *Expr) -> *Ty
@@ -223,8 +246,19 @@ fn carg_type(e: *Expr) -> *Ty
         fail(e.pos, cat(["'", (e as *NameExpr).name, "' is not a type"]))
     if e.kind == EDeref: return ptr_of(carg_type((e as *OperandExpr).operand))
     if e.kind == ETypeArg: return resolve_type((e as *TypeOpExpr).type)
-    fail(e.pos, "expected a type, such as int, Enemy or *Node")
+    if e.kind == EIndex
+        let ix = e as *IndexExpr
+        if ix.target.kind == EName
+            let tmpl = struct_template((ix.target as *NameExpr).name)
+            if tmpl != null: return struct_instance(tmpl, carg_types(ix.indices), e.pos) as *Ty
+    fail(e.pos, "expected a type, such as int, Enemy, *Node or Pair[int, str]")
     return null
+
+fn carg_types(list: []*Expr) -> []*Ty
+    let q = take(list.len * sizeof(*Ty) + 8) as **Ty
+    for i, e in list
+        q[i] = carg_type(e)
+    return q[0..list.len]
 
 # The parameter of d that each written argument of c goes to, by position or by name: -1 for one
 # that matches none, which binding the call to an instance then reports.
@@ -270,28 +304,35 @@ fn bind_generic_call(c: *CallExpr, t: *FnSym, receiver: *Expr, cargs: []*Expr, h
         values = cargs[inf.names.len..cargs.len]
         has_values = values.len > 0
     let slots = arg_slots(c, d)
-    let outer = t.generic.outer
+    let types = take(c.args.len * sizeof(*TypeExpr) + 8) as **TypeExpr
+    for i in 0..c.args.len
+        types[i] = slots[i] >= 0 ? d.params[slots[i]].type : null
+    infer_args(&inf, t.generic.outer, c, types[0..c.args.len], scope)
+    for i, n in inf.names
+        if inf.found[i] == null
+            fail(c.pos, cat(["cannot tell what type '", n, "' of '", t.display(), "' is from these arguments; give it, as in ",
+                example_args(t.name, inf.names.len)]))
+    let inst = instantiate(t, inf.found[0..inf.found.len], c.pos)
+    if ck.body_of == null or ck.body_of.template != t
+        t.referenced = true
+    bind_call_to(c, inst, receiver, values, has_values, scope, true)
+
+# Checks the written arguments of c, whose parameter types as written are types (null for an
+# argument that matches no parameter), and infers the type arguments they reach: first the
+# arguments that are not lambdas, then the lambdas.
+fn infer_args(inf: *Inference, outer: *TypeEnv, c: *CallExpr, types: []*TypeExpr, scope: *Scope)
     for pass in 0..2
         for i, a in c.args
-            let k = slots[i]
-            let te = k >= 0 ? d.params[k].type : null
+            let te = types[i]
             let lambda = te != null and te.kind == TFn and a.value.kind == ELambda
             if lambda != (pass == 1): continue
             if te == null
                 check_expr(a.value, scope, null)
             elif not lambda
-                check_expr(a.value, scope, resolved_with(&inf, outer, te))
-                infer(&inf, te, a.value.ty)
+                check_expr(a.value, scope, resolved_with(inf, outer, te))
+                infer(inf, te, a.value.ty)
             else
-                check_lambda_argument(&inf, outer, te as *FnTypeExpr, a.value as *LambdaExpr, scope)
-    for i, n in inf.names
-        if inf.found[i] == null
-            fail(c.pos, cat(["cannot tell what type '", n, "' of '", t.display(), "' is from these arguments; give it, as in ",
-                t.name, "[int](...)"]))
-    let inst = instantiate(t, inf.found[0..inf.found.len], c.pos)
-    if ck.body_of == null or ck.body_of.template != t
-        t.referenced = true
-    bind_call_to(c, inst, receiver, values, has_values, scope, true)
+                check_lambda_argument(inf, outer, te as *FnTypeExpr, a.value as *LambdaExpr, scope)
 
 # Checks a lambda passed for a parameter of function type te. Its parameter types come from te,
 # or from the lambda's own annotations where te's are not known yet; a result type not known yet
@@ -331,3 +372,139 @@ fn instance_for_value(t: *FnSym, ft: *FnTy, at: Pos) -> *FnSym
     if ck.body_of == null or ck.body_of.template != t
         t.referenced = true
     return instantiate(t, inf.found[0..inf.found.len], at)
+
+# ---- Generic structs ---------------------------------------------------------------------------
+
+# A generic struct's declaration and its instances by type arguments.
+struct StructTemplate
+    decl: *StructDecl
+    instances: Map      # key of the type arguments' addresses -> *StructTy
+
+fn struct_template(name: str) -> *StructTemplate
+    return ck.struct_templates.get(name) as *StructTemplate
+
+fn register_struct_template(sd: *StructDecl)
+    let t = take(sizeof(StructTemplate)) as *StructTemplate
+    t.decl = sd
+    ck.struct_templates.set(sd.name, t)
+
+# The instance of a generic struct for targs, made on first use at the position at. It is
+# registered before its fields are resolved, so a field may point to the same instance, as next:
+# *Node[T] does.
+fn struct_instance(tmpl: *StructTemplate, targs: []*Ty, at: Pos) -> *StructTy
+    let sd = tmpl.decl
+    if targs.len != sd.tparams.len
+        fail(at, cat(["'", sd.name, "' takes ", int_text(sd.tparams.len), " type argument(s), found ",
+            int_text(targs.len)]))
+    let key = types_key(null, targs)
+    let found = tmpl.instances.find(key)
+    if found != null: return found.ptr as *StructTy
+    let held = take(targs.len * sizeof(*Ty) + 8) as **Ty
+    let names = take(targs.len * sizeof(str) + 8) as *str
+    var display = cat2(sd.name, "[")
+    for i, a in targs
+        held[i] = a
+        names[i] = sd.tparams[i].name
+        display = cat3(display, i > 0 ? ", " : "", ty_name(a))
+    let st = take(sizeof(StructTy)) as *StructTy
+    st.kind = KStruct
+    st.decl = sd as *Decl
+    st.generic_name = sd.name
+    st.named = cat2(display, "]")
+    st.type_name = instance_type_name(sd.name, held[0..targs.len])
+    let env = take(sizeof(TypeEnv)) as *TypeEnv
+    env.names = names[0..targs.len]
+    env.types = held[0..targs.len]
+    env.owner = st
+    st.type_env = env
+    let (s, _) = tmpl.instances.put(key)
+    s.ptr = st
+    ck.struct_instances.push(st)
+    let outer = ck.type_env
+    ck.type_env = env
+    resolve_type_body(st as *NamedTy)
+    declare_methods(sd.methods, st as *NamedTy, true)
+    ck.type_env = outer
+    if ck.defaults_ready
+        check_instance_defaults(st)
+    return st
+
+# A struct instance's C type name: the template's name and each type argument, as in
+# Pair__int__str, kept apart from every declared type's name.
+fn instance_type_name(base: str, targs: []*Ty) -> str
+    var t: Text
+    t.add(base)
+    for a in targs
+        t.add("__")
+        add_mangled(&t, a)
+    let name = t.done()
+    t.free_all()
+    var unique = name
+    var n = 2
+    while ck.instance_cnames.has(unique) or ck.types.has(unique)
+        unique = cat3(name, "_", int_text(n))
+        n += 1
+    ck.instance_cnames.add(unique)
+    return unique
+
+fn check_instance_defaults(st: *StructTy)
+    let outer = ck.type_env
+    ck.type_env = st.type_env
+    for f in st.fields
+        if f.default != null
+            check_field_default(f, f.default)
+    ck.type_env = outer
+
+# A struct literal of a generic struct written without type arguments, Pair(1, "one"): they come
+# from the type expected there when it is an instance of the struct, else from the values, matched
+# against the fields' types as written. A `..base` value gives them all.
+fn check_generic_constructor(c: *CallExpr, tmpl: *StructTemplate, scope: *Scope, expected: *Ty, pos: Pos)
+    let sd = tmpl.decl
+    if expected != null and expected.kind == KStruct and (expected as *StructTy).generic_name == sd.name
+        check_constructor(c, expected, scope, pos)
+        return
+    var inf: Inference
+    let names = take(sd.tparams.len * sizeof(str) + 8) as *str
+    for i, p in sd.tparams
+        names[i] = p.name
+        inf.found.push(null)
+        inf.weak.push(false)
+    inf.names = names[0..sd.tparams.len]
+    let types = take(c.args.len * sizeof(*TypeExpr) + 8) as **TypeExpr
+    var position = 0
+    for i, a in c.args
+        if a.is_base
+            check_expr(a.value, scope, null)
+            let bt = a.value.ty
+            if bt.kind == KStruct and (bt as *StructTy).generic_name == sd.name
+                for k, arg in (bt as *StructTy).type_env.types
+                    inf.found[k] = arg
+            continue
+        var k = -1
+        if is_null(a.name)
+            k = position
+            position += 1
+        else
+            for j, f in sd.fields
+                if f.name == a.name
+                    k = j as int
+                    break
+        types[i] = k >= 0 and k < sd.fields.len ? sd.fields[k].type : null
+    # The base value is checked already; infer_args skips it, as it has no field type, but would
+    # check it again, so it is left out.
+    var written: [..]*Arg
+    var written_types: [..]*TypeExpr
+    for i, a in c.args
+        if not a.is_base
+            written.push(a)
+            written_types.push(types[i])
+    let saved = c.args
+    c.args = written[0..written.len]
+    infer_args(&inf, null, c, written_types[0..written_types.len], scope)
+    c.args = saved
+    for i, n in inf.names
+        if inf.found[i] == null
+            fail(pos, cat(["cannot tell what type '", n, "' of '", sd.name, "' is from these values; give it, as in ",
+                example_args(sd.name, inf.names.len)]))
+    let st = struct_instance(tmpl, inf.found[0..inf.found.len], pos)
+    check_constructor_of(c, st as *Ty, scope, pos, true)

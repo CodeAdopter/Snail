@@ -129,7 +129,7 @@ short-lived run, so allocation is a pointer increment. Text built in the arena c
 zero byte, so any result can be passed to C. `[..]T` lists grow where a size is not known in
 advance. `base/map` iterates in insertion order, which the determinism rules below depend on.
 
-## Generic functions
+## Generics
 
 A function with type parameters is a template (`check/generics.snail`): it is declared but never
 checked or emitted. Its declaration keeps the tokens from `fn` to the end of its body
@@ -140,6 +140,14 @@ the type parameters. `resolve_type` and `lookup_type` consult that environment f
 instance's C name appends its type arguments to the template's (`snl_largest__f32`,
 `snl_first__p_Node`), with a number added in the rare case two spellings meet. From there on the
 emitter sees only ordinary functions.
+
+A generic struct is a `StructTemplate` kept apart from the declared types. Each list of type
+arguments makes a `StructTy` registered before its fields are resolved, so a field may point to
+its own instance. Its `type_name` is its C name (`Pair__int__str`) and `named` its display name
+(`Pair[int, str]`); `type_env` binds its parameters while its fields and methods are resolved, and
+`env_owner` makes the template's bare name mean that instance inside its methods. The methods are
+parsed again per instance and declared `lazy`: `refer_fn` queues one for checking when something
+first names it.
 
 A call infers the type arguments before it binds (`bind_generic_call`): it checks the arguments
 that are not lambdas, each expecting its parameter's type once that is known, matching the

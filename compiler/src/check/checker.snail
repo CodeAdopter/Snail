@@ -51,6 +51,10 @@ struct Checker
     type_env: *TypeEnv          # the type arguments of the instance being declared or checked
     templates: [..]*FnSym       # generic functions, in declaration order
     instance_cnames: Map        # name set: the C names given to instances, kept unique
+    struct_templates: Map       # name -> *StructTemplate: the generic structs
+    struct_instances: [..]*StructTy
+    lazy_methods: bool          # declaring an instance's methods, whose bodies wait for a call
+    defaults_ready: bool        # field defaults are checked: an instance made later checks its own
 
 struct FileRef
     from: i32
@@ -81,6 +85,11 @@ fn refer_ty(at: Pos, t: *NamedTy, name: str)
 
 fn refer_fn(at: Pos, f: *FnSym, name: str)
     if f != ck.body_of: f.referenced = true
+    # A generic struct instance's method is checked once something names it.
+    if f.lazy
+        f.lazy = false
+        f.called_at = at
+        ck.all_functions.push(f)
     if f.decl != null
         refer(at, f.decl.pos, true, name)
 
@@ -138,10 +147,16 @@ fn check_program()
     for file in ck.files
         for decl in file.decls
             if not decl.is_type(): continue
-            if ck.types.has(decl.name) or prim_by_name.has(decl.name)
+            if ck.types.has(decl.name) or prim_by_name.has(decl.name) or ck.struct_templates.has(decl.name)
                 let first = named_type(decl.name)
-                let at = first != null and first.decl != null ? first.decl.pos : Pos()
+                var at = first != null and first.decl != null ? first.decl.pos : Pos()
+                if first == null and ck.struct_templates.has(decl.name)
+                    at = struct_template(decl.name).decl.pos
                 fail(decl.pos, twice_message(cat3("type '", decl.name, "' is declared twice"), at))
+            # A generic struct is a template: each list of type arguments makes a type of its own.
+            if decl.kind == DStruct and (decl as *StructDecl).tparams.len > 0
+                register_struct_template(decl as *StructDecl)
+                continue
             var t: *NamedTy = null
             match decl.kind
                 DStruct
@@ -218,14 +233,18 @@ fn check_program()
                     ck.functions.set(f.name, f.sym)
                 DStruct, DEnum, DPacked, DDistinct
                     let td = decl as *TypeDecl
-                    declare_methods(td.methods, td.ty)
+                    # A generic struct's methods are declared for each instance.
+                    if td.ty != null
+                        declare_methods(td.methods, td.ty, false)
                 DExtend
                     let ed = decl as *ExtendDecl
                     let extended = named_type(ed.name)
+                    if extended == null and ck.struct_templates.has(ed.name)
+                        fail(ed.pos, cat(["'", ed.name, "' is generic: its methods go in its declaration"]))
                     if extended == null or extended.decl == null
                         fail(ed.pos, cat(["cannot extend '", ed.name, "': it is not a type declared in this program"]))
                     refer(ed.pos, extended.decl.pos, true, ed.name)
-                    declare_methods(ed.methods, extended)
+                    declare_methods(ed.methods, extended, false)
                 DGlobal
                     let g = decl as *GlobalDecl
                     check_free_name(g.name, g.pos)
@@ -293,6 +312,10 @@ fn check_program()
         for f in st.fields
             if f.default != null
                 check_field_default(f, f.default)
+    # Instances made so far check theirs now; any made later check their own when made.
+    for st in ck.struct_instances
+        check_instance_defaults(st)
+    ck.defaults_ready = true
 
     check_bodies()
 
@@ -331,7 +354,7 @@ fn check_bodies()
         ck.type_env = null
         ck.comptime_params.clear()
         ck.comptime_bodies.clear()
-        record_error(error_pos, f.template != null ? cat2(error_message, instance_note(f)) : error_message)
+        record_error(error_pos, f.type_env != null ? cat2(error_message, instance_note(f)) : error_message)
         if recorded_errors.len >= MaxBodyErrors: break
     if recorded_errors.len > 0
         let first = recorded_errors[0]
