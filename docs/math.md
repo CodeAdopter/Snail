@@ -27,7 +27,7 @@ interfaces may change between releases.
 | `vec3`, `vec4` | `Vec3` (right-handed, y up, forward is -z) and `Vec4`, with the same operators and methods where they apply, and `cross` |
 | `quat` | `Quat` rotations: `axis_angle`, `euler`, `between`, `look_rotation`, `rotate`, `slerp`, `nlerp`, `q * v`, `yaw`; `to_scaled_angle_axis` and `Quat.from_scaled_angle_axis`, a turn as one vector (axis times angle), as angular velocity is |
 | `mat4` | `Mat4`, column-major as HLSL reads it: `translation`, `scaling`, `rotation`, `trs`, `perspective`, `orthographic`, `screen` (pixels, y down), `look_at`, `inverse`, `m * v`, `a * b`. Projections are reverse-Z |
-| `color` | `Color` (0 to 1 channels); `rgb(r, g, b)` and `rgba` from 0 to 255; `Color.hex(0x336699)`; `with_alpha`, `lerp`, `bytes` |
+| `color` | `Color` (0 to 1 channels); `rgb(r, g, b)` and `rgba` from 0 to 255; `Color.rgb(r, g, b)` from 0 to 1; `Color.hex(0x336699)`; `with_alpha`, `lerp`, `bytes` |
 | `random` | `Rng`, the PCG32 generator, the same on every machine for a seed: `float`, `range`, `int_range`, `below`, `chance`, `direction`, `in_circle`, `unit_vector`. A zeroed `Rng` works. `hash_u32`, `hash2`, `hash3`, `hash_float` mix numbers without state |
 | `noise` | Value noise from 0 to 1: `noise2`, `noise3`, `fbm2`, `fbm3` (octaves of finer detail), `warped2`; each takes an optional seed and needs no setup |
 | `motion` | Frame-rate independent `damp`, `damp2`, `damp3`; critically damped springs `spring`, `spring2`, `spring3`; easing `ease_in`, `ease_out`, `ease_in_out`, `ease_out_back`, `ease_out_elastic`, `ease_out_bounce` |
