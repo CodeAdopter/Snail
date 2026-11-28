@@ -55,17 +55,15 @@ fn main()
     var rng = Rng.seeded(1)
     var player = win.center
     var enemies: [..]Enemy
-    var spawn: f32 = 0.0
+    var spawn = Timer.every(0.5)
     var score = 0
 
     while win.frame()
         player += win.move * 300.0 * win.dt
 
         # A new enemy every half second, somewhere on a circle around the player.
-        spawn -= win.dt
-        if spawn <= 0.0
+        if spawn.tick(win.dt)
             enemies.push(Enemy(player + rng.direction() * 700.0, rng.range(60.0, 120.0)))
-            spawn = 0.5
 
         for ref e in enemies
             e.pos = e.pos.move_toward(player, e.speed * win.dt)
