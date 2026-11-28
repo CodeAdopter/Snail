@@ -266,6 +266,8 @@ any editor with an LSP client can use it, and the VS Code extension starts it it
 - **References**: every use of the name under the cursor, in the program's files and the files
   open in the editor, found by an analysis of their own that indexes all of them; library files
   are left out.
+- **Workspace symbols** (Ctrl+T in VS Code): the functions, methods, types, fields, globals and
+  constants of the same files whose names hold the text typed, ignoring case.
 - **Completion**: after a dot, the fields and methods of the value's type (or the members and
   static functions of a type named before it); elsewhere, the locals in scope, the fields and
   methods of the method's struct, and every function, type, global, constant and built-in. Each

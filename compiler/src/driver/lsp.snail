@@ -11,8 +11,8 @@
 # From each project's last analysis it publishes diagnostics and answers hover, go to definition,
 # document highlights, document symbols and inlay hints. An analysis that does not check updates
 # the diagnostics but keeps the previous index, so hover and go to definition keep working while
-# code is being typed. References, completion and parameter hints run analyses of their own
-# (completion and parameter hints in driver/lsp_completion.snail).
+# code is being typed. References, workspace symbols, completion and parameter hints run analyses
+# of their own (completion and parameter hints in driver/lsp_completion.snail).
 
 use base/mem
 use base/text
@@ -719,6 +719,83 @@ fn lsp_references(id: str, params: str)
     lsp_out.ch(']')
     lsp_end_result()
 
+# Whether name holds query, ignoring case, as an editor's symbol search matches; an empty query
+# matches every name.
+fn lsp_name_matches(name: str, query: str) -> bool
+    if query.len == 0: return true
+    var i: i64 = 0
+    while i + query.len <= name.len
+        if equals_ignore_case(name[i..i + query.len], query): return true
+        i += 1
+    return false
+
+# The declarations whose names hold the query, in every project of the open documents: each
+# project's program files but a library's, indexed by an analysis of their own (an A line). A
+# member's container is the declaration its parent_line names.
+fn lsp_workspace_symbols(id: str, params: str)
+    var query: Text
+    lsp_json_decode(lsp_json_member(params, "query"), &query)
+    var done: [..]*LspProject
+    lsp_begin_result(id)
+    lsp_out.ch('[')
+    var first = true
+    for d in lsp_docs
+        if not d.open or lsp_project_listed(&done, d.project): continue
+        done.push(d.project)
+        lsp_input.clear()
+        lsp_input.add("A\n")
+        for doc in lsp_docs
+            if doc.open: lsp_add_file(doc.path.view(), doc.text.view())
+        lsp_run_analysis(d.project)
+        let index = lsp_output.view()
+        if not starts_with(index, "OK"): continue
+        var at: i64 = 0
+        loop
+            let (s, found) = lsp_next_record(index, &at, 'S')
+            if not found: break
+            lsp_unescape(lsp_field(s, 3), &lsp_scratch_text)
+            if not lsp_name_matches(lsp_scratch_text.view(), query.view()): continue
+            if not first
+                lsp_out.ch(',')
+            first = false
+            lsp_out.add("{{\"name\":")
+            lsp_json_text(&lsp_out, lsp_scratch_text.view())
+            lsp_out.add(",\"kind\":")
+            lsp_out.add_int(lsp_field_int(s, 2))
+            let container = lsp_container_name(index, s)
+            if container.len > 0
+                lsp_out.add(",\"containerName\":")
+                lsp_json_text(&lsp_out, container)
+            lsp_out.add(",\"location\":{{\"uri\":")
+            lsp_json_text(&lsp_out, lsp_path_uri(lsp_field(s, 1)))
+            lsp_out.add(",\"range\":")
+            let line = lsp_field_int(s, 4) - 1
+            let col = lsp_field_int(s, 5) - 1
+            lsp_json_range(&lsp_out, line, col, line, col + lsp_scratch_text.len)
+            lsp_out.add("}}}}")
+    lsp_out.ch(']')
+    lsp_end_result()
+    query.free_all()
+    done.free()
+
+fn lsp_project_listed(list: *[..]*LspProject, p: *LspProject) -> bool
+    for q in list
+        if q == p: return true
+    return false
+
+# The name of the declaration an S line's parent_line names in its file, or "" for a top-level
+# one. The name is a view into the index, unescaped names being plain identifiers.
+fn lsp_container_name(index: str, s: str) -> str
+    let parent = lsp_field_int(s, 7)
+    if parent == 0: return ""
+    var at: i64 = 0
+    loop
+        let (p, found) = lsp_next_record(index, &at, 'S')
+        if not found: return ""
+        let top_level = lsp_field_int(p, 7) == 0
+        if top_level and lsp_field_int(p, 4) == parent and lsp_same_file(lsp_field(p, 1), lsp_field(s, 1))
+            return lsp_field(p, 3)
+
 # Every name in the document that leads to the same declaration as the name at the position,
 # the declaration's own name included, so the editor can mark them all.
 fn lsp_document_highlight(id: str, params: str)
@@ -838,6 +915,7 @@ fn lsp_initialize(id: str)
     lsp_out.add("{{\"capabilities\":{{\"textDocumentSync\":{{\"openClose\":true,\"change\":1,\"save\":{{\"includeText\":false}}}},")
     lsp_out.add("\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"inlayHintProvider\":true,")
     lsp_out.add("\"documentHighlightProvider\":true,\"referencesProvider\":true,")
+    lsp_out.add("\"workspaceSymbolProvider\":true,")
     lsp_out.add("\"completionProvider\":{{\"triggerCharacters\":[\".\"]}},")
     lsp_out.add("\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}}}},")
     lsp_out.add("\"serverInfo\":{{\"name\":\"snailc\",\"version\":")
@@ -885,6 +963,7 @@ fn lsp_handle(message: str) -> bool
     elif method == "textDocument/definition": lsp_definition(id, params)
     elif method == "textDocument/documentHighlight": lsp_document_highlight(id, params)
     elif method == "textDocument/references": lsp_references(id, params)
+    elif method == "workspace/symbol": lsp_workspace_symbols(id, params)
     elif method == "textDocument/documentSymbol": lsp_document_symbols(id, params)
     elif method == "textDocument/inlayHint": lsp_inlay_hints(id, params)
     elif method == "textDocument/completion": lsp_completion(id, params)
