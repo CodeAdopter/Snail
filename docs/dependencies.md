@@ -109,7 +109,8 @@ The engine library is Snail but for these files (see `docs/engine.md`):
 - `vendor/dxc`: DXC 1.9 (`dxc.exe`, `dxcompiler.dll`, `dxil.dll`) with its licenses, named by the
   library's `library.toml`, so the engine's shaders build the same whichever Windows SDK is
   installed.
-- `vendor/music`: stb_vorbis and dr_mp3, the Ogg Vorbis and MP3 decoders the music streams through,
+- `vendor/music`: stb_vorbis and dr_mp3, the Ogg Vorbis and MP3 decoders the music streams and
+  loaded clips go through,
   with `music_codecs.c`, which compiles both into one object, and the prebuilt
   `lib/music_codecs.lib`. Writing the decoders again in Snail would mean following both formats'
   specifications to the bit; `vendor/music/README.md` gives the two commands that rebuild the
@@ -127,7 +128,8 @@ The engine library is Snail but for these files (see `docs/engine.md`):
 `tests/cuda/kernels.c` holds plain C kernels that the `lib/cuda` tests compile to PTX with clang.
 The `.hlsl` and `.hlsli` files under `tests/` are shaders for the `shader()` and `@hlsl` tests and
 the `lib/engine` tests. `tests/engine/fonts` holds Zen Kaku Gothic New and Bangers, under the SIL
-Open Font License, for the text and layout tests.
+Open Font License, for the text and layout tests, and `tests/engine/assets` two seconds of a known
+sweep as Ogg Vorbis and MP3 for the decoding test.
 
 ### Configuration files
 
