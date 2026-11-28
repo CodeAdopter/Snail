@@ -9,7 +9,7 @@
 # into the arena, so its memory stays bounded however long it runs.
 #
 # From each project's last analysis it publishes diagnostics and answers hover, go to definition,
-# document symbols and inlay hints. An analysis that does not check updates the diagnostics but
+# document highlights, document symbols and inlay hints. An analysis that does not check updates the diagnostics but
 # keeps the previous index, so hover and go to definition keep working while code is being typed.
 # Completion and parameter hints run analyses of their own (driver/lsp_completion.snail).
 
@@ -663,6 +663,44 @@ fn lsp_definition(id: str, params: str)
     lsp_out.ch('}')
     lsp_end_result()
 
+# Whether two R lines lead to the same declaration.
+fn lsp_same_declaration(a: str, b: str) -> bool
+    return (lsp_field(a, 6) == lsp_field(b, 6) and lsp_field(a, 7) == lsp_field(b, 7) and
+        lsp_same_file(lsp_field(a, 5), lsp_field(b, 5)))
+
+# The range an R line covers, as LSP JSON.
+fn lsp_reference_range(r: str)
+    let l = lsp_field_int(r, 2) - 1
+    let c = lsp_field_int(r, 3) - 1
+    lsp_json_range(&lsp_out, l, c, l, c + lsp_field_int(r, 4))
+
+# Every name in the document that leads to the same declaration as the name at the position,
+# the declaration's own name included, so the editor can mark them all.
+fn lsp_document_highlight(id: str, params: str)
+    let r = lsp_reference_at(params)
+    if r.len == 0 or lsp_field(r, 5).len == 0 or lsp_field_int(r, 6) < 1
+        lsp_reply_null(id)
+        return
+    let (d, p) = lsp_request_doc(params)
+    let path = d.path.view()
+    let index = p.index.view()
+    lsp_begin_result(id)
+    lsp_out.ch('[')
+    var first = true
+    var at: i64 = 0
+    loop
+        let (other, found) = lsp_next_record(index, &at, 'R')
+        if not found: break
+        if not lsp_same_file(lsp_field(other, 1), path) or not lsp_same_declaration(r, other): continue
+        if not first
+            lsp_out.ch(',')
+        first = false
+        lsp_out.add("{{\"range\":")
+        lsp_reference_range(other)
+        lsp_out.ch('}')
+    lsp_out.ch(']')
+    lsp_end_result()
+
 fn lsp_add_symbol(s: str, children: str)
     let line = lsp_field_int(s, 4) - 1
     let col = lsp_field_int(s, 5) - 1
@@ -754,6 +792,7 @@ fn lsp_initialize(id: str)
     lsp_begin_result(id)
     lsp_out.add("{{\"capabilities\":{{\"textDocumentSync\":{{\"openClose\":true,\"change\":1,\"save\":{{\"includeText\":false}}}},")
     lsp_out.add("\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"inlayHintProvider\":true,")
+    lsp_out.add("\"documentHighlightProvider\":true,")
     lsp_out.add("\"completionProvider\":{{\"triggerCharacters\":[\".\"]}},")
     lsp_out.add("\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}}}},")
     lsp_out.add("\"serverInfo\":{{\"name\":\"snailc\",\"version\":")
@@ -799,6 +838,7 @@ fn lsp_handle(message: str) -> bool
             d.text.free_all()
     elif method == "textDocument/hover": lsp_hover(id, params)
     elif method == "textDocument/definition": lsp_definition(id, params)
+    elif method == "textDocument/documentHighlight": lsp_document_highlight(id, params)
     elif method == "textDocument/documentSymbol": lsp_document_symbols(id, params)
     elif method == "textDocument/inlayHint": lsp_inlay_hints(id, params)
     elif method == "textDocument/completion": lsp_completion(id, params)

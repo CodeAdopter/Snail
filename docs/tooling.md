@@ -258,8 +258,9 @@ any editor with an LSP client can use it, and the VS Code extension starts it it
   cache line (64 bytes) that is copied on every call, which `ref` would pass by address.
 - **Hover**: the declaration of the name under the cursor, its comment, and for types, fields and
   structs their size, alignment and offset.
-- **Go to definition**, the **outline** (structs with their fields and methods, enums with their
-  members) and **inlay hints** that show each struct's size after its name. A built-in function
+- **Go to definition**, **highlights** of every use in the file of the name under the cursor,
+  the **outline** (structs with their fields and methods, enums with their members) and **inlay
+  hints** that show each struct's size after its name. A built-in function
   leads to its row in [builtins.md](builtins.md) or [gpu.md](gpu.md), whose signature and notes
   hover, completion and parameter hints show; an installed `snailc` keeps the documentation in
   `share/snail/docs`.
