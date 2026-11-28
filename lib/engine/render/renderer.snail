@@ -724,6 +724,9 @@ struct Renderer
             # the order the next part starts at, and whether the part drawing resolves into the spare
             var split = parted ? behind_order as int : 256
             var spared = false
+            # The blocks last pushed in this pass. The GPU keeps what was pushed to a slot for every
+            # draw after it, whatever pipeline is bound, so a block many materials share goes up once.
+            var sent = UniformsSent()
             while start < list.count
                 let run = list.run(start)
                 let order = (list.keys[start] >> 56) as int
@@ -746,6 +749,7 @@ struct Renderer
                     pass.vertex_uniforms(1, &lit, sizeof(Lighting))
                     pass.instances(&list.buffer.buffer)
                     bound = -1
+                    sent = UniformsSent()
                 if run.material != bound
                     let mat = &materials[run.material]
                     pass.bind(wireframe and mat.stride == sizeof(Vertex) as u32 ? scene_wireframe : mat.pipeline)
@@ -753,9 +757,18 @@ struct Renderer
                     for k in 0..4: values[k] = mat.values[k]
                     values[4] = Vec4(mat.no_fog ? 1.0 : 0.0, 0.0, 0.0, 0.0)
                     pass.fragment_uniforms(1, &values, sizeof([5]Vec4))
-                    if mat.block: pass.fragment_uniforms(2, mat.block, mat.block_bytes)
-                    if mat.shared: pass.fragment_uniforms(3, mat.shared, mat.shared_bytes)
-                    if mat.block and mat.pipeline.desc.vertex.uniform_buffers > 2: pass.vertex_uniforms(2, mat.block, mat.block_bytes)
+                    if mat.block and (mat.block != sent.block or mat.block_bytes != sent.block_bytes)
+                        pass.fragment_uniforms(2, mat.block, mat.block_bytes)
+                        sent.block = mat.block
+                        sent.block_bytes = mat.block_bytes
+                    if mat.shared and (mat.shared != sent.shared or mat.shared_bytes != sent.shared_bytes)
+                        pass.fragment_uniforms(3, mat.shared, mat.shared_bytes)
+                        sent.shared = mat.shared
+                        sent.shared_bytes = mat.shared_bytes
+                    if mat.block and mat.pipeline.desc.vertex.uniform_buffers > 2 and (mat.block != sent.vertex_block or mat.block_bytes != sent.vertex_bytes)
+                        pass.vertex_uniforms(2, mat.block, mat.block_bytes)
+                        sent.vertex_block = mat.block
+                        sent.vertex_bytes = mat.block_bytes
                     bind_textures(&pass, mat)
                     bind_vertex_textures(&pass, mat)
                     bound = run.material
@@ -1083,6 +1096,16 @@ struct Renderer
         pass.fragment_uniforms(0, &settings, sizeof(Vec4))
         pass.draw(3)
         pass.end()
+
+# The material blocks a pass of draw_scene has pushed to their slots, so one already there is not
+# pushed again.
+struct UniformsSent
+    block: *void
+    block_bytes: i64
+    shared: *void
+    shared_bytes: i64
+    vertex_block: *void
+    vertex_bytes: i64
 
 fn swap_textures(a: *Texture, b: *Texture)
     let held = *a
