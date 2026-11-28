@@ -129,7 +129,8 @@ screen, over the world.
 | `win.square(center, size, color)`, `win.box(center, size, color)` | Filled squares and rectangles, centered |
 | `win.rect(x, y, w, h, color)`, `win.rect_outline(...)` | Rectangles from their top-left corner |
 | `win.circle(center, radius, color)`, `win.circle_outline(...)` | Circles |
-| `win.line(a, b, color)` | A line |
+| `win.line(a, b, color)`, `win.thick_line(a, b, width, color)` | A line one pixel wide, and one `width` units wide |
+| `win.triangle(a, b, c, color)`, `win.polygon(points, color)` | A filled triangle, and a filled convex polygon whose points go around it in order: `win.polygon([p1, p2, p3, p4], color)` |
 | `win.text(x, y, text)`, `win.text(x, y, text, color, size)` | Text on the screen in an 8 by 8 pixel font, `size` times as large (2) |
 | `win.text_centered(y, text)`, `win.text_width(text)` | Text centered across the screen, and how wide text is |
 | `win.text_at(pos, text)` | Text in the world, centered on `pos` |
