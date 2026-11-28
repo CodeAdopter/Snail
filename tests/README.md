@@ -26,7 +26,7 @@ alter the generated code.
 | `windows_header/` | A program that includes `windows.h` before the runtime (Windows only). |
 | `shaders/`, `shader_lib/`, `shader_space/`, `shared/` | `shader()` with DXC, includes from libraries, register-space errors. |
 | `hlsl_headers/` | HLSL headers written from `@hlsl`, shared by several Snail files. |
-| `names/`, `uses/`, `size/`, `notes/` | The `names`, `uses` and `size` reports and the recursion notes. |
+| `names/`, `uses/`, `size/`, `notes/` | The `names`, `uses` and `size` reports, the recursion notes, and the warnings for functions nothing calls. |
 | `editor/` | `snailc analyze` with unsaved text, a `snailc lsp` session (diagnostics, hints, hover, the outline and inlay hints), and the errors of several function bodies reported together. |
 | `cuda/` | `lib/cuda` with C kernels (`kernels.c`) that the runner compiles to PTX with clang. |
 | `gpu/`, `gpu_math/`, `gpu_mma/` | `@kernel` functions written in Snail, the GPU's math against the CPU's C library, and `warp_mma` on the tensor cores, with `shared_copy_async` and `warp_load_matrix` bringing its operands through shared memory. |

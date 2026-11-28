@@ -197,7 +197,9 @@ a terminal the error, the gutter and the carets are colored; output to a pipe or
 ([no-color.org](https://no-color.org)); `SNAIL_COLOR=1` forces them on and `SNAIL_COLOR=0` off.
 
 - `snailc check` reports errors at Snail lines, including errors clang finds in the generated C.
-  It also notes large locals that are zeroed on every call inside recursion.
+  It also notes large locals that are zeroed on every call inside recursion, and warns about each
+  function or method of the program's own files that nothing calls or takes as a value
+  (`warning: 'update_streaks' is never called`); a library's functions are left out.
 - `snailc size` compiles the program's C to an object file and charges every byte of machine code
   to the Snail function, compile-time copy, inlined call and source line it came from. `--top n`
   sets the rows per table, `--all` shows every row, and `--opt s` measures size-optimized code. To
@@ -248,6 +250,8 @@ any editor with an LSP client can use it, and the VS Code extension starts it it
 - **Errors**, at the name or number they name, as `snailc check` reports them without clang's pass:
   one for each function body that fails, or the one syntax or declaration error that stops the
   program.
+- **Warnings** at each function or method of the program's own files that nothing calls, as
+  `snailc check` gives them.
 - **Hints** for code that wastes time or space: a struct whose fields leave padding that another
   order of the same fields would not ("Loose is 24 bytes, 8 of them padding between fields; listed
   from the largest alignment to the smallest, its fields take 16"), and a parameter larger than a
