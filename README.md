@@ -201,6 +201,7 @@ for commands, options, libraries and build configurations.
 |---|---|
 | [docs/language.md](docs/language.md) | The language reference |
 | [docs/builtins.md](docs/builtins.md) | Every built-in function: arguments, results, folding and GPU use |
+| [docs/queries.md](docs/queries.md) | `base/seq`: LINQ-style queries over arrays, lists and generators, compiled to plain loops |
 | [examples/](examples/README.md) | Example programs for learning Snail, from easy to hard |
 | [docs/tooling.md](docs/tooling.md) | `snailc` commands, project files, libraries, build options |
 | [docs/c-interop.md](docs/c-interop.md) | Calling C libraries and generating bindings |

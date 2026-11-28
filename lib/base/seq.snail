@@ -1,0 +1,292 @@
+# Queries over sequences, in the manner of LINQ: once a file uses this one, every array, slice,
+# list, str and seq has these methods, which chain:
+#
+#     let names = enemies.where(|e| e.hp > 0).select(|e| e.name).to_list()
+#     let hurt = enemies.count_where(|e| e.hp < e.max_hp)
+#     let nearest = enemies.min_by(|e| e.position.distance(player))
+#
+# They are ordinary Snail, written with extend seq[T] and yield (docs/language.md, Generators and
+# sequences). Each call is written out where it is used, so a chain compiles to one plain loop,
+# with the lambdas' bodies in place: no iterator objects, function pointers or allocation, and
+# the speed of the loop written by hand, in debug builds too.
+#
+# The methods that give a seq (where, select, take, ...) do nothing until a for loop or an answer
+# runs them, and run again each time. The answers (count, sum, first_or, ...) run the chain once
+# and stop as soon as they know. Only the collecting methods allocate, and say so by their names:
+# to_list, sorted and sorted_by make a new list, into appends to one the caller owns.
+
+extend seq[T]
+    # ---- Shaping: each gives a seq, made as the loop over it runs ------------------------------
+
+    # The items for which keep is true.
+    fn where(keep: fn(T) -> bool) -> seq[T]
+        for x in self
+            if keep(x): yield x
+
+    # Each item passed through f.
+    fn select[U](f: fn(T) -> U) -> seq[U]
+        for x in self
+            yield f(x)
+
+    # Each item with its position, counting from 0: for (i, e) in enemies.where(...).with_index().
+    fn with_index() -> seq[(int, T)]
+        var i = 0
+        for x in self
+            yield (i, x)
+            i += 1
+
+    # The first n items, or all of them when there are fewer.
+    fn take(n: int) -> seq[T]
+        if n <= 0: return
+        var left = n
+        for x in self
+            yield x
+            left -= 1
+            if left == 0: return
+
+    # The items after the first n.
+    fn skip(n: int) -> seq[T]
+        var left = n
+        for x in self
+            if left > 0
+                left -= 1
+                continue
+            yield x
+
+    # The items up to the first for which keep is false.
+    fn take_while(keep: fn(T) -> bool) -> seq[T]
+        for x in self
+            if not keep(x): return
+            yield x
+
+    # The items from the first for which drop is false on.
+    fn skip_while(drop: fn(T) -> bool) -> seq[T]
+        var dropping = true
+        for x in self
+            if dropping and drop(x): continue
+            dropping = false
+            yield x
+
+    # Every k-th item, starting with the first.
+    fn step(k: int) -> seq[T]
+        if k <= 0: panic("seq.step needs a positive step")
+        var skipped = 0
+        for x in self
+            if skipped == 0: yield x
+            skipped += 1
+            if skipped == k
+                skipped = 0
+
+    # The running results of f from seed: scan(0, |total, x| total + x) gives running sums.
+    fn scan[A](seed: A, f: fn(A, T) -> A) -> seq[A]
+        var acc = seed
+        for x in self
+            acc = f(acc, x)
+            yield acc
+
+    # The items of self, then those of other.
+    fn concat(other: seq[T]) -> seq[T]
+        for x in self
+            yield x
+        for x in other
+            yield x
+
+    # Pairs of an item and the item of other at the same position, until either runs out. other
+    # is stored items, an array, slice or list, as its items are read by position.
+    fn zip[U](other: []U) -> seq[(T, U)]
+        var i: i64 = 0
+        for x in self
+            if i >= other.len: return
+            yield (x, other[i])
+            i += 1
+
+    # Each item with the one after it: a, b, c gives (a, b) and (b, c).
+    fn pairs() -> seq[(T, T)]
+        var have = false
+        var prev: T
+        for x in self
+            if have: yield (prev, x)
+            prev = x
+            have = true
+
+    # The items without those equal to the item before them, as Unix uniq does; on sorted items,
+    # each value once. Nothing is stored but the previous item.
+    fn dedup() -> seq[T]
+        var have = false
+        var prev: T
+        for x in self
+            if have and x == prev: continue
+            yield x
+            prev = x
+            have = true
+
+    # ---- Answers: each runs the seq once, stopping as soon as it knows -------------------------
+
+    fn count() -> int
+        var n = 0
+        for x in self
+            n += 1
+        return n
+
+    # The number of items for which keep is true.
+    fn count_where(keep: fn(T) -> bool) -> int
+        var n = 0
+        for x in self
+            if keep(x): n += 1
+        return n
+
+    # Whether keep is true for some item.
+    fn any(keep: fn(T) -> bool) -> bool
+        for x in self
+            if keep(x): return true
+        return false
+
+    # Whether keep is true for every item; true when there are none.
+    fn all(keep: fn(T) -> bool) -> bool
+        for x in self
+            if not keep(x): return false
+        return true
+
+    fn contains(value: T) -> bool
+        for x in self
+            if x == value: return true
+        return false
+
+    # The first item, or fallback when there is none.
+    fn first_or(fallback: T) -> T
+        for x in self
+            return x
+        return fallback
+
+    # The last item, or fallback when there is none.
+    fn last_or(fallback: T) -> T
+        var last = fallback
+        for x in self
+            last = x
+        return last
+
+    # The first item for which keep is true, or fallback.
+    fn find_or(keep: fn(T) -> bool, fallback: T) -> T
+        for x in self
+            if keep(x): return x
+        return fallback
+
+    # The position of the first item for which keep is true, or -1.
+    fn index_of(keep: fn(T) -> bool) -> int
+        var i = 0
+        for x in self
+            if keep(x): return i
+            i += 1
+        return -1
+
+    # The items added with +, from T's zero.
+    fn sum() -> T
+        var total: T
+        for x in self
+            total += x
+        return total
+
+    # The mean of the items as an f64; 0 when there are none.
+    fn average() -> f64
+        var total: f64 = 0
+        var n = 0
+        for x in self
+            total += x as f64
+            n += 1
+        return n == 0 ? 0.0 : total / n
+
+    # The smallest item by <. There must be one.
+    fn min() -> T
+        var best: T
+        var have = false
+        for x in self
+            if not have or x < best
+                best = x
+                have = true
+        if not have: panic("seq.min of no items")
+        return best
+
+    # The largest item by <. There must be one.
+    fn max() -> T
+        var best: T
+        var have = false
+        for x in self
+            if not have or best < x
+                best = x
+                have = true
+        if not have: panic("seq.max of no items")
+        return best
+
+    # The item whose key is smallest, the first of those that tie. key runs once per item. There
+    # must be one.
+    fn min_by[K](key: fn(T) -> K) -> T
+        var best: T
+        var best_key: K
+        var have = false
+        for x in self
+            let k = key(x)
+            if not have or k < best_key
+                best = x
+                best_key = k
+                have = true
+        if not have: panic("seq.min_by of no items")
+        return best
+
+    # The item whose key is largest, the first of those that tie. There must be one.
+    fn max_by[K](key: fn(T) -> K) -> T
+        var best: T
+        var best_key: K
+        var have = false
+        for x in self
+            let k = key(x)
+            if not have or best_key < k
+                best = x
+                best_key = k
+                have = true
+        if not have: panic("seq.max_by of no items")
+        return best
+
+    # f applied from seed through every item: fold(1, |product, x| product * x). LINQ's Aggregate.
+    fn fold[A](seed: A, f: fn(A, T) -> A) -> A
+        var acc = seed
+        for x in self
+            acc = f(acc, x)
+        return acc
+
+    # ---- Collecting: the only methods that allocate ----------------------------------------------
+
+    # A new list of the items, which the caller frees.
+    fn to_list() -> [..]T
+        var out: [..]T
+        for x in self
+            out.push(x)
+        return out
+
+    # Appends the items to a list the caller owns, so a list kept across frames is filled again
+    # without allocating once it has grown.
+    fn into(out: *[..]T)
+        for x in self
+            out.push(x)
+
+    # A new list of the items, sorted by <, stably.
+    fn sorted() -> [..]T
+        var out = self.to_list()
+        out.sort()
+        return out
+
+    # A new list of the items, sorted stably by key, which runs twice per comparison; sort a list
+    # of (key, item) tuples to run it once per item.
+    fn sorted_by[K](key: fn(T) -> K) -> [..]T
+        var out = self.to_list()
+        out.sort(|a, b| key(a) < key(b))
+        return out
+
+    # The items, which are str, joined into new text with sep between them.
+    fn join(sep: str) -> [..]u8
+        var out: [..]u8
+        var first = true
+        for x in self
+            if not first: out += sep
+            out += x
+            first = false
+        return out

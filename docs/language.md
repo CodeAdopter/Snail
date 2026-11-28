@@ -603,6 +603,9 @@ print(enemies.keep(|e| e.hp > 0).tally())
 - A type's own methods and the built-in ones (`push`, `sort`, `split`, ...) come first. Inside a
   seq method, other seq methods are called through `self`, as `self.keep(test).tally()`, so a
   bare name keeps its meaning there: `min(a, b)` is still the built-in.
+- `use base/seq` gives the query methods of [lib/base/seq.snail](../lib/base/seq.snail), written
+  this way: `where`, `select`, `take`, `count`, `sum`, `min_by`, `to_list` and more (see
+  [queries.md](queries.md)).
 
 ## Compile-time code
 
