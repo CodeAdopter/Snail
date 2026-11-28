@@ -86,11 +86,11 @@ reads `../../engine/gpu/device.snail`, and `use engine` alone reads `engine/engi
 library has such a file, which can use the files most programs need. `--lib <folder>` mounts a
 library from the command line.
 
-The libraries that come with Snail, `base`, `math`, `game`, `engine`, `sdl3` and `cuda`, are mounted by
-name: `libs = ["cuda"]`, or `--lib cuda`. `use math`, `use game`, `use engine` and `use sdl3` read all of each
-(`engine`, the parts most games use). A name without a path separator means the folder of that name beside the
-`snail.toml` (or, for `--lib`, in the current folder) when there is one, and otherwise the library
-of that name that came with `snailc`. An installed `snailc` keeps them in `lib/snail` beside its
+The libraries that come with Snail, `base`, `math`, `game`, `engine`, `sdl3` and `cuda`, are
+mounted by name: `libs = ["cuda"]`, or `--lib cuda`. `use math`, `use game`, `use engine` and
+`use sdl3` read all of each (`engine`, the parts most games use). A name without a path separator
+means the folder of that name beside the `snail.toml` (or, for `--lib`, in the current folder)
+when there is one, and otherwise the library of that name that came with `snailc`. An installed `snailc` keeps them in `lib/snail` beside its
 `bin` folder (`%LOCALAPPDATA%\Programs\Snail\lib\snail` on Windows, `~/.local/lib/snail` on
 Linux); a `snailc` built inside the Snail repository uses the repository's `lib` folder.
 
@@ -185,10 +185,9 @@ C:\chess\src\fen.snail:16:23: error: unknown name 'postition_str'
 Errors inside function bodies are reported together, one per function that fails, followed by
 their count (`3 errors`); an error in lexing, parsing or a declaration stops the compile at that
 error, since what follows depends on it. The first line of each error never changes form, so
-editors and tools can read it: VS Code's terminal opens the
-file at the line and column when the path is clicked, and the extension lists the error in the
-Problems panel (see Editor support). On a terminal the error, the gutter and the carets are
-colored; output to a pipe or file is plain. `NO_COLOR` set to any value turns colors off
+editors and tools can read it: VS Code's terminal opens the file at the line and column when the
+path is clicked, and the extension lists the error in the Problems panel (see Editor support). On
+a terminal the error, the gutter and the carets are colored; output to a pipe or file is plain. `NO_COLOR` set to any value turns colors off
 ([no-color.org](https://no-color.org)); `SNAIL_COLOR=1` forces them on and `SNAIL_COLOR=0` off.
 
 - `snailc check` reports errors at Snail lines, including errors clang finds in the generated C.
@@ -207,8 +206,8 @@ colored; output to a pipe or file is plain. `NO_COLOR` set to any value turns co
 
 `editor/vscode` is the VS Code extension. A release archive and `tools/install` place it in
 `share/snail/vscode` beside the `bin` folder, and `snailc setup` installs it from there (see the
-README). Reload the VS Code window after installing. It has syntax highlighting, a Run button and the language
-server described below, or check on save where the server is turned off.
+README). Reload the VS Code window after installing. It has syntax highlighting, a Run button and
+the language server described below, or check on save where the server is turned off.
 `editor/vscode/examples/highlighting.snail` is a runnable program that contains every kind of
 token the highlighting colors.
 
@@ -282,8 +281,7 @@ described at the top of `compiler/src/tools/analyze.snail`.
 
 Check on save runs `snailc check` for a project whenever one of its `.snail` files or its
 `snail.toml` is saved, and once when the first of them is opened, while the language server is
-off or cannot start. Its errors and notes appear in
-the Problems panel and as underlines on the name each one names; clicking a problem opens the file
-at it. A check sees the files as saved, covers the files `main` reaches through `use` lines (a
+off or cannot start. Its errors and notes appear in the Problems panel and as underlines on the
+name each one names; clicking a problem opens the file at it. A check sees the files as saved, covers the files `main` reaches through `use` lines (a
 file the program does not use yet is not checked), and replaces a check still running for the
 same project. `snail.checkOnSave` turns it off.
