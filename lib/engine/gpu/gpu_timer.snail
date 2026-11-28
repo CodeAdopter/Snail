@@ -16,7 +16,8 @@ struct GpuStamps
 # command list between the parts and read back a few frames later, once the frame's fence says
 # the GPU is done. A lap is the time since the lap before it. Each frame read back also waits in
 # fresh, its whole time and the tag it was begun with, for a game that steers by the GPU's time to
-# take with take_fresh. A quiet timer prints no report.
+# take with take_fresh. A quiet timer prints no report. Each lap also counts the CPU's time since the
+# lap before it in cpu_ms, the time spent encoding that part, summed over cpu_frames frames.
 struct GpuTimer
     device: *SDL_GPUDevice
     d3d: *void
@@ -42,6 +43,9 @@ struct GpuTimer
     fresh_tag: [GpuFreshFrames]int
     fresh_n: int
     last_ms: f64
+    cpu_ms: [MaxGpuLaps]f64
+    cpu_frames: int
+    cpu_from: i64
 
     fn open(gpu_device: *SDL_GPUDevice)
         device = gpu_device
@@ -81,6 +85,8 @@ struct GpuTimer
     # Starts timing a frame's commands, after reading back every frame the GPU has finished.
     fn begin(cmd: *SDL_GPUCommandBuffer)
         collect()
+        cpu_from = now_ns()
+        cpu_frames += 1
         writing = null
         if broken: return
         let found = sdl_command_list(device, cmd)
@@ -98,6 +104,11 @@ struct GpuTimer
 
     # Marks the end of the part of the frame named, which began at the last lap.
     fn lap(name: cstr)
+        if name
+            let now = now_ns()
+            let i = lap_index(name)
+            if i >= 0: cpu_ms[i] += (now - cpu_from) as f64 / 1.0e6
+            cpu_from = now
         if not writing or writing.count == MaxGpuLaps: return
         d3d12_timestamp(list, heap, (next * MaxGpuLaps + writing.count) as u32)
         writing.names[writing.count] = name
@@ -165,8 +176,10 @@ struct GpuTimer
         for i in 0..lap_count
             total[i] = 0.0
             smoothed[i] = 0.0
+            cpu_ms[i] = 0.0
         frame_total = 0.0
         frames = 0
+        cpu_frames = 0
 
     # The average milliseconds of every lap over the frames read, in the order they first came.
     fn report()
