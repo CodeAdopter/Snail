@@ -98,6 +98,12 @@ __declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableW(const snc_
     unsigned long size);
 __declspec(dllimport) int __stdcall SetEnvironmentVariableW(const snc_wchar *name, const snc_wchar *value);
 __declspec(dllimport) unsigned long __stdcall GetCurrentProcessId(void);
+__declspec(dllimport) int __stdcall K32EnumProcesses(unsigned long *ids, unsigned long size, unsigned long *used);
+__declspec(dllimport) void *__stdcall OpenProcess(unsigned long access, int inherit, unsigned long id);
+__declspec(dllimport) int __stdcall QueryFullProcessImageNameW(void *process, unsigned long flags, snc_wchar *name,
+    unsigned long *size);
+__declspec(dllimport) int __stdcall CompareStringOrdinal(const snc_wchar *a, int a_len, const snc_wchar *b, int b_len,
+    int ignore_case);
 
 __declspec(dllimport) int __stdcall CreatePipe(void **read, void **write, snc_security *security, unsigned long size);
 __declspec(dllimport) int __stdcall SetHandleInformation(void *handle, unsigned long mask, unsigned long flags);
@@ -299,6 +305,31 @@ static int snc_in_use(const char *path, int len)
     free(w);
     if (f == (void *)(long long)-1) return 1;
     CloseHandle(f);
+    return 0;
+}
+
+// The id of a running process whose executable is path, or 0 when there is none. Windows keeps a
+// running executable from being replaced, so this names what holds it. Processes that may not be
+// queried, such as another user's, are passed over.
+static int snc_running_as(const char *path, int len)
+{
+    snc_wchar *w = snc_wide(path, len);
+    snc_wchar full[4096], image[4096];
+    unsigned long n = GetFullPathNameW(w, 4096, full, NULL);
+    free(w);
+    if (n == 0 || n >= 4096) return 0;
+    unsigned long ids[4096], bytes = 0;
+    if (!K32EnumProcesses(ids, sizeof(ids), &bytes)) return 0;
+    unsigned long me = GetCurrentProcessId();
+    for (unsigned long i = 0; i < bytes / sizeof(ids[0]); i++) {
+        if (ids[i] == 0 || ids[i] == me) continue;
+        void *p = OpenProcess(0x1000UL, 0, ids[i]);  // PROCESS_QUERY_LIMITED_INFORMATION
+        if (p == NULL) continue;
+        unsigned long size = 4096;
+        int named = QueryFullProcessImageNameW(p, 0, image, &size);
+        CloseHandle(p);
+        if (named && CompareStringOrdinal(image, (int)size, full, (int)n, 1) == 2) return (int)ids[i];
+    }
     return 0;
 }
 

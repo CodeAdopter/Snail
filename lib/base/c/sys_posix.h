@@ -284,6 +284,15 @@ static int snc_in_use(const char *path, int len)
     return 0;
 }
 
+// Always 0: a running executable is replaced by writing a new file in its place, so no process
+// keeps a build from writing it. sys_windows.h finds the process that does on Windows.
+static int snc_running_as(const char *path, int len)
+{
+    (void)path;
+    (void)len;
+    return 0;
+}
+
 typedef struct snc_dir_entry { char *name; int kind; int64_t size, ticks; } snc_dir_entry;
 
 // NTFS order for ASCII names: names compare with ASCII letters upper-cased, and names equal under
