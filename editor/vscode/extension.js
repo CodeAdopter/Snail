@@ -350,6 +350,9 @@ function startServer(context) {
         }),
         vscode.languages.registerHoverProvider(SnailFiles, { provideHover: hoverAt }),
         vscode.languages.registerDefinitionProvider(SnailFiles, { provideDefinition: definitionAt }),
+        vscode.languages.registerReferenceProvider(SnailFiles, { provideReferences: referencesAt }),
+        vscode.languages.registerDocumentHighlightProvider(SnailFiles, { provideDocumentHighlights: highlightsAt }),
+        vscode.languages.registerWorkspaceSymbolProvider({ provideWorkspaceSymbols: workspaceSymbols }),
         vscode.languages.registerDocumentSymbolProvider(SnailFiles, { provideDocumentSymbols: symbolsOf }),
         vscode.languages.registerInlayHintsProvider(SnailFiles, { provideInlayHints: hintsOf }),
         vscode.languages.registerCompletionItemProvider(SnailFiles, { provideCompletionItems: completionsAt }, '.'),
@@ -563,6 +566,32 @@ async function definitionAt(d, p) {
     const r = await request('textDocument/definition', position(d, p));
     if (!r) return undefined;
     return new vscode.Location(vscode.Uri.parse(r.uri), toRange(r.range));
+}
+
+async function referencesAt(d, p, context) {
+    flush(d);
+    const r = await request('textDocument/references', {
+        ...position(d, p),
+        context: { includeDeclaration: context.includeDeclaration },
+    });
+    return (r ?? []).map((l) => new vscode.Location(vscode.Uri.parse(l.uri), toRange(l.range)));
+}
+
+async function highlightsAt(d, p) {
+    flush(d);
+    const r = await request('textDocument/documentHighlight', position(d, p));
+    return (r ?? []).map((h) => new vscode.DocumentHighlight(toRange(h.range)));
+}
+
+// The server searches every file of the open documents' programs, so each document's unsent
+// change goes first.
+async function workspaceSymbols(query) {
+    for (const d of vscode.workspace.textDocuments) {
+        if (isServerDocument(d)) flush(d);
+    }
+    const r = await request('workspace/symbol', { query });
+    return (r ?? []).map((s) => new vscode.SymbolInformation(s.name, s.kind - 1, s.containerName ?? '',
+        new vscode.Location(vscode.Uri.parse(s.location.uri), toRange(s.location.range))));
 }
 
 function toSymbol(s) {
