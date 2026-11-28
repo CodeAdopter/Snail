@@ -1,8 +1,9 @@
 # Making games
 
 `lib/game` opens a window, reads the keyboard, mouse and gamepad, and draws shapes, text and
-images, with sound. For 3D, a GPU renderer and a richer interface, see [engine.md](engine.md). It runs on SDL (`lib/sdl3`), which comes with `snailc`, so a game builds and
-runs with nothing else installed, on Windows and Linux.
+images, with sound. It runs on SDL (`lib/sdl3`), which comes with `snailc`, so a game builds and
+runs with nothing else installed, on Windows and Linux. For 3D, a GPU renderer and a richer
+interface, see [engine.md](engine.md).
 
 ## A square that moves
 
