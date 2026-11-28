@@ -81,6 +81,21 @@ enemies as they are then. Only the collecting methods allocate, and their names 
 | `sorted()`, `sorted_by(key)` | a new list of the items, sorted stably by `<` or by `key` |
 | `join(sep)` | new text, `[..]u8`, of `str` items with `sep` between them |
 
+### Stored items: arrays, slices and lists
+
+These reach the items where they are stored, so they need an array, slice or list, not a seq.
+
+| Method | Gives |
+|---|---|
+| `refs()` | a seq of pointers to the items, so a query changes them in place: `for e in enemies.refs().where(\|e\| e.hp <= 0): e.respawn()` |
+| `reversed()` | the items, last first, without copying them |
+| `chunks(n)` | slices of `n` items, the last shorter; views of the items, not copies |
+| `windows(n)` | every run of `n` consecutive items, overlapping, as views |
+| `binary_search(value)` | the position of `value` in items sorted by `<`, or -1 |
+
+`refs()` chains with every other method: `enemies.refs().find_or(|e| e.id == id, null)` finds the
+enemy to change, or gives `null`.
+
 ## Compared with LINQ
 
 The method names follow LINQ where LINQ's are good. The rest differs on purpose, after what C#,
@@ -98,14 +113,17 @@ Rust, C++ and Go programmers say about their versions of this.
   as the C written out for them keeps their line numbers.
 - **The methods LINQ added late are here**: `with_index`, `min_by`, `max_by`, `step`, and the
   ones it still lacks: `scan`, `pairs`, `dedup`, `fold` with any seed type.
+- **Items change in place.** LINQ copies each struct into its lambdas and cannot hand out
+  references to stored items. `refs()` gives pointers to them, so `where` and `find_or` select the
+  items to change, and `chunks` and `windows` are views, not copied arrays.
 - **Sorting is one rule.** `sorted` and `sorted_by` are stable, as the language's `sort` is.
 - **Your own operators are first class.** A generator or an `extend seq[T]` method you write is
   exactly as fast as the library's, and chains with them.
 
 ## Limits
 
-- `reverse`, `step` and `ref` loops need stored items; collect a seq with `to_list()` first, or
-  loop over the array or list itself.
+- `reversed`, `refs`, `chunks` and `windows`, and `reverse`, `step` and `ref` loops, need stored
+  items; collect a seq with `to_list()` first, or start from the array or list itself.
 - `zip` pairs a seq with stored items, read by position; two generators cannot be stepped in turn.
 - A query cannot be recursive: walk a tree with a stack of nodes left to visit.
 - Grouping and distinct by key need a hash set or map of the keys, which the library does not

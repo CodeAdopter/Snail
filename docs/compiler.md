@@ -167,7 +167,10 @@ by itself, which the language server indexes; an error it shares with its expans
 reported once. The methods of `extend seq[T]` are templates in `ck.seq_methods` with `seq_item`
 naming `T`: a member call on anything `seq_item_type` gives items for, when no other method
 matches, binds `T` to the receiver's item type (`bind_seq_method`) and expands with `self` a
-seq parameter bound to the receiver.
+seq parameter bound to the receiver. The methods of `extend []T` (`ck.item_methods`,
+`items_self`) work the same way on arrays, slices and lists, with `self` a `[]T` local taking the
+receiver as a slice; one that is not inline is instantiated per item type, the item type part of
+its instance key and C name (`snl_items_binary_search__int`).
 
 The emitter (`emit/sequences.snail`) writes an expansion as a `SeqFrame`: its parameters become C
 locals initialized from the arguments, except a seq parameter and a function parameter given a

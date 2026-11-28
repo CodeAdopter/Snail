@@ -603,9 +603,14 @@ print(enemies.keep(|e| e.hp > 0).tally())
 - A type's own methods and the built-in ones (`push`, `sort`, `split`, ...) come first. Inside a
   seq method, other seq methods are called through `self`, as `self.keep(test).tally()`, so a
   bare name keeps its meaning there: `min(a, b)` is still the built-in.
+- `extend []T` adds methods to every array, slice and list, with `self` their items as a `[]T`,
+  so a method may index, slice and name them in place: `for ref x in self: yield &x` gives
+  pointers to the stored items. Such methods come before those of `extend seq[T]`. One that
+  gives or takes a seq is written out where it is called; any other is compiled once per item
+  type, as a generic function is.
 - `use base/seq` gives the query methods of [lib/base/seq.snail](../lib/base/seq.snail), written
-  this way: `where`, `select`, `take`, `count`, `sum`, `min_by`, `to_list` and more (see
-  [queries.md](queries.md)).
+  this way: `where`, `select`, `take`, `count`, `sum`, `min_by`, `to_list`, `refs`, `chunks` and
+  more (see [queries.md](queries.md)).
 
 ## Compile-time code
 
