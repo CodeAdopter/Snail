@@ -97,6 +97,8 @@ fn main()
 | `win.width`, `win.height`, `win.size`, `win.center` | The drawing area |
 | `win.background` | The color each frame starts with |
 | `win.quit_on_escape` | Whether Escape quits (true) |
+| `win.fullscreen`, `win.fullscreen_on_f11` | Whether the window fills the screen, and whether F11 switches it to the full screen and back (true) |
+| `win.set_fullscreen(on)`, `win.toggle_fullscreen()` | Fill the screen or go back to a window from code |
 | `win.camera`, `win.zoom`, `win.look_at(p)` | The world position at the top-left corner, the scale, and centering the view on `p` |
 | `win.to_screen(p)`, `win.to_world(p)` | Between world and screen positions |
 
