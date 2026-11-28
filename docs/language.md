@@ -208,9 +208,10 @@ type Celsius = i32
   as locals or fields. Methods: `push(v)`, `pop()`, `add()` (a pointer to a new zeroed item),
   `remove(i)` (preserves order, returns the item), `swap_remove(i)` (moves the last item into
   `i`'s place and returns the removed one: constant time, but the order changes), `resize(n)`,
-  `reserve(n)`, `clear()` (keeps capacity), `free()` and `sort()`. Lists index, slice and iterate like slices, expose `len`,
-  `cap` and `ptr`, and pass wherever a slice of their items is expected. Copying a list copies its
-  handle, not its items. A pointer from `add()` is valid until the list next grows.
+  `reserve(n)`, `clear()` (keeps capacity), `free()` and `sort()`. Lists index, slice and iterate
+  like slices, expose `len`, `cap` and `ptr`, and pass wherever a slice of their items is
+  expected. Copying a list copies its handle, not its items. A pointer from `add()` is valid until
+  the list next grows.
 - An index expression or assigned value that calls a function is evaluated before the list's
   storage is located, so a call that grows the list is safe there.
 - An array literal takes the element type expected where it is used (`total([0.5, 1.0])` passes
