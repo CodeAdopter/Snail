@@ -1,0 +1,333 @@
+# Generic functions: templates, their instances, and the type arguments a call infers.
+#
+# A function with type parameters, fn largest[T](xs: []T) -> T, is a template. A template is never
+# checked or emitted itself. Each list of type arguments its calls need makes an instance: the
+# template's declaration parsed again from the tokens it kept, so that the instance has a syntax
+# tree of its own, then declared and checked as an ordinary function with the type parameters
+# bound to the arguments. The emitter sees only ordinary functions.
+
+use base/mem
+use base/text
+use base/map
+use base/error
+use check/types
+use check/builtin_types
+use check/type_interning
+use check/symbols
+use syntax/ast_types
+use syntax/ast_decls
+use syntax/ast_exprs
+use syntax/parser
+use check/checker
+use check/scopes
+use check/relations
+use check/declarations
+use check/expressions
+use check/names
+use check/calls
+
+fn declare_template(f: *FnDecl, owner: *NamedTy) -> *FnSym
+    let sym = new_fn_sym(f.name)
+    sym.decl = f
+    sym.owner = owner
+    sym.is_static = f.is_static
+    sym.cname = fn_cname(f, owner)
+    let g = take(sizeof(Generic)) as *Generic
+    g.outer = ck.type_env
+    sym.generic = g
+    ck.templates.push(sym)
+    return sym
+
+fn tparam_names(f: *FnDecl) -> []str
+    let q = take(f.tparams.len * sizeof(str) + 8) as *str
+    for i, p in f.tparams
+        q[i] = p.name
+    return q[0..f.tparams.len]
+
+# The instance of template t for the type arguments targs, made on first use, at the position
+# at. Its signature is resolved now; its body is checked with the others, as it joins
+# ck.all_functions.
+fn instantiate(t: *FnSym, targs: []*Ty, at: Pos) -> *FnSym
+    let key = types_key(null, targs)
+    let found = t.generic.instances.find(key)
+    if found != null: return found.ptr as *FnSym
+    let held = take(targs.len * sizeof(*Ty) + 8) as **Ty
+    for i, a in targs
+        held[i] = a
+    let env = take(sizeof(TypeEnv)) as *TypeEnv
+    env.names = tparam_names(t.decl)
+    env.types = held[0..targs.len]
+    env.parent = t.generic.outer
+    let d = reparse_fn(t.decl)
+    let outer = ck.type_env
+    ck.type_env = env
+    let sym = declare_concrete(d, t.owner)
+    ck.type_env = outer
+    d.sym = sym
+    sym.type_env = env
+    sym.template = t
+    sym.called_at = at
+    sym.cname = instance_cname(t.cname, env.types)
+    let (s, _) = t.generic.instances.put(key)
+    s.ptr = sym
+    return sym
+
+# An instance's C name: the template's, then each type argument spelled as letters, digits and
+# underscores, as in snl_largest__f32 or snl_first__p_Node. A name already taken gets a number.
+fn instance_cname(base: str, targs: []*Ty) -> str
+    var t: Text
+    t.add(base)
+    for a in targs
+        t.add("__")
+        add_mangled(&t, a)
+    let name = t.done()
+    t.free_all()
+    var unique = name
+    var n = 2
+    while ck.instance_cnames.has(unique)
+        unique = cat3(name, "_", int_text(n))
+        n += 1
+    ck.instance_cnames.add(unique)
+    return unique
+
+fn add_mangled(t: *Text, ty: *Ty)
+    match ty.kind
+        KPrim, KVec: t.add(ty_name(ty))
+        KEnum, KStruct, KPacked, KDistinct: t.add((ty as *NamedTy).type_name)
+        KSlice
+            t.add("s_")
+            add_mangled(t, (ty as *SliceTy).elem)
+        KList
+            t.add("l_")
+            add_mangled(t, (ty as *ListTy).elem)
+        KPtr
+            t.add("p_")
+            add_mangled(t, (ty as *PtrTy).elem)
+        KArray
+            let a = ty as *ArrayTy
+            t.ch('a')
+            t.add(int_text(a.length))
+            t.ch('_')
+            add_mangled(t, a.elem)
+        KFn, KCFn
+            let f = ty as *FnTy
+            t.add(ty.kind == KCFn ? "cfn" : "fn")
+            t.add(int_text(f.params.len))
+            for p in f.params
+                t.ch('_')
+                add_mangled(t, p)
+            if f.ret != ty_void
+                t.add("_r_")
+                add_mangled(t, f.ret)
+        KTuple
+            let tt = ty as *TupleTy
+            t.ch('t')
+            t.add(int_text(tt.elems.len))
+            for e in tt.elems
+                t.ch('_')
+                add_mangled(t, e)
+        else: t.ch('x')
+
+# The type arguments of a generic call found so far, null where one is not known yet. A binding
+# made from an untyped constant is weak: a typed value later in the call replaces it, so
+# pick(2, x) with x an f32 takes T = f32, and a float constant replaces an integer constant's.
+struct Inference
+    names: []str
+    found: [..]*Ty
+    weak: [..]bool
+
+# Matches the parameter type te, as written in the template, against the type of an argument,
+# and binds each type parameter it reaches that is not yet known.
+fn infer(inf: *Inference, te: *TypeExpr, actual: *Ty)
+    if te == null or actual == null: return
+    match te.kind
+        TNamed
+            let name = (te as *NamedTypeExpr).name
+            for i, n in inf.names
+                if n != name: continue
+                if actual == ty_null or actual == ty_void or actual == ty_infer or actual.kind == KMeta: return
+                let untyped = actual == ty_untyped_int or actual == ty_untyped_float
+                if inf.found[i] == null or inf.weak[i] and (not untyped or actual == ty_untyped_float)
+                    inf.found[i] = concrete(actual)
+                    inf.weak[i] = untyped
+                return
+        TPointer
+            if actual.kind == KPtr: infer(inf, (te as *ElemTypeExpr).elem, (actual as *PtrTy).elem)
+        TSlice
+            # A list and an array pass where a slice of their items is wanted.
+            let elem = (te as *ElemTypeExpr).elem
+            if actual.kind == KSlice: infer(inf, elem, (actual as *SliceTy).elem)
+            elif actual.kind == KList: infer(inf, elem, (actual as *ListTy).elem)
+            elif actual.kind == KArray: infer(inf, elem, (actual as *ArrayTy).elem)
+        TList
+            if actual.kind == KList: infer(inf, (te as *ElemTypeExpr).elem, (actual as *ListTy).elem)
+        TArray
+            if actual.kind == KArray: infer(inf, (te as *ArrayTypeExpr).elem, (actual as *ArrayTy).elem)
+        TFn
+            if actual.kind == KFn or actual.kind == KCFn
+                let ft = te as *FnTypeExpr
+                let at = actual as *FnTy
+                if ft.params.len == at.params.len
+                    for i, p in ft.params
+                        infer(inf, p, at.params[i])
+                if ft.ret != null: infer(inf, ft.ret, at.ret)
+        TTuple
+            if actual.kind == KTuple
+                let tt = te as *TupleTypeExpr
+                let at = actual as *TupleTy
+                if tt.elems.len == at.elems.len
+                    for i, e in tt.elems
+                        infer(inf, e, at.elems[i])
+
+# Whether te names a type parameter whose argument is not known yet.
+fn unknown_in(inf: *Inference, te: *TypeExpr) -> bool
+    if te == null: return false
+    match te.kind
+        TNamed
+            let name = (te as *NamedTypeExpr).name
+            for i, n in inf.names
+                if n == name: return inf.found[i] == null
+            return false
+        TPointer, TSlice, TList: return unknown_in(inf, (te as *ElemTypeExpr).elem)
+        TArray: return unknown_in(inf, (te as *ArrayTypeExpr).elem)
+        TFn
+            let ft = te as *FnTypeExpr
+            for p in ft.params
+                if unknown_in(inf, p): return true
+            return unknown_in(inf, ft.ret)
+        TTuple
+            for e in (te as *TupleTypeExpr).elems
+                if unknown_in(inf, e): return true
+            return false
+    return false
+
+# The type te stands for with the type arguments known so far; null while it names one not known.
+fn resolved_with(inf: *Inference, outer: *TypeEnv, te: *TypeExpr) -> *Ty
+    if unknown_in(inf, te): return null
+    let env = take(sizeof(TypeEnv)) as *TypeEnv
+    env.names = inf.names
+    env.types = inf.found[0..inf.found.len]
+    env.parent = outer
+    let saved = ck.type_env
+    ck.type_env = env
+    let t = resolve_type(te)
+    ck.type_env = saved
+    return t
+
+# A type given as a compile-time argument, as in largest[f32](xs): a type's name, or a pointer to
+# one written *T.
+fn carg_type(e: *Expr) -> *Ty
+    if e.kind == EName
+        let t = lookup_type((e as *NameExpr).name)
+        if t != null: return t
+        fail(e.pos, cat(["'", (e as *NameExpr).name, "' is not a type"]))
+    if e.kind == EDeref: return ptr_of(carg_type((e as *OperandExpr).operand))
+    if e.kind == ETypeArg: return resolve_type((e as *TypeOpExpr).type)
+    fail(e.pos, "expected a type, such as int, Enemy or *Node")
+    return null
+
+# The parameter of d that each written argument of c goes to, by position or by name: -1 for one
+# that matches none, which binding the call to an instance then reports.
+fn arg_slots(c: *CallExpr, d: *FnDecl) -> []int
+    let q = take(c.args.len * sizeof(int) + 8) as *int
+    var position = 0
+    for i, a in c.args
+        var k = -1
+        if is_null(a.name)
+            k = position
+            position += 1
+        else
+            for j, p in d.params
+                if p.name == a.name
+                    k = j as int
+                    break
+        q[i] = k < d.params.len ? k : -1
+    return q[0..c.args.len]
+
+# Binds a call of template t to the instance for its type arguments. Given ones come first in the
+# brackets, f[T](...), and any compile-time values follow them. Otherwise the arguments give them,
+# checked as they are matched: first those that are not lambdas, each expecting its parameter's
+# type once the type arguments in it are known; then lambdas, whose parameter types the others
+# have given, each body giving the type of its result.
+fn bind_generic_call(c: *CallExpr, t: *FnSym, receiver: *Expr, cargs: []*Expr, has_cargs: bool, scope: *Scope)
+    let d = t.decl
+    var inf: Inference
+    inf.names = tparam_names(d)
+    for i in 0..inf.names.len
+        inf.found.push(null)
+        inf.weak.push(false)
+    var values = cargs[0..0]
+    var has_values = false
+    if has_cargs
+        if cargs.len > inf.names.len and d.cparams.len == 0
+            fail(c.pos, cat(["'", t.display(), "' takes ", int_text(inf.names.len), " type argument(s), found ",
+                int_text(cargs.len)]))
+        if cargs.len < inf.names.len
+            fail(c.pos, cat(["'", t.display(), "' takes ", int_text(inf.names.len),
+                " type argument(s) before any compile-time values, found ", int_text(cargs.len)]))
+        for i in 0..inf.names.len
+            inf.found[i] = carg_type(cargs[i])
+        values = cargs[inf.names.len..cargs.len]
+        has_values = values.len > 0
+    let slots = arg_slots(c, d)
+    let outer = t.generic.outer
+    for pass in 0..2
+        for i, a in c.args
+            let k = slots[i]
+            let te = k >= 0 ? d.params[k].type : null
+            let lambda = te != null and te.kind == TFn and a.value.kind == ELambda
+            if lambda != (pass == 1): continue
+            if te == null
+                check_expr(a.value, scope, null)
+            elif not lambda
+                check_expr(a.value, scope, resolved_with(&inf, outer, te))
+                infer(&inf, te, a.value.ty)
+            else
+                check_lambda_argument(&inf, outer, te as *FnTypeExpr, a.value as *LambdaExpr, scope)
+    for i, n in inf.names
+        if inf.found[i] == null
+            fail(c.pos, cat(["cannot tell what type '", n, "' of '", t.display(), "' is from these arguments; give it, as in ",
+                t.name, "[int](...)"]))
+    let inst = instantiate(t, inf.found[0..inf.found.len], c.pos)
+    if ck.body_of == null or ck.body_of.template != t
+        t.referenced = true
+    bind_call_to(c, inst, receiver, values, has_values, scope, true)
+
+# Checks a lambda passed for a parameter of function type te. Its parameter types come from te,
+# or from the lambda's own annotations where te's are not known yet; a result type not known yet
+# is the type of its body.
+fn check_lambda_argument(inf: *Inference, outer: *TypeEnv, te: *FnTypeExpr, lam: *LambdaExpr, scope: *Scope)
+    let params = take(te.params.len * sizeof(*Ty) + 8) as **Ty
+    for j, p in te.params
+        params[j] = resolved_with(inf, outer, p)
+        if params[j] != null: continue
+        if j < lam.param_types.len and lam.param_types[j] != null
+            params[j] = resolve_type(lam.param_types[j])
+            infer(inf, p, params[j])
+        else
+            fail(lam.pos, "the types of this lambda's parameters are not known yet; write them, as in |x: int| ..., or give the call its type arguments")
+    var ret = te.ret == null ? ty_void : resolved_with(inf, outer, te.ret)
+    if ret == null
+        ret = ty_infer
+    check_expr(lam as *Expr, scope, fn_ty_of(params[0..te.params.len], ret, false))
+    if ret == ty_infer
+        infer(inf, te.ret, (lam.ty as *FnTy).ret)
+
+# The instance of template t that a function value of type ft names: its type arguments come from
+# matching its parameter and result types against ft's. Null when they leave one unknown.
+fn instance_for_value(t: *FnSym, ft: *FnTy, at: Pos) -> *FnSym
+    let d = t.decl
+    var inf: Inference
+    inf.names = tparam_names(d)
+    for i in 0..inf.names.len
+        inf.found.push(null)
+        inf.weak.push(false)
+    if d.params.len != ft.params.len: return null
+    for i, p in d.params
+        infer(&inf, p.type, ft.params[i])
+    if d.ret != null: infer(&inf, d.ret, ft.ret)
+    for f in inf.found
+        if f == null: return null
+    if ck.body_of == null or ck.body_of.template != t
+        t.referenced = true
+    return instantiate(t, inf.found[0..inf.found.len], at)

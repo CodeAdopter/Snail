@@ -34,6 +34,7 @@ use syntax/ast_types
 use syntax/ast_exprs
 use syntax/ast_stmts
 use syntax/ast_decls
+use syntax/type_text
 use check/types
 use check/builtin_types
 use check/symbols
@@ -269,15 +270,15 @@ fn local_hover(l: *LocalSym) -> str
     elif l.is_param: word = "param"
     if l.is_cparam: word = "compile-time param"
     elif l.is_const and not l.is_param: word = "const"
-    return hover(cat([word, " ", l.name, ": ", ty_name(l.ty)]), "", "")
+    let note = indexing_instance != null ? cat3("as in ", indexing_instance.display(), ", the first instance") : ""
+    return hover(cat([word, " ", l.name, ": ", ty_name(l.ty)]), "", note)
 
 fn fn_signature(f: *FnSym) -> str
+    if f.generic != null: return template_signature(f)
     var t: Text
     t.add("fn ")
-    if f.owner != null
-        t.add(f.owner.type_name)
-        t.ch('.')
-    t.add(f.name)
+    # display() adds an instance's type arguments, as in largest[f32].
+    t.add(f.display())
     if f.cparams.len > 0
         t.ch('[')
         for k, p in f.cparams
@@ -422,6 +423,11 @@ fn member_ref(m: *MemberExpr)
         else: return
 
 fn named_type_ref(t: *NamedTypeExpr)
+    if indexing_instance != null
+        for tp in indexing_instance.decl.tparams
+            if tp.name == t.name
+                reference(t.pos, t.name.len, tp.pos, type_param_hover(t.name))
+                return
     let s = ck.types.find(t.name)
     if s == null or s.ptr == null: return
     let n = s.ptr as *NamedTy
@@ -638,6 +644,51 @@ fn last_line(b: *Block, line: int) -> int
             else: continue
     return last
 
+# A generic function's signature as its declaration writes it, with its type parameters.
+fn template_signature(f: *FnSym) -> str
+    let d = f.decl
+    var t: Text
+    t.add("fn ")
+    if f.owner != null
+        t.add(f.owner.type_name)
+        t.ch('.')
+    t.add(f.name)
+    t.ch('[')
+    for k, p in d.tparams
+        if k > 0
+            t.add(", ")
+        t.add(p.name)
+    for p in d.cparams
+        t.add(cat3(", ", p.name, ": "))
+        t.add(type_expr_text(p.type))
+    t.add("](")
+    for k, p in d.params
+        if k > 0
+            t.add(", ")
+        if p.is_ref
+            t.add("ref ")
+        t.add(cat3(p.name, ": ", type_expr_text(p.type)))
+    t.ch(')')
+    if d.ret != null
+        t.add(cat2(" -> ", type_expr_text(d.ret)))
+    let r = t.done()
+    t.free_all()
+    return r
+
+# A type parameter, with its type in the instance being indexed.
+fn type_param_hover(name: str) -> str
+    let bound = env_type(indexing_instance.type_env, name)
+    return hover(cat2("type parameter ", name), "", cat(["the first instance, ", indexing_instance.display(), ", has ",
+        name, " = ", ty_name(bound)]))
+
+# The first instance made of a generic function, or null when nothing calls it.
+fn first_instance(f: *FnSym) -> *FnSym
+    let m = &f.generic.instances
+    for i in 0..m.entries.len
+        let s = &m.entries[i]
+        if s.live(): return s.ptr as *FnSym
+    return null
+
 # ---- Declarations, the outline and hints -------------------------------------------------------
 
 # LSP SymbolKind values.
@@ -655,8 +706,33 @@ const SymTypeParameter = 26
 
 fn index_fn(f: *FnDecl, parent_line: int)
     let at = name_at(f.pos, f.name)
+    let kind = parent_line > 0 ? SymMethod : SymFunction
+    if f.sym != null and f.sym.generic != null
+        # A generic function's own tree is never checked. Its first instance's, parsed from the
+        # same tokens and so at the same positions, stands for it; without one, only its name is
+        # indexed.
+        reference(at, f.name.len, at, fn_hover(f.sym))
+        symbol(at, kind, f.name, last_line(f.body, f.pos.line), parent_line)
+        let first = first_instance(f.sym)
+        if first == null: return
+        indexing_instance = first
+        for tp in first.decl.tparams
+            reference(tp.pos, tp.name.len, tp.pos, type_param_hover(tp.name))
+        index_fn_parts(first.decl)
+        indexing_instance = null
+        return
     if f.sym != null
         reference(at, f.name.len, at, fn_hover(f.sym))
+    index_fn_parts(f)
+    symbol(at, kind, f.name, last_line(f.body, f.pos.line), parent_line)
+    copy_hints(f)
+
+# The instance whose tree is being indexed in place of its generic function's, which hovers name.
+var indexing_instance: *FnSym
+
+# A function's parameters, signature types and body.
+fn index_fn_parts(f: *FnDecl)
+    if f.sym != null
         for k, pa in f.params
             if k < f.sym.params.len: local_decl(pa.pos, f.sym.params[k])
         for k, cp in f.cparams
@@ -668,9 +744,6 @@ fn index_fn(f: *FnDecl, parent_line: int)
         walk_type(cp.type)
     walk_type(f.ret)
     walk_block(f.body)
-    let kind = parent_line > 0 ? SymMethod : SymFunction
-    symbol(at, kind, f.name, last_line(f.body, f.pos.line), parent_line)
-    copy_hints(f)
 
 # A parameter larger than a cache line is copied into the callee on every call; a ref parameter
 # passes its address instead.

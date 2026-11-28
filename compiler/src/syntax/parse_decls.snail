@@ -111,11 +111,13 @@ extend Parser
         return decl
 
     fn parse_fn(owner: *TypeDecl, is_static: bool, is_method: bool) -> *FnDecl
+        let start = p
         expect(Fn, "'fn'")
         let f = new_decl(DFn, sizeof(FnDecl)) as *FnDecl
         f.pos = here()
         f.owner = owner
         f.is_static = is_static
+        f.is_method = is_method
         if is_operator_token(peek().kind)
             if owner != null
                 fail(here(), "an operator is a free function that takes both sides: fn +(a: Vec3, b: Vec3) -> Vec3")
@@ -127,16 +129,43 @@ extend Parser
         # A method name may be a keyword, as a field name may: arena.init.
         f.name = is_method ? expect_name("method name") : expect_ident("function name")
         if accept(LBracket)
-            let mark = stack.mark()
-            loop
-                stack.push(parse_param(false))
+            # A bare name is a type parameter; name: T is a compile-time value. Type parameters
+            # come first, so explicit arguments give the types before the values.
+            let types = stack.mark()
+            while at(Ident) and (peek_at(1).kind == Comma or peek_at(1).kind == RBracket)
+                let tp = take(sizeof(Param)) as *Param
+                tp.pos = here()
+                tp.name = next().text
+                stack.push(tp)
                 if not accept(Comma): break
+            let (tq, tn) = stack.pop_to(types)
+            f.tparams = (tq as **Param)[0..tn]
+            if not at(RBracket)
+                let mark = stack.mark()
+                loop
+                    if at(Ident) and (peek_at(1).kind == Comma or peek_at(1).kind == RBracket)
+                        fail(here(), "type parameters come before compile-time values: fn name[T, n: int]")
+                    stack.push(parse_param(false))
+                    if not accept(Comma): break
+                let (q, n) = stack.pop_to(mark)
+                f.cparams = (q as **Param)[0..n]
             expect(RBracket, "']'")
-            let (q, n) = stack.pop_to(mark)
-            f.cparams = (q as **Param)[0..n]
         parse_params(f)
         f.body = parse_block()
+        if f.tparams.len > 0 and not reparsing
+            f.tokens = saved_tokens(start, p)
         return f
+
+    # The tokens from start up to end, followed by an Eof, copied out of the file's token buffer,
+    # which the next file reuses.
+    fn saved_tokens(start: i64, end: i64) -> []Token
+        let n = end - start
+        let q = take((n + 1) * sizeof(Token)) as *Token
+        copy(q, &tokens[start], n)
+        q[n] = tokens[end - 1]
+        q[n].kind = Eof
+        q[n].text = ""
+        return q[0..n + 1]
 
     fn parse_params(f: *FnDecl)
         expect(LParen, "'('")

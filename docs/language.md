@@ -11,6 +11,7 @@ files and build options, see [tooling.md](tooling.md). For calling C libraries, 
 - [Evaluation order](#evaluation-order)
 - [Statements](#statements)
 - [Functions](#functions)
+- [Generics](#generics)
 - [Compile-time code](#compile-time-code)
 - [Strings and printing](#strings-and-printing)
 - [SIMD vectors](#simd-vectors)
@@ -422,6 +423,44 @@ each exit.
   topic. Extension methods are identical to methods in the type's body and compile to the same C.
 - A built-in function's name cannot be reused, since the new function would hide the built-in for
   the whole program.
+
+## Generics
+
+```snail
+fn largest[T](xs: []T) -> T
+    var best = xs[0]
+    for x in xs
+        if x > best: best = x
+    return best
+
+fn apply[T, U](x: T, f: fn(T) -> U) -> U
+    return f(x)
+
+largest([3, 1, 4])          # T is int
+largest(speeds)             # T is f32 for a [..]f32
+largest[i64]([3, 1, 4])     # T given
+apply(21, |x| x * 2)        # T is int, and U is int from the lambda's body
+```
+
+- Type parameters are bare names in the brackets after a function's name, before any compile-time
+  values: `fn scaled[T, k: int](x: T) -> T`. They stand for any type in the signature and the
+  body.
+- A call infers the type arguments from its arguments, matching each parameter's type as written
+  against the argument's type: `[]T` takes the items of an array, slice or list, `*T` what a
+  pointer points to, `fn(T) -> U` the parameter and result types of a function value. A typed
+  value decides over an untyped constant, so `pick(2, half)` with `half: f32` gives `T = f32`. A
+  lambda is checked after the other arguments, so its parameters take the types they gave, and
+  a result type that nothing else gives comes from the lambda's body.
+- Type arguments may be given instead, in the brackets before any compile-time values:
+  `scaled[f32, 3](0.5)`. A type argument is a type's name or a pointer to one (`*Node`).
+- Each list of type arguments used makes one instance of the function, compiled as if the
+  function had been written for those types, so a generic function costs what a hand-written one
+  does. A type argument must support what the body does with it: an error in an instance names
+  the instance and the call that needed it, as in `no operator > for P and P; in largest[P],
+  called at line 13`.
+- A generic function named where a function value is expected takes its type arguments from the
+  expected type: `xs.sort(less)` with `fn less[T](a: T, b: T) -> bool`.
+- Methods may be generic too: `fn get[T](key: str) -> T`.
 
 ## Compile-time code
 

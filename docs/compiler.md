@@ -129,6 +129,24 @@ short-lived run, so allocation is a pointer increment. Text built in the arena c
 zero byte, so any result can be passed to C. `[..]T` lists grow where a size is not known in
 advance. `base/map` iterates in insertion order, which the determinism rules below depend on.
 
+## Generic functions
+
+A function with type parameters is a template (`check/generics.snail`): it is declared but never
+checked or emitted. Its declaration keeps the tokens from `fn` to the end of its body
+(`FnDecl.tokens`). Each list of type arguments a call needs makes an instance: those tokens are
+parsed again into a syntax tree of the instance's own, since the checker writes types into the
+tree, and the instance is declared and checked as an ordinary function while `ck.type_env` binds
+the type parameters. `resolve_type` and `lookup_type` consult that environment first. An
+instance's C name appends its type arguments to the template's (`snl_largest__f32`,
+`snl_first__p_Node`), with a number added in the rare case two spellings meet. From there on the
+emitter sees only ordinary functions.
+
+A call infers the type arguments before it binds (`bind_generic_call`): it checks the arguments
+that are not lambdas, each expecting its parameter's type once that is known, matching the
+written parameter type against the argument's type, then checks the lambdas with the parameter
+types found, letting a lambda's body give a result type nothing else gave (`ty_infer`). The
+binding that follows uses the already checked arguments.
+
 ## Compile-time parameters
 
 A function such as `fn step[along: Axis](mask: u64)` gets one instance per set of compile-time
