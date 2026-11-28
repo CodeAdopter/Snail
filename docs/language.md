@@ -579,6 +579,31 @@ for e in where(enemies, |e| e.hp > 0): print(e.name)
   writing it out would never end; walk a tree with a stack of nodes left to visit instead. It
   cannot return a function value either.
 
+### Methods of every sequence
+
+```snail
+extend seq[T]
+    fn keep(test: fn(T) -> bool) -> seq[T]
+        for x in self
+            if test(x): yield x
+
+    fn tally() -> int
+        var n = 0
+        for x in self
+            n += 1
+        return n
+
+print(enemies.keep(|e| e.hp > 0).tally())
+```
+
+- `extend seq[T]` adds methods to every array, slice, list, `str` and seq: `self` is the
+  receiver as a `seq[T]`, and `T` its items' type. They chain, as each may give a seq, and may be
+  generic over types of their own: `fn map[U](f: fn(T) -> U) -> seq[U]`. A receiver reached through
+  a pointer is looped over through it.
+- A type's own methods and the built-in ones (`push`, `sort`, `split`, ...) come first. Inside a
+  seq method, other seq methods are called through `self`, as `self.keep(test).tally()`, so a
+  bare name keeps its meaning there: `min(a, b)` is still the built-in.
+
 ## Compile-time code
 
 ```snail

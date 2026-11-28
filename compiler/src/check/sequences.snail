@@ -68,6 +68,7 @@ fn expand(t: *FnSym, targs: []*Ty, at: Pos) -> *FnSym
         e.parent = env
         env = e
     let d = reparse_fn(t.decl)
+    let item = t.seq_item.len > 0 ? env_type(env, t.seq_item) : null
     let outer = ck.type_env
     let outer_lazy = ck.lazy_methods
     ck.type_env = env
@@ -76,13 +77,17 @@ fn expand(t: *FnSym, targs: []*Ty, at: Pos) -> *FnSym
     ck.type_env = outer
     ck.lazy_methods = outer_lazy
     d.sym = sym
+    # A seq method's receiver is its first seq.
+    if item != null
+        sym.self = new_local("self", seq_of(item))
     sym.type_env = env
     sym.expansion_of = t
     sym.expanded_in = ck.body_of
     sym.called_at = at
     if targs.len > 0
         sym.template = t
-        # The first expansion stands for a generic one in the language server, as an instance does.
+    # The first expansion stands for a generic one in the language server, as an instance does.
+    if t.generic != null
         let key = types_key(null, targs)
         let (s, added) = t.generic.instances.put(key)
         if added
@@ -120,3 +125,48 @@ fn check_seq_loop(f: *ForStmt)
         fail(f.step.pos, "step applies to ranges, arrays, slices, lists and str; a seq can skip items with where or by the generator")
     if f.is_ref
         fail(f.pos, "a seq's items are made as it runs, so there is no stored item for ref to name")
+
+# The methods of an extend seq[T] block: generic over T, each written out where it is called, with
+# self the receiver as a seq[T]. Any array, slice, list, str or seq has them, unless it has a
+# method of the same name already, as a list has push.
+fn declare_seq_methods(ed: *ExtendDecl)
+    if ed.tparams.len != 1
+        fail(ed.pos, "extend seq[T] names the type of the items, as in extend seq[T]")
+    for m in ed.methods
+        if m.is_static: fail(m.pos, "a seq has no static methods; write a function")
+        if ck.seq_methods.has(m.name)
+            let first = ck.seq_methods.get(m.name) as *FnSym
+            fail(m.pos, twice_message(cat3("seq method '", m.name, "' is declared twice"), first.decl.pos))
+        for tp in m.tparams
+            if tp.name == ed.tparams[0].name
+                fail(tp.pos, cat(["'", tp.name, "' already names the items' type of extend seq[", tp.name, "]"]))
+        let sym = declare_template(m, null)
+        sym.seq_item = ed.tparams[0].name
+        m.sym = sym
+        ck.seq_methods.set(m.name, sym)
+
+# The type of the items that a value of type t gives as a seq: those of an array, slice, list or
+# seq, or a str's bytes. Null for any other type.
+fn seq_item_type(t: *Ty) -> *Ty
+    match t.kind
+        KSeq: return (t as *SeqTy).elem
+        KList: return (t as *ListTy).elem
+        KSlice: return (t as *SliceTy).elem
+        KArray: return (t as *ArrayTy).elem
+        else: return t == ty_str ? ty_u8 : null
+
+# A call of the seq method sm on receiver, whose items are of type item: T is bound to item while
+# the call's other type arguments are inferred and the call expanded.
+fn bind_seq_method(c: *CallExpr, sm: *FnSym, receiver: *Expr, item: *Ty, cargs: []*Expr, has_cargs: bool,
+        scope: *Scope, expected: *Ty)
+    let names = take(sizeof(str)) as *str
+    names[0] = sm.seq_item
+    let types = take(sizeof(*Ty)) as **Ty
+    types[0] = item
+    let env = take(sizeof(TypeEnv)) as *TypeEnv
+    env.names = names[0..1]
+    env.types = types[0..1]
+    let saved = sm.generic.outer
+    sm.generic.outer = env
+    bind_generic_call(c, sm, receiver, cargs, has_cargs, scope, expected)
+    sm.generic.outer = saved

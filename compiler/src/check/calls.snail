@@ -171,6 +171,20 @@ fn check_call_kind(c: *CallExpr, scope: *Scope, expected: *Ty)
         if value.kind == KVec and (name == "store" or name == "store_aligned" or name == "compress_store")
             check_builtin(c, cat2("vec.", name), m.target, cargs, has_cargs, scope, expected, null)
             return
+        # The methods of extend seq[T], on anything that gives items. A receiver reached through a
+        # pointer is dereferenced, as a for loop does.
+        let seq_method = ck.seq_methods.get(name) as *FnSym
+        let item = seq_item_type(value)
+        if seq_method != null and item != null
+            var receiver = m.target
+            if receiver.ty.kind == KPtr
+                let d = new_expr(EDeref, sizeof(OperandExpr), receiver.pos) as *OperandExpr
+                d.operand = receiver
+                d.ty = value
+                receiver = d as *Expr
+            refer(m.name_pos, seq_method.decl.pos, true, name)
+            bind_seq_method(c, seq_method, receiver, item, cargs, has_cargs, scope, expected)
+            return
         if value.kind == KStruct
             let field = (value as *StructTy).find(name)
             if field != null and field.ty.kind == KCFn
@@ -305,7 +319,10 @@ fn bind_call_to(c: *CallExpr, f: *FnSym, receiver: *Expr, cargs: []*Expr, has_ca
         fail(c.pos, cat(["'", f.name, "' is a @kernel, which runs on the GPU: launch it with lib/cuda's launch(&module, blocks, threads, 0, gpu_args(",
             f.name, ", ...)) rather than calling it"]))
 
-    if f.self != null
+    if f.self != null and f.owner == null
+        # A seq method's receiver is any value giving the items it was expanded for.
+        if receiver == null: fail(c.pos, cat(["'", f.display(), "' needs a receiver"]))
+    elif f.self != null
         if receiver == null: fail(c.pos, cat(["'", f.display(), "' needs a receiver"]))
         let owner = f.owner as *Ty
         if owner.kind == KStruct

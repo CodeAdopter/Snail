@@ -164,7 +164,10 @@ one. Its locals take a C name suffix unique to the expansion (`_q7`), which `dec
 that they never hide the caller's names in the C the expansion is written into. The call becomes
 `CInline` with the expansion as its `fn_sym`. A non-generic inline function is also checked once
 by itself, which the language server indexes; an error it shares with its expansions is
-reported once.
+reported once. The methods of `extend seq[T]` are templates in `ck.seq_methods` with `seq_item`
+naming `T`: a member call on anything `seq_item_type` gives items for, when no other method
+matches, binds `T` to the receiver's item type (`bind_seq_method`) and expands with `self` a
+seq parameter bound to the receiver.
 
 The emitter (`emit/sequences.snail`) writes an expansion as a `SeqFrame`: its parameters become C
 locals initialized from the arguments, except a seq parameter and a function parameter given a
