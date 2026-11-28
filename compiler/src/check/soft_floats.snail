@@ -1,0 +1,53 @@
+# Float constants mixed with integers. A float constant takes the type of the float it meets, but
+# in i + 0.5 it meets only an integer, and the sum is f64. Such a value is soft: it is f64 only for
+# want of another float type. Combined with an f32, f16 or bf16 operand, or used where one is
+# expected, it takes that type instead, so f32 code such as Tau * (i + 0.5) computes in f32
+# rather than converting to f64 and back. Without a narrower float type nearby it stays f64.
+
+use check/types
+use check/builtin_types
+use check/relations
+use syntax/tokens
+use syntax/ast_exprs
+
+# Whether e is f64 only because a float constant met integers in it: arithmetic, or negation, of
+# integers, float constants and other soft values, with at least one float constant or soft value.
+fn is_soft_float(e: *Expr) -> bool
+    if e.ty != ty_f64: return false
+    if e.kind == EUnary
+        let u = e as *UnaryExpr
+        return u.op == Minus and u.op_call == null and is_soft_float(u.operand)
+    if e.kind != EBinary: return false
+    let b = e as *BinaryExpr
+    if b.op_call != null or not (b.op == Plus or b.op == Minus or b.op == Star or b.op == Slash): return false
+    let left_float = b.left.ty == ty_untyped_float or is_soft_float(b.left)
+    let right_float = b.right.ty == ty_untyped_float or is_soft_float(b.right)
+    return ((left_float or right_float) and (left_float or is_plain_integer(b.left.ty)) and
+        (right_float or is_plain_integer(b.right.ty)))
+
+fn is_plain_integer(t: *Ty) -> bool
+    return is_integer_like(t) and t.kind != KEnum and t.kind != KPacked
+
+# A float type narrower than f64, which a soft value takes when it meets one.
+fn is_narrow_float(t: *Ty) -> bool
+    return t != null and (t == ty_f32 or is_half(t))
+
+# Gives the soft value e, and the soft values inside it, the type t.
+fn retype_soft_float(e: *Expr, t: *Ty)
+    e.ty = t
+    if e.kind == EUnary
+        retype_soft_float((e as *UnaryExpr).operand, t)
+        return
+    let b = e as *BinaryExpr
+    if is_soft_float(b.left): retype_soft_float(b.left, t)
+    if is_soft_float(b.right): retype_soft_float(b.right, t)
+
+# Before an arithmetic operator's type is worked out: a soft operand takes the narrower float type
+# of the other operand.
+fn soften_operands(b: *BinaryExpr)
+    if is_narrow_float(b.left.ty) and is_soft_float(b.right): retype_soft_float(b.right, b.left.ty)
+    elif is_narrow_float(b.right.ty) and is_soft_float(b.left): retype_soft_float(b.left, b.right.ty)
+
+# After it: a soft result takes the narrower float type expected of it.
+fn soften_result(e: *Expr, expected: *Ty)
+    if is_narrow_float(expected) and is_soft_float(e): retype_soft_float(e, expected)
