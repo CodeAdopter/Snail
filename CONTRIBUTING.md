@@ -13,7 +13,7 @@ to build and test it, and the conventions every change follows.
 | `lib/cuda/` | An optional library for NVIDIA GPUs through the CUDA driver API. |
 | `lib/game/` | Windows, input, shapes, text, images and sound for 2D games, over `sdl3` and `math` (see `docs/game.md`). |
 | `lib/sdl3/` | SDL 3 bindings, headers and the SDL library for Windows and Linux (see `lib/sdl3/README.md`). |
-| `lib/math/` | Vectors, matrices, colors, random numbers, noise, springs and collision for games (see `docs/math.md`). |
+| `lib/math/` | Vectors, matrices, colors, random numbers, noise, springs, collision, rays and the view frustum for games (see `docs/math.md`). |
 | `tools/` | Snail programs for developing Snail: `test`, `install`, `profile`. |
 | `tests/` | Regression tests (see `tests/README.md`). |
 | `examples/` | Example programs for learning Snail, from easy to hard (see `examples/README.md`). |

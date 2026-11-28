@@ -1,0 +1,138 @@
+# Boxes, planes, rays and the view frustum in 3D: where a ray first meets a plane, sphere, box or
+# triangle (-1 when it misses), and whether a camera can see a sphere or a box.
+
+use math/mat4
+
+struct Aabb
+    min: Vec3
+    max: Vec3
+
+    # Holds nothing, so growing it by a point gives that point.
+    static fn empty() -> Aabb
+        return Aabb(Vec3.splat(1.0e30), Vec3.splat(-1.0e30))
+
+    static fn around(center: Vec3, half: Vec3) -> Aabb
+        return Aabb(center - half, center + half)
+
+    fn center() -> Vec3
+        return (min + max) * 0.5
+
+    fn half_size() -> Vec3
+        return (max - min) * 0.5
+
+    fn grow(p: Vec3) -> Aabb
+        return Aabb(min.min(p), max.max(p))
+
+    fn union(o: Aabb) -> Aabb
+        return Aabb(min.min(o.min), max.max(o.max))
+
+    fn contains(p: Vec3) -> bool
+        return p.x >= min.x and p.y >= min.y and p.z >= min.z and p.x <= max.x and p.y <= max.y and p.z <= max.z
+
+    fn overlaps(o: Aabb) -> bool
+        return min.x <= o.max.x and max.x >= o.min.x and min.y <= o.max.y and max.y >= o.min.y and min.z <= o.max.z and max.z >= o.min.z
+
+    # The box around this one once moved by m, after Arvo. Each axis of m stretches it by its absolute size.
+    fn transformed(m: Mat4) -> Aabb
+        let c = m.transform_point(center())
+        let h = half_size()
+        let e = Vec3(abs(m.c0.x) * h.x + abs(m.c1.x) * h.y + abs(m.c2.x) * h.z, abs(m.c0.y) * h.x + abs(m.c1.y) * h.y + abs(m.c2.y) * h.z, abs(m.c0.z) * h.x + abs(m.c1.z) * h.y + abs(m.c2.z) * h.z)
+        return Aabb(c - e, c + e)
+
+# The points p where normal dot p plus d is zero. Distance is positive on the side the normal faces.
+struct Plane
+    normal: Vec3
+    d: f32
+
+    static fn through(point: Vec3, normal: Vec3) -> Plane
+        return Plane(normal, -normal.dot(point))
+
+    fn distance(p: Vec3) -> f32
+        return normal.dot(p) + d
+
+struct Ray
+    origin: Vec3
+    direction: Vec3
+
+    fn at(t: f32) -> Vec3
+        return origin + direction * t
+
+# Where along the ray it first meets the plane, or -1 when it never does.
+fn ray_plane(ray: Ray, plane: Plane) -> f32
+    let facing = plane.normal.dot(ray.direction)
+    if abs(facing) < 0.0000001: return -1.0
+    let t = -plane.distance(ray.origin) / facing
+    return t >= 0.0 ? t : -1.0
+
+fn ray_sphere(ray: Ray, center: Vec3, radius: f32) -> f32
+    let oc = ray.origin - center
+    let b = oc.dot(ray.direction)
+    let c = oc.dot(oc) - radius * radius
+    let h = b * b - c
+    if h < 0.0: return -1.0
+    let root = sqrt(h)
+    let t = -b - root
+    if t >= 0.0: return t
+    return -b + root >= 0.0 ? 0.0 : -1.0
+
+fn ray_aabb(ray: Ray, box: Aabb) -> f32
+    let inv = Vec3(1.0 / ray.direction.x, 1.0 / ray.direction.y, 1.0 / ray.direction.z)
+    let a = (box.min - ray.origin) * inv
+    let b = (box.max - ray.origin) * inv
+    let near = a.min(b)
+    let far = a.max(b)
+    let enter = max(max(near.x, near.y), near.z)
+    let leave = min(min(far.x, far.y), far.z)
+    if leave < 0.0 or enter > leave: return -1.0
+    return enter > 0.0 ? enter : 0.0
+
+# Moller and Trumbore. Either winding counts.
+fn ray_triangle(ray: Ray, a: Vec3, b: Vec3, c: Vec3) -> f32
+    let ab = b - a
+    let ac = c - a
+    let p = ray.direction.cross(ac)
+    let det = ab.dot(p)
+    if abs(det) < 0.00000001: return -1.0
+    let inv = 1.0 / det
+    let s = ray.origin - a
+    let u = s.dot(p) * inv
+    if u < 0.0 or u > 1.0: return -1.0
+    let q = s.cross(ab)
+    let v = ray.direction.dot(q) * inv
+    if v < 0.0 or u + v > 1.0: return -1.0
+    let t = ac.dot(q) * inv
+    return t >= 0.0 ? t : -1.0
+
+# The six planes of what a camera sees, facing inward, from its reverse-Z view projection matrix.
+# An infinite projection has no far plane, so its far plane comes out as always passing.
+struct Frustum
+    planes: [6]Plane
+
+    fn set(view_projection: Mat4)
+        let r0 = view_projection.row(0)
+        let r1 = view_projection.row(1)
+        let r2 = view_projection.row(2)
+        let r3 = view_projection.row(3)
+        planes[0] = frustum_plane(r3 + r0)
+        planes[1] = frustum_plane(r3 - r0)
+        planes[2] = frustum_plane(r3 + r1)
+        planes[3] = frustum_plane(r3 - r1)
+        planes[4] = frustum_plane(r3 - r2)
+        planes[5] = frustum_plane(r2)
+
+    fn sees_sphere(center: Vec3, radius: f32) -> bool
+        for plane in planes
+            if plane.distance(center) < -radius: return false
+        return true
+
+    fn sees_box(box: Aabb) -> bool
+        for plane in planes
+            let corner = Vec3(plane.normal.x >= 0.0 ? box.max.x : box.min.x, plane.normal.y >= 0.0 ? box.max.y : box.min.y, plane.normal.z >= 0.0 ? box.max.z : box.min.z)
+            if plane.distance(corner) < 0.0: return false
+        return true
+
+fn frustum_plane(v: Vec4) -> Plane
+    let n = v.xyz
+    let l = n.length
+    if l < 0.0000001: return Plane(n, v.w)
+    return Plane(n / l, v.w / l)

@@ -16,15 +16,16 @@ fn main()
     print("{pos.x:.1} {pos.y:.1}, {pos.length:.1} from the corner")
 ```
 
-Everything works in `f32`. Methods that take no arguments read like fields: `v.length`,
-`v.normalized`. The library is not yet stable; its interfaces may change between releases.
+Everything works in `f32` but `Vec2d` and `FftPlan`, which work in `f64`. Methods that take no
+arguments read like fields: `v.length`, `v.normalized`. The library is not yet stable; its
+interfaces may change between releases.
 
 | File | What it holds |
 |---|---|
 | `scalar` | `Pi`, `Tau`, `Ln2`, `MaxF32`; `lerp`, `inverse_lerp`, `remap`, `saturate`, `smoothstep`, `fract`, `sign`, `radians`, `degrees`, `wrap_angle`, `angle_diff`, `move_toward`, `approx`, `is_finite` |
 | `vec2` | `Vec2` with `+ - * /` (by a vector or an `f32`), `dot`, `cross`, `length`, `normalized`, `angle`, `rotated`, `perp`, `lerp`, `distance`, `move_toward`, `limited`, `min`, `max`, `abs`, `reflect`; `Vec2.from_angle(a)` |
 | `vec3`, `vec4` | `Vec3` (right-handed, y up, forward is -z) and `Vec4`, with the same operators and methods where they apply, and `cross` |
-| `quat` | `Quat` rotations: `axis_angle`, `euler`, `between`, `look_rotation`, `rotate`, `slerp`, `nlerp`, `q * v` |
+| `quat` | `Quat` rotations: `axis_angle`, `euler`, `between`, `look_rotation`, `rotate`, `slerp`, `nlerp`, `q * v`, `yaw`; `to_scaled_angle_axis` and `Quat.from_scaled_angle_axis`, a turn as one vector (axis times angle), as angular velocity is |
 | `mat4` | `Mat4`, column-major as HLSL reads it: `translation`, `scaling`, `rotation`, `trs`, `perspective`, `orthographic`, `screen` (pixels, y down), `look_at`, `inverse`, `m * v`, `a * b`. Projections are reverse-Z |
 | `color` | `Color` (0 to 1 channels); `rgb(r, g, b)` and `rgba` from 0 to 255; `Color.hex(0x336699)`; `with_alpha`, `lerp`, `bytes` |
 | `random` | `Rng`, the PCG32 generator, the same on every machine for a seed: `float`, `range`, `int_range`, `below`, `chance`, `direction`, `in_circle`, `unit_vector`. A zeroed `Rng` works. `hash_u32`, `hash2`, `hash3`, `hash_float` mix numbers without state |
@@ -33,6 +34,9 @@ Everything works in `f32`. Methods that take no arguments read like fields: `v.l
 | `curve` | `catmull_rom` (for `f32`, `catmull_rom2`, `catmull_rom3`), `quadratic_bezier`, `cubic_bezier` |
 | `shapes` | `Rect` (`contains`, `overlaps`, `closest`, `center`, `expanded`, `Rect.centered`); `circles_overlap`, `circle_overlaps_rect`, `circle_push` |
 | `grid` | `SpatialGrid`: rebuilt each frame with `clear` and `add(id, pos)`, then `query(center, radius, &found)` and `nearest(center, radius)` find what is close without checking everything |
+| `geometry` | `Aabb` (`empty`, `around`, `grow`, `union`, `contains`, `overlaps`, `transformed` by a `Mat4`), `Plane` (`through`, `distance`), `Ray` (`at`); `ray_plane`, `ray_sphere`, `ray_aabb`, `ray_triangle`, each the distance along the ray to the first hit or -1; `Frustum` from a view projection matrix, with `sees_sphere` and `sees_box` |
+| `vec2d` | `Vec2d`, a 2D vector in `f64` for sums `f32` would round away: `+ - *`, `dot`, `cross`, `length`, `normalized`, `single` (to `Vec2`) |
+| `fft` | `FftPlan`: a complex FFT of a power-of-two size in `f64`, `forward` and `inverse` in place, its sines worked out once in `init` |
 
 Damping and springs take a halflife: the time in seconds the distance to the target takes to
 halve. `damp(x, target, 0.1, dt)` closes half the gap every tenth of a second at any frame rate.
