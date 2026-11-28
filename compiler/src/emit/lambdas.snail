@@ -77,6 +77,11 @@ fn fn_has_param(f: *FnSym, sym: *LocalSym) -> bool
 
 fn em_lambda(lam: *LambdaExpr) -> str
     if em.device: fail(lam.pos, "GPU code (a @kernel and the functions it calls) has no lambdas")
+    # A seq exists only where it is looped over, so a lambda reaching one can only be written out
+    # in place (emit/sequences.snail), never made a function value.
+    for c in lam.captures
+        if c.ty.kind == KSeq
+            fail(lam.pos, cat(["this lambda uses the seq '", c.name, "', so it can only be passed to a parameter that a function taking a seq just calls; here it is kept or passed on as a function value"]))
     let ft = lam.ty as *FnTy
     need_type(lam.ty)
 
@@ -118,6 +123,9 @@ fn em_lambda(lam: *LambdaExpr) -> str
     # A returned lambda reads its own copies, by value, instead.
     let saved = em.reached
     let saved_kept = em.kept
+    # The lambda is a C function of its own, outside any call being written out in place.
+    let saved_frame = em.frame
+    em.frame = null
     let reached = take(sizeof(Map)) as *Map
     let kept = take(sizeof(Map)) as *Map
     for c in lam.captures
@@ -149,6 +157,7 @@ fn em_lambda(lam: *LambdaExpr) -> str
         body = em_expr(lam.body, ft.ret == ty_void ? null : ft.ret)
     em.reached = saved
     em.kept = saved_kept
+    em.frame = saved_frame
 
     # The environment struct, then the function.
     var text: Text
@@ -173,7 +182,10 @@ fn em_lambda(lam: *LambdaExpr) -> str
     text.add(lam.captures.len > 0 ? cat3("    struct ", env_name, " *sn_env = sn_envp;\n") : "    (void)sn_envp;\n")
     for c in lam.captures
         if c.name == "self"
-            text.add(cat4("    ", c_decl(c.ty, "self"), lam.by_value ? " = sn_env->self" : " = *sn_env->self", ";\n"))
+            text.add(cat5("    ", c_decl(c.ty, "self"), lam.by_value ? " = sn_env->" : " = *sn_env->", c.cname, ";\n"))
+            # The receiver of a method written out in place has a C name of its own.
+            if c.cname != "self"
+                text.add(cat4("    ", c_decl(c.ty, c.cname), " = self", ";\n"))
             break
     if lam.temp_text
         # The body makes interpolated text as a value, released when the body has run; the

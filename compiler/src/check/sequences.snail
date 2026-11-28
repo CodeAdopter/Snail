@@ -1,0 +1,122 @@
+# Sequences, generators and the functions written out where they are called.
+#
+# A generator is a function that returns seq[T] and gives its items with yield:
+#
+#     fn evens(limit: int) -> seq[int]
+#         for i in 0..limit step 2
+#             yield i
+#
+# A seq is never a value at run time. Each call of a generator, or of any function that takes a
+# seq, is written out where it is used, from a tree of its own: the generator's body runs in place
+# of the loop over it, each yield running the loop's body with the item. A loop over a chain of
+# them is one nest of plain loops, with no state machine, no function pointer and nothing
+# allocated, and a lambda passed to such a function is written out in place too. break, continue
+# and return in the loop's body do what they say, through labels the emitter writes.
+#
+# Checking makes each call an expansion: the function parsed again from its kept tokens and
+# declared and checked as a function of its own, whose locals get a C name suffix unique to the
+# expansion, so that its locals never hide the caller's in the C it is written into.
+
+use base/mem
+use base/error
+use check/types
+use check/builtin_types
+use check/type_interning
+use check/symbols
+use syntax/ast_types
+use syntax/ast_decls
+use syntax/ast_stmts
+use syntax/ast_exprs
+use syntax/parser
+use check/checker
+use check/scopes
+use check/relations
+use check/declarations
+use check/lifetimes
+
+# Rejects a seq where a value would have to exist at run time: a field, global, var, item of a
+# list, array, slice, tuple or pointer, or a function type's parameter or result.
+fn no_seq(t: *Ty, pos: Pos, what: str) -> *Ty
+    if t.kind == KSeq
+        fail(pos, cat(["a ", ty_name(t), " is not a value: it is made where it is looped over or passed on, so it cannot be ",
+            what]))
+    return t
+
+# Whether a function's calls are written out in place: a generator, or a function taking a seq.
+fn is_inline_fn(f: *FnSym) -> bool
+    return f.decl != null and f.decl.is_inline
+
+# The expansion of a call of inline function t, with type arguments targs for a generic one. Its
+# body is checked with the others; the emitter writes it out at the call. A function that reaches
+# itself through its calls would be written out without end, so that is an error.
+fn expand(t: *FnSym, targs: []*Ty, at: Pos) -> *FnSym
+    var p = ck.body_of
+    while p != null
+        if p.expansion_of == t
+            fail(at, cat(["'", t.display(), "' calls itself; it is written out where it is called, as it ",
+                t.ret.kind == KSeq or t.generic != null and t.decl.ret != null ? "gives a seq" : "takes a seq",
+                ", so it cannot be recursive; keep a stack of what is left to visit instead"]))
+        p = p.expanded_in
+    var env = t.generic != null ? t.generic.outer : t.type_env
+    if targs.len > 0
+        let held = take(targs.len * sizeof(*Ty) + 8) as **Ty
+        for i, a in targs
+            held[i] = a
+        let e = take(sizeof(TypeEnv)) as *TypeEnv
+        e.names = tparam_names(t.decl)
+        e.types = held[0..targs.len]
+        e.parent = env
+        env = e
+    let d = reparse_fn(t.decl)
+    let outer = ck.type_env
+    let outer_lazy = ck.lazy_methods
+    ck.type_env = env
+    ck.lazy_methods = false
+    let sym = declare_concrete(d, t.owner)
+    ck.type_env = outer
+    ck.lazy_methods = outer_lazy
+    d.sym = sym
+    sym.type_env = env
+    sym.expansion_of = t
+    sym.expanded_in = ck.body_of
+    sym.called_at = at
+    if targs.len > 0
+        sym.template = t
+        # The first expansion stands for a generic one in the language server, as an instance does.
+        let key = types_key(null, targs)
+        let (s, added) = t.generic.instances.put(key)
+        if added
+            s.ptr = sym
+    ck.expansion_count += 1
+    let suffix = cat2("_q", int_text(ck.expansion_count))
+    sym.local_suffix = suffix
+    for pa in sym.params
+        pa.cname = cat2(pa.cname, suffix)
+    if sym.self != null
+        sym.self.cname = cat2("self", suffix)
+    sym.cname = cat2("(inline)", suffix)
+    if ck.body_of == null or ck.body_of.expansion_of != t
+        t.referenced = true
+    return sym
+
+# The checks of yield value in the function f: f is a generator, and the value is one of its items.
+fn check_yield(y: *YieldStmt, scope: *Scope)
+    let f = scope.fn_sym
+    if f == null or f.ret.kind != KSeq
+        fail(y.pos, "yield gives the next item of a generator, a function that returns seq[T]")
+    if ck.in_defer
+        fail(y.pos, "a deferred statement runs while a block is being left, so it cannot yield")
+    let elem = (f.ret as *SeqTy).elem
+    check_expr(y.value, scope, elem)
+    require_assignable(y.value, elem)
+    require_lasting(y.value, "yielded")
+
+# The checks of a for loop over a seq: its items come one at a time as the code making them runs,
+# so they cannot be walked backward, stepped over or named in place.
+fn check_seq_loop(f: *ForStmt)
+    if f.reverse
+        fail(f.iter.pos, "a seq's items come one at a time as they are made, so it cannot be walked in reverse; collect them into a list first")
+    if f.step != null
+        fail(f.step.pos, "step applies to ranges, arrays, slices, lists and str; a seq can skip items with where or by the generator")
+    if f.is_ref
+        fail(f.pos, "a seq's items are made as it runs, so there is no stored item for ref to name")

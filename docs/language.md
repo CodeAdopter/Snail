@@ -12,6 +12,7 @@ files and build options, see [tooling.md](tooling.md). For calling C libraries, 
 - [Statements](#statements)
 - [Functions](#functions)
 - [Generics](#generics)
+- [Generators and sequences](#generators-and-sequences)
 - [Compile-time code](#compile-time-code)
 - [Strings and printing](#strings-and-printing)
 - [SIMD vectors](#simd-vectors)
@@ -529,6 +530,54 @@ let q: Pair[f32, bool] = Pair(0.5, true)
   `in Stack[Enemy].total, called at line 15`.
 - A field may point to its own instance: `next: *Node[T]`.
 - An `extend` block cannot add methods to a generic struct; they go in its declaration.
+
+## Generators and sequences
+
+```snail
+fn evens(limit: int) -> seq[int]
+    for i in 0..limit step 2
+        yield i
+
+fn where[T](src: seq[T], keep: fn(T) -> bool) -> seq[T]
+    for x in src
+        if keep(x): yield x
+
+fn total(src: seq[int]) -> int
+    var t = 0
+    for x in src
+        t += x
+    return t
+
+for e in evens(10): print(e)
+print(total(where(evens(100), |x| x % 3 == 0)))
+for e in where(enemies, |e| e.hp > 0): print(e.name)
+```
+
+- `seq[T]` is a sequence of `T`. A generator is a function that returns one: `yield value` gives
+  its next item, and a plain `return`, or the end of its body, ends it. A method may be a
+  generator: `fn alive() -> seq[Enemy]` on a `World`.
+- A parameter of type `seq[T]` takes a seq, or the items of an array, slice, list or `str`
+  (`seq[u8]`). A function with such a parameter consumes or transforms a sequence, as `where`
+  and `total` above do.
+- A seq is not a value at run time. Every call of a generator, or of a function taking a seq, is
+  written out where it is used: a `for` loop over a generator runs the generator's body in place,
+  each `yield` running the loop's body with the item, and a loop over a seq parameter runs the
+  argument's code in turn. A chain of them compiles to one nest of plain loops in the function
+  that loops over it, with no iterator object, state machine, function pointer or allocation, at
+  any optimization level. A lambda given to such a function is written out in place too, unless
+  the function keeps or passes it on as a value.
+- `break`, `continue` and `return` in the body of a loop over a seq do what they do in any loop,
+  and the generators' deferred statements run when the loop is left early. A generator's own
+  `return` ends only its sequence.
+- `let alive = where(enemies, |e| e.hp > 0)` names a seq: each loop over `alive` runs it again,
+  so a seq that reads changing data sees the data as it is then. A seq cannot be held in a `var`,
+  field, global, list, array, slice, tuple or pointer, given to or by a function value, printed,
+  or captured by a lambda that becomes a function value.
+- A loop over a seq may have an index (`for i, x in s`), unpack tuples and take `where`. Its items
+  are made one at a time, so `reverse`, `step` and `ref` do not apply.
+- A generator or function taking a seq cannot call itself, directly or through others, as
+  writing it out would never end; walk a tree with a stack of nodes left to visit instead. It
+  cannot return a function value either.
 
 ## Compile-time code
 

@@ -155,6 +155,30 @@ written parameter type against the argument's type, then checks the lambdas with
 types found, letting a lambda's body give a result type nothing else gave (`ty_infer`). The
 binding that follows uses the already checked arguments.
 
+## Sequences
+
+A generator (`-> seq[T]`) or a function with a `seq[T]` parameter is inline (`FnDecl.is_inline`,
+set by the parser, which keeps its tokens). Each call is an expansion (`check/sequences.snail`):
+the function parsed again and declared and checked as a function of its own, never emitted as
+one. Its locals take a C name suffix unique to the expansion (`_q7`), which `declare` appends, so
+that they never hide the caller's names in the C the expansion is written into. The call becomes
+`CInline` with the expansion as its `fn_sym`. A non-generic inline function is also checked once
+by itself, which the language server indexes; an error it shares with its expansions is
+reported once.
+
+The emitter (`emit/sequences.snail`) writes an expansion as a `SeqFrame`: its parameters become C
+locals initialized from the arguments, except a seq parameter and a function parameter given a
+lambda that the body only calls (`LocalSym.used_as_value`, `captured`), which stay bound to their
+arguments. A `for` loop over a seq writes the code making the items in place with a `Consumer`,
+the loop's body: a generator's body, whose `yield` runs the consumer with the item in the frame
+of the loop; a seq parameter's argument, in the frame of the call; or a plain loop over an
+array, slice, list or `str`. A `break` or `continue` in the consumer leaves by `goto`
+(`LoopTarget`), running the deferred statements of the blocks it leaves, whose `DeferScope`
+records the frame to write them in. A `return` in an expansion's body stores any result and goes
+to the frame's end label. A call that gives a value is a GNU statement expression around its
+body. A bound lambda's call writes the lambda's body in place, in the frame the lambda was
+written in.
+
 ## Compile-time parameters
 
 A function such as `fn step[along: Axis](mask: u64)` gets one instance per set of compile-time

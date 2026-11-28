@@ -25,6 +25,7 @@ use emit/emitter
 fn emit_block_body(block: *Block)
     let scope = take(sizeof(DeferScope)) as *DeferScope
     scope.loop_body = em.next_is_loop_body
+    scope.frame = em.frame
     em.next_is_loop_body = false
     if block.temp_text
         em.uses_temp_text = true
@@ -43,10 +44,13 @@ fn emit_block_body(block: *Block)
 
 # A scope's deferred statements, in reverse order, then the release of its interpolated text.
 fn run_defers(scope: *DeferScope)
+    let saved = em.frame
+    em.frame = scope.frame
     var i = scope.stmts.len - 1
     while i >= 0
         emit_stmt(scope.stmts[i])
         i -= 1
+    em.frame = saved
     if scope.temp_mark != "": line(cat3("sn_temp_set(", scope.temp_mark, ");"))
 
 # A break or continue runs the deferred statements of every block it leaves, up to and including
@@ -84,24 +88,51 @@ fn emit_stmt_at(stmt: *Stmt)
         SAssign: emit_assign(stmt as *AssignStmt)
         SExpr: line(cat2(em_expr((stmt as *ExprStmt).expr, null), ";"))
         SIf: emit_if(stmt as *IfStmt)
-        SFor: emit_for(stmt as *ForStmt)
+        SFor
+            let f = stmt as *ForStmt
+            if f.for_kind == ForSeq
+                emit_for_seq(f)
+            else
+                em.loops.push(LoopTarget())
+                emit_for(f)
+                em.loops.pop()
         SWhile
             let w = stmt as *WhileStmt
             line(cat3("while (", em_cond(w.cond), ")"))
             em.next_is_loop_body = true
+            em.loops.push(LoopTarget())
             emit_block(w.body)
+            em.loops.pop()
         SLoop
             line("for (;;)")
             em.next_is_loop_body = true
+            em.loops.push(LoopTarget())
             emit_block((stmt as *LoopStmt).body)
+            em.loops.pop()
         SBreak
+            # A loop over a seq's items is left by goto, past the code making them.
+            if em.loops.len > 0 and em.loops[em.loops.len - 1].is_seq
+                let t = em.loops[em.loops.len - 1]
+                run_defers_from(t.break_depth)
+                line(cat3("goto ", t.break_label, ";"))
+                return
             run_defers_to_loop()
             line("break;")
         SContinue
+            if em.loops.len > 0 and em.loops[em.loops.len - 1].is_seq
+                let t = em.loops[em.loops.len - 1]
+                run_defers_from(t.continue_depth)
+                line(cat3("goto ", t.continue_label, ";"))
+                return
             run_defers_to_loop()
             line("continue;")
+        SYield: emit_yield(stmt as *YieldStmt)
         SReturn
             let r = stmt as *ReturnStmt
+            # A return in the body of a call written out in place ends that call.
+            if em.frame != null
+                emit_frame_return(r)
+                return
             if not any_defers()
                 if r.value == null: line("return;")
                 else: line(cat3("return ", result_text(r.value), ";"))
@@ -140,6 +171,8 @@ fn result_text(value: *Expr) -> str
     return em_expr(value, ret)
 
 fn emit_let(l: *LetStmt)
+    # A let naming a seq is written out where the name is looped over (emit/sequences.snail).
+    if l.syms.len == 1 and l.syms[0].alias != null: return
     if l.syms.len == 1
         let sym = l.syms[0]
         # A compile-time let only binds its value in the environment; no C is written.

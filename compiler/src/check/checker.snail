@@ -56,6 +56,10 @@ struct Checker
     lazy_methods: bool          # declaring an instance's methods, whose bodies wait for a call
     defaults_ready: bool        # field defaults are checked: an instance made later checks its own
     fn_returners: [..]*FnSym    # functions that return a function value
+    expansion_count: int        # numbers the expansions, whose locals take it as a C name suffix
+    local_suffix: str           # the suffix of the expansion being checked, or ""
+    naming_callee: bool         # checking the name a call calls, which is no use as a value
+    in_defer: bool              # checking a deferred statement
 
 struct FileRef
     from: i32
@@ -249,7 +253,7 @@ fn check_program()
                 DGlobal
                     let g = decl as *GlobalDecl
                     check_free_name(g.name, g.pos)
-                    let t = g.type != null ? resolve_type(g.type) : ty_void
+                    let t = g.type != null ? no_seq(resolve_type(g.type), g.pos, "kept in a global") : ty_void
                     let sym = take(sizeof(GlobalSym)) as *GlobalSym
                     sym.name = g.name
                     sym.ty = t
@@ -299,7 +303,7 @@ fn check_program()
         let scope = new_scope(null, null)
         check_expr(g.decl.init, scope, g.decl.type == null ? null : g.ty)
         if g.decl.type == null
-            g.ty = landed(g.decl.init)
+            g.ty = no_seq(landed(g.decl.init), g.decl.pos, "kept in a global")
         else
             require_assignable(g.decl.init, g.ty)
         if g.ty.kind == KFn
@@ -327,6 +331,8 @@ fn instance_note(f: *FnSym) -> str
     let at = f.called_at
     let where = at.file == error_pos.file ? cat2("line ", int_text(at.line)) : cat3(file_name_of(file_name(at.file)),
         ":", int_text(at.line))
+    if f.expansion_of != null and f.template == null
+        return cat(["; in ", f.display(), " as called at ", where])
     return cat(["; in ", f.display(), ", called at ", where])
 
 # At most this many function bodies that fail are reported together.
@@ -354,9 +360,20 @@ fn check_bodies()
         ck.loop_sequence = null
         ck.loop_header = false
         ck.type_env = null
+        ck.local_suffix = ""
+        ck.naming_callee = false
+        ck.in_defer = false
         ck.comptime_params.clear()
         ck.comptime_bodies.clear()
-        record_error(error_pos, f.type_env != null ? cat2(error_message, instance_note(f)) : error_message)
+        let message = f.type_env != null or f.expansion_of != null ? cat2(error_message, instance_note(f)) : error_message
+        # An inline function's body is checked for itself and for each call written out, which
+        # would repeat its error.
+        var repeated = false
+        for r in recorded_errors
+            if r.pos.file == error_pos.file and r.pos.line == error_pos.line and r.pos.col == error_pos.col
+                repeated = true
+        if not repeated
+            record_error(error_pos, message)
         if recorded_errors.len >= MaxBodyErrors: break
     if recorded_errors.len > 0
         let first = recorded_errors[0]

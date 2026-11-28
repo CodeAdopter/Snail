@@ -112,7 +112,7 @@ fn resolve_type_body(t: *NamedTy)
                     fail(f.default.pos, "a union's fields take no defaults: it holds one field at a time, and a zeroed one is all zero")
                 let info = take(sizeof(FieldInfo)) as *FieldInfo
                 info.name = f.name
-                info.ty = resolve_type(f.type)
+                info.ty = no_seq(resolve_type(f.type), f.pos, "kept in a field")
                 info.align = align
                 info.is_volatile = find_attr(f.attrs, "volatile") != null
                 info.cname = sd.is_extern ? f.name : cname_member(f.name)
@@ -279,6 +279,7 @@ fn declare_concrete(f: *FnDecl, owner: *NamedTy) -> *FnSym
         fail(f.pos, "a C function cannot return an array; C returns arrays only inside a struct")
     if sym.ret.kind == KFn
         if f.is_extern: fail(f.pos, "a C function cannot return a function value; declare an extern fn type for its result")
+        if f.is_inline: fail(f.pos, "a function taking a seq is written out where it is called, so it cannot return a function value")
         ck.fn_returners.push(sym)
     # A struct method receives self by pointer; a method of any other named type receives a copy.
     if owner != null and not f.is_static
@@ -322,6 +323,9 @@ fn resolve_type(te: *TypeExpr) -> *Ty
             fail(te.pos, cat(["unknown type '", name, "'"]))
         TGeneric
             let g = te as *GenericTypeExpr
+            if g.name == "seq" and struct_template("seq") == null
+                if g.args.len != 1: fail(te.pos, "seq takes one type, the type of its items: seq[int]")
+                return seq_of(no_seq(resolve_type(g.args[0]), te.pos, "the item of another seq"))
             let tmpl = struct_template(g.name)
             if tmpl == null
                 fail(te.pos, cat(["'", g.name, "' is not a generic struct, so it takes no type arguments"]))
@@ -330,15 +334,17 @@ fn resolve_type(te: *TypeExpr) -> *Ty
                 args[i] = resolve_type(a)
             refer(te.pos, tmpl.decl.pos, true, g.name)
             return struct_instance(tmpl, args[0..g.args.len], te.pos) as *Ty
-        TPointer: return ptr_of(resolve_type((te as *ElemTypeExpr).elem))
-        TSlice: return slice_of(resolve_type((te as *ElemTypeExpr).elem))
-        TList: return list_of(resolve_type((te as *ElemTypeExpr).elem))
+        TPointer: return ptr_of(no_seq(resolve_type((te as *ElemTypeExpr).elem), te.pos, "pointed to"))
+        TSlice: return slice_of(no_seq(resolve_type((te as *ElemTypeExpr).elem), te.pos, "the item of a slice"))
+        TList: return list_of(no_seq(resolve_type((te as *ElemTypeExpr).elem), te.pos, "the item of a list"))
         TFn
             let ft = te as *FnTypeExpr
             let params = take(ft.params.len * sizeof(*Ty)) as **Ty
             for i, p in ft.params
-                params[i] = ft.is_c ? not_fn_value(resolve_type(p), te.pos) : resolve_type(p)
-            let ret = ft.ret == null ? ty_void : not_array_result(not_fn_result(resolve_type(ft.ret), te.pos), te.pos)
+                params[i] = no_seq(ft.is_c ? not_fn_value(resolve_type(p), te.pos) : resolve_type(p), te.pos,
+                    "given to a function value")
+            let ret = ft.ret == null ? ty_void : no_seq(not_array_result(not_fn_result(resolve_type(ft.ret), te.pos), te.pos),
+                te.pos, "given by a function value")
             return fn_ty_of(params[0..ft.params.len], ret, ft.is_c)
         TArray
             let at = te as *ArrayTypeExpr
@@ -355,15 +361,15 @@ fn resolve_type(te: *TypeExpr) -> *Ty
                             fail(at.pos, cat(["an array sized by ", by.type_name,
                                 " needs its members numbered from 0 in order"]))
                     refer_ty(at.pos, by as *NamedTy, by.type_name)
-                    return array_of(resolve_type(at.elem), by.members.len, by)
+                    return array_of(no_seq(resolve_type(at.elem), at.pos, "an array item"), by.members.len, by)
             let length = eval_required(at.length, new_scope(null, null)).bits
             if length <= 0: fail(at.pos, "array length must be positive")
-            return array_of(resolve_type(at.elem), length, null)
+            return array_of(no_seq(resolve_type(at.elem), at.pos, "an array item"), length, null)
         TTuple
             let tt = te as *TupleTypeExpr
             let elems = take(tt.elems.len * sizeof(*Ty)) as **Ty
             for i, e in tt.elems
-                elems[i] = not_fn_value(resolve_type(e), te.pos)
+                elems[i] = no_seq(not_fn_value(resolve_type(e), te.pos), te.pos, "a tuple item")
             return tuple_of(elems[0..tt.elems.len])
     fail(te.pos, "bad type")
     return null

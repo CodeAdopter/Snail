@@ -35,6 +35,9 @@ fn declare(scope: *Scope, sym: *LocalSym, pos: Pos)
     sym.pos = pos
     sym.block = enclosing_block(scope)
     sym.cname = cname_local(sym.name)
+    # An expansion's locals have names of their own in the C of the function it is written into.
+    if not is_null(ck.local_suffix) and ck.local_suffix.len > 0
+        sym.cname = cat2(sym.cname, ck.local_suffix)
     scope.set(sym.name, sym)
 
 fn compound_op(op: Tok) -> Tok
@@ -61,6 +64,15 @@ fn check_stmt(stmt: *Stmt, scope: *Scope)
                     require_assignable(l.init, declared)
             let t = declared != null ? declared : landed(l.init)
             if t == ty_void: fail(l.pos, "this expression has no value")
+            # A let holding a seq names it: each loop over the name makes the items again.
+            if t.kind == KSeq
+                if l.bind != Let or l.names.len > 1 or l.init == null
+                    fail(l.pos, "a seq is not a value; name one with let, and each loop over the name runs it again")
+                let alias = new_local(l.names[0], t)
+                alias.alias = l.init
+                l.syms.push(alias)
+                declare(scope, alias, l.pos)
+                return
             # A var counts as keepable (free_fn), so its initializer must be keepable.
             if t.kind == KFn and l.bind == Var and l.init != null
                 require_keepable(l.init)
@@ -183,8 +195,10 @@ fn check_stmt(stmt: *Stmt, scope: *Scope)
         SReturn
             let r = stmt as *ReturnStmt
             let ret = scope.fn_sym.ret
+            if ret.kind == KSeq and r.value != null
+                fail(r.pos, "a generator gives its items with yield and ends with a plain return")
             if r.value == null
-                if ret != ty_void: fail(r.pos, cat(["this function must return a ", ty_name(ret)]))
+                if ret != ty_void and ret.kind != KSeq: fail(r.pos, cat(["this function must return a ", ty_name(ret)]))
             else
                 if ret == ty_void: fail(r.pos, "this function returns nothing")
                 check_expr(r.value, scope, ret)
@@ -195,13 +209,18 @@ fn check_stmt(stmt: *Stmt, scope: *Scope)
 
         SBlock: check_block((stmt as *BlockStmt).body, new_scope(scope, null))
 
+        SYield: check_yield(stmt as *YieldStmt, scope)
+
         SDefer
             let d = stmt as *DeferStmt
             if d.inner.kind == SLet
                 fail(d.pos, "a deferred statement cannot declare a name, as nothing after it could see one")
             if defer_forbidden(d.inner, false)
                 fail(d.pos, "a deferred statement cannot return, break, continue or defer, as it runs while the block is being left")
+            let outer_defer = ck.in_defer
+            ck.in_defer = true
             check_stmt(d.inner, new_scope(scope, null))
+            ck.in_defer = outer_defer
 
         SWith
             # Lowered before checking into a block of `let held = value`, `defer held.end()` and
@@ -402,6 +421,10 @@ fn check_for(f: *ForStmt, scope: *Scope)
             # A str has the layout of a []u8, so its bytes are iterated as a slice's items.
             f.for_kind = ForSlice
             f.sym = new_local(f.var_name, ty_u8)
+        elif it.kind == KSeq
+            f.for_kind = ForSeq
+            f.sym = new_local(f.var_name, (it as *SeqTy).elem)
+            check_seq_loop(f)
         elif it == ty_cstr
             fail(f.iter.pos, "cannot loop over a cstr, which is not measured; loop over str(text)")
         else
