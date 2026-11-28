@@ -283,7 +283,8 @@ fn arg_slots(c: *CallExpr, d: *FnDecl) -> []int
 # checked as they are matched: first those that are not lambdas, each expecting its parameter's
 # type once the type arguments in it are known; then lambdas, whose parameter types the others
 # have given, each body giving the type of its result.
-fn bind_generic_call(c: *CallExpr, t: *FnSym, receiver: *Expr, cargs: []*Expr, has_cargs: bool, scope: *Scope)
+fn bind_generic_call(c: *CallExpr, t: *FnSym, receiver: *Expr, cargs: []*Expr, has_cargs: bool, scope: *Scope,
+        expected: *Ty)
     let d = t.decl
     var inf: Inference
     inf.names = tparam_names(d)
@@ -307,7 +308,7 @@ fn bind_generic_call(c: *CallExpr, t: *FnSym, receiver: *Expr, cargs: []*Expr, h
     let types = take(c.args.len * sizeof(*TypeExpr) + 8) as **TypeExpr
     for i in 0..c.args.len
         types[i] = slots[i] >= 0 ? d.params[slots[i]].type : null
-    infer_args(&inf, t.generic.outer, c, types[0..c.args.len], scope)
+    infer_args(&inf, t.generic.outer, c, types[0..c.args.len], scope, d.ret, expected)
     for i, n in inf.names
         if inf.found[i] == null
             fail(c.pos, cat(["cannot tell what type '", n, "' of '", t.display(), "' is from these arguments; give it, as in ",
@@ -319,8 +320,21 @@ fn bind_generic_call(c: *CallExpr, t: *FnSym, receiver: *Expr, cargs: []*Expr, h
 
 # Checks the written arguments of c, whose parameter types as written are types (null for an
 # argument that matches no parameter), and infers the type arguments they reach: first the
-# arguments that are not lambdas, then the lambdas.
-fn infer_args(inf: *Inference, outer: *TypeEnv, c: *CallExpr, types: []*TypeExpr, scope: *Scope)
+# arguments that are not lambdas, then the lambdas. The type expected for the result, matched
+# against its written type ret, binds weakly first, so the arguments decide over it but are
+# checked expecting it: players.sort(descending(by_key(|p| p.score))) learns each T from the
+# function type sort wants.
+fn infer_args(inf: *Inference, outer: *TypeEnv, c: *CallExpr, types: []*TypeExpr, scope: *Scope, ret: *TypeExpr,
+        expected: *Ty)
+    if ret != null and expected != null
+        var known: [..]bool
+        for f in inf.found
+            known.push(f != null)
+        infer(inf, ret, expected)
+        for i in 0..inf.found.len
+            if not known[i]
+                inf.weak[i] = true
+        known.free()
     for pass in 0..2
         for i, a in c.args
             let te = types[i]
@@ -500,7 +514,7 @@ fn check_generic_constructor(c: *CallExpr, tmpl: *StructTemplate, scope: *Scope,
             written_types.push(types[i])
     let saved = c.args
     c.args = written[0..written.len]
-    infer_args(&inf, null, c, written_types[0..written_types.len], scope)
+    infer_args(&inf, null, c, written_types[0..written_types.len], scope, null, null)
     c.args = saved
     for i, n in inf.names
         if inf.found[i] == null

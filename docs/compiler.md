@@ -198,7 +198,11 @@ Other properties of the generated C:
   in a single-field struct (`emit/array_values.snail`).
 - **Function values.** A function value is a C function and an environment pointer; a lambda
   becomes a static C function that receives its captured variables through an environment struct
-  on the stack (`emit/lambdas.snail`).
+  on the stack (`emit/lambdas.snail`). A function returning a function value takes a hidden first
+  parameter, `void *sn_ret_env`: a lambda in its return statement writes copies of its captures
+  there, and each call passes a zeroed block on its own stack, sized and aligned by
+  `check/returned_fns.snail` from the lambdas' layouts and those of the calls it returns, which
+  pass `sn_ret_env` on. A `_Static_assert` checks each environment struct against that size.
 - **`defer` and `with`.** Deferred code is written out at every exit from its block
   (`emit/statements.snail`).
 

@@ -1,0 +1,108 @@
+# Function values returned by named functions.
+#
+# A function may return a function value: fn adder(n: int) -> fn(int) -> int. A lambda written in a
+# return statement keeps a copy of each variable it captures, made as it returns, in storage the
+# caller provides: every call of such a function passes the address of a block on the caller's
+# stack, which lasts as long as the caller's enclosing block, as a lambda's environment does. The
+# value a call gives reaches that block, so it may be kept in a let, passed on or called, like a
+# lambda that captures variables, but never stored where it could outlive the caller. Nothing is
+# allocated. A function that returns another call's function value passes its own storage on, so
+# its storage is as large as that call's needs.
+
+use base/mem
+use base/error
+use check/types
+use check/builtin_types
+use check/symbols
+use syntax/ast_exprs
+use check/checker
+use check/scopes
+use check/lifetimes
+use check/sizes
+
+# Checks the value of a return statement in f, which returns a function value: a lambda, which then
+# keeps copies of what it captures; a call of a function that returns one, which then uses f's own
+# storage; a parameter, which reaches only what f's caller gave it; or a value that reaches no
+# variables.
+fn check_returned_fn(e: *Expr, f: *FnSym)
+    match e.kind
+        ELambda
+            let lam = e as *LambdaExpr
+            lam.by_value = true
+            for c in lam.captures
+                if c.ty.kind == KFn and not c.free_fn and not (c.is_param and not c.is_ref)
+                    fail(e.pos, cat(["this lambda is returned, so it keeps a copy of '", c.name,
+                        "', a function value that may reach variables of this function, which end when it returns"]))
+            f.ret_lambdas.push(lam)
+            return
+        ECall
+            let c = e as *CallExpr
+            if (c.call_kind == CFunction or c.call_kind == CMethod) and c.fn_sym.ret.kind == KFn
+                c.forwards_env = true
+                f.ret_forwards.push(c.fn_sym)
+                for a in c.ordered
+                    if a != null and a.ty.kind == KFn and not keepable(a) and not is_value_param(a, f)
+                        fail(a.pos, "the function value this call gives is returned, and it may keep this argument, which may reach variables of this function that end when it returns")
+                return
+        ETernary
+            let t = e as *TernaryExpr
+            check_returned_fn(t.then, f)
+            check_returned_fn(t.otherwise, f)
+            return
+        EMatch
+            let m = e as *MatchExpr
+            for a in m.arms
+                check_returned_fn(a.value, f)
+            if m.else_value != null
+                check_returned_fn(m.else_value, f)
+            return
+        EName
+            if is_value_param(e, f): return
+    if not keepable(e)
+        fail(e.pos, "a returned function value is a lambda written in the return statement, a call that gives one, a parameter, or one that reaches no variables; this one may reach variables of this function, which end when it returns")
+
+# Whether e names a parameter of f that is not a ref: a function value its caller gave, which
+# reaches only what the caller can reach.
+fn is_value_param(e: *Expr, f: *FnSym) -> bool
+    if e.kind != EName: return false
+    let n = e as *NameExpr
+    if n.name_kind != NLocal: return false
+    let l = n.target as *LocalSym
+    if not l.is_param or l.is_ref: return false
+    for p in f.params
+        if p == l: return true
+    return false
+
+# The size and alignment of the copies a returned lambda keeps, laid out as C lays out the struct
+# the emitter writes for them, one field per captured variable in capture order.
+fn kept_layout(lam: *LambdaExpr) -> (i64, i64)
+    var size: i64 = 0
+    var align: i64 = 1
+    for c in lam.captures
+        if has_extern(c.ty)
+            fail(lam.pos, cat(["this lambda is returned, so it keeps a copy of '", c.name, "', and the size of ",
+                ty_name(c.ty), " is known only to C; keep a pointer to it instead"]))
+        let (s, a) = size_of(c.ty)
+        size = (size + a - 1) / a * a + s
+        if a > align
+            align = a
+    return (size + align - 1) / align * align, align
+
+# The storage each function that returns a function value needs: the largest of its returned
+# lambdas' copies and of the storage of the calls it returns, repeated until no function's grows,
+# since functions may return each other's values.
+fn size_returned_storage()
+    for f in ck.fn_returners
+        for p in f.ret_lambdas
+            let (s, a) = kept_layout(p as *LambdaExpr)
+            f.ret_env_size = max(f.ret_env_size, s)
+            f.ret_env_align = max(f.ret_env_align, a)
+    var changed = true
+    while changed
+        changed = false
+        for f in ck.fn_returners
+            for g in f.ret_forwards
+                if g.ret_env_size > f.ret_env_size or g.ret_env_align > f.ret_env_align
+                    f.ret_env_size = max(f.ret_env_size, g.ret_env_size)
+                    f.ret_env_align = max(f.ret_env_align, g.ret_env_align)
+                    changed = true

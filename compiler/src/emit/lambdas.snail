@@ -21,6 +21,7 @@ use emit/expressions
 # The pointer a by-reference local holds. Inside a lambda that captures the local, the pointer is
 # read from the environment.
 fn ref_pointer(r: *LocalSym) -> str
+    if em.kept.has_id(r as u64): return cat3("(&sn_env->", r.cname, ")")
     return em.reached.has_id(r as u64) ? cat2("sn_env->", r.cname) : r.cname
 
 # A named function as a function value: its thunk, with no environment.
@@ -64,6 +65,11 @@ fn function_thunk(f: *FnSym) -> str
     names.free_all()
     return thunk
 
+# The value a returned lambda copies for the captured variable c, read in the function returning it.
+fn kept_source(c: *LocalSym) -> str
+    if c.is_ref: return cat3("(*", c.cname, ")")
+    return c.cname
+
 fn fn_has_param(f: *FnSym, sym: *LocalSym) -> bool
     for p in f.params
         if p == sym: return true
@@ -98,6 +104,8 @@ fn em_lambda(lam: *LambdaExpr) -> str
     for c in lam.captures
         if em.reached.has_id(c as u64)
             inits.push(cat2("sn_env->", c.cname))
+        elif em.kept.has_id(c as u64)
+            inits.push(cat3("(&sn_env->", c.cname, ")"))
         elif c.is_ref
             inits.push(c.cname)
         elif c.ty.kind == KArray and em.fn_sym != null and fn_has_param(em.fn_sym, c)
@@ -107,12 +115,17 @@ fn em_lambda(lam: *LambdaExpr) -> str
 
     # Inside the body, captured variables are read through sn_env, except self, which is copied
     # into a local of its own.
+    # A returned lambda reads its own copies, by value, instead.
     let saved = em.reached
+    let saved_kept = em.kept
     let reached = take(sizeof(Map)) as *Map
+    let kept = take(sizeof(Map)) as *Map
     for c in lam.captures
         if c.name != "self"
-            reached.add_id(c as u64)
+            if lam.by_value: kept.add_id(c as u64)
+            else: reached.add_id(c as u64)
     em.reached = reached
+    em.kept = kept
     var body = ""
     if lam.assign != null
         # A body that is an assignment is written as a statement into a buffer of its own. That
@@ -135,14 +148,21 @@ fn em_lambda(lam: *LambdaExpr) -> str
     else
         body = em_expr(lam.body, ft.ret == ty_void ? null : ft.ret)
     em.reached = saved
+    em.kept = saved_kept
 
     # The environment struct, then the function.
     var text: Text
     if lam.captures.len > 0
         text.add(cat3("struct ", env_name, "\n{{\n"))
         for c in lam.captures
-            text.add(cat3("    ", c_decl(ptr_of(c.ty), c.cname), ";\n"))
+            text.add(cat3("    ", c_decl(lam.by_value ? c.ty : ptr_of(c.ty), c.cname), ";\n"))
         text.add("};\n\n")
+        # The caller sizes the storage for a returned lambda's copies from the compiler's layout;
+        # C checks that the struct fits.
+        if lam.by_value
+            let f = em.fn_sym
+            text.add(cat7("_Static_assert(sizeof(struct ", env_name, ") <= ", int_text(f.ret_env_size), " && _Alignof(struct ",
+                env_name, cat3(") <= ", int_text(f.ret_env_align), ", \"the storage for a returned lambda's copies\");\n\n")))
     var parms: Text
     parms.add("void *sn_envp")
     for p in lam.param_syms
@@ -153,7 +173,7 @@ fn em_lambda(lam: *LambdaExpr) -> str
     text.add(lam.captures.len > 0 ? cat3("    struct ", env_name, " *sn_env = sn_envp;\n") : "    (void)sn_envp;\n")
     for c in lam.captures
         if c.name == "self"
-            text.add(cat3("    ", c_decl(c.ty, "self"), " = *sn_env->self;\n"))
+            text.add(cat4("    ", c_decl(c.ty, "self"), lam.by_value ? " = sn_env->self" : " = *sn_env->self", ";\n"))
             break
     if lam.temp_text
         # The body makes interpolated text as a value, released when the body has run; the
@@ -174,9 +194,20 @@ fn em_lambda(lam: *LambdaExpr) -> str
         em.lambdas.add(text.view())
     text.free_all()
 
-    # The function value: the function, and the environment as a compound literal on the stack.
+    # The function value: the function, and the environment as a compound literal on the stack, or,
+    # for a returned lambda, its copies written into the storage the caller gave.
     var r = ""
-    if lam.captures.len == 0
+    if lam.by_value and lam.captures.len > 0
+        var b: Text
+        b.add(cat5("({{ struct ", env_name, " *sn_kept = (struct ", env_name, " *)sn_ret_env; "))
+        for c in lam.captures
+            let from = kept_source(c)
+            if c.ty.kind == KArray: b.add(cat7("memcpy(sn_kept->", c.cname, ", ", from, ", sizeof(sn_kept->", c.cname, ")); "))
+            else: b.add(cat5("sn_kept->", c.cname, " = ", from, "; "))
+        b.add(cat5("((", c_type(lam.ty), "){{ ", name, ", sn_kept }); })"))
+        r = b.done()
+        b.free_all()
+    elif lam.captures.len == 0
         r = cat5("((", c_type(lam.ty), "){{ ", name, ", 0 })")
     else
         r = cat9("((", c_type(lam.ty), "){{ ", name, ", &(struct ", env_name, "){{ ", join_list(", ", &inits), " } })")

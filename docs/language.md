@@ -250,8 +250,41 @@ A function value may be stored in a field, global, array item, list item or `var
 captures no variables, so it can never outlive what it refers to: a function's name, `null`, a
 lambda using only its parameters, or a value read from another such place. A struct constant may
 hold function names. Inside a method, a field holding a function value is called directly. Function
-values cannot be returned or placed in tuples. A parameter may default to `null` and be compared
-with it.
+values cannot be placed in tuples. A parameter may default to `null` and be compared with it.
+
+#### Returning function values
+
+```snail
+fn adder(n: int) -> fn(int) -> int
+    return |x| x + n                    # keeps a copy of n
+
+fn by_key[T, K](key: fn(T) -> K) -> fn(T, T) -> bool
+    return |a, b| key(a) < key(b)
+
+fn descending[T](less: fn(T, T) -> bool) -> fn(T, T) -> bool
+    return |a, b| less(b, a)
+
+let add5 = adder(5)
+print(add5(10))                         # 15
+players.sort(descending(by_key(|p| p.score)))
+```
+
+- A named function or method may return a function value. A lambda written in its return
+  statement keeps a copy of each variable it captures, made as it returns, so `n` above may
+  change or end afterwards. Captured `self` is copied as the pointer it is; a `ref` parameter's
+  value is copied. A copy that the lambda changes stays changed for later calls of that value.
+- The copies live in storage on the caller's stack, which every call passes for them and which
+  lasts until the end of the caller's block, as a capturing lambda's variables do. Nothing is
+  allocated. So the value a call gives may be called (`adder(1)(2)`), kept in a `let`, passed to a
+  parameter or returned again, but not stored in a field, global, array, list or `var`.
+- A function returns a lambda written in the return statement, a call of a function that returns
+  a function value (which then uses the returning function's own storage), a parameter, or a
+  value that reaches no variables. Returning a local that holds a lambda is an error, as the
+  lambda would reach the function's variables after they end. For the same reason a returned
+  lambda cannot keep a copy of a local holding a capturing function value, and a returned call
+  cannot be given one.
+- Function types and lambdas cannot give function values (`fn(int) -> fn(int) -> int` is an
+  error), as a call through a function value could not know how much storage to give.
 
 ## Operators
 
