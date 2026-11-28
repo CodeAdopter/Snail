@@ -34,6 +34,14 @@ struct LspProject
     index: Text         # the R, S and I lines of the last analysis that checked
     reported: Text      # the paths given diagnostics by the last analysis, one per line
     analyzed: bool
+    program: Text       # the lines of an analysis of every file of the program (lsp_program_index)
+    program_ok: bool    # program holds an analysis that checked and no document changed since
+    program_at: f64     # when that analysis ran, from now_ms
+
+# How long an analysis of every file of a program answers later requests, in milliseconds: long
+# enough for the requests a symbol search sends while its query is typed, short enough that a file
+# changed outside the editor is soon read again.
+const ProgramIndexMs = 2000.0
 
 var lsp_docs: [..]*LspDoc
 var lsp_projects: [..]*LspProject
@@ -502,6 +510,9 @@ fn lsp_run_analysis(p: *LspProject)
         snc_free(errors)
 
 fn lsp_analyze(p: *LspProject)
+    # A document changed, so no program's index of all its files is current.
+    for q in lsp_projects
+        q.program_ok = false
     lsp_input.clear()
     for d in lsp_docs
         if d.open: lsp_add_file(d.path.view(), d.text.view())
@@ -664,6 +675,22 @@ fn lsp_definition(id: str, params: str)
     lsp_out.ch('}')
     lsp_end_result()
 
+# The lines of an analysis of every file of the project's program but a library's (an A line), as
+# references and workspace symbols need, or "" when the program does not check. An analysis that
+# checked is reused for ProgramIndexMs, unless a document changes before.
+fn lsp_program_index(p: *LspProject) -> str
+    if p.program_ok and now_ms() - p.program_at < ProgramIndexMs: return p.program.view()
+    lsp_input.clear()
+    lsp_input.add("A\n")
+    for doc in lsp_docs
+        if doc.open: lsp_add_file(doc.path.view(), doc.text.view())
+    lsp_run_analysis(p)
+    p.program.clear()
+    p.program_ok = starts_with(lsp_output.view(), "OK")
+    if p.program_ok: p.program.add(lsp_output.view())
+    p.program_at = now_ms()
+    return p.program.view()
+
 # Whether two R lines lead to the same declaration.
 fn lsp_same_declaration(a: str, b: str) -> bool
     return (lsp_field(a, 6) == lsp_field(b, 6) and lsp_field(a, 7) == lsp_field(b, 7) and
@@ -683,8 +710,8 @@ fn lsp_reference_range(r: str)
 
 # Every name that leads to the same declaration as the name at the position, in the files of the
 # program but a library's and in the files the editor has open. The last analysis indexes only the
-# open files, so this runs one of its own that indexes them all (an A line). A program that does
-# not check has no complete index, so its last one, of the open files, answers instead.
+# open files, so this takes the index of them all (lsp_program_index). A program that does not
+# check has no complete index, so its last one, of the open files, answers instead.
 fn lsp_references(id: str, params: str)
     let r = lsp_reference_at(params)
     if r.len == 0 or lsp_field(r, 5).len == 0 or lsp_field_int(r, 6) < 1
@@ -692,12 +719,8 @@ fn lsp_references(id: str, params: str)
         return
     let (d, p) = lsp_request_doc(params)
     let declaration = lsp_json_member2(params, "context", "includeDeclaration") != "false"
-    lsp_input.clear()
-    lsp_input.add("A\n")
-    for doc in lsp_docs
-        if doc.open: lsp_add_file(doc.path.view(), doc.text.view())
-    lsp_run_analysis(p)
-    let index = starts_with(lsp_output.view(), "OK") ? lsp_output.view() : p.index.view()
+    let program = lsp_program_index(p)
+    let index = program.len > 0 ? program : p.index.view()
     lsp_begin_result(id)
     lsp_out.ch('[')
     var first = true
@@ -726,8 +749,8 @@ fn lsp_references(id: str, params: str)
 
 # The declarations whose names hold the query, ignoring case, as editors' symbol searches match;
 # an empty query matches every name. They come from every project of the open documents: each
-# project's program files but a library's, indexed by an analysis of their own (an A line). A
-# member's container is the declaration its parent_line names.
+# project's program files but a library's (lsp_program_index). A member's container is the
+# declaration its parent_line names.
 fn lsp_workspace_symbols(id: str, params: str)
     var query: Text
     lsp_json_decode(lsp_json_member(params, "query"), &query)
@@ -738,13 +761,7 @@ fn lsp_workspace_symbols(id: str, params: str)
     for d in lsp_docs
         if not d.open or lsp_project_listed(&done, d.project): continue
         done.push(d.project)
-        lsp_input.clear()
-        lsp_input.add("A\n")
-        for doc in lsp_docs
-            if doc.open: lsp_add_file(doc.path.view(), doc.text.view())
-        lsp_run_analysis(d.project)
-        let index = lsp_output.view()
-        if not starts_with(index, "OK"): continue
+        let index = lsp_program_index(d.project)
         var at: i64 = 0
         loop
             let (s, found) = lsp_next_record(index, &at, 'S')
