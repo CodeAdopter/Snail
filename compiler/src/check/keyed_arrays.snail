@@ -1,0 +1,75 @@
+# Keyed array literals: [Spire: 9.0, Arrow: 4.0, else: 0.0] gives an enum-indexed array by naming
+# each item's member, so a table stays right when the enum's members are added or reordered.
+
+use base/error
+use check/types
+use check/type_interning
+use check/symbols
+use syntax/ast_exprs
+use check/scopes
+use check/relations
+use check/constants
+use check/lifetimes
+
+fn is_keyed(arr: *ListExpr) -> bool
+    return arr.keys.len > 0 or arr.rest != null
+
+# Each key names a member of the array's enum at most once, and else gives every member left out;
+# without else, every member must be named. The items are put in the members' order, which is the
+# order they are evaluated in, so the rest of the compiler sees a plain array literal. The keys
+# stay for the language server.
+fn check_keyed_array(arr: *ListExpr, expected: *Ty, scope: *Scope)
+    if expected == null or expected.kind != KArray or (expected as *ArrayTy).by == null
+        fail(arr.pos, cat(["a keyed array gives an array indexed by an enum, so it needs that type, ",
+            "as in const Cost: [Tower]f32 = [Spire: 9.0, else: 0.0]"]))
+    let at = expected as *ArrayTy
+    let et = at.by
+    let n = at.length
+    let ordered = take(n * sizeof(*Expr) + 8) as **Expr
+    for i, key in arr.keys
+        check_expr(key, scope, et as *Ty)
+        if key.ty != et as *Ty or not is_comptime(key)
+            fail(key.pos, cat(["a key names a member of ", et.type_name, ", not ", ty_name(key.ty)]))
+        let index = eval_required(key, scope).bits
+        if ordered[index] != null
+            fail(key.pos, cat([et.type_name, ".", et.members[index].name, " is given twice"]))
+        let item = arr.items[i]
+        check_expr(item, scope, at.elem)
+        require_assignable(item, at.elem)
+        ordered[index] = item
+    if arr.rest != null
+        check_expr(arr.rest, scope, at.elem)
+        require_assignable(arr.rest, at.elem)
+        if not is_fixed_value(arr.rest)
+            fail(arr.rest.pos, cat(["else: fills each member not named with this value, so it must be a constant, a ",
+                "plain string or a literal of them; name a const for it, or give each member its own value"]))
+    for i in 0..n
+        if ordered[i] != null: continue
+        if arr.rest == null
+            fail(arr.pos, cat([et.type_name, ".", et.members[i].name, " has no value; name it, or end with else: value"]))
+        ordered[i] = arr.rest
+    if at.elem.kind == KFn
+        for i in 0..n
+            require_keepable(ordered[i])
+    arr.items = ordered[0..n]
+    arr.ty = array_of(at.elem, n, null)
+
+# Whether e may be written once for each item it fills: a value known at compile time, null, a
+# plain string, a constant's name, or a struct, tuple or array literal of these. None of these has
+# an effect, so writing one several times is the same as evaluating it once.
+fn is_fixed_value(e: *Expr) -> bool
+    if e.kind == ENull or is_comptime(e): return true
+    match e.kind
+        EStr: return not (e as *StrLit).is_interpolated()
+        EName: return const_sym_of(e) != null
+        ECall
+            let call = e as *CallExpr
+            if call.call_kind != CConstructor or call.base != null: return false
+            for a in call.ordered
+                if a != null and not is_fixed_value(a): return false
+            return true
+        EArray, ETuple
+            for item in (e as *ListExpr).items
+                if not is_fixed_value(item): return false
+            return true
+    return false

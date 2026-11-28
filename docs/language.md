@@ -203,6 +203,12 @@ type Celsius = i32
   indexed by `E`. Arrays copy by value: `let b = a`. A function may return an array; the result
   lasts until the end of its statement, so it may be stored, indexed, iterated or passed, but not
   sliced or pointed into.
+- An `[E]T` literal may name each item's member: `const Cost: [Tower]f32 = [Spire: 9.0,
+  Bomb: 6.5, else: 1.0]`. Members are named at most once, in any order, and a last `else: value`
+  gives every member not named; without it every member must be named, so a member added to the
+  enum is an error until each such table gives it a value, where a plain literal would silently
+  shift. The items are evaluated in the enum's order. The `else` value is used for several items,
+  so it is a constant, a plain string or a literal of them.
 - `[]T` is a slice (pointer and length).
 - `[..]T` is a list that grows as items are pushed. A zeroed list is empty, so lists need no setup
   as locals or fields. Methods: `push(v)`, `pop()`, `add()` (a pointer to a new zeroed item),
