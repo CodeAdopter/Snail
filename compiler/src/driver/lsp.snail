@@ -762,6 +762,8 @@ fn lsp_workspace_symbols(id: str, params: str)
         if not d.open or lsp_project_listed(&done, d.project): continue
         done.push(d.project)
         let index = lsp_program_index(d.project)
+        # The gathered declarations are views into an index, so each index starts them afresh.
+        lsp_tops_file.clear()
         var at: i64 = 0
         loop
             let (s, found) = lsp_next_record(index, &at, 'S')
@@ -796,18 +798,34 @@ fn lsp_project_listed(list: *[..]*LspProject, p: *LspProject) -> bool
         if q == p: return true
     return false
 
+# A top-level declaration of a file, which members name by its line.
+struct LspTop
+    line: i64
+    name: str           # a view into the index; declared names need no unescaping
+
+var lsp_tops: [..]LspTop    # the top-level declarations of lsp_tops_file
+var lsp_tops_file: Text
+
 # The name of the declaration an S line's parent_line names in its file, or "" for a top-level
-# one. The name is a view into the index, unescaped names being plain identifiers.
+# one. The file's top-level declarations are gathered once, when a line of another file comes, so
+# listing a file's symbols reads the index once more rather than once per member.
 fn lsp_container_name(index: str, s: str) -> str
     let parent = lsp_field_int(s, 7)
     if parent == 0: return ""
-    var at: i64 = 0
-    loop
-        let (p, found) = lsp_next_record(index, &at, 'S')
-        if not found: return ""
-        let top_level = lsp_field_int(p, 7) == 0
-        if top_level and lsp_field_int(p, 4) == parent and lsp_same_file(lsp_field(p, 1), lsp_field(s, 1))
-            return lsp_field(p, 3)
+    let path = lsp_field(s, 1)
+    if not lsp_same_file(lsp_tops_file.view(), path)
+        lsp_tops.clear()
+        lsp_tops_file.clear()
+        lsp_tops_file.add(path)
+        var at: i64 = 0
+        loop
+            let (p, found) = lsp_next_record(index, &at, 'S')
+            if not found: break
+            if lsp_field_int(p, 7) == 0 and lsp_same_file(lsp_field(p, 1), path)
+                lsp_tops.push(LspTop(lsp_field_int(p, 4), lsp_field(p, 3)))
+    for t in lsp_tops
+        if t.line == parent: return t.name
+    return ""
 
 # Every name in the document that leads to the same declaration as the name at the position,
 # the declaration's own name included, so the editor can mark them all.
