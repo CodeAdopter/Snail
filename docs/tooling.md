@@ -25,6 +25,12 @@ The *target* is a `.snail` file, or a folder holding a `snail.toml`. Without a t
 uses the `snail.toml` in the current folder or the nearest folder above it. For `run`, options
 for `snailc` come before the program's own arguments; `--` ends them.
 
+A `.snail` file inside the folder of the nearest project's main file is one of that project's
+files: it is built with the project's `libs`, `include`, `libpath`, `link`, `copy` and `dxc`, and
+its `use` paths resolve from the main file's folder, as they do when the main file reaches it. So
+`snailc run main.snail` in a game's folder finds `use game`, and `snailc analyze gw/works.snail`
+finds `use gw/state`. A file elsewhere, such as an example beside a project, is built by itself.
+
 ## Project files
 
 A program's `snail.toml` sits beside its sources. Paths are relative to the file.
@@ -269,9 +275,10 @@ any editor with an LSP client can use it, and the VS Code extension starts it it
 After each change the server runs `snailc analyze` in a child process, with the editor's unsaved
 text on its stdin, so every analysis starts with fresh memory and the server's own memory stays
 flat however long it runs. A project is the nearest `snail.toml` above the file; an open file its
-program does not use yet is analyzed by itself. A file below a `library.toml` that comes first
-belongs to that library: it is analyzed with the library mounted, through the library's file of
-its own name (`game/game.snail`) when it has one. A change that does not check updates the errors
+program does not use yet is analyzed by itself, with its project's libraries as a lone target
+gets them. A file below a `library.toml` that comes first belongs to that library: it is analyzed
+with the library mounted, through the library's file of its own name (`game/game.snail`) when it
+has one. A change that does not check updates the errors
 but keeps the last index, so hover and go to definition keep working while code is typed.
 
 `snailc analyze [target]` prints that analysis as tab-separated lines, for tools; its format is
