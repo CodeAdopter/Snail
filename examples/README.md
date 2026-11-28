@@ -73,6 +73,9 @@ full speed: `snailc run -c release examples/hard/regex.snail`.
 | [compile_time](features/compile_time.snail) | Folded constants, compile-time parameters, `init` blocks, CRC-32 |
 | [defer_and_with](features/defer_and_with.snail) | Clean-up that runs however a block ends |
 | [lambdas](features/lambdas.snail) | Functions as values, lambdas that capture, tables of functions |
+| [generics](features/generics.snail) | One `largest[T]` and one `Shelf[T]` for every type, and functions that return functions |
+| [generators](features/generators.snail) | `yield`: endless Fibonacci numbers, a climbing snail, and chains of sequences |
+| [queries](features/queries/main.snail) | A snail race leaderboard with `where`, `select`, `min_by` and `sorted_by` from `base/seq` |
 | [unions](features/unions.snail) | Tagged unions, and the bits inside a float |
 | [lists_and_slices](features/lists_and_slices.snail) | Arrays, lists and slices, and how copying differs between them |
 | [functions](features/functions.snail) | Defaults, named arguments, `ref`, tuples, methods, `extend` |

@@ -98,7 +98,7 @@ fn main()
   and `row` and `column` are a shift and a mask.
 
 See [docs/language.md](docs/language.md) for the full language, and [examples/](examples/README.md)
-for 44 runnable programs that teach it step by step, from FizzBuzz to a regex engine.
+for 47 runnable programs that teach it step by step, from FizzBuzz to a regex engine.
 
 ## Getting started
 
