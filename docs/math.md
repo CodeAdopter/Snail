@@ -35,7 +35,7 @@ interfaces may change between releases.
 | `curve` | `catmull_rom` (for `f32`, `catmull_rom2`, `catmull_rom3`), `quadratic_bezier`, `cubic_bezier` |
 | `shapes` | `Rect` (`contains`, `overlaps`, `closest`, `center`, `expanded`, `Rect.centered`); `circles_overlap`, `circle_overlaps_rect`, `circle_push` |
 | `grid` | `SpatialGrid`: rebuilt each frame with `clear` and `add(id, pos)`, then `query(center, radius, &found)` and `nearest(center, radius)` find what is close without checking everything |
-| `geometry` | `Aabb` (`empty`, `around`, `grow`, `union`, `contains`, `overlaps`, `transformed` by a `Mat4`), `Plane` (`through`, `distance`), `Ray` (`at`); `ray_plane`, `ray_sphere`, `ray_aabb`, `ray_triangle`, each the distance along the ray to the first hit or -1; `Frustum` from a view projection matrix, with `sees_sphere` and `sees_box` |
+| `geometry` | `Aabb` (`empty`, `around`, `grow`, `union`, `contains`, `overlaps`, `transformed` by a `Mat4`), `Plane` (`through`, `distance`), `Ray` (`at`, and `Ray.from_screen(view_projection, point, size)`, the ray under the mouse); `ray_plane`, `ray_sphere`, `ray_aabb`, `ray_triangle`, each the distance along the ray to the first hit or -1; `Frustum` from a view projection matrix, with `sees_sphere` and `sees_box` |
 | `vec2d` | `Vec2d`, a 2D vector in `f64` for sums `f32` would round away: `+ - *`, `dot`, `cross`, `length`, `normalized`, `single` (to `Vec2`) |
 | `fft` | `FftPlan`: a complex FFT of a power-of-two size in `f64`, `forward` and `inverse` in place, its sines worked out once in `init` |
 
