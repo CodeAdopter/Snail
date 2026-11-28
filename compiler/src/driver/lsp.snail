@@ -9,9 +9,10 @@
 # into the arena, so its memory stays bounded however long it runs.
 #
 # From each project's last analysis it publishes diagnostics and answers hover, go to definition,
-# document highlights, document symbols and inlay hints. An analysis that does not check updates the diagnostics but
-# keeps the previous index, so hover and go to definition keep working while code is being typed.
-# Completion and parameter hints run analyses of their own (driver/lsp_completion.snail).
+# document highlights, document symbols and inlay hints. An analysis that does not check updates
+# the diagnostics but keeps the previous index, so hover and go to definition keep working while
+# code is being typed. References, completion and parameter hints run analyses of their own
+# (completion and parameter hints in driver/lsp_completion.snail).
 
 use base/mem
 use base/text
@@ -674,6 +675,50 @@ fn lsp_reference_range(r: str)
     let c = lsp_field_int(r, 3) - 1
     lsp_json_range(&lsp_out, l, c, l, c + lsp_field_int(r, 4))
 
+# Every name that leads to the same declaration as the name at the position, in the files of the
+# program but a library's and in the files the editor has open. The last analysis indexes only the
+# open files, so this runs one of its own that indexes them all (an A line). A program that does
+# not check has no complete index, so its last one, of the open files, answers instead.
+fn lsp_references(id: str, params: str)
+    let r = lsp_reference_at(params)
+    if r.len == 0 or lsp_field(r, 5).len == 0 or lsp_field_int(r, 6) < 1
+        lsp_reply_null(id)
+        return
+    let (d, p) = lsp_request_doc(params)
+    let declaration = lsp_json_member2(params, "context", "includeDeclaration") != "false"
+    lsp_input.clear()
+    lsp_input.add("A\n")
+    for doc in lsp_docs
+        if doc.open: lsp_add_file(doc.path.view(), doc.text.view())
+    lsp_run_analysis(p)
+    let index = starts_with(lsp_output.view(), "OK") ? lsp_output.view() : p.index.view()
+    lsp_begin_result(id)
+    lsp_out.ch('[')
+    var first = true
+    var last = ""
+    var at: i64 = 0
+    loop
+        let (other, found) = lsp_next_record(index, &at, 'R')
+        if not found: break
+        if not lsp_same_declaration(r, other): continue
+        # The name and its position, which the walk can give twice.
+        let place = other[0..other.len - lsp_field(other, 8).len]
+        if place == last: continue
+        last = place
+        let is_declaration = (lsp_field(other, 2) == lsp_field(other, 6) and lsp_field(other, 3) == lsp_field(other, 7)
+            and lsp_same_file(lsp_field(other, 1), lsp_field(other, 5)))
+        if is_declaration and not declaration: continue
+        if not first
+            lsp_out.ch(',')
+        first = false
+        lsp_out.add("{{\"uri\":")
+        lsp_json_text(&lsp_out, lsp_path_uri(lsp_field(other, 1)))
+        lsp_out.add(",\"range\":")
+        lsp_reference_range(other)
+        lsp_out.ch('}')
+    lsp_out.ch(']')
+    lsp_end_result()
+
 # Every name in the document that leads to the same declaration as the name at the position,
 # the declaration's own name included, so the editor can mark them all.
 fn lsp_document_highlight(id: str, params: str)
@@ -792,7 +837,7 @@ fn lsp_initialize(id: str)
     lsp_begin_result(id)
     lsp_out.add("{{\"capabilities\":{{\"textDocumentSync\":{{\"openClose\":true,\"change\":1,\"save\":{{\"includeText\":false}}}},")
     lsp_out.add("\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"inlayHintProvider\":true,")
-    lsp_out.add("\"documentHighlightProvider\":true,")
+    lsp_out.add("\"documentHighlightProvider\":true,\"referencesProvider\":true,")
     lsp_out.add("\"completionProvider\":{{\"triggerCharacters\":[\".\"]}},")
     lsp_out.add("\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}}}},")
     lsp_out.add("\"serverInfo\":{{\"name\":\"snailc\",\"version\":")
@@ -839,6 +884,7 @@ fn lsp_handle(message: str) -> bool
     elif method == "textDocument/hover": lsp_hover(id, params)
     elif method == "textDocument/definition": lsp_definition(id, params)
     elif method == "textDocument/documentHighlight": lsp_document_highlight(id, params)
+    elif method == "textDocument/references": lsp_references(id, params)
     elif method == "textDocument/documentSymbol": lsp_document_symbols(id, params)
     elif method == "textDocument/inlayHint": lsp_inlay_hints(id, params)
     elif method == "textDocument/completion": lsp_completion(id, params)

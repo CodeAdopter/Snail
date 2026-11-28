@@ -260,10 +260,12 @@ any editor with an LSP client can use it, and the VS Code extension starts it it
   structs their size, alignment and offset.
 - **Go to definition**, **highlights** of every use in the file of the name under the cursor,
   the **outline** (structs with their fields and methods, enums with their members) and **inlay
-  hints** that show each struct's size after its name. A built-in function
-  leads to its row in [builtins.md](builtins.md) or [gpu.md](gpu.md), whose signature and notes
-  hover, completion and parameter hints show; an installed `snailc` keeps the documentation in
-  `share/snail/docs`.
+  hints** that show each struct's size after its name. A built-in function leads to its row in
+  [builtins.md](builtins.md) or [gpu.md](gpu.md), whose signature and notes hover, completion and
+  parameter hints show; an installed `snailc` keeps the documentation in `share/snail/docs`.
+- **References**: every use of the name under the cursor, in the program's files and the files
+  open in the editor, found by an analysis of their own that indexes all of them; library files
+  are left out.
 - **Completion**: after a dot, the fields and methods of the value's type (or the members and
   static functions of a type named before it); elsewhere, the locals in scope, the fields and
   methods of the method's struct, and every function, type, global, constant and built-in. Each
