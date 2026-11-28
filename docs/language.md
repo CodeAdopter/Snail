@@ -283,9 +283,10 @@ The generated C is always fully parenthesized.
   `node.next ?? &sentinel` and `f ?? default_handler` cost one test.
 - A float constant takes the type of the float it meets, so `f32` code stays `f32`: with `a: f32`,
   `a * 2.0` and `clamp(a, 0.0, 1.0)` are `f32` and written as `2.0f` in the C. Mixed with an
-  integer, a float constant is `f64`, unless the result is combined with an `f32` (or `f16` or
-  `bf16`) or used where one is expected: with `i: int`, `a * (i + 0.5)`, `let x: f32 = i / 4.0`
-  and an `f32` argument `i * 0.25` all compute in `f32`, rather than in `f64` converted back.
+  integer, a float constant is `f64`, unless the result is combined with an `f32` or used where
+  one is expected: with `i: int`, `a * (i + 0.5)`, `let x: f32 = i / 4.0` and an `f32` argument
+  `i * 0.25` all compute in `f32`, rather than in `f64` converted back. Next to `f16` or `bf16`
+  it stays `f64`, which holds integers those types cannot.
 
 ### Operator functions
 
