@@ -122,11 +122,12 @@ grade mid, kinds 3, Coin
 
 Each of these is a compile error or a wrong value that costs a build cycle.
 
-- **One namespace.** Every top-level name of every file and library is global, and two
-  declarations of a name are an error. `use path/file` only loads a file, once however many files
-  name it, so each file may `use` what it needs. Give a project's names a word of their own
-  (`board_draw`, not `draw`) when a library might have them. Enum members are not global: two
-  enums may both have `South`, written bare where the type is clear and `Heading.South` elsewhere.
+- **One namespace, unless `private`.** Every public top-level name of every file and library is
+  global, and two declarations of one are an error. Mark a file's helpers `private fn`,
+  `private struct`, `private const` and so on: they are seen only in their file and never clash.
+  `use path/file` only loads a file, once however many files name it, so each file may `use` what
+  it needs. Enum members are not global: two enums may both have `South`, written bare where the
+  type is clear and `Heading.South` elsewhere.
 - **Built-in names are reserved.** No function of yours may be called `print`, `min`, `max`,
   `abs`, `clamp`, `alloc`, `free`, `copy`, `zero`, `exit`, `format`, `spawn`, `join`, `lock`,
   `unlock`, `sqrt` and the other math names. A method may use one, but then hides the built-in

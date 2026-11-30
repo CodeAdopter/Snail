@@ -51,14 +51,15 @@ fn display_method(t: *Ty) -> *FnSym
         if f.decl != null and (f.decl as *Decl).has_attr("display"): return f
     return null
 
+# Fails when the key, a name or a private name@file, is taken already.
 fn check_free_name(name: str, pos: Pos)
     if ck.functions.has(name) or ck.globals.has(name) or ck.consts.has(name)
-        fail(pos, twice_message(cat3("'", name, "' is declared twice"), first_free_declaration(name)))
+        fail(pos, twice_message(cat3("'", key_name(name), "' is declared twice"), first_free_declaration(name)))
     if ck.struct_templates.has(name)
-        fail(pos, twice_message(cat3("'", name, "' is already a type"), struct_template(name).decl.pos))
+        fail(pos, twice_message(cat3("'", key_name(name), "' is already a type"), struct_template(name).decl.pos))
     if ck.types.has(name)
-        let t = named_type(name)
-        fail(pos, twice_message(cat3("'", name, "' is already a type"), t.decl != null ? t.decl.pos : Pos()))
+        let t = ck.types.get(name) as *NamedTy
+        fail(pos, twice_message(cat3("'", key_name(name), "' is already a type"), t.decl != null ? t.decl.pos : Pos()))
 
 # The declaration of a function, global or constant of this name, or a zero Pos for one the
 # compiler declares itself.
@@ -200,7 +201,7 @@ fn resolve_distinct_attrs(dt: *DistinctTy)
         if bits.args.len != 1 or bits.args[0].kind != EName
             fail(decl.pos, "@bits takes the type of the bit positions, as in @bits(Index)")
         let name = (bits.args[0] as *NameExpr).name
-        let index = lookup_type(name)
+        let index = lookup_type(name, bits.args[0].pos.file)
         if index == null: fail(bits.args[0].pos, cat(["unknown type '", name, "'"]))
         if not is_integer_like(index) or index.kind == KPacked
             fail(bits.args[0].pos, cat(["bit positions are integers, enums or distinct integer types, not ",
@@ -243,7 +244,7 @@ fn declare_fn(f: *FnDecl, owner: *NamedTy) -> *FnSym
 # sn_user_main: the generated C main starts the runtime, runs the init blocks, then calls it.
 fn fn_cname(f: *FnDecl, owner: *NamedTy) -> str
     if owner == null
-        return f.is_extern ? f.extern_name : cname_global(f.name == "main" ? "sn_user_main" : f.name)
+        return f.is_extern ? f.extern_name : cname_global(f.name == "main" ? "sn_user_main" : private_cname(f.name, f as *Decl))
     return cname_global(cat([owner.type_name, "_", f.name]))
 
 # Declares a function with no type parameters, or one instance of a generic function, whose type
@@ -309,7 +310,7 @@ fn resolve_type(te: *TypeExpr) -> *Ty
             if name == "ShaderCode": return shader_code_type() as *Ty
             if name == "Dim3": return dim3_type() as *Ty
             if name == "GpuArgs": return gpu_args_type() as *Ty
-            let named = named_type(name)
+            let named = named_type_in(name, te.pos.file)
             if named != null
                 refer_ty(te.pos, named, named.type_name)
                 return named as *Ty
@@ -318,15 +319,15 @@ fn resolve_type(te: *TypeExpr) -> *Ty
             # Inside a generic struct's methods its name alone is the instance being checked.
             let own = env_owner(ck.type_env, name)
             if own != null: return own as *Ty
-            if ck.struct_templates.has(name)
+            if struct_template_in(name, te.pos.file) != null
                 fail(te.pos, cat(["'", name, "' is generic: give its type arguments, as in ", name, "[int]"]))
-            fail(te.pos, cat(["unknown type '", name, "'"]))
+            fail(te.pos, cat(["unknown type '", name, "'", private_note(name)]))
         TGeneric
             let g = te as *GenericTypeExpr
             if g.name == "seq" and struct_template("seq") == null
                 if g.args.len != 1: fail(te.pos, "seq takes one type, the type of its items: seq[int]")
                 return seq_of(no_seq(resolve_type(g.args[0]), te.pos, "the item of another seq"))
-            let tmpl = struct_template(g.name)
+            let tmpl = struct_template_in(g.name, te.pos.file)
             if tmpl == null
                 fail(te.pos, cat(["'", g.name, "' is not a generic struct, so it takes no type arguments"]))
             let args = take(g.args.len * sizeof(*Ty) + 8) as **Ty
@@ -351,7 +352,7 @@ fn resolve_type(te: *TypeExpr) -> *Ty
             # [E]T with E an enum has one element per member and is indexed by E, which requires
             # the members to be numbered 0, 1, 2, ... in declaration order.
             if at.length.kind == EName
-                let by_ty = named_type((at.length as *NameExpr).name)
+                let by_ty = named_type_in((at.length as *NameExpr).name, at.length.pos.file)
                 if by_ty != null and by_ty.kind == KEnum
                     let by = by_ty as *EnumTy
                     if by.members.len == 0

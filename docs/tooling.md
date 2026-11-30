@@ -245,7 +245,8 @@ a terminal the error, the gutter and the carets are colored; output to a pipe or
 - `snailc uses` lists the `use` lines each file should add or remove, judged by what it refers to.
   `snailc uses <library>` checks every file in a library. Both exit 1 when a line should change.
 - `snailc names <library> [programs...]` reports every global name declared twice across a
-  library and the programs using it. Enum members may share names with each other and with types.
+  library and the programs using it. Enum members may share names with each other and with types,
+  and `private` declarations are seen only in their own file, so they never clash.
 - `snailc bind` is described in [c-interop.md](c-interop.md).
 
 ## Editor support

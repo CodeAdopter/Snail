@@ -62,7 +62,11 @@ refer to each other in any order:
    field's length, takes a field by `ref` or address, or calls such a method on itself or a field.
 
 The checker resolves every name and type and records the results in the syntax tree, which the
-emitter reads. It also folds constants and runs functions whose body is a single `return` when
+emitter reads. A `private` declaration is filed under `name@file` (`check/private_names.snail`).
+Each name is looked up in the file its position is in, that file's private declaration first,
+so a generic body or a default argument resolves where it is written. A private declaration's C
+name carries a hash of its library and its path below its root, so it is the same on every
+machine. It also folds constants and runs functions whose body is a single `return` when
 their arguments are constant (`check/eval.snail`).
 
 A function with compile-time parameters is checked once, with those parameters treated as typed

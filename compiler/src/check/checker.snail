@@ -17,13 +17,16 @@ use syntax/ast_decls
 use driver/options
 use gpu/shader_keys
 use check/self_writes
+use check/private_names
 
 struct Checker
     files: [..]*SourceFile
+    # The maps from names hold a private declaration under name@file (check/private_names.snail).
     types: Map                  # name -> *NamedTy
     functions: Map              # name -> *FnSym
     globals: Map                # name -> *GlobalSym
     consts: Map                 # name -> *ConstSym
+    private_names: Map          # name set: the names some file declares private
     inits: [..]*FnSym           # init blocks, in declaration order
     global_order: [..]*GlobalSym
     const_order: [..]*ConstSym
@@ -168,11 +171,12 @@ fn check_program()
     for file in ck.files
         for decl in file.decls
             if not decl.is_type(): continue
-            if ck.types.has(decl.name) or prim_by_name.has(decl.name) or ck.struct_templates.has(decl.name)
-                let first = named_type(decl.name)
+            let key = declared_key(decl.name, decl)
+            if ck.types.has(key) or prim_by_name.has(decl.name) or ck.struct_templates.has(key)
+                let first = ck.types.get(key) as *NamedTy
                 var at = first != null and first.decl != null ? first.decl.pos : Pos()
-                if first == null and ck.struct_templates.has(decl.name)
-                    at = struct_template(decl.name).decl.pos
+                if first == null and ck.struct_templates.has(key)
+                    at = (ck.struct_templates.get(key) as *StructTemplate).decl.pos
                 fail(decl.pos, twice_message(cat3("type '", decl.name, "' is declared twice"), at))
             # A generic struct is a template: each list of type arguments makes a type of its own.
             if decl.kind == DStruct and (decl as *StructDecl).tparams.len > 0
@@ -199,23 +203,25 @@ fn check_program()
                     dt.kind = KDistinct
                     dt.base = ty_u64
                     t = dt as *NamedTy
-            t.type_name = decl.name
+            t.type_name = private_cname(decl.name, decl)
+            if decl.is_private: t.named = decl.name
             t.decl = decl
             (decl as *TypeDecl).ty = t
-            ck.types.set(decl.name, t)
+            ck.types.set(key, t)
 
     # 2. Constant names. Values are resolved on demand, so a constant may use one declared later.
     for file in ck.files
         for decl in file.decls
             if decl.kind != DConst: continue
             let c = decl as *ConstDecl
-            check_free_name(c.name, c.pos)
+            let key = declared_key(c.name, c as *Decl)
+            check_free_name(key, c.pos)
             let sym = take(sizeof(ConstSym)) as *ConstSym
             sym.name = c.name
             sym.decl = c
-            sym.cname = c.is_extern ? c.name : cname_global(c.name)
+            sym.cname = c.is_extern ? c.name : cname_global(private_cname(c.name, c as *Decl))
             c.sym = sym
-            ck.consts.set(c.name, sym)
+            ck.consts.set(key, sym)
             ck.const_order.push(sym)
 
     # 3. Type bodies, by kind. Enums come first because array lengths and packed field widths
@@ -245,13 +251,17 @@ fn check_program()
                 DFn
                     let f = decl as *FnDecl
                     if f.is_operator
+                        if f.is_private: fail(f.pos, "an operator is found by its operands' types, so it cannot be private")
                         declare_operator(f)
                         continue
                     if is_builtin_function(f.name) and not f.is_extern
                         fail(f.pos, cat(["'", f.name, "' is a built-in, a function of that name would hide it everywhere; name it something else"]))
-                    check_free_name(f.name, f.pos)
+                    if f.is_private and f.name == "main"
+                        fail(f.pos, "main is where the program starts, so it cannot be private")
+                    let key = declared_key(f.name, f as *Decl)
+                    check_free_name(key, f.pos)
                     f.sym = declare_fn(f, null)
-                    ck.functions.set(f.name, f.sym)
+                    ck.functions.set(key, f.sym)
                 DStruct, DEnum, DPacked, DDistinct
                     let td = decl as *TypeDecl
                     # A generic struct's methods are declared for each instance.
@@ -267,28 +277,29 @@ fn check_program()
                         continue
                     if ed.tparams.len > 0
                         fail(ed.pos, "only extend seq[T] and extend []T name a type parameter")
-                    let extended = named_type(ed.name)
-                    if extended == null and ck.struct_templates.has(ed.name)
+                    let extended = find_named(&ck.types, ed.name, ed.pos.file) as *NamedTy
+                    if extended == null and find_named(&ck.struct_templates, ed.name, ed.pos.file) != null
                         fail(ed.pos, cat(["'", ed.name, "' is generic: its methods go in its declaration"]))
                     if extended == null or extended.decl == null
-                        fail(ed.pos, cat(["cannot extend '", ed.name, "': it is not a type declared in this program"]))
+                        fail(ed.pos, cat(["cannot extend '", ed.name, "': it is not a type declared in this program", private_note(ed.name)]))
                     refer(ed.pos, extended.decl.pos, true, ed.name)
                     declare_methods(ed.methods, extended, false)
                 DGlobal
                     let g = decl as *GlobalDecl
-                    check_free_name(g.name, g.pos)
+                    let key = declared_key(g.name, g as *Decl)
+                    check_free_name(key, g.pos)
                     let t = g.type != null ? no_seq(resolve_type(g.type), g.pos, "kept in a global") : ty_void
                     let sym = take(sizeof(GlobalSym)) as *GlobalSym
                     sym.name = g.name
                     sym.ty = t
                     sym.decl = g
-                    sym.cname = cname_global(g.name)
+                    sym.cname = cname_global(private_cname(g.name, g as *Decl))
                     sym.is_tuned = ck.options.tune and find_attr(g.attrs, "tune") != null
                     sym.is_shared = find_attr(g.attrs, "shared") != null
                     if sym.is_shared and g.init != null
                         fail(g.pos, "a @shared global starts undefined in every block; give it no value and fill it in the kernel")
                     g.sym = sym
-                    ck.globals.set(g.name, sym)
+                    ck.globals.set(key, sym)
                     # A @shared global exists only in the GPU C, so it is kept out of the program's
                     # own globals.
                     if sym.is_shared

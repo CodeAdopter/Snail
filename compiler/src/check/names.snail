@@ -17,11 +17,12 @@ use check/expressions
 
 # Resolves a bare name. The first match wins, in this order: a local, a field of the method's
 # struct, a member of the expected enum, a constant, a global, a function, a type, a member of
-# exactly one enum, and a built-in function.
+# exactly one enum, and a built-in function. Each declared kind finds the file's private
+# declaration of the name before the public one (check/private_names.snail).
 fn check_name(n: *NameExpr, scope: *Scope, expected: *Ty)
     # The name being typed in an editor asking what may go here (tools/completion.snail).
     if completion_wanted and n.name == CompletionMarker
-        complete_names(scope)
+        complete_names(scope, n.pos.file)
         fail(n.pos, "completion")
     let local = scope.find(n.name)
     if local != null
@@ -54,7 +55,7 @@ fn check_name(n: *NameExpr, scope: *Scope, expected: *Ty)
             refer_ty(n.pos, want as *NamedTy, n.name)
             return
 
-    let c = ck.consts.get(n.name) as *ConstSym
+    let c = find_named(&ck.consts, n.name, n.pos.file) as *ConstSym
     if c != null
         resolve_const(c)
         n.name_kind = NConst
@@ -63,7 +64,7 @@ fn check_name(n: *NameExpr, scope: *Scope, expected: *Ty)
         refer(n.pos, c.decl.pos, true, n.name)
         return
 
-    let g = ck.globals.get(n.name) as *GlobalSym
+    let g = find_named(&ck.globals, n.name, n.pos.file) as *GlobalSym
     if g != null
         if g.ty == ty_void
             fail(n.pos, cat(["'", n.name, "' is used before its type is known; give it a type"]))
@@ -75,7 +76,7 @@ fn check_name(n: *NameExpr, scope: *Scope, expected: *Ty)
 
     # A function named where a function value is expected becomes that value. It must not be
     # extern, must match the signature exactly, and must have no compile-time or ref parameters.
-    var f = ck.functions.get(n.name) as *FnSym
+    var f = find_named(&ck.functions, n.name, n.pos.file) as *FnSym
     # A generic function named as a value is the instance whose types the expected type gives.
     if f != null and f.generic != null and expected != null and expected.kind == KFn
         let inst = instance_for_value(f, expected as *FnTy, n.pos)
@@ -113,7 +114,7 @@ fn check_name(n: *NameExpr, scope: *Scope, expected: *Ty)
         refer_fn(n.pos, f, n.name)
         return
 
-    let t = lookup_type(n.name)
+    let t = lookup_type(n.name, n.pos.file)
     if t != null
         n.name_kind = NType
         n.target = t
@@ -122,7 +123,7 @@ fn check_name(n: *NameExpr, scope: *Scope, expected: *Ty)
             refer_ty(n.pos, t as *NamedTy, n.name)
         return
 
-    let members = enum_members_named(n.name)
+    let members = visible_members(enum_members_named(n.name), n.pos.file)
     if members.len == 1
         let m = members[0]
         n.name_kind = NEnumMember
@@ -145,7 +146,7 @@ fn check_name(n: *NameExpr, scope: *Scope, expected: *Ty)
 
     if n.name == "undefined"
         fail(n.pos, "'undefined' can only start a local variable: var name: T = undefined")
-    fail(n.pos, cat(["unknown name '", n.name, "'"]))
+    fail(n.pos, cat(["unknown name '", n.name, "'", private_note(n.name)]))
 
 fn has_ref_param(f: *FnSym) -> bool
     for p in f.params
@@ -199,8 +200,9 @@ fn enum_members_named(name: str) -> []*EnumMember
     return list.ptr[0..list.len]
 
 # The type a name denotes: a primitive, a built-in struct (ShaderCode, Dim3, GpuArgs), a declared
-# type, or a vector type such as f32x8. Null when the name is not a type.
-fn lookup_type(name: str) -> *Ty
+# type, or a vector type such as f32x8. A name written in file finds its private types first. Null
+# when the name is not a type.
+fn lookup_type(name: str, file: int = 0) -> *Ty
     let bound = env_type(ck.type_env, name)
     if bound != null: return bound
     let own = env_owner(ck.type_env, name)
@@ -210,6 +212,6 @@ fn lookup_type(name: str) -> *Ty
     if name == "ShaderCode": return shader_code_type() as *Ty
     if name == "Dim3": return dim3_type() as *Ty
     if name == "GpuArgs": return gpu_args_type() as *Ty
-    let named = named_type(name)
+    let named = named_type_in(name, file)
     if named != null: return named as *Ty
     return parse_vec(name)

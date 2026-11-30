@@ -29,8 +29,21 @@ files and build options, see [tooling.md](tooling.md). For calling C libraries, 
 - `#` starts a comment that runs to the end of the line.
 - Inside parentheses or brackets an expression may continue on the next line.
 - Each file lists the files it depends on with `use`: `use geometry/vector`. Dependencies are
-  loaded first. All files share one namespace, so names must be unique across a program
+  loaded first. All files share one namespace, so public names must be unique across a program
   (`snailc names` reports clashes; see [tooling.md](tooling.md)).
+- `private` before a top-level `fn`, `struct`, `union`, `enum`, `packed`, `type`, `const` or `var`
+  keeps it to its file: no other file sees it, so two files, or a file and a library, may each
+  have a private `helper` of their own. Inside its file a private name comes before a public one
+  of the same spelling. `private` is not reserved, so it remains usable as a name.
+
+  ```snail
+  private const Step = 4
+  private fn helper(x: int) -> int
+      return x * Step
+
+  fn scaled(x: int) -> int            # public: other files call it
+      return helper(x)
+  ```
 - A `use` path is resolved from the root of the file it is written in: the main file's folder, or
   the root folder of the library the file belongs to. `use math/vec3` reads `math/vec3.snail`
   from that root, wherever the using file sits. When the first segment names a mounted library,
