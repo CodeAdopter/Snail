@@ -24,9 +24,10 @@ Windows only for now. The language is in `snailc guide`, games in `snailc guide 
 4. Every write of a file is a save. A change made in several edits gets a result per edit, and a
    half-written one prints an Error, which is harmless. Write a whole change at once when you can.
 5. `snailc hot shot` saves a picture of the game's next frame and prints its path: look at it to
-   see what the change did. `snailc hot shot path.png` saves it there. A lib/game program can be
-   played too: `snailc hot send "press Space"`, `"hold Right 30"` (frames) or `"click 400 300"`
-   (drawing coordinates); then take a shot to see what happened.
+   see what the change did. `snailc hot shot path.png` saves it there. The game can be played too:
+   `snailc hot send "press Space"`, `"hold Right 30"` (frames) or `"click 400 300"`; then take a
+   shot to see what happened. A lib/engine game also takes its remote's commands, such as `"pause"`,
+   `"step 1"`, `"speed 0.5"` or `"set name value"` for a knob.
 6. `snailc hot reset` starts the program over in the same window, and `snailc hot status` prints
    the session's last lines again. Each takes the program as `run` does, or the current project.
 7. The session ends when the program does: when the window is closed or the program's process is
@@ -105,7 +106,7 @@ session's lines, which start with a right-aligned word; give your own prints a p
   keep it in a `@keep` global.
 - `snailc hot send <message>` reaches the program's own code: `hot_message()` gives the message at
   the next frame and `hot_reply(text)` answers it, so a game can take commands of its own, such as
-  a level to load. lib/game and lib/engine take `shot <file.png>`.
+  a level to load. lib/game and lib/engine take `shot <file.png>`, `press`, `hold` and `click`.
 
 ```snail
 fn main()

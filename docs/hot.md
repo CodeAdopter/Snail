@@ -64,9 +64,11 @@ changes, as [tooling.md](tooling.md) shows from the outside. The parts:
 - **Messages to the program.** `snailc hot send <message>` reaches the program's own code, which
   takes it with the built-in `hot_message()` at its next hot point and answers with `hot_reply()`.
   lib/game's `Window.frame` and lib/engine's `App.frame` take `shot <file.png>`, which is how
-  `snailc hot shot` works. lib/game also plays input: `press Space` presses a key for one frame,
-  `hold Right 30` holds one for 30 frames, and `click 400 300` clicks there, so an agent can play
-  what it built. A game can take messages of its own, such as a level to load.
+  `snailc hot shot` works. Both play input too: `press Space` presses a key for one frame, `hold
+  Right 30` holds one for 30 frames, and `click 400 300` clicks there, so an agent can play what it
+  built. lib/engine runs any other message as a command of its remote: `pause`, `step 1`, `speed
+  0.5`, and `get` and `set` of a knob, a value the game named to tune while it runs. A lib/game
+  program can take messages of its own, such as a level to load.
 - **Resources through a reset.** A function marked `@on_reset` runs first in a reset, to close what
   the old state opened, such as a file, a database or a thread, before the program starts over.
 
@@ -174,8 +176,7 @@ global keeps them for the program starting over.
 
 ## Next
 
-1. **Driving the game from outside.** lib/engine taking the input messages lib/game takes, through
-   its remote's input recording, and a starter that opens a hot window of an empty scene.
+1. **A starter** that opens a hot window of an empty scene for an agent to build into.
 2. **Large programs at the speed of small ones.** A compile server stays running with the program
    checked. On a change it parses the changed files again, and when only function bodies changed
    it checks and emits just those. It records which functions folded which constant, one-line

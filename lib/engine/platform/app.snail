@@ -6,6 +6,7 @@ use platform/recorder
 use audio/output
 use platform/args
 use platform/remote
+use core/text
 
 # The window, the GPU device that draws into it, the player's input and the clock. A game opens
 # one and calls frame at the top of every frame until it gives false. F11 switches the window to
@@ -42,6 +43,7 @@ struct App
     timed_from_ns: i64
     timed_from_frame: u64
     remote: Remote
+    played: Played              # input a hot session's message plays (take_message)
     hold_close: bool
     close_asked: bool
     fullscreen_on_f11: bool = true
@@ -99,9 +101,16 @@ struct App
 
     # Answers a message snailc hot sent while the program runs (docs/hot.md): "shot <file.png>" asks
     # for a picture of this frame at that path, written as the frame ends.
+    # "press Space" presses a key for one frame, "hold Right 30" holds one for 30 frames and
+    # "click 400 300" clicks there, in window pixels: input the game reads as the player's, and a
+    # recording keeps. Any other message is a command for the remote (platform/remote.snail): pause,
+    # play, step, speed, set and get a knob, or one the game takes from remote.next.
     fn take_message(message: str)
-        if message.len > 5 and message[0..5] == "shot "
-            let path = message[5..message.len]
+        var words: [4]str
+        let count = min(split_words(message, words[0..4]), 4)
+        let w = words[0..count]
+        if count >= 2 and w[0] == "shot"
+            let path = trim(message[4..message.len])
             if path.len >= shot_name.len
                 hot_reply("error the path is too long")
                 return
@@ -109,7 +118,46 @@ struct App
             shot_pending = true
             hot_reply("shot {path}")
             return
-        hot_reply("error an App takes \"shot <file.png>\", not \"{message}\"")
+        if count >= 2 and (w[0] == "press" or w[0] == "hold")
+            var key = -1
+            for k in Key
+                if "{k}" == w[1]: key = k as int
+            if key < 0
+                hot_reply("error there is no key named {w[1]}; keys are named as Key's members, such as Space or A")
+                return
+            let frames = w[0] == "press" ? 1 : max(1, word_number(w, 2, 1.0) as int)
+            played.key = key
+            played.frames = frames
+            hot_reply("{w[0]} {w[1]} for {frames} frame(s)")
+            return
+        if count >= 3 and w[0] == "click"
+            played.x = word_number(w, 1, 0.0) as f32
+            played.y = word_number(w, 2, 0.0) as f32
+            played.click = 2
+            hot_reply("click at {played.x} {played.y}")
+            return
+        remote.command(message, &clock)
+
+    # Puts the input a message plays into this frame's live input, after the devices'. A click
+    # presses the button in one frame and lets it go in the next, which makes it a click.
+    fn play_input()
+        if played.key > 0
+            if played.frames > 0
+                live.keys[played.key] = true
+                played.frames -= 1
+            else
+                live.keys[played.key] = false
+                played.key = 0
+        if played.click > 0
+            live.mouse.x = played.x
+            live.mouse.y = played.y
+            if played.click == 2
+                live.mouse.buttons[MouseLeft] = true
+                live.mouse.moved = 0.0
+            else
+                live.mouse.buttons[MouseLeft] = false
+                live.mouse.clicks[MouseLeft] = true
+            played.click -= 1
 
     # Asks for a picture of the next frame drawn, named after the frame.
     fn take_screenshot()
@@ -143,6 +191,7 @@ struct App
         while SDL_PollEvent(&e)
             live.handle(&e)
             window.handle_event(&e)
+        play_input()
         # a game that asks before it closes holds the window's close, told of it for the frame instead
         close_asked = false
         if live.quit_requested and hold_close

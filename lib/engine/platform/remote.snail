@@ -7,6 +7,11 @@ use core/knobs
 # With --remote the program keeps a remote folder beside itself. A writer renames commands.txt into
 # place whole, the program takes it and runs its lines in order, and once the last has run it puts
 # everything it had to say into replies.txt the same way, ending with done and the batch's number.
+# What act did with a command.
+const RemoteDone = 0           # a command of the remote's own, done
+const RemoteEndsFrame = 1      # done, and the frame's commands end with it
+const RemoteForGame = 2        # a command the game acts on
+
 struct Remote
     on: bool
     queue: [..]u8
@@ -75,7 +80,7 @@ struct Remote
     # none is due this frame, which ends the frame's commands. A wait counts simulated time, or real
     # time while the clock is paused.
     fn next(clock: *Clock) -> (str, bool)
-        if not on: return "", false
+        if not on and queue.len == 0: return "", false
         if (hold_real ? clock.now : clock.time) < hold_until: return "", false
         loop
             if at >= queue.len as int
@@ -89,33 +94,57 @@ struct Remote
             while end < queue.len as int and queue[end] != '\n': end += 1
             let line = trim(queue[at..end] as str)
             at = end + 1
-            var words: [6]str
-            let count = min(split_words(line, words[0..6]), 6)
-            let w = words[0..count]
-            if count == 0 or line[0] == '#': continue
-            if w[0] == "batch"
-                batch = word_number(w, 1, 0.0) as int
-                running = true
-            elif w[0] == "wait"
-                hold_real = clock.paused
-                hold_until = (hold_real ? clock.now : clock.time) + word_number(w, 1, 1.0)
-                return "", false
-            elif w[0] == "frame": return "", false
-            elif w[0] == "pause"
-                if not clock.paused: clock.toggle_pause()
-            elif w[0] == "play"
-                if clock.paused: clock.toggle_pause()
-                clock.scale = 1.0
-            elif w[0] == "step"
-                if not clock.paused: clock.toggle_pause()
-                clock.advance += word_number(w, 1, 1.0) as int
-                return "", false
-            elif w[0] == "speed": clock.scale = word_number(w, 1, 1.0)
-            elif w[0] == "set" and count >= 3: set_knob(w[1], w[2])
-            elif w[0] == "get" and count >= 2: tell_knob(w[1])
-            elif w[0] == "knobs": list_knobs(count > 1 ? w[1] : "")
-            elif w[0] == "say": say(line)
-            else: return line, true
+            if line.len == 0 or line[0] == '#': continue
+            let acted = act(line, clock)
+            if acted == RemoteEndsFrame: return "", false
+            if acted == RemoteForGame: return line, true
+
+    # Runs line if it is one of the remote's own commands, and gives RemoteDone, RemoteEndsFrame
+    # when the frame's commands end with it, or RemoteForGame for a command the game acts on.
+    fn act(line: str, clock: *Clock) -> int
+        var words: [6]str
+        let count = min(split_words(line, words[0..6]), 6)
+        let w = words[0..count]
+        if count == 0: return RemoteDone
+        if w[0] == "batch"
+            batch = word_number(w, 1, 0.0) as int
+            running = true
+        elif w[0] == "wait"
+            hold_real = clock.paused
+            hold_until = (hold_real ? clock.now : clock.time) + word_number(w, 1, 1.0)
+            return RemoteEndsFrame
+        elif w[0] == "frame": return RemoteEndsFrame
+        elif w[0] == "pause"
+            if not clock.paused: clock.toggle_pause()
+        elif w[0] == "play"
+            if clock.paused: clock.toggle_pause()
+            clock.scale = 1.0
+        elif w[0] == "step"
+            if not clock.paused: clock.toggle_pause()
+            clock.advance += word_number(w, 1, 1.0) as int
+            return RemoteEndsFrame
+        elif w[0] == "speed": clock.scale = word_number(w, 1, 1.0)
+        elif w[0] == "set" and count >= 3: set_knob(w[1], w[2])
+        elif w[0] == "get" and count >= 2: tell_knob(w[1])
+        elif w[0] == "knobs": list_knobs(count > 1 ? w[1] : "")
+        elif w[0] == "say": say(line)
+        else: return RemoteForGame
+        return RemoteDone
+
+    # A command a hot session sent (snailc hot send, docs/hot.md), answered with hot_reply: one of
+    # the remote's own runs now, and what it says is the answer; any other waits for the game, which
+    # takes it from next as it takes the remote folder's.
+    fn command(line: str, clock: *Clock)
+        let said = replies.len as int
+        let t = trim(line)
+        if act(t, clock) == RemoteForGame
+            push_text(&queue, t)
+            queue.push('\n')
+            hot_reply("queued for the game: {t}")
+            return
+        let text = trim(replies[said..replies.len] as str)
+        hot_reply(text.len > 0 ? text : "ok")
+        replies.resize(said)
 
     fn set_knob(name: str, word: str)
         let i = knobs.named(name)

@@ -109,6 +109,14 @@ Every program using `App` reads these from its command line:
 their files change. Both are on in `config.snail`'s defaults for development; a release sets them
 off before `app.open`.
 
+Under `snailc run --hot` ([hot.md](hot.md)) the app also takes messages from `snailc hot`: `snailc
+hot shot` saves a picture of the next frame, and `snailc hot send` plays input the game reads as
+the player's, `"press Space"`, `"hold Right 30"` (frames) or `"click 400 300"` (window pixels), or
+runs a remote command: `pause`, `play`, `step 1`, `speed 0.5`, `knobs`, `get name` and `set name
+value`. Any other command waits for the game, which takes it from `app.remote.next` as it takes the
+remote folder's. A reset (`snailc hot reset`) keeps the window, the GPU device and the sound
+output, so `app.open` finds them open.
+
 ## Drawing cheaply
 
 - `renderer.materials[m].rate = Shade2x2` shades a material's pixels a 2x2 block at a time where the
