@@ -473,8 +473,9 @@ each exit.
 - Parameters may have defaults: `fn noise(duration: f32, q: f32 = 1.0, gain: f32 = 0.5)`. Calls
   omit them or name the ones they set: `noise(0.1, gain: 0.2)`.
 - `ref` parameters pass by reference: `fn bump(ref x: int)`, called as `bump(ref count)`.
-- Methods without arguments may be read like fields: `axis.other`. Static methods without
-  arguments may be read like constants: `Port.default`.
+- Methods without arguments may be read like fields: `axis.other`, and inside the type's own
+  methods by the bare name, as fields are: `other`. Static methods without arguments may be read
+  like constants: `Port.default`.
 - `extend Type` adds methods to a type declared in another file, so a large type can be split by
   topic. Extension methods are identical to methods in the type's body and compile to the same C.
 - A built-in function's name cannot be reused, since the new function would hide the built-in for

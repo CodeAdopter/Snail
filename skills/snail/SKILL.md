@@ -132,9 +132,8 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   `abs`, `clamp`, `alloc`, `free`, `copy`, `zero`, `exit`, `format`, `spawn`, `join`, `lock`,
   `unlock`, `sqrt` and the other math names. A method may use one, but then hides the built-in
   inside that type's methods, so avoid it there too.
-- **`self.` inside methods.** Fields and calls with parentheses need no `self.`: `weight`,
-  `len2()`. A method read like a field needs it: `self.len2`, as a bare `len2` is an unknown
-  name. In an enum's or distinct type's methods, `self` is the value: `self == North`.
+- **`self` in an enum's or distinct type's methods is the value**: `self == North`. In a struct's
+  methods, fields and methods need no `self.`: `weight`, `len2()`, and `len2` read like a field.
 - **`int` is 32 bits** (`i32`). `len` is an `i64`. Integers convert implicitly and silently
   truncate, so `var n: int = 3000000000` holds `-1294967296`. Use `i64` or `u64` for big values
   and hashes. Signed overflow is undefined behavior, as in C: hash in `u64`, or use
