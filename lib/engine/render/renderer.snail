@@ -4,8 +4,10 @@ use render/sun_shadow
 use scene/camera
 use render/material_desc
 use render/upscale
+use render/bloom
 use render/clip_grab
 use gpu/frame_resume
+use gpu/coarse_shading
 use mesh/dynamic_mesh
 use ui/overlay_gpu
 
@@ -26,6 +28,7 @@ const MaxMoreTextures = 4
 const MaxRowUploads = 8
 const MaxRangeUploads = 16
 const HdrFormat = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT
+const CompactHdrFormat = SDL_GPU_TEXTUREFORMAT_R11G11B10_UFLOAT
 
 # One drawn copy of a mesh, with where it is and the sRGB colour it is tinted with.
 struct Instance
@@ -77,6 +80,10 @@ struct Material
     holed_shadow: *Pipeline
     cast_whole: bool
     borrowed: bool
+    # How coarsely its pixels are shaded, one run of its pixel shader for a block of pixels where the
+    # GPU can (gpu/coarse_shading), as soft things such as mist and glow lose nothing by it. Its
+    # edges and depth stay as sharp as the target's.
+    rate: ShadingRate
 
 # Bytes of a buffer to send up with the next frame, from data holding them, which must last until
 # then.
@@ -213,14 +220,28 @@ struct Renderer
     draw_calls: int
     triangles: i64
     upscale: Upscale
+    # With bloom_levels above 0 the scene's light past bloom_threshold is blurred that many levels
+    # deep, each wider blur bloom_spread times the last (render/bloom), for a finish to read.
+    bloom: Bloom
+    bloom_levels: int
+    bloom_threshold: f32
+    bloom_spread: f32
+    # A game's own last pass in place of the tonemap (set_finish), into the window and into captures.
+    finish_window: *Pipeline
+    finish_capture: *Pipeline
+    finish_block: *void
+    finish_bytes: i64
 
     # Colours are chosen here, as the targets' format follows them. Colours lit as written are drawn
-    # into eight bits a channel, as WebGL draws them, so blending and rounding come out the same.
-    fn init(device: *Gpu, scene_colors: SceneColors = LinearAces, msaa: int = 1, instances: int = MaxInstances)
+    # into eight bits a channel, as WebGL draws them, so blending and rounding come out the same. Lit
+    # linear and compact, the scene is drawn into three small floats a pixel (CompactHdrFormat), half
+    # the bytes of half floats, which tells most where it is multisampled: light keeps about two
+    # decimal digits, no alpha and nothing below nought, enough for a scene a finish dithers.
+    fn init(device: *Gpu, scene_colors: SceneColors = LinearAces, msaa: int = 1, instances: int = MaxInstances, compact: bool = false)
         gpu = device
         colors = scene_colors
         samples = max(1, msaa)
-        target_format = scene_colors == AsWritten ? CaptureFormat : HdrFormat
+        target_format = scene_colors == AsWritten ? CaptureFormat : (compact ? CompactHdrFormat : HdrFormat)
         var desc = scene_desc(shader("../shaders/scene.hlsl", fragment: "scene_ps"))
         scene = gpu.pipeline(&desc)
         desc.wireframe = true
@@ -339,6 +360,9 @@ struct Renderer
         if plain: gpu.release_pipeline(plain)
         gpu.release_pipeline(plain_capture)
         if photo: gpu.release_pipeline(photo)
+        if finish_window: gpu.release_pipeline(finish_window)
+        if finish_capture: gpu.release_pipeline(finish_capture)
+        bloom.release(gpu)
         gpu.release_sampler(linear)
         gpu.release_sampler(nearest)
         free(line_vertices)
@@ -438,6 +462,21 @@ struct Renderer
         post_count += 1
         return post_count - 1
 
+    # The game's own last pass over the scene in place of the tonemap, its grading and the tonemap in
+    # one, so the scene is read once more rather than twice. Its fragment shader reads the scene at t0
+    # space2, the bloom at t1 when bloom_levels is above 0 (white when it is not), the exposure and
+    # post_settings at b0 space3 as tonemap_ps does and its own block, when it has one, at b1 space3,
+    # and writes the frame as the window shows it.
+    fn set_finish(fragment: ShaderCode, block: *void = null, bytes: i64 = 0)
+        var desc: PipelineDesc
+        desc.vertex = shader("../shaders/post.hlsl", vertex: "fullscreen_vs")
+        desc.fragment = fragment
+        if gpu.window: finish_window = gpu.pipeline(&desc)
+        desc.color_format = CaptureFormat
+        finish_capture = gpu.pipeline(&desc)
+        finish_block = block
+        finish_bytes = bytes
+
     # A full screen pass over the finished frame, the scene with the UI drawn over it, run in the
     # order added just before the frame is shown or saved, giving its number. It reads the frame in
     # eight bits a channel at t0 space2, post_settings at b0 space3 and its own block at b1 space3,
@@ -522,8 +561,11 @@ struct Renderer
                 draw_scene(frame, camera)
                 if upscale.keep: keep_frame(frame, camera)
                 run_posts(frame)
+            if bloom_levels > 0
+                frame.lap("scene")
+                bloom.run(gpu, frame, &hdr, linear, bloom_levels, bloom_threshold, bloom_spread)
             bring_up(frame)
-            frame.lap("scene")
+            frame.lap(bloom_levels > 0 ? "bloom" : "scene")
             # World UI hides behind what the scene drew in front of it, which a multisampled depth
             # or one drawn smaller than the frame cannot be read for.
             if ui: ui.scene_depth = samples > 1 or upscale.on ? null : &depth
@@ -728,12 +770,18 @@ struct Renderer
             # The blocks last pushed in this pass. The GPU keeps what was pushed to a slot for every
             # draw after it, whatever pipeline is bound, so a block many materials share goes up once.
             var sent = UniformsSent()
+            # the shading rate set, put back to one run a pixel before any pass ends, as the command
+            # list keeps it for every pass after
+            var rate = Shade1x1
             while start < list.count
                 let run = list.run(start)
                 let order = (list.keys[start] >> 56) as int
                 if order >= split
                     # what is drawn so far is kept for the rest to read, then drawing goes on over it,
                     # kept again before each further layer
+                    if rate != Shade1x1
+                        pass.shade(Shade1x1)
+                        rate = Shade1x1
                     pass.end()
                     if spared: swap_textures(&behind, &behind_spare)
                     if samples <= 1: frame.copy_texture(&hdr, &behind)
@@ -772,6 +820,9 @@ struct Renderer
                         sent.vertex_bytes = mat.block_bytes
                     bind_textures(&pass, mat)
                     bind_vertex_textures(&pass, mat)
+                    if mat.rate != rate
+                        pass.shade(mat.rate)
+                        rate = mat.rate
                     bound = run.material
                 let m = meshes[run.mesh]
                 pass.vertices(&m.vertices)
@@ -780,6 +831,7 @@ struct Renderer
                 draw_calls += 1
                 triangles += (m.index_count / 3) as i64 * run.count as i64
                 start += run.count
+            if rate != Shade1x1: pass.shade(Shade1x1)
         if line_count > 0
             pass.bind(lines_pipeline)
             pass.vertices(&line_buffer.buffer)
@@ -997,6 +1049,7 @@ struct Renderer
                 pass.scissor(all[0], all[1], all[2] - all[0], all[3] - all[1])
             pass.vertex_uniforms(0, &seen, sizeof(SceneFrame))
             if list.count > 0: pass.instances(&list.buffer.buffer)
+            let to_map = s.texture_matrix()
             var start = 0
             while start < list.count
                 let run = list.run(start)
@@ -1007,10 +1060,35 @@ struct Renderer
                 let m = meshes[run.mesh]
                 pass.vertices(&m.vertices)
                 pass.indices(&m.indices)
-                pass.draw_indexed_range(m.index_count, run.count as u32, run.first as u32)
+                if not part or m.radius < 0.0
+                    pass.draw_indexed_range(m.index_count, run.count as u32, run.first as u32)
+                    continue
+                # drawing parts again, only the draws whose ball reaches one, in runs of neighbours
+                var from = -1
+                for i in run.first..run.first + run.count + 1
+                    let reaches = i < run.first + run.count and shadow_reaches(s, &to_map, m, i, rounds)
+                    if reaches and from < 0: from = i
+                    if not reaches and from >= 0
+                        pass.draw_indexed_range(m.index_count, (i - from) as u32, from as u32)
+                        from = -1
             pass.end()
             s.dirty = false
         frame.lap("shadows")
+
+    # Whether draw i of mesh m, once the list is uploaded, can cast into any of the first count
+    # parts of map s: its ball round the mesh, carried by the draw's place and grown by its largest
+    # scale, against each part, in the map's texels.
+    fn shadow_reaches(s: *SunShadow, to_map: *Mat4, m: *GpuMesh, i: int, count: int) -> bool
+        let inst = &list.ordered[i * list.stride] as *Instance
+        let at = to_map.project_point(inst.model.transform_point(m.middle))
+        let grow = max(inst.model.transform_direction(Vec3(1.0, 0.0, 0.0)).length, max(inst.model.transform_direction(Vec3(0.0, 1.0, 0.0)).length, inst.model.transform_direction(Vec3(0.0, 0.0, 1.0)).length))
+        let reach = m.radius * grow * s.width as f32 / max(s.right - s.left, 0.0001) + 2.0
+        let x = at.x * s.width as f32
+        let y = at.y * s.height as f32
+        for k in 0..count
+            let p = s.parts[k]
+            if x + reach >= p[0] as f32 and x - reach <= (p[0] + p[2]) as f32 and y + reach >= p[1] as f32 and y - reach <= (p[1] + p[3]) as f32: return true
+        return false
 
     # A soft map from what casts into it, each texel covered or not, how deep the back of what
     # covers it lies split over two channels, and whether that is solid, then its smaller levels
@@ -1092,8 +1170,17 @@ struct Renderer
 
     fn tonemap_from(pass: *Pass, pipeline: *Pipeline)
         let settings = Vec4(exposure, post_settings.y, post_settings.z, post_settings.w)
-        pass.bind(pipeline)
+        # a game's finish takes the tonemap's place, into the window and into captures alike
+        var p = pipeline
+        if pipeline == tonemap and finish_window: p = finish_window
+        elif pipeline == tonemap_capture and finish_capture: p = finish_capture
+        pass.bind(p)
         pass.fragment_texture(0, &hdr, linear)
+        if p != pipeline
+            if p.desc.fragment.samplers > 1
+                let b = bloom.result()
+                pass.fragment_texture(1, b and bloom_levels > 0 ? b : &blank, linear)
+            if finish_block: pass.fragment_uniforms(1, finish_block, finish_bytes)
         pass.fragment_uniforms(0, &settings, sizeof(Vec4))
         pass.draw(3)
         pass.end()

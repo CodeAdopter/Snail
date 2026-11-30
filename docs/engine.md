@@ -75,7 +75,7 @@ TrueType font beside the program.
 |---|---|
 | `platform` | `App`: the window, the GPU device, `input` and `live` input, the clock, the mixer, recording and replay. `Clock` steps the simulation at `StepRate` (60) steps a second however long frames take. Keys, mouse and gamepad, files, the command line, and failures shown in a message box |
 | `gpu` | `Gpu` over SDL's GPU API: pipelines from `PipelineDesc` (blend, depth, cull, vertex layout), textures and render targets, buffers refilled every frame, frames and passes, screenshots, GPU timing, variable-rate shading, and shaders compiled again while the program runs (`gpu.hot_reload`) |
-| `render` | `Renderer`: meshes drawn instanced by material in linear light into a half-float target, then tonemapped. Materials from `MaterialDesc` with shaders of their own, soft sun shadow maps, exp2 and height fog, glass that sees what lies behind it, post passes before the tonemap and screen passes after, upscaling, and frames read back for clips |
+| `render` | `Renderer`: meshes drawn instanced by material in linear light into a half-float target, then tonemapped. Materials from `MaterialDesc` with shaders of their own, soft sun shadow maps, exp2 and height fog, glass that sees what lies behind it, post passes before the tonemap and screen passes after, a bloom chain and a game's own finish in place of the tonemap, upscaling, and frames read back for clips |
 | `mesh` | `Mesh` (position, normal, uv and colour a vertex), shapes (`add_plane`, `add_box`, `add_sphere`, `add_cylinder`, `add_cone`, `add_disc`, `add_ring`, `add_torus`, `add_capsule`), meshes rebuilt every frame, and polygons with holes cut into triangles |
 | `scene` | `Camera`, perspective or orthographic, with orbit and fly controls and rays from the screen |
 | `ui` | `UiCanvas`, drawn by `UiRenderer`: boxes, rings and paths with fills, gradients, shadows and borders; layout in rows, columns and stacks with scrolling; TrueType text with kerning, vertical text, outlines and blur; SVG path data; and materials such as `UiMatBar` (a liquid health bar), `UiMatCooldown`, `UiMatGlow`, `UiMatShine`, `UiMatGlass` and a game's own |
@@ -108,6 +108,22 @@ Every program using `App` reads these from its command line:
 `App.gpu_debug` turns on the GPU's validation layer and `app.gpu.hot_reload` recompiles shaders when
 their files change. Both are on in `config.snail`'s defaults for development; a release sets them
 off before `app.open`.
+
+## Drawing cheaply
+
+- `renderer.materials[m].rate = Shade2x2` shades a material's pixels a 2x2 block at a time where the
+  GPU can (variable-rate shading), its edges and depth still sharp: for mist, fog and glow.
+- `renderer.init(..., compact: true)` draws the scene into three small floats a pixel
+  (R11G11B10) instead of half floats, half the bytes, which tells most with multisampling. There is
+  no alpha in the target and light keeps about two decimal digits, enough for a finish that dithers.
+- `renderer.bloom_levels`, `bloom_threshold` and `bloom_spread` make a bloom chain: the light past
+  the threshold halved in size level by level, then read back up through a tent, each wider blur
+  `bloom_spread` times the last (`render/bloom`). `bloom_weight` is what its weights sum to.
+- `renderer.set_finish(fragment, block, bytes)` puts a game's own last pass in the tonemap's place,
+  reading the scene at t0, the bloom at t1 and its block at b1, so grading and tonemap are one read
+  of the scene.
+- A sun's map drawn again only in parts (`SunShadow.parts`) draws only the instances whose ball
+  (`GpuMesh.middle`, `radius`, found when a mesh goes up) reaches a part.
 
 ## Testing
 

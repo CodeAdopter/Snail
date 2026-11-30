@@ -1,0 +1,95 @@
+use gpu/frame
+use gpu/texture
+use gpu/pipeline
+
+# The most images a bloom chain goes down through.
+const MaxBloomLevels = 8
+# Bloom is light, never below nought, so three small floats a texel hold it at half the bytes of the
+# scene's half floats.
+const BloomFormat = SDL_GPU_TEXTUREFORMAT_R11G11B10_UFLOAT
+
+# Bloom, as a game asks for it with the renderer's bloom_levels: the scene's light past threshold
+# put into an image half the scene's size, that into one half as big again, levels deep, then each
+# read back up through a soft tent and added spread times into the one above it, so the first level
+# ends holding the light blurred at every size together, each wider blur spread times the last
+# (bloom.hlsl). A finish shader reads it at t1 (Renderer.set_finish); summed over the levels its
+# weights come to bloom_weight(levels, spread).
+struct Bloom
+    levels: [MaxBloomLevels]Texture
+    count: int
+    first: *Pipeline
+    down: *Pipeline
+    up: *Pipeline
+
+    fn make(gpu: *Gpu)
+        var desc: PipelineDesc
+        desc.vertex = shader("../shaders/post.hlsl", vertex: "fullscreen_vs")
+        desc.fragment = shader("../shaders/bloom.hlsl", fragment: "bloom_first_ps")
+        desc.color_format = BloomFormat
+        first = gpu.pipeline(&desc)
+        desc.fragment = shader("../shaders/bloom.hlsl", fragment: "bloom_down_ps")
+        down = gpu.pipeline(&desc)
+        desc.fragment = shader("../shaders/bloom.hlsl", fragment: "bloom_up_ps")
+        desc.blend = Lighter
+        up = gpu.pipeline(&desc)
+
+    # The chain made again from the scene in hdr, read through sampler, a smooth one that clamps.
+    fn run(gpu: *Gpu, frame: *Frame, hdr: *Texture, sampler: *SDL_GPUSampler, want: int, threshold: f32, spread: f32)
+        if not first: make(gpu)
+        let n = clamp(want, 1, MaxBloomLevels)
+        var w = hdr.width
+        var h = hdr.height
+        for k in 0..n
+            w = max(1, w / 2)
+            h = max(1, h / 2)
+            let t = &levels[k]
+            if t.handle and (t.width != w or t.height != h): gpu.release_texture(t)
+            if not t.handle: *t = gpu.render_target(w, h, BloomFormat)
+        count = n
+        var u: Vec4
+        var from = hdr
+        for k in 0..n
+            var pass = frame.pass_to(&levels[k], Color.rgb(0.0, 0.0, 0.0), null)
+            pass.bind(k == 0 ? first : down)
+            pass.fragment_texture(0, from, sampler)
+            u = Vec4(1.0 / from.width as f32, 1.0 / from.height as f32, threshold, 0.0)
+            pass.fragment_uniforms(0, &u, sizeof(Vec4))
+            pass.draw(3)
+            pass.end()
+            from = &levels[k]
+        var k = n - 2
+        while k >= 0
+            let small = &levels[k + 1]
+            var pass = frame.pass_over(&levels[k])
+            pass.bind(up)
+            pass.fragment_texture(0, small, sampler)
+            u = Vec4(1.0 / small.width as f32, 1.0 / small.height as f32, spread, 0.0)
+            pass.fragment_uniforms(0, &u, sizeof(Vec4))
+            pass.draw(3)
+            pass.end()
+            k -= 1
+
+    # The first level, holding the whole chain once it has run.
+    fn result() -> *Texture
+        return count > 0 ? &levels[0] : null
+
+    fn release(gpu: *Gpu)
+        for k in 0..MaxBloomLevels
+            if levels[k].handle: gpu.release_texture(&levels[k])
+        count = 0
+        if first: gpu.release_pipeline(first)
+        if down: gpu.release_pipeline(down)
+        if up: gpu.release_pipeline(up)
+        first = null
+        down = null
+        up = null
+
+# What the first level's weights come to, levels deep with each wider blur spread times the last, so
+# a finish shader dividing by it reads the bloom as the average light round a point.
+fn bloom_weight(levels: int, spread: f32) -> f32
+    var sum: f32 = 0.0
+    var w: f32 = 1.0
+    for k in 0..clamp(levels, 1, MaxBloomLevels)
+        sum += w
+        w *= spread
+    return sum
