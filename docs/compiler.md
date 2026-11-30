@@ -161,7 +161,8 @@ A generator (`-> seq[T]`) or a function with a `seq[T]` parameter is inline (`Fn
 set by the parser, which keeps its tokens). Each call is an expansion (`check/sequences.snail`):
 the function parsed again and declared and checked as a function of its own, never emitted as
 one. Its locals take a C name suffix unique to the expansion (`_q7`), which `declare` appends, so
-that they never hide the caller's names in the C the expansion is written into. The call becomes
+that they never hide the caller's names in the C the expansion is written into. The number is
+counted per C function (`hidden_name`), so a function's C stays the same when another changes. The call becomes
 `CInline` with the expansion as its `fn_sym`. A non-generic inline function is also checked once
 by itself, which the language server indexes; an error it shares with its expansions is
 reported once. The methods of `extend seq[T]` are templates in `ck.seq_methods` with `seq_item`
