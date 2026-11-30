@@ -130,8 +130,9 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   type is clear and `Heading.South` elsewhere.
 - **Built-in names are reserved.** No function of yours may be called `print`, `min`, `max`,
   `abs`, `clamp`, `alloc`, `free`, `copy`, `zero`, `exit`, `format`, `spawn`, `join`, `lock`,
-  `unlock`, `sqrt` and the other math names. A method may use one, but then hides the built-in
-  inside that type's methods, so avoid it there too.
+  `unlock`, `sqrt` and the other math names. A method may use one: inside its type a bare call
+  is the method when its arguments fit it, so `min(a, b)` beside a `min(o)` method is the
+  built-in; `self.min(o)` always reaches the method.
 - **`self` in an enum's or distinct type's methods is the value**: `self == North`. In a struct's
   methods, fields and methods need no `self.`: `weight`, `len2()`, and `len2` read like a field.
 - **`int` is 32 bits** (`i32`). `len` is an `i64`. Integer variables convert implicitly and

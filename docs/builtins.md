@@ -2,8 +2,9 @@
 
 Built-ins are part of the language: they need no `use` line, and the compiler checks and writes
 each one itself. Their names are reserved in every program, so a function of your own cannot be
-called `print` or `min`. A method of a type may share a built-in's name, but then hides the
-built-in inside that type's methods.
+called `print` or `min`. A method of a type may share a built-in's name. Inside the type's
+methods a bare call of the name is the method when its arguments fit the method, and otherwise
+the built-in, so `min(a, b)` beside a method `min(o)` is the built-in; `self.min(o)` is the method.
 
 The tables give each built-in's arguments and result. Two properties come up throughout:
 

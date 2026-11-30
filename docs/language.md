@@ -495,7 +495,8 @@ each exit.
 - `extend Type` adds methods to a type declared in another file, so a large type can be split by
   topic. Extension methods are identical to methods in the type's body and compile to the same C.
 - A built-in function's name cannot be reused, since the new function would hide the built-in for
-  the whole program.
+  the whole program. A method may share one: inside its type a bare call of the name is the
+  method when its arguments fit it and otherwise the built-in; `self.name(...)` is the method.
 
 ## Generics
 
