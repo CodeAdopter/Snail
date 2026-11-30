@@ -442,6 +442,9 @@ gives a value:
 `let h = match kind` with arms `Pine: 16.0` and `Birch, Cedar: 13.0`. Only the chosen arm is
 evaluated, and an `else` is required unless every enum member is named.
 
+A `match` on a `str` names texts known at compile time, string literals or string constants, and
+tests them in turn: `match command` with arms `"quit", "q": running = false` and `else: help()`.
+
 An arm's label is `label: statement` on one line, or the label alone with the arm's block indented
 on the lines below it. A label may be a range of integers or characters, `lo..hi`, which like
 every range excludes `hi`:

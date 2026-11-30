@@ -153,10 +153,10 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   `ref out: [..]u8` and does `out += "${d}.{c:02}"`. `str(list)` views the list's bytes, valid until
   the list grows or is freed, so hold one list per text kept at once. Or `format(&buf, "...")`
   into a `var buf: [64]u8`.
-- **No `+` on strings, no `match` on strings.** Join with interpolation (`"{a}{b}"`); branch with
-  `if`/`elif` and `==`. Strings compare with `<` by their bytes, so `names.sort()` works.
+- **No `+` on strings.** Join with interpolation (`"{a}{b}"`). Strings compare with `<` by their
+  bytes, so `names.sort()` works, and `match` takes string labels: `"quit", "q": stop()`.
 - **Structs have no `==`** until you declare `fn ==(a: Cell, b: Cell) -> bool`; the error says so.
-- **No `if` expression.** Use `cond ? a : b`, or a `match` expression on an integer or enum.
+- **No `if` expression.** Use `cond ? a : b`, or a `match` expression.
 - **Comparisons do not chain.** `0 < a < 2` is an error: `0 < a and a < 2`. Operators bind as in
   Python, so `x & mask == 0` means `(x & mask) == 0`. The words are `and`, `or`, `not`. `as`
   binds tighter than arithmetic: `i as f32 * k` converts `i`, and `a * b as u64` only `b`.
@@ -200,11 +200,11 @@ Each of these is a compile error or a wrong value that costs a build cycle.
 - **Control.** `if`/`elif`/`else`, `while`, `loop` (forever), `break`, `continue`, `return`.
   `for i in 0..n`, `for i, x in xs`, `for (k, v) in pairs`, `for d in Dir` (an enum's members),
   `for bit in mask`, `for c in text` (bytes), `for piece in text.split(',')` or `text.split()`
-  (whitespace), each with `reverse`, `step k` or `where cond`. `match` on integers and enums, with
-  `a, b:` and ranges `'a'..'z' + 1:` (ranges exclude their end) and `else:`. As a statement its
-  arms are statements or indented blocks (`North: y -= 1`) and may leave members out; as an
-  expression it must name every member of the enum or have an `else`. One statement may follow a
-  colon: `if done: break`.
+  (whitespace), each with `reverse`, `step k` or `where cond`. `match` on integers, enums and
+  str, with `a, b:` and ranges `'a'..'z' + 1:` (ranges exclude their end) and `else:`. As a
+  statement its arms are statements or indented blocks (`North: y -= 1`) and may leave members
+  out; as an expression it must name every member of the enum or have an `else`. One statement
+  may follow a colon: `if done: break`.
 - **Clean-up.** `defer stmt` runs when the block is left however it is left. `with r = open(x)`
   calls `r.end()` at the end of its block. `init` blocks run once at startup, to fill tables.
 - **Functions.** Defaults (`fn noise(q: f32 = 1.0)`), named arguments (`noise(q: 0.5)`), `ref`
