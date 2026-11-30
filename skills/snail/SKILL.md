@@ -157,9 +157,10 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   lifetime (above). Strings compare with `<` by their bytes, so `names.sort()` works, and
   `match` takes string labels: `"quit", "q": stop()`.
 - **No `if` expression.** Use `cond ? a : b`, or a `match` expression.
-- **Comparisons do not chain.** `0 < a < 2` is an error: `0 < a and a < 2`. Operators bind as in
-  Python, so `x & mask == 0` means `(x & mask) == 0`. The words are `and`, `or`, `not`. `as`
-  binds tighter than arithmetic: `i as f32 * k` converts `i`, and `a * b as u64` only `b`.
+- **Operators bind as in Python.** Comparisons chain: `0 <= x < w` is `0 <= x and x < w`, with
+  `x` evaluated once. `x & mask == 0` means `(x & mask) == 0`, as bit operators bind tighter than
+  comparisons. The words are `and`, `or`, `not`. `as` binds tighter than arithmetic:
+  `i as f32 * k` converts `i`, and `a * b as u64` only `b`.
 - **A loop's item is a copy, and a `let` never changes.** `for e in es: e.hp -= 1` is an error,
   and so is calling a method that changes fields on the copy (`e.hit()`) or on a `let` (even
   `buf.free_all()`). Use `for ref e in es`, `es[i].hit()`, or `var`. To drop items,

@@ -100,6 +100,9 @@ fn check_expr(e: *Expr, scope: *Scope, expected: *Ty)
         EBinary
             check_binary(e as *BinaryExpr, scope, expected)
             return
+        EChain
+            check_chain(e as *ChainExpr, scope)
+            return
         ETernary
             let t = e as *TernaryExpr
             check_condition(t.cond, scope)
@@ -495,41 +498,7 @@ fn check_binary(b: *BinaryExpr, scope: *Scope, expected: *Ty)
     if op == EqEq or op == NotEq or op == Lt or op == Le or op == Gt or op == Ge
         check_expr(b.left, scope, null)
         check_expr(b.right, scope, b.left.ty.kind == KMeta ? null : b.left.ty)
-        if b.left.ty == ty_untyped_int and b.right.ty.kind == KEnum
-            fail(b.pos, "compare an enum with its members, not numbers")
-        let l = b.left.ty
-        let r = b.right.ty
-        if l.kind == KStruct or r.kind == KStruct
-            let both = two(b.left, b.right)
-            # Without == or != of its own, a struct compares field by field.
-            let declared = find_operator("==", both, b.pos) != null or find_operator("!=", both, b.pos) != null
-            if (op == EqEq or op == NotEq) and l == r and not declared
-                let why = fieldwise_problem(l, 0)
-                if not is_null(why)
-                    fail(b.pos, cat(["no operator ", op_text(op), " for ", ty_name(l), ": ", why, "; declare fn ==(a: ", ty_name(l), ", b: ", ty_name(l), ") -> bool"]))
-                b.fieldwise = true
-                b.ty = ty_bool
-                return
-            # A struct with == but no != operator compares with the negation of ==.
-            if op == NotEq and find_operator("!=", both, b.pos) == null and find_operator("==", both, b.pos) != null
-                b.op_call = operator_call("==", both, b.pos)
-                b.negate_op_call = true
-            else
-                b.op_call = operator_call(op_text(op), both, b.pos)
-            b.ty = b.op_call.ty
-            return
-        if l.kind == KVec or r.kind == KVec
-            b.ty = binary_result(op, b.left, b.right, b.pos)
-            return
-        let eq = op == EqEq or op == NotEq
-        let ok = is_integer_like(l) and is_integer_like(r) and (l.kind != KPacked or l == r or r == ty_untyped_int) and (r.kind != KPacked or l == r or l == ty_untyped_int) or (is_prim_float(l) or distinct_over_float(l) or is_integer_like(l)) and (is_prim_float(r) or distinct_over_float(r) or is_integer_like(r)) or l == ty_bool and r == ty_bool and eq or l == ty_str and r == ty_str or (is_pointer_like(l) or l == ty_null) and (is_pointer_like(r) or r == ty_null) or eq and (l.kind == KFn and r == ty_null or r.kind == KFn and l == ty_null)
-        if not ok: fail(b.pos, cat(["cannot compare ", ty_name(l), " with ", ty_name(r)]))
-        if l.kind == KEnum and r.kind == KEnum and l != r
-            fail(b.pos, cat(["cannot compare ", ty_name(l), " with ", ty_name(r)]))
-        # An integer constant is compared as the other side's type, so it must fit it.
-        if l == ty_untyped_int: require_fits(b.left, r, true)
-        if r == ty_untyped_int: require_fits(b.right, l, true)
-        b.ty = ty_bool
+        compare_checked(b)
         return
 
     if op == In
@@ -603,3 +572,63 @@ fn fieldwise_problem(t: *Ty, depth: int) -> str
     if t.kind == KFn or t.kind == KTuple or t.kind == KVec
         return cat3("a field of type ", ty_name(t), " has no ==")
     return null_text()
+
+# The rest of a comparison's check, once its operands are checked: what it compares and its type.
+fn compare_checked(b: *BinaryExpr)
+    let op = b.op
+    if b.left.ty == ty_untyped_int and b.right.ty.kind == KEnum
+        fail(b.pos, "compare an enum with its members, not numbers")
+    let l = b.left.ty
+    let r = b.right.ty
+    if l.kind == KStruct or r.kind == KStruct
+        let both = two(b.left, b.right)
+        # Without == or != of its own, a struct compares field by field.
+        let declared = find_operator("==", both, b.pos) != null or find_operator("!=", both, b.pos) != null
+        if (op == EqEq or op == NotEq) and l == r and not declared
+            let why = fieldwise_problem(l, 0)
+            if not is_null(why)
+                fail(b.pos, cat(["no operator ", op_text(op), " for ", ty_name(l), ": ", why, "; declare fn ==(a: ", ty_name(l), ", b: ", ty_name(l), ") -> bool"]))
+            b.fieldwise = true
+            b.ty = ty_bool
+            return
+        # A struct with == but no != operator compares with the negation of ==.
+        if op == NotEq and find_operator("!=", both, b.pos) == null and find_operator("==", both, b.pos) != null
+            b.op_call = operator_call("==", both, b.pos)
+            b.negate_op_call = true
+        else
+            b.op_call = operator_call(op_text(op), both, b.pos)
+        b.ty = b.op_call.ty
+        return
+    if l.kind == KVec or r.kind == KVec
+        b.ty = binary_result(op, b.left, b.right, b.pos)
+        return
+    let eq = op == EqEq or op == NotEq
+    let ok = is_integer_like(l) and is_integer_like(r) and (l.kind != KPacked or l == r or r == ty_untyped_int) and (r.kind != KPacked or l == r or l == ty_untyped_int) or (is_prim_float(l) or distinct_over_float(l) or is_integer_like(l)) and (is_prim_float(r) or distinct_over_float(r) or is_integer_like(r)) or l == ty_bool and r == ty_bool and eq or l == ty_str and r == ty_str or (is_pointer_like(l) or l == ty_null) and (is_pointer_like(r) or r == ty_null) or eq and (l.kind == KFn and r == ty_null or r.kind == KFn and l == ty_null)
+    if not ok: fail(b.pos, cat(["cannot compare ", ty_name(l), " with ", ty_name(r)]))
+    if l.kind == KEnum and r.kind == KEnum and l != r
+        fail(b.pos, cat(["cannot compare ", ty_name(l), " with ", ty_name(r)]))
+    # An integer constant is compared as the other side's type, so it must fit it.
+    if l == ty_untyped_int: require_fits(b.left, r, true)
+    if r == ty_untyped_int: require_fits(b.right, l, true)
+    b.ty = ty_bool
+
+# A chain of comparisons: each operand is checked once, left to right, then each two neighbors are
+# compared as a comparison of them alone would be. A struct's own comparison operators do not chain.
+fn check_chain(c: *ChainExpr, scope: *Scope)
+    var prev: *Ty = null
+    for o in c.operands
+        let known = prev != null and prev.kind != KMeta and prev != ty_untyped_int and prev != ty_untyped_float
+        check_expr(o, scope, known ? prev : null)
+        prev = o.ty
+    let pairs = take(c.ops.len * sizeof(*BinaryExpr) + 8) as **BinaryExpr
+    for i, op in c.ops
+        let b = new_expr(EBinary, sizeof(BinaryExpr), c.operands[i + 1].pos) as *BinaryExpr
+        b.op = op
+        b.left = c.operands[i]
+        b.right = c.operands[i + 1]
+        compare_checked(b)
+        if b.op_call != null
+            fail(b.pos, "a chain of comparisons takes numbers, text, enums and structs compared field by field; write a comparison with its own operator apart, joined with and")
+        pairs[i] = b
+    c.pairs = pairs[0..c.ops.len]
+    c.ty = ty_bool

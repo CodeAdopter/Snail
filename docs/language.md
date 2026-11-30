@@ -330,7 +330,7 @@ Conditions accept bools, integers (non-zero is true) and pointers.
 | `+` `-` | |
 | `<<` `>>` | as in C: `1 + 2 << 1` is `6` |
 | `&`, then `^`, then `\|` | above the comparisons, unlike C |
-| `==` `!=` `<` `<=` `>` `>=` `in` `not in` | one per expression: `a < b < c` is an error |
+| `==` `!=` `<` `<=` `>` `>=` `in` `not in` | they chain as in Python: `a < b < c` is `a < b and b < c`, with `b` evaluated once and `c` only when `a < b` holds |
 | `not` | `not x == 6` is `not (x == 6)` |
 | `and`, then `or` | |
 | `a ?? b` | `a` unless it is null, else `b`; groups to the right |

@@ -212,6 +212,7 @@ fn em_expr(e: *Expr, want: *Ty) -> str
             if u.op == Minus: return cat3("(-", paren(em_expr(u.operand, null)), ")")
             return cat3("(~", paren(em_expr(u.operand, bit_index_of(u.ty) != null ? u.ty : null)), ")")
         EBinary: return em_binary(e as *BinaryExpr)
+        EChain: return em_chain(e as *ChainExpr)
         ETernary
             let t = e as *TernaryExpr
             if is_comptime(t.cond)
@@ -598,3 +599,40 @@ fn fields_equal(x: str, y: str, t: *Ty) -> str
         return r
     if t == ty_str: return cat5("sn_str_eq(", x, ", ", y, ")")
     return cat5("(", x, " == ", y, ")")
+
+# A chain of comparisons. Each operand that is not a constant is held as it is reached, left to
+# right, and each comparison runs only while the ones before it hold, so a later operand is not
+# evaluated once one fails: ({ T b_ = b; (a < b_) && (b_ < c); }).
+fn em_chain(c: *ChainExpr) -> str
+    let first = c.operands[0]
+    if is_comptime(first) or c.operands.len == 2: return chain_rest(c, 0, first)
+    let (head, held) = held_operand(first)
+    return cat5("({{ ", head, " ", chain_rest(c, 0, held), "; })")
+
+fn chain_rest(c: *ChainExpr, i: int, left: *Expr) -> str
+    let right = c.operands[i + 1]
+    if i + 2 == c.operands.len: return compared(c.pairs[i], left, right)
+    if is_comptime(right)
+        return cat5("(", compared(c.pairs[i], left, right), " && ", chain_rest(c, i + 1, right), ")")
+    let (head, held) = held_operand(right)
+    return cat6("({{ ", head, " ", compared(c.pairs[i], left, held), " && ", cat2(chain_rest(c, i + 1, held), "; })"))
+
+# The declaration holding e's value in a temporary, and a name for the temporary.
+fn held_operand(e: *Expr) -> (str, *Expr)
+    let t = temp()
+    need_type(e.ty)
+    let name = new_name(t, e.pos)
+    name.name_kind = NLocal
+    name.target = new_local(t, e.ty)
+    name.ty = e.ty
+    return cat5(c_type(e.ty), " ", t, " = ", cat2(em_expr(e, null), ";")), name as *Expr
+
+# One comparison of a chain, of left and right in place of its operands.
+fn compared(pair: *BinaryExpr, left: *Expr, right: *Expr) -> str
+    let b = new_expr(EBinary, sizeof(BinaryExpr), pair.pos) as *BinaryExpr
+    b.op = pair.op
+    b.left = left
+    b.right = right
+    b.ty = ty_bool
+    b.fieldwise = pair.fieldwise
+    return paren(em_binary(b))
