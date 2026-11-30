@@ -43,6 +43,21 @@ typedef struct { u8 *ptr; i64 len; } str;
 // become calls.
 #define SN_INLINE static inline __attribute__((always_inline))
 
+// --check address (ASan) sees only the memory a program asked for as its own, so a runtime that
+// hands out more, such as the padding of sn_alloc, poisons the rest: a read or write there stops
+// the program as one past the end of the block does. Without ASan this is nothing.
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define SN_ASAN 1
+#endif
+#endif
+#ifdef SN_ASAN
+void __asan_poison_memory_region(void const volatile *addr, size_t size);
+#define sn_poison(p, n) __asan_poison_memory_region((p), (n))
+#else
+#define sn_poison(p, n) ((void)0)
+#endif
+
 // A str from a string literal, without its terminating zero. The length comes from sizeof, so
 // lit must be an array, not a pointer.
 #define sn_str(lit) ((str){ (u8 *)(lit), (i64)sizeof(lit) - 1 })
@@ -442,6 +457,7 @@ static void *sn_alloc(u64 bytes)
         exit(1);
     }
     memset(p, 0, size);
+    sn_poison((u8 *)p + bytes, size - bytes);
     return p;
 }
 

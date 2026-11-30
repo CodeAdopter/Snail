@@ -158,7 +158,37 @@ These override `snail.toml`.
 | `--dxc dxc.exe` | The HLSL compiler for `shader()`. |
 | `--gpu-arch sm_NN,...` | The NVIDIA architectures `@kernel` code is compiled for (default `sm_75,sm_80`, see [gpu.md](gpu.md)). |
 | `--hot` | A hot build (Windows): a debug build whose functions can be replaced while it runs. With `run`, the program takes each change saved while it runs (see below). |
+| `--check list` | Build in clang's sanitizers, which stop the program at the first bug they find and name its Snail line (see [Checks](#checks)). `list` is `address`, `undefined`, `thread` or `none`, comma-separated. `snailc test` uses `address,undefined` unless told otherwise. |
 | `-q`, `--quiet` | No step lines on standard error; errors are still reported. |
+
+### Checks
+
+`--check` builds the program with clang's sanitizers. They cost speed and memory, so they are for
+finding bugs, in tests and debugging runs, never for a build to ship:
+
+| Check | Finds | Cost |
+|---|---|---|
+| `address` | Reads and writes of freed memory, and past the end of an `alloc` block, a list's storage or a C buffer | About 2x slower, 2-3x the memory |
+| `undefined` | Signed integer overflow (undefined in the generated C, which is not built with `-fwrapv`), null pointer use, out-of-range shifts, misaligned access | Small |
+| `thread` | Data races between threads: memory one thread writes while another reads or writes it, with no atomic or lock between (Linux only) | 5-15x slower |
+
+The first problem stops the program with a report on standard error that names the Snail file,
+line and column, followed by the calls that led there:
+
+```
+==43016==ERROR: AddressSanitizer: heap-use-after-free on address 0x1251c26a0484
+READ of size 4 at 0x1251c26a0484 thread T0
+    #0 0x7ff75cce2c05 in sn_user_main C:\game\freed.snail:6
+```
+
+- Checks work in debug and release builds. A release build's report also names inlined code by its
+  Snail line: snailc points ASan at `llvm-symbolizer` for the programs it runs.
+- On Windows the `undefined` checks link only within the `address` checks' runtime, so
+  `--check undefined` turns on both. The runtime's DLL is copied beside the executable.
+- `address` and `thread` cannot be combined. A checked build skips the profile-guided round and the
+  universal build `snail.toml` asks for, and cannot be a hot or tune build.
+- On Linux the address checks do not report memory that is still allocated when the program ends,
+  since arenas live until then by design; `ASAN_OPTIONS=detect_leaks=1` asks for that report.
 
 ### Changing a running program
 
@@ -240,6 +270,10 @@ The command exits 0 when every test passed and 1 otherwise.
   `snailc test combo`.
 - Tests build as a debug build by default, with bounds checks naming Snail lines; `-c release`
   runs them optimized.
+- Tests run with `--check address,undefined` by default, so every test is also a check for memory
+  errors and undefined behavior (see [Checks](#checks)); `--check none` runs them unchecked and
+  about twice as fast. A test build is always a plain build: `snail.toml`'s `pgo`, `universal`
+  and `tune` do not apply to it.
 - A test program's executable can also be run directly, under a debugger: with test numbers as its
   arguments it runs those tests, and with none it runs every test in order. It is kept in the
   program's build folder (see [Build configurations](#build-configurations)).

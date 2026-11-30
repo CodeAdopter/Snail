@@ -223,6 +223,13 @@ fn main()
             release_only = true
         elif a == "--debug-info"
             options.debug_info = true
+        elif a == "--check"
+            let (list, problem) = check_list(args[i])
+            if not is_null(problem)
+                write_stderr(cat3("snailc: ", problem, "\n"))
+                exit(2)
+            options.checks = list
+            i += 1
         elif a == "--split"
             options.split = true
         elif a == "--hot"
@@ -248,6 +255,26 @@ fn main()
         else
             write_stderr(cat3("unknown option '", a, "'\n"))
             exit(2)
+
+    # snailc test checks memory use and undefined behavior unless told --check none. A checked
+    # build is made to find bugs, so it skips the profile-guided round and the universal build a
+    # project may ask for; hot and tune builds change the code too much to check.
+    if testing
+        # A test build is a plain build of the program, whatever kind of build snail.toml asks for.
+        options.tune = false
+        options.pgo_args = null_text()
+        options.has_pgo_input = false
+        options.universal = false
+        if is_null(options.checks): options.checks = "address,undefined"
+    if options.checks_on()
+        if options.hot or options.tune
+            write_stderr("snailc: --check does not combine with --hot or --tune\n")
+            exit(2)
+        options.pgo_args = null_text()
+        options.has_pgo_input = false
+        options.universal = false
+        checked_config = replace_char(options.checks, ',', '-')
+        use_llvm_symbolizer()
 
     # Commands that compile but do not build an executable.
     let clock = now_ms()
@@ -277,7 +304,7 @@ fn main()
             write_stderr("snailc: hot builds work on Windows only, for now\n")
             exit(2)
     if testing
-        if options.hot or options.universal or options.tune or not is_null(options.pgo_args) or explicit_output
+        if options.hot or explicit_output
             write_stderr("snailc: test takes -c, --check and the other options of a plain build\n")
             exit(2)
         exit(test_command(entry, test_root, test_filter, config == "release", options, clock))
@@ -318,10 +345,11 @@ fn main()
         copy_files(options, exe)
         status("Fresh", cat2(shown, ": nothing changed"), now_ms() - clock)
     else
-        # With debug information the C carries #line directives, so debug info and bounds-check
-        # panics name Snail lines; the line file is the C file build_c writes beside the executable.
+        # With debug information or checks the C carries #line directives, so debug info, bounds-check
+        # panics and sanitizer reports name Snail lines; the line file is the C file build_c writes
+        # beside the executable.
         var line_file = null_text()
-        if options.debug or options.debug_info
+        if options.debug or options.debug_info or options.checks_on()
             if command == "build" or command == "serve": line_file = change_extension(build_exe, ".c")
             elif command == "run": line_file = change_extension(run_exe, ".c")
         # C written by emit is kept and may be moved with its sources, so it names embedded files

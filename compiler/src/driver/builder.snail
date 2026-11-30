@@ -86,8 +86,68 @@ fn clang_flags(o: *Options) -> [..]str
         flags.push(cat2("-O", o.opt))
         flags.push(cat2("-march=", o.march))
         flags.push("-DNDEBUG")
+    add_check_flags(o, &flags)
     add_include_flags(o, &flags)
     return flags
+
+# --check: the sanitizers, which stop the program at the first error they find so a run or a test
+# fails there, with frame pointers and debug information so their reports name Snail lines.
+fn add_check_flags(o: *Options, flags: *[..]str)
+    if not o.checks_on(): return
+    flags.push(cat2("-fsanitize=", o.checks))
+    flags.push("-fno-sanitize-recover=all")
+    flags.push("-fno-omit-frame-pointer")
+    flags.push("-g")
+    if on_windows()
+        flags.push("-gcodeview")
+
+# Makes the reports of the checked programs snailc runs (run, serve, test) name the Snail line of
+# inlined code too. ASan's default symbolizer on Windows skips inlined frames, so an optimized
+# build's report would name only the C function they were inlined into; llvm-symbolizer, which
+# comes with clang, reads them. ASan on Linux finds llvm-symbolizer itself.
+fn use_llvm_symbolizer()
+    if not on_windows(): return
+    let tool = tool_path("llvm-symbolizer")
+    if is_null(tool) or tool.len == 0: return
+    let (current, has) = env_var("ASAN_OPTIONS")
+    if has and contains_text(current, "external_symbolizer_path"): return
+    let option = cat3("external_symbolizer_path='", tool, "'")
+    set_env_var("ASAN_OPTIONS", has and current.len > 0 ? cat3(current, ":", option) : option)
+
+# The C files a checked link adds, written into dir. On Linux the address checks also look for
+# leaks at exit by default, but a Snail program's arenas are meant to live until it ends, so every
+# arena would be reported, and scanning them makes each exit slow. ASan reads its defaults from a
+# function the program defines; the runtime header cannot define it, since a split build includes
+# the header in every object, so it gets a file of its own. ASAN_OPTIONS=detect_leaks=1 still asks
+# for the leak report. Windows has no leak checks.
+fn check_sources(o: *Options, dir: str) -> [..]str
+    var files: [..]str
+    if on_windows() or not o.checks_on() or not contains_text(o.checks, "address"): return files
+    let path = combine(dir, "sn_check_options.c")
+    let text = "// snailc --check address: ASan's defaults (driver/builder.snail, check_sources).\nconst char *__asan_default_options(void) {{ return \"detect_leaks=0\"; }\n"
+    let (old, ok) = read_file(path)
+    if not ok or old as str != text
+        make_dirs_for(dir)
+        write_text(path, text)
+    files.push(path)
+    return files
+
+# Copies the address checks' runtime DLL next to a checked executable on Windows, where clang links
+# it dynamically; elsewhere the runtime is linked into the executable.
+fn copy_check_runtime(o: *Options, clang: str, exe: str) -> bool
+    if not on_windows() or not o.checks_on() or not contains_text(o.checks, "address"): return true
+    let name = "clang_rt.asan_dynamic-x86_64.dll"
+    let (ok, found) = capture(clang, [cat2("-print-file-name=", name)])
+    let path = trim(found)
+    if not ok or not file_exists(path)
+        write_stderr(cat3("snailc: --check address needs ", name, ", which this clang does not have\n"))
+        return false
+    let target = combine(directory_name(exe), name)
+    let (size, ticks, _) = file_stat(path)
+    let (old_size, old_ticks, exists) = file_stat(target)
+    if not exists or old_size != size or old_ticks != ticks
+        copy_file(path, target)
+    return true
 
 # The flags that link the C libraries the program and its libraries ask for. On Linux the math
 # functions are in libm; on Windows the C runtime includes them. A program that copies files next
@@ -103,6 +163,9 @@ fn link_flags(o: *Options) -> [..]str
     if not on_windows()
         flags.push("-lm")
         if o.copies.len > 0: flags.push("-Wl,-rpath,$ORIGIN")
+    if o.checks_on()
+        flags.push(cat2("-fsanitize=", o.checks))
+        flags.push("-g")
     return flags
 
 # Copies the files the project lists (such as DLLs) next to the executable. A copy that is already
@@ -151,6 +214,8 @@ fn build_c(c: str, exe: str, o: *Options) -> bool
         if on_windows()
             flags.push("-gcodeview")
     var link = link_flags(o)
+    for x in check_sources(o, directory_name(exe))
+        link.push(x)
     # With -g the Windows link uses /DEBUG, which keeps every unreferenced function unless /OPT:REF
     # is given. /OPT:NOICF keeps identical functions apart, so each stack frame names its own. On
     # Linux the linker does neither by default.
@@ -261,6 +326,8 @@ fn build_c(c: str, exe: str, o: *Options) -> bool
         for l in link
             args.push(l)
         ok = run_tool(clang, args_of(&args))
+    if ok
+        ok = copy_check_runtime(o, clang, exe)
     if ok and not is_null(stamp)
         var skip: Map
         skip.fold = paths_ignore_case()
