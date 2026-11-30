@@ -737,6 +737,8 @@ of `x` (read or assigned, typed as the field), `f.has("skip")` whether the field
 and `f.tag("json")` the text of `@json`'s argument, or `""` without one. Any attribute on a field
 that is not one of the compiler's is a tag, there for a library to read this way. `break` and
 `continue` work as in any loop. `T` is a struct's name, or a type parameter bound to a struct.
+`fields` is not reserved: a program's own function called `fields` takes values, and `fields` of a
+type stays the built-in.
 
 An `if` whose condition is known at compile time, such as `f.name == "hp"` or `f.has("skip")`,
 keeps only its live branch, and in a copy of a fields loop or an instance of a generic function the
