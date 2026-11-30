@@ -16,6 +16,7 @@ project files, libraries and build configurations.
 | `snailc serve [options] [target] [args...]` | Release build, then run `<exe> serve [args...]` from the executable's folder. |
 | `snailc check [target]` | Check the program, including clang's view of the generated C, without building. |
 | `snailc test [options] [target] [title]` | Build the program's `test` blocks and run each in a process of its own (see [Tests](#tests)). |
+| `snailc crash <report>` | Show a saved crash report's stack at its Snail lines (see [Crash reports](#crash-reports)). |
 | `snailc hot wait \| reset \| resume \| status [target]` | Talk to a running `snailc run --hot` session: wait for the last save and see what came of it, start the program over in its window, or let it go on after a crash (see [Changing a running program](#changing-a-running-program)). |
 | `snailc emit [target] [-o out.c]` | Write the generated C. |
 | `snailc size [target] [options]` | Report machine-code size by function, compile-time copy, inlined call and line. |
@@ -295,6 +296,35 @@ The command exits 0 when every test passed and 1 otherwise.
 - A test program's executable can also be run directly, under a debugger: with test numbers as its
   arguments it runs those tests, and with none it runs every test in order. It is kept in the
   program's build folder (see [Build configurations](#build-configurations)).
+
+## Crash reports
+
+A Snail program that crashes (an access violation or segmentation fault, a stack overflow, an
+integer division by zero, an illegal instruction) prints what happened and its stack, as offsets in
+each module, to standard error. It also saves the same report beside its executable, as
+`crash-<date>-<time>-<process>.txt` (the time in UTC), with a minidump of the same name on Windows,
+then ends with the exit code the crash would have given it. The program holds no symbols, so the
+report costs nothing until a crash.
+
+`snailc run`, `snailc serve` and `snailc test` place the frames at their Snail lines at once, with
+`llvm-symbolizer` (which comes with clang) and the build's debug information:
+
+```
+crash: access violation reading address 0x0 (exception 0xC0000005)
+    0x1d14 C:\game\build\debug\game.exe
+    ...
+report: C:\game\build\debug\crash-20261130-130631-4242.txt
+    Crashed  at enemy.snail:5 in hurt
+             from enemy.snail:9 in update
+             from game.snail:18 in main
+```
+
+`snailc crash <report>` does the same for a saved report, such as one a player sends, from the
+executable and debug information the report names, which must be those of the build that crashed.
+
+Debug builds keep line tables for this. A release build keeps them with `--debug-info` (or
+`debug_info = true` in `snail.toml`); without it a report shows only offsets. A hot build handles
+crashes itself (see [hot.md](hot.md)), and so do the sanitizers of `--check`.
 
 ## Diagnostics and reports
 

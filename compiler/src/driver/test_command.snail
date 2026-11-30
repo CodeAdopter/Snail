@@ -5,6 +5,7 @@
 
 use base/mem
 use base/text
+use base/map
 use base/sys
 use base/paths
 use base/error
@@ -18,6 +19,7 @@ use driver/program
 use driver/builder
 use driver/debug_build
 use driver/status
+use driver/crash_reports
 
 # Builds and runs the tests. entry is the program's main file, or for a library folder a stand-in
 # program that uses every file of the library at root. Only tests whose title contains filter run,
@@ -63,11 +65,12 @@ fn test_command(entry: str, root: str, filter: str, release: bool, options: *Opt
     let results = run_all(commands.ptr[0..commands.len])
 
     var failed = 0
+    var names = snail_names()
     for k, i in chosen
         let r = &results[k]
         if r.code == 0: continue
         failed += 1
-        report_failure(em.tests[i].init, r)
+        report_failure(em.tests[i].init, r, &names)
     var summary = cat2(count_text(chosen.len - failed, "passed"), failed > 0 ? cat2(", ", count_text(failed, "failed")) : "")
     if chosen.len < em.tests.len
         summary = cat([summary, ", ", int_text(em.tests.len - chosen.len), " left out by '", filter, "'"])
@@ -80,8 +83,8 @@ fn count_text(n: i64, word: str) -> str
     return cat3(int_text(n), " ", plural ? "tests" : word)
 
 # Prints a failed test: where it is and its title, then what it wrote, indented, and how it ended
-# when its output does not already say.
-fn report_failure(d: *InitDecl, r: *RunResult)
+# when its output does not already say. A crash's frames are shown at their Snail lines.
+fn report_failure(d: *InitDecl, r: *RunResult, names: *Map)
     let on = stderr_colors()
     var t: Text
     t.add(cat5("     ", error_color(on, "1;31"), "FAIL", error_color(on, "0"), "  "))
@@ -90,12 +93,32 @@ fn report_failure(d: *InitDecl, r: *RunResult)
     # Panics name files by full path; below the current folder, the relative path is enough.
     let here = cat2(current_dir(), sep_text())
     add_indented(&t, replace_text(r.out, here, ""))
-    add_indented(&t, replace_text(r.err, here, ""))
-    # A panic and a sanitizer's report (--check) say themselves how the test ended.
-    if not contains_text(r.err, "panic:") and not contains_text(r.err, "Sanitizer") and not contains_text(r.err, "runtime error:")
+    let (headline, frames) = crash_report_of(r.err)
+    var places: [..]str
+    if headline.len > 0
+        var crash_frames = frames
+        places = crash_places(&crash_frames, names)
+    add_indented(&t, replace_text(places.len > 0 ? with_places(r.err, &places) : r.err, here, ""))
+    # A panic, a crash report and a sanitizer's report (--check) say themselves how the test ended.
+    let said = (contains_text(r.err, "panic:") or headline.len > 0 or contains_text(r.err, "Sanitizer") or
+        contains_text(r.err, "runtime error:"))
+    if not said
         t.add(cat3("           ", ended_text(r.code), "\n"))
     write_stderr(t.view())
     t.free_all()
+
+# A program's standard error with the frame lines of its crash report replaced by their Snail
+# places, under the report's headline.
+fn with_places(text: str, places: *[..]str) -> str
+    var t: Text
+    for line in split_char(text, '\n')
+        if starts_with(trim(line), "0x"): continue
+        if t.len > 0: t.ch('\n')
+        t.add(line)
+        if starts_with(line, "crash: ")
+            for i in 0..places.len
+                t.add(cat3(i == 0 ? "\n    at " : "\n    from ", places.ptr[i], ""))
+    return t.done()
 
 fn add_indented(t: *Text, text: str)
     var start: i64 = 0

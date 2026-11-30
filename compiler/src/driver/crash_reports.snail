@@ -1,0 +1,206 @@
+# Crash reports (runtime/snail.h, Crash reports). A program that crashes prints what happened and
+# its stack as offsets in each module, and saves the same report beside its executable. These
+# functions place the frames that fall in the program's Snail code at their lines, with
+# llvm-symbolizer, which comes with clang, and the debug information the build kept: snailc run and
+# snailc test do it as soon as a program crashes, and snailc crash does it for a saved report.
+
+use base/mem
+use base/text
+use base/map
+use base/sys
+use base/error
+use base/paths
+use base/process
+use check/symbols
+use syntax/ast_decls
+use emit/emitter
+use driver/builder
+use driver/status
+
+struct CrashFrame
+    offset: u64
+    module: str
+
+# The headline ("crash: access violation reading address 0x0 ...") and the frames of a report, or of
+# a program's standard error that holds one. The headline is empty when there is none.
+fn crash_report_of(text: str) -> (str, [..]CrashFrame)
+    var headline = ""
+    var frames: [..]CrashFrame
+    for raw in split_char(text, '\n')
+        let line = trim(raw)
+        if headline.len == 0
+            if starts_with(line, "crash: "): headline = line
+            continue
+        if not starts_with(line, "0x"): continue
+        let space = index_of(line, ' ')
+        if space < 0: continue
+        frames.push(CrashFrame(parse_hex(line[0..space]), trim(line[space + 1..line.len])))
+    return headline, frames
+
+# Whether an exit code is a crash's: a Windows exception status (its top bit set), or a POSIX signal
+# that ends a program at a fault (segmentation fault, bus error, arithmetic error, illegal
+# instruction).
+fn is_crash_code(code: int) -> bool
+    if on_windows(): return code as u32 >= 0x80000000
+    return code == 128 + 11 or code == 128 + 7 or code == 128 + 8 or code == 128 + 4
+
+# The C names of the program's functions and their Snail names, for the functions the last
+# compile emitted: a test is named by its title.
+fn snail_names() -> Map
+    var names: Map
+    for inst in em.instance_list
+        let f = inst.fn_sym
+        let (slot, _) = names.put(inst.cname)
+        if f.init != null and f.init.kind == DTest
+            slot.text = cat3("test \"", f.init.title, "\"")
+        elif f.init != null
+            slot.text = "init"
+        else
+            slot.text = f.display()
+    return names
+
+# The Snail places of a crash's frames, innermost first: "enemy.snail:5 in hurt", an inlined call
+# before the function it was inlined into. Each frame after the first is a return address, so the
+# place looked up is the byte before it, inside the call. Frames outside Snail code (the C runtime,
+# the system, a library's C) are left out, so the list is empty when nothing could be placed: no
+# llvm-symbolizer, or no debug information, as in a release build without --debug-info.
+fn crash_places(frames: *[..]CrashFrame, names: *Map) -> [..]str
+    var places: [..]str
+    let tool = tool_path("llvm-symbolizer")
+    if is_null(tool) or tool.len == 0: return places
+    # Each module with debug information is asked once, for all of its frames.
+    var answers: Map    # "module|index" -> the symbolizer's lines for that frame
+    var asked: Map
+    for i in 0..frames.len
+        let module = frames.ptr[i].module
+        if asked.has(module) or not file_exists(module): continue
+        asked.add(module)
+        if on_windows() and not file_exists(change_extension(module, ".pdb")): continue
+        var args: [..]str
+        args.push(cat2("--obj=", module))
+        if on_windows(): args.push("--relative-address")
+        var which: [..]i64
+        for k in 0..frames.len
+            let f = frames.ptr[k]
+            if f.module != module: continue
+            let address = k == 0 ? f.offset : f.offset - 1
+            args.push(keep(format(&scratch, "0x{address:x}")))
+            which.push(k)
+        let (_, out) = capture(tool, args.ptr[0..args.len])
+        # One block per address, blank-line separated: a function line and a place line for each
+        # inlined call, innermost first.
+        var block = 0
+        var lines: [..]str
+        for raw in split_char(cat2(out, "\n\n"), '\n')
+            let line = trim(raw)
+            if line.len > 0
+                lines.push(line)
+                continue
+            if lines.len == 0: continue
+            if block < which.len
+                let (slot, _) = answers.put(cat3(module, "|", int_text(which[block])))
+                slot.text = join_list("\n", &lines)
+            block += 1
+            lines.clear()
+    for k in 0..frames.len
+        let answer = answers.find(cat3(frames.ptr[k].module, "|", int_text(k)))
+        if answer == null: continue
+        let lines = split_char(answer.text, '\n')
+        var j: i64 = 0
+        while j + 1 < lines.len
+            let place = snail_place(lines[j + 1])
+            if not is_null(place)
+                places.push(cat3(place, " in ", crash_function_name(lines[j], names)))
+            j += 2
+    return places
+
+# "enemy.snail:5" from the symbolizer's "C:\game\enemy.snail:5:0", or null for a place outside
+# Snail code. A path below the current folder is shown relative to it.
+fn snail_place(text: str) -> str
+    let last = last_index_of(text, ':')
+    if last <= 0: return null_text()
+    let middle = last_index_of(text[0..last], ':')
+    if middle <= 0: return null_text()
+    let path = text[0..middle]
+    if not ends_with_ignore_case(path, ".snail"): return null_text()
+    return cat3(shown_path(path), ":", text[middle + 1..last])
+
+# A function's Snail name from its C name: from the program when it is known, and otherwise without
+# the prefix the C names of Snail functions carry.
+fn crash_function_name(c_name: str, names: *Map) -> str
+    if names != null
+        let slot = names.find(c_name)
+        if slot != null: return slot.text
+    if c_name == "sn_user_main": return "main"
+    if starts_with(c_name, "snl_"): return c_name[4..c_name.len]
+    return c_name
+
+# Writes a crash's Snail places under the report the program printed, as snailc's other steps
+# are written: "    Crashed  at enemy.snail:5 in hurt", then each caller below it.
+fn write_crash_places(places: *[..]str)
+    let on = stderr_colors()
+    var t: Text
+    for i in 0..places.len
+        if i == 0
+            t.add(cat5("    ", error_color(on, "1;31"), "Crashed", error_color(on, "0"), "  at "))
+        else
+            t.add("             from ")
+        t.add(places.ptr[i])
+        t.ch('\n')
+    write_stderr(t.view())
+    t.free_all()
+
+# The crash reports in a folder, by name.
+fn crash_files(dir: str) -> Map
+    var found: Map
+    let (entries, ok) = list_dir(dir)
+    if not ok: return found
+    for e in entries
+        if not e.is_dir and starts_with(e.name, "crash-") and ends_with(e.name, ".txt")
+            found.add(keep(e.name))
+    return found
+
+# Runs a program as run_program does. When it crashes, the report it saved beside itself is placed
+# at Snail lines, or a note says how to get them.
+fn run_reporting_crashes(exe: str, args: []str, names: *Map) -> int
+    let dir = directory_name(exe)
+    var before = crash_files(dir)
+    let code = run_program(exe, args)
+    if not is_crash_code(code): return code
+    forget_listings()
+    var after = crash_files(dir)
+    for i in 0..after.entries.len
+        let s = &after.entries[i]
+        if not s.live() or before.has(s.key): continue
+        let (data, ok) = read_file(combine(dir, s.key))
+        if not ok: continue
+        var (_, frames) = crash_report_of(data as str)
+        var places = crash_places(&frames, names)
+        if places.len > 0
+            write_crash_places(&places)
+        else
+            write_stderr("snailc: no Snail lines for this crash: build with --debug-info, and have llvm-symbolizer beside clang\n")
+        break
+    return code
+
+# snailc crash <report>: a saved report's frames at their Snail lines, from the executable and debug
+# information it names, which must be the build that crashed.
+fn crash_command(args: *[..]str) -> int
+    if args.len != 2
+        write_stderr("usage: snailc crash <crash-....txt>\n")
+        return 2
+    let (data, ok) = read_file(args.ptr[1])
+    if not ok
+        write_stderr(cat3("snailc: cannot read ", args.ptr[1], "\n"))
+        return 1
+    var (headline, frames) = crash_report_of(data as str)
+    if headline.len == 0
+        write_stderr(cat3("snailc: ", args.ptr[1], " holds no crash report\n"))
+        return 1
+    write_stderr(cat2(headline, "\n"))
+    var places = crash_places(&frames, null)
+    if places.len == 0
+        write_stderr("snailc: no Snail lines: the executable or its debug information is missing (build with --debug-info), or llvm-symbolizer is\n")
+        return 1
+    write_crash_places(&places)
+    return 0

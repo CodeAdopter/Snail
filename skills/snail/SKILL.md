@@ -288,5 +288,7 @@ the: 3, words: 5
 An error names the Snail file, line and column, shows the line, and usually says what to write
 instead. Fix the first error and check again: later ones often follow from it. A panic names its
 line too: `panic: main.snail:9:14: out of lives` from `panic(...)`, and in a debug build
-`panic: index 5 out of range 0..3 at main.snail:12`. Notes about padding or zeroing are hints, not
-errors.
+`panic: index 5 out of range 0..3 at main.snail:12`. A crash (a null pointer, a stack overflow, a
+division by zero) under `snailc run` or `snailc test` ends with its stack at Snail lines:
+`Crashed  at enemy.snail:5 in hurt`, then `from ...` lines for the callers. Notes about padding or
+zeroing are hints, not errors.

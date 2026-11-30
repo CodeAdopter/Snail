@@ -885,6 +885,9 @@ static void sn_unlock(i32 *lock) { __atomic_store_n(lock, 0, __ATOMIC_RELEASE); 
 
 #ifdef SN_CRASH_REPORTS
 #include <time.h>
+#if defined(_WIN32) && !defined(SN_WINDOWS_H)
+__declspec(dllimport) unsigned long __stdcall GetCurrentProcessId(void);
+#endif
 
 // The report is built in static memory, since the heap may be what failed.
 static char sn_crash_text[16384];
@@ -901,9 +904,10 @@ __attribute__((format(printf, 1, 2))) static void sn_crash_add(const char *forma
     if (sn_crash_len > (int)sizeof sn_crash_text - 1) sn_crash_len = (int)sizeof sn_crash_text - 1;
 }
 
-// The report's file name, "crash-20261130-151202", from the time in seconds (UTC), computed by hand:
-// the C library's time functions are not safe in a signal handler.
-static void sn_crash_name(char *out, size_t size, long long seconds)
+// The report's file name, "crash-20261130-151202-4242", from the time in seconds (UTC), computed by
+// hand since the C library's time functions are not safe in a signal handler, and the process id, so
+// programs that crash in the same second, as tests may, keep a report each.
+static void sn_crash_name(char *out, size_t size, long long seconds, long long process)
 {
     long long days = seconds / 86400 + 719468, rest = seconds % 86400;
     long long era = days / 146097, day_of_era = days - era * 146097;
@@ -911,8 +915,8 @@ static void sn_crash_name(char *out, size_t size, long long seconds)
     long long day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     long long m5 = (5 * day_of_year + 2) / 153, day = day_of_year - (153 * m5 + 2) / 5 + 1;
     long long month = m5 < 10 ? m5 + 3 : m5 - 9, year = year_of_era + era * 400 + (month <= 2);
-    snprintf(out, size, "crash-%04lld%02lld%02lld-%02lld%02lld%02lld", year, month, day, rest / 3600, rest / 60 % 60,
-        rest % 60);
+    snprintf(out, size, "crash-%04lld%02lld%02lld-%02lld%02lld%02lld-%lld", year, month, day, rest / 3600,
+        rest / 60 % 60, rest % 60, process);
 }
 
 // The report's path without its extension: beside the executable, whose path is exe.
@@ -922,7 +926,11 @@ static void sn_crash_base(char *out, size_t size, const char *exe)
     for (const char *p = exe; *p; p++)
         if (*p == '/' || *p == '\\') end = p + 1;
     char name[64];
-    sn_crash_name(name, sizeof name, (long long)time(0));
+#ifdef _WIN32
+    sn_crash_name(name, sizeof name, (long long)time(0), (long long)GetCurrentProcessId());
+#else
+    sn_crash_name(name, sizeof name, (long long)time(0), (long long)getpid());
+#endif
     snprintf(out, size, "%.*s%s", (int)(end - exe), exe, name);
 }
 #endif
@@ -972,6 +980,7 @@ static const char *sn_crash_kind(unsigned long code)
     case 0xC000001D: return "illegal instruction";
     case 0xC0000096: return "privileged instruction";
     case 0x80000002: return "misaligned data access";
+    case 0x80000003: return "breakpoint instruction";
     case 0xC000008C: return "array bounds exceeded";
     case 0xC000008E: case 0xC0000090: case 0xC0000091: case 0xC0000093: return "floating-point error";
     default: return "unhandled exception";
