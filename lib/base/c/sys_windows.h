@@ -725,6 +725,42 @@ static int snc_run(const char *command, int command_len, int capture, const unsi
     return (int)code;
 }
 
+// Starts a command attached to this console and returns at once with its process handle, or 0
+// when it cannot start. snc_ended tells when it has exited and snc_stop ends it.
+static long long snc_start(const char *command, int command_len)
+{
+    while (__atomic_exchange_n(&snc_spawning, 1, __ATOMIC_ACQUIRE)) Sleep(0);
+    snc_startup startup;
+    memset(&startup, 0, sizeof startup);
+    startup.cb = sizeof startup;
+    snc_wchar *w = snc_wide(command, command_len);
+    snc_process_info info;
+    memset(&info, 0, sizeof info);
+    int started = CreateProcessW(NULL, w, NULL, NULL, 1, 0, NULL, NULL, &startup, &info);
+    free(w);
+    __atomic_store_n(&snc_spawning, 0, __ATOMIC_RELEASE);
+    if (!started) return 0;
+    CloseHandle(info.thread);
+    return (long long)info.process;
+}
+
+// Whether the process has exited, waiting up to ms for it to; its exit code goes to *code.
+static int snc_ended(long long process, int ms, int *code)
+{
+    if (WaitForSingleObject((void *)process, (unsigned long)ms) != 0) return 0;
+    unsigned long c = 1;
+    GetExitCodeProcess((void *)process, &c);
+    *code = (int)c;
+    return 1;
+}
+
+// Ends the process and waits until it has.
+static void snc_stop(long long process)
+{
+    TerminateProcess((void *)process, 1);
+    WaitForSingleObject((void *)process, 0xFFFFFFFFUL);
+}
+
 // Releases buffers from snc_read_file, snc_list_dir and snc_run. They come from malloc, not from
 // Snail's allocator, so Snail's free must not be used on them.
 static void snc_free(void *p) { free(p); }

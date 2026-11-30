@@ -701,6 +701,44 @@ static int snc_run(const char *command, int command_len, int capture, const unsi
     return code;
 }
 
+// Starts a command attached to this terminal and returns at once with its process id, or 0 when
+// it cannot start. snc_ended tells when it has exited and snc_stop ends it.
+static long long snc_start(const char *command, int command_len)
+{
+    char **argv = snc_split_command(command, command_len);
+    while (__atomic_exchange_n(&snc_spawning, 1, __ATOMIC_ACQUIRE)) sched_yield();
+    pid_t pid = 0;
+    int started = argv[0][0] && posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ) == 0;
+    __atomic_store_n(&snc_spawning, 0, __ATOMIC_RELEASE);
+    free(argv);
+    return started ? (long long)pid : 0;
+}
+
+// Whether the process has exited, waiting up to ms for it to; its exit code goes to *code.
+static int snc_ended(long long process, int ms, int *code)
+{
+    for (int waited = 0;; waited++)
+    {
+        int status = 0;
+        pid_t r = waitpid((pid_t)process, &status, WNOHANG);
+        if (r == (pid_t)process)
+        {
+            *code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+            return 1;
+        }
+        if (waited >= ms) return 0;
+        usleep(1000);
+    }
+}
+
+// Ends the process and waits until it has.
+static void snc_stop(long long process)
+{
+    kill((pid_t)process, SIGKILL);
+    int status = 0;
+    while (waitpid((pid_t)process, &status, 0) < 0 && errno == EINTR) {}
+}
+
 // Releases buffers from snc_read_file, snc_list_dir and snc_run. They come from malloc, not from
 // Snail's allocator, so Snail's free must not be used on them.
 static void snc_free(void *p) { free(p); }
