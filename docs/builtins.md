@@ -223,11 +223,25 @@ every access but is not atomic.
 | `assert(cond)` | | Checked in every build. A failure prints `panic: file:line:col: assertion failed` and exits with code 1. |
 | `static_assert(cond)`, `static_assert(cond, "message")` | | Checked at compile time. See below. |
 | `panic(message)` | | Flushes standard output, prints `panic: message` to standard error and exits with code 1. |
+| `caller()` | `str` | Where it is written, as `"file:line:col"`. As a parameter's default, where each call that leaves the argument out is written. See below. |
 | `exit(code)` | | Flushes standard output and exits with `code`. |
 | `unreachable()` | | Marks a point the program never reaches. See below. |
 | `likely(cond)`, `unlikely(cond)` | `bool` | `cond`'s truth value, with a hint to the optimizer that it is usually true, or usually false. Folds. |
 
 A block that ends in `panic`, `exit` or `unreachable` needs no `return` after it.
+
+`caller()` as a default lets a function report the line it was called from, so a library's panic
+names the user's code rather than the library's:
+
+```snail
+fn get(m: *Inventory, name: str, at: str = caller()) -> int
+    let slot = m.find(name)
+    if slot < 0: panic("no item '{name}' at {at}")
+    return m.counts[slot]
+```
+
+Each call that leaves `at` out passes its own place, as text built into the program, so it costs
+nothing at run time. A caller may pass its own `caller` on: `get(m, name, at)`.
 
 `static_assert` can be written at top level, next to the declarations it checks, or as a
 statement in a function body. Its condition must be known at compile time, and a false one is a

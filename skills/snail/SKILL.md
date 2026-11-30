@@ -218,6 +218,9 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   `snailc test` runs tests; other commands just check them. Passing tests print nothing, a failed
   one shows its title, line, output and how it ended. A library's tests run with its folder as the
   target: `snailc test lib/base`.
+- **Where a call came from.** `caller()` is `"file:line:col"` of where it is written; as a default,
+  `fn get(key: str, at: str = caller())`, it is where each call is, so a panic can name the
+  caller's line: `panic("no key {key} at {at}")`.
 - **Functions.** Defaults (`fn noise(q: f32 = 1.0)`), named arguments (`noise(q: 0.5)`), `ref`
   parameters (`bump(ref total)`), tuples returned (`return q, r`). Lambdas: `|x| x * 2`, one
   expression, capturing surrounding variables by reference. Type parameters: `fn f[T](...)`,
