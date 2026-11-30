@@ -216,8 +216,9 @@ Each of these is a compile error or a wrong value that costs a build cycle.
 - **Tests.** A top-level `test "what it checks"` block, beside the code, fails on a failed `assert`,
   a `panic`, a crash or a memory or overflow bug the default `--check address,undefined` finds. Only
   `snailc test` runs tests; other commands just check them. Passing tests print nothing, a failed
-  one shows its title, line, output and how it ended. A library's tests run with its folder as the
-  target: `snailc test lib/base`.
+  one shows its title, line, output and how it ended. `assert(a == b)` (or `!=`, `<` and the
+  rest) shows both values when it fails, `assertion failed: 4 == 5`, so one comparison per assert
+  says the most. A library's tests run with its folder as the target: `snailc test lib/base`.
 - **Where a call came from.** `caller()` is `"file:line:col"` of where it is written; as a default,
   `fn get(key: str, at: str = caller())`, it is where each call is, so a panic can name the
   caller's line: `panic("no key {key} at {at}")`.

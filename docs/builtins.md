@@ -220,7 +220,7 @@ every access but is not atomic.
 
 | Built-in | Result | Notes |
 |---|---|---|
-| `assert(cond)` | | Checked in every build. A failure prints `panic: file:line:col: assertion failed` and exits with code 1. |
+| `assert(cond)` | | Checked in every build. A failure prints `panic: file:line:col: assertion failed` and exits with code 1. When `cond` is one comparison, the failure shows the two values it compared: `assertion failed: 4 == 5`, text in quotes. |
 | `static_assert(cond)`, `static_assert(cond, "message")` | | Checked at compile time. See below. |
 | `panic(message)` | | Flushes standard output, prints `panic: file:line:col: message` to standard error, naming where the call is, and exits with code 1. A place in these messages is relative to the main file's folder, or starts with the library's name (`base/text.snail:40:9`). |
 | `caller()` | `str` | Where it is written, as `"file:line:col"`. As a parameter's default, where each call that leaves the argument out is written. See below. |

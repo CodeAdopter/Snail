@@ -221,6 +221,22 @@ __attribute__((cold)) static void sn_assert_failed(str where)
 
 #define sn_assert(cond, where) do { if (__builtin_expect(!(cond), 0)) sn_assert_failed(where); } while (0)
 
+// A failed assert of a comparison: where is its place, and the format and values show what was
+// compared, as "4 == 5". The text goes through sn_panic like any other panic, cut at 4 KB.
+__attribute__((noreturn, cold, format(printf, 2, 3))) static void sn_assert_failed_values(str where, const char *format, ...)
+{
+    static char text[4096];
+    int n = snprintf(text, sizeof text, "%.*s: assertion failed: ", (int)where.len, (const char *)where.ptr);
+    if (n > 0 && n < (int)sizeof text)
+    {
+        va_list args;
+        va_start(args, format);
+        vsnprintf(text + n, sizeof text - (size_t)n, format, args);
+        va_end(args);
+    }
+    sn_panic((str){ (u8 *)text, (i64)strlen(text) });
+}
+
 // Never returns; its i64 result type gives both arms of sn_check's conditional the same type.
 static i64 sn_check_failed(i64 index, i64 length)
 {
