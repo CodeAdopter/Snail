@@ -1,0 +1,125 @@
+# A hot session's patch (driver/hot_session.snail). The program is compiled again, and the functions
+# whose C differs from what the running program has go into one object file for its runtime to
+# load (runtime/snail_hot.c).
+#
+# snailc build main.snail --hot --hot-patch <session>/patch-<n> writes patch-<n>.c, .obj and .txt
+# and exits with one of the codes below. The .txt holds a line a function patched, "fn", its name
+# and where it is declared, and lines of "note" or "restart" with a reason.
+
+use base/mem
+use base/text
+use base/map
+use base/sort
+use base/sys
+use base/paths
+use base/process
+use check/symbols
+use emit/emitter
+use emit/split
+use driver/options
+use driver/program
+use driver/builder
+use driver/debug_build
+use driver/hot_index
+
+const PatchReady = 0        # the object file is ready
+const PatchErrors = 1       # the program has errors, reported as a build reports them
+const PatchNothing = 2      # no function's code changed
+const PatchRestart = 3      # the change needs a new build, for the reason in the .txt
+
+fn hot_patch_command(entry: str, options: *Options, base: str) -> int
+    watching = false
+    let dir = build_folder(entry, "hot")
+    let session = directory_name(base)
+    let info = cat2(base, ".txt")
+    delete_file(info)
+    compile_program(entry, true, "split", options)
+
+    # The types, declarations and data must be the running program's: a patch holds functions alone.
+    let (old_header, has_header) = read_file(combine(dir, "sn_common.h"))
+    if not has_header or old_header as str != split_files[0].text
+        return restart(info, header_change(has_header ? old_header as str : "", split_files[0].text))
+    let (old_data, has_data) = read_file(combine(dir, "sn_data.c"))
+    if not has_data or old_data as str != split_files[1].text
+        return restart(info, "a global, a constant, an embedded file or main's start changed")
+
+    let index_path = combine(session, "index.txt")
+    var index = read_hot_index(index_path)
+    var changed: [..]SortItem
+    for inst in em.instance_list
+        let text = instance_c(inst)
+        let s = index.find(inst.cname)
+        if s != null and s.text == c_hash(text): continue
+        var at: Pos
+        let f = inst.fn_sym
+        if f.decl != null: at = f.decl.pos
+        elif f.init != null: at = f.init.pos
+        changed.push(SortItem(key: file_name(at.file), a: at.line, b: at.col, key2: inst.cname, ptr: inst))
+    if changed.len == 0
+        write_text(info, "")
+        return PatchNothing
+    sort_items(&changed)
+
+    var c: Text
+    c.add("// snailc hot patch: the functions whose code changed\n\n")
+    for item in changed
+        c.add(instance_c(item.ptr as *Instance))
+    let c_file = cat2(base, ".c")
+    write_text(c_file, c.view())
+    c.free_all()
+    var args = debug_flags(options)
+    for a in ["-include-pch", combine(dir, "sn_common.pch"), "-c", c_file, "-o", cat2(base, ".obj")]
+        args.push(a)
+    if not run_tool(find_tool("clang", options.cc), args.ptr[0..args.len])
+        return PatchErrors
+
+    var t: Text
+    for item in changed
+        let inst = item.ptr as *Instance
+        let (s, _) = index.put(inst.cname)
+        s.text = c_hash(instance_c(inst))
+        t.add(cat(["fn\t", inst.fn_sym.display(), "\t", file_name_of(item.key), ":", int_text(item.a), "\n"]))
+        # main is running, and a running function finishes as it started.
+        if inst.fn_sym.name == "main" and inst.fn_sym.owner == null
+            t.add("note\tmain is running, so its own code changes at the next start\n")
+    save_hot_index(index_path, &index)
+    write_text(info, t.view())
+    t.free_all()
+    return PatchReady
+
+fn restart(info: str, reason: str) -> int
+    write_text(info, cat3("restart\t", reason, "\n"))
+    return PatchRestart
+
+# Why a changed header needs a new build, from the first line that differs: a type's fields, a
+# function's parameters or result, or a function added or taken away.
+fn header_change(before: str, after: str) -> str
+    var i: i64 = 0
+    while i < before.len and i < after.len and before[i] == after[i]
+        i += 1
+    var start = i
+    while start > 0 and after[start - 1] != '\n'
+        start -= 1
+    var end = i
+    while end < after.len and after[end] != '\n'
+        end += 1
+    let line = trim(after[start..min(end, after.len)])
+    # A field's line sits inside its struct's braces: the struct is named on the line before the
+    # opening brace.
+    var k = start
+    while k > 0
+        var line_start = k - 1
+        while line_start > 0 and after[line_start - 1] != '\n'
+            line_start -= 1
+        let above = trim(after[line_start..k - 1])
+        if starts_with(above, "struct ") and not ends_with(above, ";")
+            return cat3("the fields of ", above[7..above.len], " changed")
+        if above == "};" or above.len == 0 or ends_with(above, ");"): break
+        k = line_start
+    let paren = index_of(line, '(')
+    if paren > 0 and ends_with(line, ");")
+        var name_start = paren
+        while name_start > 0 and line[name_start - 1] != ' ' and line[name_start - 1] != '*'
+            name_start -= 1
+        return cat3("the declaration of ", line[name_start..paren], " changed, or a function was added or taken away")
+    return "the program's types or declarations changed"

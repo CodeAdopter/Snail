@@ -12,6 +12,9 @@ use driver/program
 use driver/builder
 use driver/manifest
 use driver/debug_build
+use driver/hot_index
+use driver/hot_patch
+use driver/hot_session
 use driver/status
 
 fn is_command(c: str) -> bool
@@ -43,13 +46,13 @@ fn apply_job(env: *void)
 fn is_build_option(a: str) -> bool
     for o in ["-o", "-c", "--config", "--debug", "--pgo", "--no-pgo", "--keep-c", "--march", "--universal",
         "--tune", "--cc", "--dxc", "--lib", "--time", "--opt", "--symbols", "--debug-info", "--gpu-arch", "-q", "--quiet",
-        "--hot"]
+        "--hot", "--hot-patch"]
         if a == o: return true
     return false
 
 # The build options that take the next argument as their value.
 fn option_takes_value(a: str) -> bool
-    for o in ["-o", "-c", "--config", "--pgo", "--march", "--cc", "--dxc", "--lib", "--opt", "--gpu-arch"]
+    for o in ["-o", "-c", "--config", "--pgo", "--march", "--cc", "--dxc", "--lib", "--opt", "--gpu-arch", "--hot-patch"]
         if a == o: return true
     return false
 
@@ -60,6 +63,8 @@ fn debug_command(command: str, entry: str, options: *Options, explicit_output: b
     all_args: *[..]str) -> int
     options.debug = true
     options.split = true
+    # A hot session's compile of a change (driver/hot_patch.snail) builds no executable.
+    if not is_null(options.hot_patch): return hot_patch_command(entry, options, options.hot_patch)
     let name = file_name_without_extension(entry)
     # A hot build's C differs from a debug build's, so each keeps its own folder.
     let config = options.hot ? "hot" : "debug"
@@ -90,8 +95,12 @@ fn debug_command(command: str, entry: str, options: *Options, explicit_output: b
         watching = false
         status("Checking", cat4(shown, ": ", int_text(ck.files.len), " files"), now_ms() - clock)
         if not build_split(exe, dir, options): return 1
+        # A hot session tells a change from the functions the program runs (driver/hot_index.snail).
+        if options.hot: write_hot_index(build_index_path(dir))
         write_manifest(manifest, header)
 
+    if command == "run" and options.hot
+        return hot_session(entry, exe, dir, manifest, shown, run_args.ptr[0..run_args.len], passed_options(all_args))
     if command == "run"
         status("Running", shown, -1.0)
         return run_program(exe, run_args.ptr[0..run_args.len])
@@ -104,6 +113,26 @@ fn debug_command(command: str, entry: str, options: *Options, explicit_output: b
         return run_program(exe, serve_args.ptr[0..serve_args.len])
     status("Built", shown_path(exe), now_ms() - clock)
     return 0
+
+# The options on a command line that a hot session's own compiles need too (driver/hot_session.snail):
+# the ones that change what is compiled or how.
+fn passed_options(all_args: *[..]str) -> [..]str
+    var out: [..]str
+    # The target comes first when there is one, then snailc's options up to the program's own.
+    var i = 1
+    if i < all_args.len and is_target(all_args.ptr[i]): i += 1
+    while i < all_args.len
+        let a = all_args.ptr[i]
+        i += 1
+        if a == "--" or not is_build_option(a): break
+        let value = option_takes_value(a) and i < all_args.len
+        if a == "--lib" or a == "--cc" or a == "--dxc" or a == "--march" or a == "--gpu-arch"
+            out.push(a)
+            if value: out.push(all_args.ptr[i])
+        elif a == "--debug-info"
+            out.push(a)
+        if value: i += 1
+    return out
 
 # The name a build reports: the program's output name from snail.toml, or its main file's.
 fn build_name(entry: str, options: *Options) -> str

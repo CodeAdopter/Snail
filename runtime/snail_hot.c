@@ -625,12 +625,17 @@ void sn_hot_point(void)
     FILE *f = fopen(sn_hot_list, "rb");
     if (!f) return;   // being written: read it again at the next hot point
     sn_hot_list_seen = a.ftLastWriteTime;
-    // one line a patch: its number and its object file
+    // one line a patch: its number and its object file. A line without its end is still being
+    // written, so the list is read again at the next hot point.
     char line[MAX_PATH + 32];
     while (fgets(line, sizeof line, f))
     {
         char *end = line + strlen(line);
-        if (end == line || end[-1] != '\n') break;
+        if (end == line || end[-1] != '\n')
+        {
+            memset(&sn_hot_list_seen, 0, sizeof sn_hot_list_seen);
+            break;
+        }
         while (end > line && (end[-1] == '\n' || end[-1] == '\r')) *--end = 0;
         char *space = strchr(line, ' ');
         if (!space) continue;

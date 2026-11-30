@@ -204,6 +204,7 @@ for commands, options, libraries and build configurations.
 | [docs/queries.md](docs/queries.md) | `base/seq`: LINQ-style queries over arrays, lists and generators, compiled to plain loops |
 | [examples/](examples/README.md) | Example programs for learning Snail, from easy to hard |
 | [docs/tooling.md](docs/tooling.md) | `snailc` commands, project files, libraries, build options |
+| [docs/hot.md](docs/hot.md) | `snailc run --hot`: changing a program's code while it runs, how it works and what comes next |
 | [docs/c-interop.md](docs/c-interop.md) | Calling C libraries and generating bindings |
 | [docs/shaders.md](docs/shaders.md) | Embedded files, HLSL shaders and shared layouts |
 | [docs/gpu.md](docs/gpu.md) | Kernels in Snail for NVIDIA GPUs, and the GPU's math |

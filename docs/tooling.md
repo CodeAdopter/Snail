@@ -155,7 +155,36 @@ These override `snail.toml`.
 | `--lib folder` | Mount a library. |
 | `--dxc dxc.exe` | The HLSL compiler for `shader()`. |
 | `--gpu-arch sm_NN,...` | The NVIDIA architectures `@kernel` code is compiled for (default `sm_75,sm_80`, see [gpu.md](gpu.md)). |
+| `--hot` | A hot build (Windows): a debug build whose functions can be replaced while it runs. With `run`, the program takes each change saved while it runs (see below). |
 | `-q`, `--quiet` | No step lines on standard error; errors are still reported. |
+
+### Changing a running program
+
+`snailc run --hot` starts the program and keeps it running while you change its code. Each time a
+file it was built from is saved, the session compiles the program again in the background. The
+functions whose code changed go into the running program at its next frame, and nothing else
+changes: its window, its state and where you were in it all stay.
+
+```
+        Hot  mygame: save a change to its code and the running program takes it
+    Patched  draw_meadow (main.snail:241)                       77 ms
+main.snail:242:21: error: expected f32, found str
+      Error  the program goes on with its last good code
+ Restarting  the fields of Popup changed
+      Built  mygame                                            468 ms
+```
+
+- **Where changes come in.** A program takes changes where it calls `hot_point()`. lib/game's
+  `Window.frame` and lib/engine's `App.frame` call it once a frame, so a game written with either
+  needs nothing more.
+- **Errors.** A change that does not compile is reported, and the program goes on running its last
+  good code.
+- **Restarts.** A change a patch cannot carry, such as a struct's fields, a function's parameters,
+  a global or a new function, builds the program again and starts it over.
+- **Code that runs once.** Code that already ran, such as setup before a game's loop or `main`
+  itself, keeps running as it started; the session says so.
+
+How it works, and what comes next, is in [hot.md](hot.md).
 
 ### Universal builds
 
