@@ -227,6 +227,10 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   expression, capturing surrounding variables by reference. Type parameters: `fn f[T](...)`,
   `struct Stack[T]`, `Stack[int]`. Compile-time values: `fn step[along: Axis](...)` makes a copy
   per value, and a run-time value picks the copy.
+- **Fields of a struct.** `for f in fields(T)` writes its body out per field at compile time:
+  `f.name`, `f.index`, `x.(f)` (the field, typed), `f.has("skip")` and `f.tag("json")` read tags
+  written on fields (`hp: int @json("health")`). `if f.name == "hp": x.(f) += 1` is checked only
+  in hp's copy. One generic function then prints, saves or compares any struct.
 - **Sequences.** `fn evens() -> seq[int]` with `yield`; a parameter `seq[T]` takes a generator or
   any array, list or `str`. To let a loop change items, yield pointers: `-> seq[*Item]` with
   `yield &items[i]`. Nothing is allocated: the loop is written out in place. `use base/seq`

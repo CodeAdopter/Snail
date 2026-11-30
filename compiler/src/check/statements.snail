@@ -20,6 +20,8 @@ use check/lifetimes
 use check/temp_text
 use check/operators
 use check/control_flow
+use check/fields_loops
+use check/decided_branches
 
 fn check_block(block: *Block, scope: *Scope)
     let outer = scope.block
@@ -167,10 +169,17 @@ fn check_stmt(stmt: *Stmt, scope: *Scope)
 
         SIf
             let i = stmt as *IfStmt
+            # In a generic function's instance or a copy of a fields loop, a branch the condition
+            # rules out at compile time is not checked (check/decided_branches.snail).
+            let deciding = ck.type_env != null or ck.field_copies > 0
+            var taken = false
             for arm in i.arms
                 check_condition(arm.cond, scope)
+                let (known, value) = deciding ? decided(arm.cond, null) : (false, false)
+                if taken or known and not value: continue
                 check_block(arm.body, new_scope(scope, null))
-            if i.else_body != null
+                if known: taken = true
+            if i.else_body != null and not taken
                 check_block(i.else_body, new_scope(scope, null))
 
         SFor: check_for(stmt as *ForStmt, scope)
@@ -360,6 +369,9 @@ fn is_split(e: *Expr) -> bool
     return e.kind == ECall and (e as *CallExpr).call_kind == CBuiltin and (e as *CallExpr).builtin == "split"
 
 fn check_for(f: *ForStmt, scope: *Scope)
+    # for f in fields(T) becomes a loop over a copy of its body for each field (check/fields_loops.snail).
+    if is_fields_loop(f)
+        expand_fields_loop(f)
     let inner = new_scope(scope, null)
     inner.loop_depth += 1
     if f.iter.kind == ERange
@@ -484,7 +496,10 @@ fn check_for(f: *ForStmt, scope: *Scope)
         ck.loop_header = true
         check_condition(f.filter, inner)
         ck.loop_header = false
+    # A copy of a fields loop decides its branches on the field (check/decided_branches.snail).
+    if f.of_fields: ck.field_copies += 1
     check_block(f.body, inner)
+    if f.of_fields: ck.field_copies -= 1
 
 # for ref x in xs names each item where it is stored, so the loop may change it. That needs items
 # that are stored somewhere and may be changed, the same rule as an assignment to xs[i]: those of

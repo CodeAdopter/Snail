@@ -699,6 +699,35 @@ walk[grid.axis](grid, 8)                                 # a run-time value disp
 - `if`, `match` and `?:` on compile-time values keep only the live branch.
 - Only functions reachable from `main` and the `init` blocks are compiled.
 
+### Fields of a type
+
+`for f in fields(T)` goes over a struct's fields at compile time: the body is written out once per
+field, each copy with its own field's type, so one function can save, compare, hash or print any
+struct and costs what the same code written by hand for each field costs.
+
+```snail
+struct Player
+    name: str @json("player_name")
+    hp: int
+    speed: f64 @skip
+
+fn describe[T](x: T)
+    for f in fields(T)
+        if f.has("skip"): continue
+        print("{f.index} {f.name} = {x.(f)} as {f.tag("json")}")
+```
+
+In each copy, `f.name` is the field's name as text, `f.index` its place from 0, `x.(f)` the field
+of `x` (read or assigned, typed as the field), `f.has("skip")` whether the field carries `@skip`,
+and `f.tag("json")` the text of `@json`'s argument, or `""` without one. Any attribute on a field
+that is not one of the compiler's is a tag, there for a library to read this way. `break` and
+`continue` work as in any loop. `T` is a struct's name, or a type parameter bound to a struct.
+
+An `if` whose condition is known at compile time, such as `f.name == "hp"` or `f.has("skip")`,
+keeps only its live branch, and in a copy of a fields loop or an instance of a generic function the
+other branches are not checked either: `if f.name == "hp": x.(f) += 1` adds to `hp` alone, though
+the other fields are text or floats. Elsewhere every branch is checked.
+
 ## Strings and printing
 
 `str` is a pointer and a length. Strings support slicing (`s[a..b]`), comparison (`s == "go"`, and
@@ -865,7 +894,9 @@ build.
 | `@on_panic` | functions | runs once when the program panics, fails an assert or crashes, after the message and before it ends: the program's last words, such as saving the game or flushing a log; a free function taking and giving nothing, one per program. A panic inside it ends the program at once (see [tooling.md](tooling.md#crash-reports)) |
 | `@on_reset` | functions | a running hot build's reset calls it first, to close what the program opened, such as a file or a database; a free function taking and giving nothing (see [hot.md](hot.md)) |
 
-Any other attribute name is an error, so a misspelled one does not go unnoticed.
+Any other attribute name is an error, so a misspelled one does not go unnoticed, except on a
+struct's field, where any other attribute is a tag for `fields(T)` to read (see
+[Fields of a type](#fields-of-a-type)).
 
 `@nosave` uses clang's `preserve_none` calling convention. It targets deeply recursive functions
 and the hot functions they call: on Windows every call otherwise saves and restores all eight
