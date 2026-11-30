@@ -174,7 +174,8 @@ type Port = u16
         return 8080
 ```
 
-Integers convert implicitly to and from a distinct integer type. Arithmetic between two values of
+Integers convert implicitly to and from a distinct integer type, and numbers to and from a distinct
+float type such as `type Meters = f64`: `let m: Meters = 3.5`. Arithmetic between two values of
 the same distinct type, or with an untyped constant, keeps the type.
 
 Three attributes refine how a distinct type behaves. They cost nothing at run time.

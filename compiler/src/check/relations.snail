@@ -75,6 +75,13 @@ fn fits_int(e: *Expr) -> bool
     let v = eval(e, null, 0)
     return v.ty == null or v.bits >= -2147483648 and v.bits <= 2147483647
 
+# The float type a value of t computes in: t, or a distinct float type's base.
+fn float_base(t: *Ty) -> *Ty
+    return distinct_over_float(t) ? (t as *DistinctTy).base : t
+
+fn distinct_over_float(t: *Ty) -> bool
+    return t.kind == KDistinct and is_prim_float((t as *DistinctTy).base)
+
 fn distinct_over_int(t: *Ty) -> bool
     return t.kind == KDistinct and is_prim_int((t as *DistinctTy).base)
 
@@ -87,8 +94,9 @@ fn assignable(from: *Ty, to: *Ty, e: *Expr) -> bool
         # Integers convert freely among themselves, truncating as in C; enums and bools widen
         # into them.
         return is_prim_int(from) or from == ty_bool or from.kind == KEnum or distinct_over_int(from)
-    if is_prim_float(to)
-        return is_prim_int(from) or is_prim_float(from) or distinct_over_int(from)
+    if is_prim_float(to) or distinct_over_float(to)
+        # Floats convert freely among themselves and into a distinct float type, as integers do.
+        return is_prim_int(from) or is_prim_float(from) or distinct_over_int(from) or distinct_over_float(from)
     if to.kind == KPacked: return from == ty_untyped_int
     # A cstr converts to a str wherever one is wanted, which measures its length.
     if to == ty_str: return from == ty_cstr
@@ -187,6 +195,21 @@ fn binary_result(op: Tok, left: *Expr, right: *Expr, pos: Pos) -> *Ty
         if is_half_vec(v) and (op == Amp or op == Pipe or op == Caret) and other.kind != KVec
             fail(pos, cat(["operator '", op_text(op), "' combines two ", ty_name(v), " vectors, not a vector and ", ty_name(other)]))
         return v
+
+    # A distinct float type keeps its type with itself and with a constant, as a distinct integer
+    # type does; with any other float or integer it computes as its base type.
+    if distinct_over_float(a) or distinct_over_float(b)
+        if op == Amp or op == Pipe or op == Caret or op == Shl or op == Shr or op == Percent
+            fail(pos, "bit operations need integers")
+        let constant_b = b == ty_untyped_float or b == ty_untyped_int
+        let constant_a = a == ty_untyped_float or a == ty_untyped_int
+        if distinct_over_float(a) and (a == b or constant_b): return a
+        if distinct_over_float(b) and constant_a: return b
+        let base_a = distinct_over_float(a) ? (a as *DistinctTy).base : a
+        let base_b = distinct_over_float(b) ? (b as *DistinctTy).base : b
+        if base_a == ty_f64 or base_b == ty_f64: return ty_f64
+        if base_a == ty_f32 or base_b == ty_f32: return ty_f32
+        return is_half(base_a) ? base_a : base_b
 
     if is_prim_float(a) or is_prim_float(b)
         if op == Amp or op == Pipe or op == Caret or op == Shl or op == Shr or op == Percent
