@@ -1,0 +1,127 @@
+# skills/: the guides for AI agents that snailc guide prints and snailc setup installs. Agents trust
+# them over their own compile errors, so they must not go stale. Every snail block in a SKILL.md is
+# a whole program, built in a project of its own that mounts the libraries its use lines name. A
+# block followed by a text block must print exactly that text; a block that uses lib/game runs a
+# few frames in its test mode; any other must pass snailc check. snailc guide must print each
+# guide as its file holds it, after the front matter.
+
+use base/mem
+use base/text
+use base/sort
+use base/sys
+use base/paths
+use harness
+
+const SkillLibraries = ["base", "math", "game", "engine", "sdl3", "cuda"]
+
+# A snail block of a guide, the text block after it if any, and the line it starts on.
+struct SkillBlock
+    code: str
+    expected: str       # null when no text block follows
+    line: int
+
+fn run_skill_suites()
+    let root = combine(h.root, "skills")
+    let (entries, ok) = list_dir(root)
+    if not ok
+        record("skills/", "no skills folder")
+        return
+    var names: [..]str
+    for e in entries
+        if e.is_dir and file_exists(combine3(root, e.name, "SKILL.md")): names.push(e.name)
+    sort_ordinal(&names)
+    for name in names
+        let text = lf(read_text(combine3(root, name, "SKILL.md")))
+        for b in skill_blocks(text)
+            record(cat(["skills/", name, " line ", int_text(b.line)]), check_block(b))
+        record(cat2("snailc guide ", name), check_guide(name, text))
+
+# The snail blocks of text, each with the text block that follows it, past blank lines.
+fn skill_blocks(text: str) -> [..]SkillBlock
+    let lines = lines_of(text)
+    var blocks: [..]SkillBlock
+    var i = 0
+    while i < lines.len
+        if lines[i] != "```snail"
+            i += 1
+            continue
+        let start = i + 1
+        var code: [..]u8
+        i += 1
+        while i < lines.len and lines[i] != "```"
+            code += lines[i]
+            code += '\n'
+            i += 1
+        i += 1
+        var k = i
+        while k < lines.len and lines[k] == ""
+            k += 1
+        var expected = null_text()
+        if k < lines.len and lines[k] == "```text"
+            var want: [..]u8
+            k += 1
+            while k < lines.len and lines[k] != "```"
+                want += lines[k]
+                want += '\n'
+                k += 1
+            expected = str(want)
+            i = k + 1
+        blocks.push(SkillBlock(str(code), expected, start))
+    return blocks
+
+# Builds one block in a project of its own and runs it as its kind asks.
+fn check_block(b: SkillBlock) -> str
+    if not contains_text(b.code, "fn main()")
+        return "a snail block in a guide must be a whole program, with fn main(), so it can be checked"
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+    var libs: [..]str
+    for l in lines_of(b.code)
+        if not starts_with(l, "use "): continue
+        var name = trim(l[4..l.len])
+        let slash = index_of(name, '/')
+        if slash >= 0: name = name[0..slash]
+        for known in SkillLibraries
+            if name == known: add_once(&libs, known)
+    var toml: [..]u8
+    toml += "main = \"main.snail\"\nlibs = ["
+    for i, l in libs
+        if i > 0: toml += ", "
+        toml += "\"{l}\""
+    toml += "]\n"
+    write_text(combine(dir, "snail.toml"), str(toml))
+    write_text(combine(dir, "main.snail"), b.code)
+    if not is_null(b.expected)
+        let r = snailc(["run", dir])
+        if r.code != 0: return exit_problem(r)
+        let want = lines_of(b.expected)
+        let got = lines_of(r.out)
+        if want.len != got.len
+            return cat(["expected ", int_text(want.len), " lines, got ", int_text(got.len), ":\n", r.out])
+        for i in 0..want.len
+            if want[i] != got[i]: return cat(["expected  ", want[i], "\ngot       ", got[i]])
+        return passed()
+    var game = false
+    for l in libs
+        if l == "game": game = true
+    if game
+        let (saved, _) = env_var("SNAIL_GAME_FRAMES")
+        set_env_var("SNAIL_GAME_FRAMES", "30")
+        let r = snailc(["run", dir])
+        set_env_var("SNAIL_GAME_FRAMES", saved)
+        return r.code != 0 ? exit_problem(r) : passed()
+    let r = snailc(["check", dir])
+    return r.code != 0 ? exit_problem(r) : passed()
+
+# snailc guide prints the guide named after the skill's folder: snail is the language, and
+# snail-<topic> the topic.
+fn check_guide(name: str, text: str) -> str
+    let topic = name == "snail" ? "language" : name[6..name.len]
+    let r = snailc(["guide", topic])
+    if r.code != 0: return exit_problem(r)
+    let end = index_of_text(text[4..text.len], "\n---\n")
+    if not starts_with(text, "---\n") or end < 0: return "the SKILL.md has no front matter"
+    var body = text[4 + end + 5..text.len]
+    while body.len > 0 and body[0] == '\n'
+        body = body[1..body.len]
+    return r.out == body ? passed() : "snailc guide prints other text than the SKILL.md holds; rebuild snailc"

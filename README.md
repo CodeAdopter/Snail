@@ -125,9 +125,10 @@ snailc-<version>-x86_64-windows\bin\snailc setup      # on Linux: snailc-<versio
 ```
 
 `setup` adds the `bin` folder to your user `PATH` (on Linux it prints the line to add to your
-shell's startup file), checks that clang is installed and recent enough, and installs the VS Code
-extension when VS Code is present. Open a new terminal afterward. `--no-path` and `--no-editor`
-skip those steps. Without the `PATH` step, `snailc` runs from its full path just the same. Beside
+shell's startup file), checks that clang is installed and recent enough, installs the VS Code
+extension when VS Code is present, and installs Snail's guides for AI agents as Claude Code skills
+when Claude Code is present. Open a new terminal afterward. `--no-path`, `--no-editor` and
+`--no-skills` skip those steps. Without the `PATH` step, `snailc` runs from its full path just the same. Beside
 `bin/snailc`, the archive holds the libraries that come with Snail in `lib/snail` (`base`, `math`, `game`,
 `engine`, `sdl3` and `cuda`), which a program mounts by name: `libs = ["math"]` in its `snail.toml`. `sdl3` is
 [SDL 3](lib/sdl3/README.md), with the SDL library itself for Windows and Linux: windows, input,
@@ -195,6 +196,14 @@ other arguments. On Linux the output has no `.exe` (here `build/app`), and setti
 between platforms go in `[windows]` and `[linux]` sections. See [docs/tooling.md](docs/tooling.md)
 for commands, options, libraries and build configurations.
 
+### With an AI agent
+
+`snailc guide` prints a guide to writing Snail made for AI agents: one program with most of the
+syntax, then the traps where a guess fails. `snailc guide game` covers games and `snailc guide hot`
+changing a running game. `snailc setup` installs the same guides as Claude Code skills, and
+`snailc init` puts an `AGENTS.md` in each new project that points other agents to them. They are
+embedded in `snailc`, so they always match the compiler you have.
+
 ## Documentation
 
 | Document | Contents |
@@ -226,6 +235,7 @@ for commands, options, libraries and build configurations.
 | `tools/` | Snail programs that build, test and profile Snail itself |
 | `tests/` | Regression tests |
 | `examples/` | Example programs, from easy to hard |
+| `skills/` | Guides for AI agents, which `snailc guide` prints and `snailc setup` installs as skills |
 | `editor/vscode/` | The VS Code extension: syntax highlighting, a Run button and a language server client |
 | `docs/` | Documentation |
 

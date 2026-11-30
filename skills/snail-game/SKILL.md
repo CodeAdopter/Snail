@@ -1,0 +1,181 @@
+---
+name: snail-game
+description: Make 2D games in Snail with lib/game (a window, keyboard, mouse and gamepad, shapes, text, images, sound) and lib/math (Vec2, Color, Rng, Timer, springs, collision, noise), and point to lib/engine for 3D. Use when a Snail project mounts game, math or engine, or a Snail game is asked for. Read the snail skill first for the language.
+---
+
+# Games in Snail
+
+`lib/game` is a window you draw into each frame. It runs on SDL, which comes with `snailc`, on
+Windows and Linux, with nothing else to install. The language itself is in `snailc guide`; to
+change a game while it runs, see `snailc guide hot`.
+
+```
+snailc init --game mygame      # snail.toml with libs = ["game"], and a main.snail that runs
+cd mygame
+snailc run                     # opens the window
+snailc run --hot               # the same, taking each saved change while it runs
+```
+
+To check that a game starts and runs without a screen, run a fixed number of frames:
+`SNAIL_GAME_FRAMES=600 snailc run` (PowerShell: `$env:SNAIL_GAME_FRAMES=600; snailc run`). It
+exits 0 when nothing failed. Do this after every change you cannot look at. The line
+`Installed Vulkan doesn't implement the VK_EXT_headless_surface extension` is SDL's and
+harmless. No input arrives in this mode and `win.dt` is real time, so to test input paths, script
+them on `win.frames` in a throwaway copy, and `print` what happens.
+
+## A whole game
+
+Move with W A S D, the arrows or a gamepad; click to shoot toward the mouse; R restarts.
+
+```snail
+use game
+
+struct Shot
+    pos: Vec2
+    vel: Vec2
+    life: f32 = 1.5
+
+struct Enemy
+    pos: Vec2
+    hp: int = 2
+
+fn main()
+    var win = window("Shooter", 1280, 720)
+    win.background = rgb(20, 24, 32)
+    var rng = Rng.seeded(1)
+    var player = win.center
+    var shots: [..]Shot
+    var enemies: [..]Enemy
+    var spawn = Timer.every(0.8)
+    var score = 0
+    var over = false
+    while win.frame()
+        if over
+            win.text_centered(340.0, "game over: {score}. R restarts")
+            if win.pressed(R)
+                enemies.clear()
+                shots.clear()
+                score = 0
+                over = false
+            continue
+        player += win.move * 320.0 * win.dt
+        if win.clicked(MouseLeft)
+            let aim = (win.mouse_world - player).normalized
+            shots.push(Shot(player, aim * 700.0))
+        if spawn.tick(win.dt)
+            enemies.push(Enemy(player + rng.direction() * 650.0))
+        for ref s in shots
+            s.pos += s.vel * win.dt
+            s.life -= win.dt
+        for ref e in enemies
+            e.pos = e.pos.move_toward(player, 90.0 * win.dt)
+            for ref s in shots
+                if s.life > 0.0 and s.pos.distance(e.pos) < 20.0
+                    s.life = 0.0
+                    e.hp -= 1
+            if e.pos.distance(player) < 26.0: over = true
+        let before = enemies.len
+        enemies.retain(|e| e.hp > 0)
+        score += before - enemies.len
+        shots.retain(|s| s.life > 0.0)
+        for e in enemies
+            win.circle(e.pos, 16.0, e.hp > 1 ? rgb(220, 70, 70) : rgb(255, 150, 120))
+        for s in shots
+            win.circle(s.pos, 4.0, rgb(255, 240, 160))
+        win.square(player, 28.0, rgb(250, 200, 60))
+        win.text(16.0, 16.0, "score {score}  enemies {enemies.len}")
+```
+
+The shape of every lib/game program: state in `var`s of `main`, then `while win.frame()`, which
+shows the last frame, clears the window, reads input and returns false once the window closes
+(Escape or the close button). Each pass updates, then draws. Load images and sounds before the
+loop, never inside it.
+
+## Traps
+
+- **Everything is `f32`.** Write `300.0`, not `300`, where an `f32` is wanted; convert with
+  `i as f32`. A float constant next to an `f32` stays `f32`.
+- **`use game` loads all of lib/math into the one namespace.** Its names are taken: types `Vec2`,
+  `Vec3`, `Color`, `Rect`, `Timer`, `Rng`, `Image`, `Sound`, `Window`, `Input`, `Ray`, `Plane`,
+  `Quat`, `Mat4`, and functions `rgb`, `rgba`, `lerp`, `remap`, `sign`, `fract`, `saturate`,
+  `smoothstep`, `radians`, `degrees`, `move_toward`, `damp`, `spring`, `noise2`, `hash2`,
+  `window`. Name your own types and functions differently (`Hitbox`, `Cooldown`). Enum members
+  are not taken: your own `South` may sit beside the gamepad's `South`.
+- **Vectors are built with their type's name.** `Vec2(1.0, 2.0)`; there is no `vec2()`.
+  `Vec2.splat(0.0)` and `Vec2.from_angle(a)` are the static helpers.
+- **y points down**, (0, 0) is the top-left corner, angles are radians.
+- **Time with `win.dt` or a `Timer`, never with frame counts.** The loop runs at the display's
+  refresh rate, which may be 60 or 180 frames a second.
+- **Shapes are in the world, text is on the screen.** `win.camera` and `win.zoom` move shapes and
+  sprites, not `win.text`. Use `win.mouse_world` to aim at world positions, `win.mouse` for the
+  screen, and `win.text_at(pos, ...)` for text that follows a thing.
+- **Removing while looping.** Mark items, then `list.retain(|x| x.alive)`; or walk backward with
+  an index and `swap_remove(i)`. Do not remove inside a `for` over the same list.
+- **Interpolated text is fine in calls**: `win.text(16.0, 16.0, "hp {hp}")` each frame costs no
+  allocation.
+- **Asset paths** are relative to the folder the game runs in (the project folder under
+  `snailc run`). A missing file stops the game with its name.
+
+## The window and input
+
+| Call | Gives |
+|---|---|
+| `window(title, w, h)` | The window, `w` by `h` drawing units, scaled when resized |
+| `win.frame()` | The loop: false once the window closes, Escape is pressed or `win.quit()` was called |
+| `win.dt`, `win.time`, `win.frames`, `win.fps` | Seconds since the last frame (at most 0.1), since the start; frames shown; frames a second |
+| `win.width`, `win.height`, `win.size`, `win.center` | The drawing area |
+| `win.background` | The color each frame starts with |
+| `win.camera`, `win.zoom`, `win.look_at(p)` | The world point at the top-left, the scale, centering on `p` |
+| `win.to_screen(p)`, `win.to_world(p)` | Between world and screen positions |
+| `win.move` | Steering from W A S D, the arrows, the d-pad and the left stick, length at most 1 |
+| `win.down(Space)`, `win.pressed(R)`, `win.released(Enter)` | A key held, just pressed, just released |
+| `win.clicked(MouseLeft)`, `win.mouse_held(MouseRight)` | Mouse buttons (`MouseLeft`, `MouseMiddle`, `MouseRight`) |
+| `win.mouse`, `win.mouse_world`, `win.input.wheel` | The mouse on the screen and in the world, wheel turns |
+| `win.input.pad_held(South)`, `win.input.pad_pressed(Start)`, `win.input.pad_axis(RightX)`, `win.input.stick` | The first gamepad |
+| `win.quit_on_escape`, `win.fullscreen_on_f11`, `win.toggle_fullscreen()` | Window behavior |
+
+Keys: `A`..`Z`, `Num0`..`Num9`, `Space`, `Enter`, `Escape`, `Tab`, `Backspace`, `Left`, `Right`,
+`Up`, `Down`, `LeftShift`, `LeftCtrl`, `F1`..`F12`.
+
+## Drawing and sound
+
+| Call | Draws |
+|---|---|
+| `win.square(center, size, c)`, `win.box(center, Vec2 size, c)` | Filled squares and rectangles, centered |
+| `win.rect(x, y, w, h, c)`, `win.rect_outline(x, y, w, h, c)` | Rectangles from their top-left corner; an outline is one pixel wide |
+| `win.circle(center, r, c)`, `win.circle_outline(center, r, c)` | Circles |
+| `win.line(a, b, c)`, `win.thick_line(a, b, width, c)` | Lines |
+| `win.triangle(a, b, c, color)`, `win.polygon([p1, p2, p3], color)` | A triangle, a convex polygon |
+| `win.text(x, y, s)`, `win.text(x, y, s, c, size)` | Screen text, an 8x8 font times `size`, an `f32` (default 2.0) |
+| `win.text_centered(y, s)`, `win.text_width(s)`, `win.text_at(pos, s)` | Centered text, its width, text in the world |
+| `win.screen_rect(x, y, w, h, c)`, `win.screen_box(center, size, c)` | Rectangles on the screen: bars, panels |
+| `let img = win.image("hero.png")`, `win.sprite(img, pos, scale, angle, flip, tint)` | PNG or BMP sprites |
+| `img.cell(n, 16.0, 16.0)`, `img.part(x, y, w, h)` | Frame `n` of a sprite sheet, any part of an image |
+| `let hit = win.sound("hit.wav")`, `win.play(hit)`, `win.play(hit, 0.5)` | WAV sounds, up to 16 at once |
+
+Colors: `rgb(r, g, b)` and `rgba(r, g, b, a)` from 0 to 255, `Color.hex(0x336699)`,
+`Color.rgb(1.0, 0.5, 0.0)` from 0 to 1, `c.with_alpha(0.5)`, `a.lerp(b, t)`.
+
+## lib/math, loaded by `use game`
+
+| Name | Use |
+|---|---|
+| `Vec2` | `+ - * /` with vectors or `f32`, `length`, `normalized`, `distance(o)`, `dot(o)`, `angle`, `rotated(a)`, `perp`, `lerp(o, t)`, `move_toward(target, step)`, `limited(max)`, `reflect(n)` |
+| `Rng` | `Rng.seeded(1)` or a zeroed `var rng: Rng`; `float()` (0 to 1), `range(a, b)` (an `f32`), `int_range(lo, hi)` (an `int`, `hi` included), `below(n)` (a `u32` from 0 to n - 1), `chance(p)`, `direction()`, `in_circle(r)` |
+| `Timer` | `Timer.every(0.5)`, then `if t.tick(win.dt)` once per interval; `t.interval = 0.3` changes it; `t.restart()` |
+| Motion | `damp(x, target, halflife, dt)`, `damp2` for `Vec2`; `spring(ref x, ref v, target, halflife, dt)`, `spring2`; `ease_out`, `ease_in_out`, `ease_out_back`, `ease_out_bounce` |
+| Scalars | `lerp(a, b, t)`, `remap`, `saturate`, `smoothstep`, `sign`, `fract`, `wrap_angle`, `angle_diff`, `Pi`, `Tau` |
+| Collision | `Rect.centered(c, size)`, `r.contains(p)`, `r.overlaps(o)`; `circles_overlap(a, ra, b, rb)`, `circle_overlaps_rect(c, r, rect)`, `circle_push(a, ra, b, rb)` |
+| `SpatialGrid` | Many things near each other: `grid.clear()`, `grid.add(i, pos)` each frame, then `grid.query(pos, radius, &found)` or `grid.nearest(pos, radius)` |
+| Noise | `noise2(x, y)`, `fbm2(x, y, octaves)` from 0 to 1 |
+
+## Bigger games
+
+Split a game into files with `use` lines (`use enemies` reads `enemies.snail` beside
+`main.snail`) and a struct per thing, with methods: `fn update(dt: f32)` and `fn draw(win:
+*Window)`. Pass the window as `&win`. Keep the frame loop in `main`, which also suits hot mode.
+
+`lib/engine` (`libs = ["engine"]`, Windows only for now) is for 3D and rich interfaces: GPU meshes
+and materials, shadows, a UI canvas with TrueType text, a mixer, a fixed-step clock, recording and
+replay. Its loop is `var app: App`, `app.open(title, w, h)`, then `while app.frame()`. Its guide is
+docs/engine.md in the Snail repository.

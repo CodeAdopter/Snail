@@ -18,6 +18,7 @@ to build and test it, and the conventions every change follows.
 | `tools/` | Snail programs for developing Snail: `test`, `install`, `profile`. |
 | `tests/` | Regression tests (see `tests/README.md`). |
 | `examples/` | Example programs for learning Snail, from easy to hard (see `examples/README.md`). |
+| `skills/` | Guides for AI agents, one `SKILL.md` per topic: the language, games, hot mode. `snailc guide` prints them and `snailc setup` installs them as Claude Code skills (see `skills/README.md`). |
 | `editor/vscode/` | The VS Code extension: syntax highlighting, a Run button and a client for `snailc lsp`. |
 | `docs/` | Documentation; `docs/dependencies.md` lists every external requirement and non-Snail file. |
 
@@ -73,6 +74,11 @@ proves the change cannot alter the compiler's behavior.
 
 For changes that do alter the compiler, also check that the C generated for the test programs
 is unchanged unless the change intends otherwise.
+
+A change to the language, its error messages or the libraries that the guides in `skills/`
+describe updates them in the same change. Agents trust a guide over their own compile errors, so
+a stale one costs more than a missing one. `tools/test` builds every `snail` block in them and
+compares the output of each block followed by a `text` block.
 
 ## Code style
 

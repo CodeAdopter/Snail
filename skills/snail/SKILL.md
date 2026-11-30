@@ -1,0 +1,280 @@
+---
+name: snail
+description: Write, build and fix programs in Snail, the indentation-based systems language that snailc compiles to C. Use whenever a project has .snail files or a snail.toml, or Snail code is asked for. Gives one program with most of the syntax, the traps that cost compile cycles, and the commands.
+---
+
+# Writing Snail
+
+Snail reads like Python and runs like C: `snailc` turns the whole program into C and builds it
+with clang. There is no garbage collector; lists and allocations are freed explicitly or live
+until the program ends. This guide matches the `snailc` that printed it (`snailc guide`). For
+games run `snailc guide game`, and for changing a running game `snailc guide hot`.
+
+## Build and run
+
+| Command | Does |
+|---|---|
+| `snailc check` | Errors only, fastest: run it after every edit |
+| `snailc run` | Debug build, then run. Bounds checks stop with the Snail file and line |
+| `snailc run -- a b` | Passes `a b` to the program (`arg(1)`, `arg(2)`) |
+| `snailc build -c release` | Optimized executable, in `build/` |
+| `snailc check file.snail`, `snailc run file.snail` | A lone file, with no `snail.toml` |
+| `snailc run file.snail --lib base` | A lone file, with the `base` library mounted |
+| `snailc init name`, `snailc init --game name` | A new project folder that runs at once |
+
+Commands without a target use the `snail.toml` in the current folder or the nearest one above:
+
+```toml
+main = "main.snail"
+libs = ["base", "math"]     # libraries that come with snailc, mounted by name
+```
+
+No library is mounted on its own. The ones that come with snailc: `base` (text, files, paths,
+`Map`, sorting, `base/seq` queries), `math` (vectors, colors, `Rng`, noise), `game` (a window,
+input, 2D drawing, sound), `engine` (3D on the GPU, Windows), `sdl3`, `cuda`.
+
+## One program with most of the syntax
+
+```snail
+enum Kind: u8
+    Coin
+    Gem
+    Rock
+
+    fn value() -> int
+        return match self
+            Coin: 1
+            Gem: 10
+            else: 0
+
+struct Item
+    name: str
+    kind: Kind
+    weight: f32 = 1.0              # a default, used when a literal leaves it out
+
+    fn heavy() -> bool
+        return weight > 2.0        # fields need no self.
+
+struct Vec
+    x: f32
+    y: f32
+
+fn +(a: Vec, b: Vec) -> Vec        # operators are top-level functions
+    return Vec(a.x + b.x, a.y + b.y)
+
+fn largest[T](xs: []T) -> T        # generic: one copy per type used
+    var best = xs[0]
+    for x in xs
+        if x > best: best = x
+    return best
+
+fn split_score(n: int) -> (int, int)
+    return n / 10, n % 10
+
+fn bump(ref total: int, by: int = 1)
+    total += by
+
+fn evens(limit: int) -> seq[int]   # a generator, written out in place where it is looped over
+    for i in 0..limit step 2
+        yield i
+
+fn main()
+    var items: [..]Item            # a list: zeroed means empty, no setup
+    items.push(Item("coin", Coin))
+    items.push(Item(name: "gem", kind: Gem, weight: 0.5))
+    items.push(Item("boulder", Rock, 9.0))
+    var total = 0
+    for ref it in items            # ref: change the stored item, not a copy
+        it.weight *= 2.0
+        bump(ref total, it.kind.value)
+    items.retain(|it| not it.heavy)
+    print("kept {items.len}, total {total}, first {items[0].name}")
+    let (tens, ones) = split_score(total)
+    print("tens {tens} ones {ones} largest {largest([3, 9, 4])}")
+    let p = Vec(1.0, 2.0) + Vec(0.5, 0.5)
+    print("p = ({p.x:.1}, {p.y:.1})")
+    var out: [..]u8                # text that must last is built in a [..]u8
+    defer out.free()
+    for i, e in evens(7)
+        if i > 0: out += ','
+        out += "{e}"
+    print(str(out))
+    for c in "hey" reverse
+        write("{c:c}")
+    print("")
+    let grade = match total
+        0..5: "low"
+        5..20: "mid"
+        else: "high"
+    print("grade {grade}, kinds {Kind.count}, {items[0].kind}")
+```
+
+```text
+kept 2, total 11, first coin
+tens 1 ones 1 largest 9
+p = (1.5, 2.5)
+0,2,4,6
+yeh
+grade mid, kinds 3, Coin
+```
+
+## Traps: where a guess fails
+
+Each of these is a compile error or a wrong value that costs a build cycle.
+
+- **One namespace.** Every top-level name of every file and library is global, and two
+  declarations of a name are an error. `use path/file` only loads a file, once however many files
+  name it, so each file may `use` what it needs. Give a project's names a word of their own
+  (`board_draw`, not `draw`) when a library might have them. Enum members are not global: two
+  enums may both have `South`, written bare where the type is clear and `Heading.South` elsewhere.
+- **Built-in names are reserved.** No function of yours may be called `print`, `min`, `max`,
+  `abs`, `clamp`, `alloc`, `free`, `copy`, `zero`, `exit`, `format`, `spawn`, `join`, `lock`,
+  `unlock`, `sqrt` and the other math names. A method may use one, but then hides the built-in
+  inside that type's methods, so avoid it there too.
+- **`self.` inside methods.** Fields and calls with parentheses need no `self.`: `weight`,
+  `len2()`. A method read like a field needs it: `self.len2`, as a bare `len2` is an unknown
+  name. In an enum's or distinct type's methods, `self` is the value: `self == North`.
+- **`int` is 32 bits** (`i32`). `len` is an `i64`. Integers convert implicitly and silently
+  truncate, so `var n: int = 3000000000` holds `-1294967296`. Use `i64` or `u64` for big values
+  and hashes. Signed overflow is undefined behavior, as in C: hash in `u64`, or use
+  `wrapping_add`.
+- **An untyped constant takes its partner's type.** With `b: u8`, `1980 + b` is `u8` arithmetic
+  and gives 198. Write `b as int + 1980`. In the same way `x * 2.0` with `x: f32` stays `f32`.
+- **Division follows C.** `7 / 2` is 3 and `-7 % 3` is -1. `7 / 2.0` is 3.5.
+- **Floats print with 3 decimals.** `{x}` of 3.5 prints `3.500`; write `{x:.1}`, `{x:8.2}`.
+- **A typed `f32` constant widens with its rounding.** `const Big: f32 = 1.0e30` used as an
+  `f64` is 1.0000000150e30. Leave constants that f64 code compares with untyped.
+- **`{` starts interpolation in every string.** A literal brace is `\{` or `{{`. A string inside
+  the braces is written plainly: `print("{label("x")}")`.
+- **Interpolated text lasts until the end of its block.** `"n{n}"` passes to any `str` or `cstr`
+  parameter, but cannot be returned, pushed onto a list, stored in a field or assigned to a
+  variable of an outer block. A plain literal (`"low"`) lasts for the whole program and may go
+  anywhere. Build lasting text in a `[..]u8` with `+=`: a helper that makes text takes
+  `ref out: [..]u8` and does `out += "${d}.{c:02}"`. `str(list)` views the list's bytes, valid until
+  the list grows or is freed, so hold one list per text kept at once. Or `format(&buf, "...")`
+  into a `var buf: [64]u8`.
+- **No `+` on strings, no `<` on strings, no `match` on strings.** Join with interpolation
+  (`"{a}{b}"`); compare with `compare_ordinal(a, b)` from `base/text`, which gives -1, 0 or 1;
+  branch with `if`/`elif` and `==`.
+- **Structs have no `==`** until you declare `fn ==(a: Cell, b: Cell) -> bool`; the error says so.
+- **No `if` expression.** Use `cond ? a : b`, or a `match` expression on an integer or enum.
+- **Comparisons do not chain.** `0 < a < 2` is an error: `0 < a and a < 2`. Operators bind as in
+  Python, so `x & mask == 0` means `(x & mask) == 0`. The words are `and`, `or`, `not`. `as`
+  binds tighter than arithmetic: `i as f32 * k` converts `i`, and `a * b as u64` only `b`.
+- **`print` takes one value or one interpolated string.** `print(a, b)` is an error:
+  `print("{a} {b}")`. A struct cannot be printed; print its fields, or give it a `@display`
+  method.
+- **A loop's item is a copy.** `for e in es: e.hp -= 1` is an error. Use `for ref e in es`, or
+  `es[i].hp -= 1`. A method that changes fields, called on the copy (`for e in es: e.hit()`),
+  compiles with no error and changes only the copy: use `for ref` there too. To drop items,
+  `es.retain(|e| e.hp > 0)` or `es.swap_remove(i)` walking from the end.
+- **No redeclaring in a block.** `let x = 1` then `let x = 2` is an error. `let` cannot be
+  assigned; use `var`.
+- **No looping over an enum.** `for i in 0..Dir.count` then `let d = i as Dir`.
+- **A function value kept in a field, list, global or `var` captures nothing.** Store a
+  function's name or a lambda that uses only its parameters. A `let` or a parameter may capture.
+- **Distinct float types cannot be made.** `type Meters = f64` declares, but no value converts to
+  it. Use a plain `f64`, or a struct. Distinct integer types work: `type Count = int`.
+- **Spaces only.** A tab in indentation is an error.
+- **`main` takes no parameters.** `arg(0)` is the program and `arg(1)` the first argument, so
+  `arg_count() < 2` means none was given. `exit(code)` or `fn main() -> int` gives the exit code.
+
+## The rest of the language
+
+- **Values.** `let` is immutable, `var` mutable, `const` folded at compile time. Everything starts
+  zeroed; `var buf: [4096]u8 = undefined` skips that. Literals: `0xFF`, `0b1010`, `1_000`, `'a'`
+  (a `u8` code), `"text"`.
+- **Types.** `i8 i16 int i64 u8 u16 u32 u64 bool f32 f64 str cstr`. `[N]T` arrays copy by value;
+  `[E]T` has one item per member of enum `E` (`[Spire: 9.0, else: 1.0]`). `[]T` slices
+  (`xs[a..b]`), which write through to what they view even when bound with `let`; `[..]T` lists.
+  `*T` pointers dereference on `.`; `&x` and `&xs[i]` give one. `new T` gives a zeroed `*T`,
+  `alloc[T](n)` a zeroed block to `free(p)`, `null` is the empty pointer, `p ?? q` picks the first
+  that is not null. Tuples: `(int, str)`, `t.0`, `let (a, b) = f()`. `x as T` converts.
+- **Lists.** `push`, `pop`, `add()` (a pointer to a new zeroed item), `remove(i)` (keeps order),
+  `swap_remove(i)` (constant time), `retain(keep)`, `resize(n)`, `reserve(n)`, `clear()`,
+  `free()`, `sort()`, `sort(|a, b| a.score > b.score)` (true when `a` goes first), `len`. There
+  is no `insert`: for a queue, push and keep a head index, or `remove(0)`. A list passes where a
+  slice is expected. Copying a list copies its handle, not its items.
+- **Structs.** Literals by position or name, `..base` copies the rest: `Style(width: 3, ..base)`.
+  `union`, `packed Cell: u16` (bit fields: `x: u8 : 6`), `type Port = u16` (distinct, with
+  methods), `@bits(Dir) type Dirs = u8` (a set of members), `extend Type` adds methods from another
+  file. Methods assign fields directly (`stock -= n`), and called on `xs[i]`, a `var` or a pointer
+  they change it in place. A method without arguments reads like a field: `v.length`. A static
+  method: `static fn origin() -> Vec`, called `Vec.origin`. In `struct Queue[T]`, `T` is a type
+  like any other (`items: [..]T`, `fn push(x: T)`), and a zeroed `var q: Queue[Order]` is ready.
+- **Enums.** `enum Dir: u8`, members numbered from 0 or given (`East = 4`), written bare where the
+  type is clear. `Dir.count`. Printing gives the member's name.
+- **Control.** `if`/`elif`/`else`, `while`, `loop` (forever), `break`, `continue`, `return`.
+  `for i in 0..n`, `for i, x in xs`, `for (k, v) in pairs`, `for bit in mask`, `for c in text`
+  (bytes), `for piece in text.split(',')` or `text.split()` (whitespace), each with `reverse`,
+  `step k` or `where cond`. `match` on integers and enums, with `a, b:` and ranges `'a'..'z' + 1:`
+  (ranges exclude their end) and `else:`. As a statement its arms are statements or indented
+  blocks (`North: y -= 1`) and may leave members out; as an expression it must name every member
+  of the enum or have an `else`. One statement may follow a colon: `if done: break`.
+- **Clean-up.** `defer stmt` runs when the block is left however it is left. `with r = open(x)`
+  calls `r.end()` at the end of its block. `init` blocks run once at startup, to fill tables.
+- **Functions.** Defaults (`fn noise(q: f32 = 1.0)`), named arguments (`noise(q: 0.5)`), `ref`
+  parameters (`bump(ref total)`), tuples returned (`return q, r`). Lambdas: `|x| x * 2`, one
+  expression, capturing surrounding variables by reference. Type parameters: `fn f[T](...)`,
+  `struct Stack[T]`, `Stack[int]`. Compile-time values: `fn step[along: Axis](...)` makes a copy
+  per value, and a run-time value picks the copy.
+- **Sequences.** `fn evens() -> seq[int]` with `yield`; a parameter `seq[T]` takes a generator or
+  any array, list or `str`. To let a loop change items, yield pointers: `-> seq[*Item]` with
+  `yield &items[i]`. Nothing is allocated: the loop is written out in place. `use base/seq`
+  adds LINQ-style methods: `where`, `select`, `take`, `count_where`, `any`, `sum`, `min_by`,
+  `to_list()` (allocates), `join(", ")`, `refs()`.
+- **Strings.** `str` is a pointer and a length: `s.len`, `s[i]` (a `u8`), `s[a..b]`, `==`.
+  `parse_int(s)`, `parse_float(s)`, `str(bytes)`. Formats: `{v:.2}`, `{v:8}` (right-aligned in
+  8; numbers, text and enums alike), `{name:-12}` (left-aligned in 12), `{n:05}`, `{n:x}`,
+  `{code:c}`, and a literal inside: `{"Total":-20}`. `read_line()` gives `(str, bool)`.
+- **Threads.** `let t = spawn(work, &data)` runs `fn work(d: *T)`; `join(t)`. `atomic_add(&x, 1)`
+  and the other atomics; `lock(&flag)`/`unlock(&flag)`.
+- **C.** `extern include "x.h"`, `extern fn puts(s: cstr) -> int`, `extern struct`, `extern
+  type`. `snailc bind header.h --prefix SDL_` writes the declarations for a whole library.
+- **Speed.** `@inline`, `@align(64)` on fields, SIMD types such as `f32x8`
+  (`f32x8.load(p)`, `.sum`), `alloc_large`. Release builds use `-O2 -march=native`.
+
+## The base library
+
+Mount it with `libs = ["base"]`, then `use` the files you need:
+
+| File | Functions |
+|---|---|
+| `base/text` | `starts_with`, `ends_with`, `contains_text`, `index_of_text`, `replace_text`, `trim`, `split_char` (a `[..]str`), `compare_ordinal`, `equals_ignore_case`, `lower_ascii(c)`, `upper_ascii(c)`, `is_ascii_letter(c)`, `is_digit(c)`, `pad_left`, `thousands` |
+| `base/sys` | `read_file(path)` gives `([]u8, bool)`, `write_text(path, text)`, `write_file`, `file_exists`, `dir_exists`, `make_dir`, `delete_file`, `copy_file`, `env_var(name)`, `current_dir()` |
+| `base/paths` | `combine(a, b)`, `directory_name`, `file_name_of`, `extension_of`, `change_extension`, `full_path` |
+| `base/map` | `Map`, keyed by text: `let (slot, fresh) = m.put(key)`, then `slot.num`, `slot.text` or `slot.ptr`; `m.find(key)` is a slot or `null`; `m.size()`; walk `for s in m.entries`, skipping those not `s.live()`, reading `s.key` and `s.num`. `put` keeps the key's text, not a copy, so it must outlive the map, and a slot is valid until the next `put` |
+| `base/sort` | `sort_ordinal(&names)` for a `[..]str` |
+| `base/seq` | the query methods above |
+
+```snail
+use base/sys
+use base/paths
+use base/map
+
+fn main()
+    let path = combine(temp_dir(), "words.txt")
+    defer delete_file(path)
+    write_text(path, "the cat saw the dog\nthe end\n")
+    let (data, ok) = read_file(path)
+    if not ok
+        print("cannot read {path}")
+        exit(1)
+    var counts: Map
+    for line in str(data).split('\n')
+        for word in line.split()
+            let (slot, _) = counts.put(word)
+            slot.num += 1
+    print("the: {counts.find("the").num}, words: {counts.size()}")
+```
+
+```text
+the: 3, words: 5
+```
+
+## Reading errors
+
+An error names the Snail file, line and column, shows the line, and usually says what to write
+instead. Fix the first error and check again: later ones often follow from it. A debug build
+that panics names the line too (`panic: index 5 out of range 0..3 at main.snail:12`). Notes about
+padding or zeroing are hints, not errors.
