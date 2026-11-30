@@ -156,7 +156,6 @@ Each of these is a compile error or a wrong value that costs a build cycle.
 - **Strings join, compare and match.** `a + b` is the interpolated text `"{a}{b}"`, with its
   lifetime (above). Strings compare with `<` by their bytes, so `names.sort()` works, and
   `match` takes string labels: `"quit", "q": stop()`.
-- **Structs have no `==`** until you declare `fn ==(a: Cell, b: Cell) -> bool`; the error says so.
 - **No `if` expression.** Use `cond ? a : b`, or a `match` expression.
 - **Comparisons do not chain.** `0 < a < 2` is an error: `0 < a and a < 2`. Operators bind as in
   Python, so `x & mask == 0` means `(x & mask) == 0`. The words are `and`, `or`, `not`. `as`
@@ -190,6 +189,7 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   is no `insert`: for a queue, push and keep a head index, or `remove(0)`. A list passes where a
   slice is expected. Copying a list copies its handle, not its items.
 - **Structs.** Literals by position or name, `..base` copies the rest: `Style(width: 3, ..base)`.
+  `a == b` compares fields when the struct declares no `==` (not through list or array fields).
   `union`, `packed Cell: u16` (bit fields: `x: u8 : 6`), `type Port = u16` and
   `type Meters = f64` (distinct, with methods), `@bits(Dir) type Dirs = u8` (a set of members),
   `extend Type` adds methods from another file. Methods assign fields directly (`stock -= n`); called on `xs[i]`, a `var`, a `ref` item or

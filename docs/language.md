@@ -372,6 +372,11 @@ parameter types match exactly is chosen; constants convert as for any call. `!=`
 function is `not ==`, and `a += b` evaluates `a` once. Methods also apply to values that are not
 variables: `(a - b).length`.
 
+A struct without an `==` or `!=` function of its own compares field by field: `a == b` holds when
+every field is equal, a `str` by its bytes and a nested struct field by field. A struct with a
+list, slice, array or union field needs its own `==`, as such a field could mean its handle or
+its items.
+
 ## Evaluation order
 
 Snail evaluates left to right as written: a call's arguments, a struct literal's fields and an

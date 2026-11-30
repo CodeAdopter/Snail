@@ -501,6 +501,15 @@ fn check_binary(b: *BinaryExpr, scope: *Scope, expected: *Ty)
         let r = b.right.ty
         if l.kind == KStruct or r.kind == KStruct
             let both = two(b.left, b.right)
+            # Without == or != of its own, a struct compares field by field.
+            let declared = find_operator("==", both, b.pos) != null or find_operator("!=", both, b.pos) != null
+            if (op == EqEq or op == NotEq) and l == r and not declared
+                let why = fieldwise_problem(l, 0)
+                if not is_null(why)
+                    fail(b.pos, cat(["no operator ", op_text(op), " for ", ty_name(l), ": ", why, "; declare fn ==(a: ", ty_name(l), ", b: ", ty_name(l), ") -> bool"]))
+                b.fieldwise = true
+                b.ty = ty_bool
+                return
             # A struct with == but no != operator compares with the negation of ==.
             if op == NotEq and find_operator("!=", both, b.pos) == null and find_operator("==", both, b.pos) != null
                 b.op_call = operator_call("==", both, b.pos)
@@ -576,3 +585,21 @@ fn joined_text(left: *Expr, right: *Expr, pos: Pos) -> *StrLit
     s.ty = ty_str
     pieces.free()
     return s
+
+# Why values of t cannot be compared field by field, or null when they can: every field is a
+# number, bool, enum, str, pointer or such a struct. A list's, slice's or array's fields could mean
+# the handle or the items, and a union's share their bytes, so those need an == of their own.
+fn fieldwise_problem(t: *Ty, depth: int) -> str
+    if t.kind == KStruct
+        let st = t as *StructTy
+        if struct_is_union(st): return cat3("the union ", ty_name(t), " shares its fields' bytes")
+        if depth > 16: return "it nests too deeply"
+        for f in st.fields
+            let why = fieldwise_problem(f.ty, depth + 1)
+            if not is_null(why): return why
+        return null_text()
+    if t.kind == KList or t.kind == KSlice or t.kind == KArray
+        return cat3("a field of type ", ty_name(t), " could mean its handle or its items")
+    if t.kind == KFn or t.kind == KTuple or t.kind == KVec
+        return cat3("a field of type ", ty_name(t), " has no ==")
+    return null_text()
