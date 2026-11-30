@@ -259,14 +259,15 @@ Mount it with `libs = ["base"]`, then `use` the files you need:
 | `base/text` | `starts_with`, `ends_with`, `contains_text`, `index_of_text`, `replace_text`, `trim`, `split_char` (a `[..]str`), `compare_ordinal`, `equals_ignore_case`, `lower_ascii(c)`, `upper_ascii(c)`, `is_ascii_letter(c)`, `is_digit(c)`, `pad_left`, `thousands` |
 | `base/sys` | `read_file(path)` gives `([]u8, bool)`, `write_text(path, text)`, `write_file`, `file_exists`, `dir_exists`, `make_dir`, `delete_file`, `copy_file`, `env_var(name)`, `current_dir()` |
 | `base/paths` | `combine(a, b)`, `directory_name`, `file_name_of`, `extension_of`, `change_extension`, `full_path` |
-| `base/map` | `Map`, keyed by text: `let (slot, fresh) = m.put(key)`, then `slot.num`, `slot.text` or `slot.ptr`; `m.find(key)` is a slot or `null`; `m.size()`; walk `for s in m.entries`, skipping those not `s.live()`, reading `s.key` and `s.num`. `put` keeps the key's text, not a copy, so it must outlive the map, and a slot is valid until the next `put` |
+| `base/maps` | `Map[K, V]` and `Set[T]`, zeroed and ready: `m.set(k, v)`, `m.get(k)` (panics on a missing key, naming your line), `m.get_or(k, fallback)`, `m.find(k)` (a `*V` or `null`), `m.has(k)`, `m.remove(k)`, `m.len`, `for (k, v) in m.items()` in insertion order; `s.add(x)` (false when already there). Keys: integers, enums, `str` (kept, not copied: the text must outlive the map) or structs of those |
+| `base/map` | the untyped `Map` the compiler uses, keyed by text through slots; prefer `base/maps` |
 | `base/sort` | `sort_ordinal(&names)` for a `[..]str` |
 | `base/seq` | the query methods above |
 
 ```snail
 use base/sys
 use base/paths
-use base/map
+use base/maps
 
 fn main()
     let path = combine(temp_dir(), "words.txt")
@@ -276,12 +277,11 @@ fn main()
     if not ok
         print("cannot read {path}")
         exit(1)
-    var counts: Map
+    var counts: Map[str, int]
     for line in str(data).split('\n')
         for word in line.split()
-            let (slot, _) = counts.put(word)
-            slot.num += 1
-    print("the: {counts.find("the").num}, words: {counts.size()}")
+            counts.set(word, counts.get_or(word, 0) + 1)
+    print("the: {counts.get("the")}, words: {counts.len}")
 ```
 
 ```text
