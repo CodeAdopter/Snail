@@ -1,0 +1,95 @@
+# A pool of reusable slots: Pool[T] keeps its values in slots that a removed value frees for the
+# next one, and hands out handles that know when their value is gone. Enemies, bullets, particles
+# and connections come and go without allocating each time, and a handle kept after its value was
+# removed finds nothing, never the value that took the slot since.
+#
+#     var enemies: Pool[Enemy]
+#     let h = enemies.add(Enemy(hp: 3))
+#     let e = enemies.get(h)          # a *Enemy, or null once that enemy is removed
+#     enemies.remove(h)
+#     for e in enemies.items()        # pointers to the values still in the pool, by slot
+#
+# A zeroed pool is empty and ready, and a zeroed handle finds nothing.
+
+use base/mem
+
+# A value's place in a Pool[T]. The type argument keeps the handles of different pools apart.
+struct Handle[T]
+    index: i32
+    generation: u32     # the slot's use; 0 is never handed out
+
+struct Pool[T]
+    values: [..]T
+    generations: [..]u32    # per slot, counted up each time the slot is given out
+    live: [..]bool
+    free_slots: [..]i32
+    count: int
+
+    fn len() -> int
+        return count
+
+    # Puts value in a free slot, or a new one, and returns its handle.
+    fn add(value: T) -> Handle[T]
+        var i: i64 = 0
+        if free_slots.len > 0
+            i = free_slots.pop() as i64
+            values[i] = value
+        else
+            i = values.len
+            values.push(value)
+            generations.push(0)
+            live.push(false)
+        generations[i] += 1
+        live[i] = true
+        count += 1
+        return Handle[T](index: i as i32, generation: generations[i])
+
+    # The value h names, or null when it was removed. The pointer stays valid until the next add.
+    fn get(h: Handle[T]) -> *T
+        let i = h.index as i64
+        if i < 0 or i >= values.len or not live[i] or generations[i] != h.generation: return null
+        return &values[i]
+
+    fn has(h: Handle[T]) -> bool
+        return get(h) != null
+
+    # Removes the value h names and frees its slot; false when it was removed already.
+    fn remove(h: Handle[T]) -> bool
+        if get(h) == null: return false
+        let i = h.index as i64
+        live[i] = false
+        var empty: T
+        values[i] = empty
+        free_slots.push(h.index)
+        count -= 1
+        return true
+
+    # Pointers to the values in the pool, in slot order, which removing values does not disturb.
+    fn items() -> seq[*T]
+        for i in 0..values.len
+            if live[i]: yield &values[i]
+
+    # The handles of the values in the pool, in slot order.
+    fn handles() -> seq[Handle[T]]
+        for i in 0..values.len
+            if live[i]: yield Handle[T](index: i as i32, generation: generations[i])
+
+    # Removes every value; the handles given out before find nothing.
+    fn clear()
+        free_slots.clear()
+        var i = values.len - 1
+        while i >= 0
+            if live[i]
+                live[i] = false
+                var empty: T
+                values[i] = empty
+            free_slots.push(i as i32)
+            i -= 1
+        count = 0
+
+    fn free()
+        values.free()
+        generations.free()
+        live.free()
+        free_slots.free()
+        count = 0
