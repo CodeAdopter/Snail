@@ -33,8 +33,8 @@ The language reference ([language.md](language.md)) shows how the built-ins fit 
 
 | Built-in | Result | Notes |
 |---|---|---|
-| `print(text)` | | Writes `text` and a line break to standard output. |
-| `write(text)` | | Writes `text` without a line break. |
+| `print(text)`, `print(a, b, ...)` | | Writes `text`, or the values with a space between them, and a line break to standard output. A struct prints as its name and fields, `Vec(x: 1.000, y: 2.000)`, and a tuple as its items. |
+| `write(text)`, `write(a, b, ...)` | | The same without a line break. |
 | `format(&buffer, text)` | `str` | Writes what `print` would into a `[N]u8` (through a pointer) or a `[]u8`, and returns the part written. Text that does not fit is cut off; the buffer always ends with a zero byte, so `result.ptr as cstr` passes it to C. |
 | `flush()` | | Flushes standard output. `print` and `write` already flush after every call. |
 | `parse_int(s)` | `i64` | Skips leading spaces and tabs, reads an optional sign and the digits that follow, and stops at the first other byte. No digits gives 0; overflow is not detected. |
@@ -48,7 +48,8 @@ The language reference ([language.md](language.md)) shows how the built-ins fit 
 | `arg_count()` | `int` | The number of command-line arguments, the program's own path included. |
 | `arg(i)` | `str` | Argument `i`; `arg(0)` is the program. An index out of range gives `""`. |
 
-`print`, `write` and `format` take one value or an interpolated string:
+`print` and `write` take values or an interpolated string, and `format` one value or an
+interpolated string:
 `print("frame {frame} took {ms:8.1} ms, key {key:016X}")`. Each `{value}` may have a spec,
 `[flags][width][.precision][kind]`:
 

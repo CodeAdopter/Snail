@@ -678,7 +678,10 @@ print("frame {frame} took {ms:8.1} ms, key {key:016X}")
 
 `print` interpolates values, with optional printf-style widths and conversions, and ends the
 line; `write` does not. Interpolated values are evaluated left to right, each exactly once. Text
-beyond ASCII is stored as UTF-8 bytes, so `.len` counts bytes.
+beyond ASCII is stored as UTF-8 bytes, so `.len` counts bytes. `print(a, b, c)` prints its values
+with a space between them, as `print("{a} {b} {c}")` does. A struct prints as its name and its
+fields, `Item(name: coin, at: Vec(x: 0.500, y: 1.000))`, a tuple as its items, a list or slice as
+its length and a pointer as its address; a union cannot be printed whole.
 
 An interpolated string is also a value of its own, wherever a `str` or a `cstr` is wanted:
 

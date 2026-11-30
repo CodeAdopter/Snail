@@ -161,9 +161,6 @@ Each of these is a compile error or a wrong value that costs a build cycle.
 - **Comparisons do not chain.** `0 < a < 2` is an error: `0 < a and a < 2`. Operators bind as in
   Python, so `x & mask == 0` means `(x & mask) == 0`. The words are `and`, `or`, `not`. `as`
   binds tighter than arithmetic: `i as f32 * k` converts `i`, and `a * b as u64` only `b`.
-- **`print` takes one value or one interpolated string.** `print(a, b)` is an error:
-  `print("{a} {b}")`. A struct cannot be printed; print its fields, or give it a `@display`
-  method.
 - **A loop's item is a copy, and a `let` never changes.** `for e in es: e.hp -= 1` is an error,
   and so is calling a method that changes fields on the copy (`e.hit()`) or on a `let` (even
   `buf.free_all()`). Use `for ref e in es`, `es[i].hit()`, or `var`. To drop items,
@@ -225,6 +222,8 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   `parse_int(s)`, `parse_float(s)`, `str(bytes)`. Formats: `{v:.2}`, `{v:8}` (right-aligned in
   8; numbers, text and enums alike), `{name:-12}` (left-aligned in 12), `{n:05}`, `{n:x}`,
   `{code:c}`, and a literal inside: `{"Total":-20}`. `read_line()` gives `(str, bool)`.
+  `print(a, b)` prints values with a space between them, and a struct or tuple prints its fields:
+  `Vec(x: 1.000, y: 2.000)`.
 - **Threads.** `let t = spawn(work, &data)` runs `fn work(d: *T)`; `join(t)`. `atomic_add(&x, 1)`
   and the other atomics; `lock(&flag)`/`unlock(&flag)`.
 - **C.** `extern include "x.h"`, `extern fn puts(s: cstr) -> int`, `extern struct`, `extern

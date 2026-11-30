@@ -95,7 +95,9 @@ fn each(args: []*Expr, scope: *Scope, want: *Ty)
 # The types print and format show directly. print shows a value of another type through its
 # @display method (see displayed).
 fn is_printable(t: *Ty) -> bool
-    return t == ty_str or t == ty_cstr or is_integer_like(t) or is_prim_float(t) or t == ty_bool
+    if t.kind == KStruct: return not struct_is_union(t as *StructTy)
+    if t.kind == KTuple or t.kind == KPtr: return true
+    return t == ty_str or t == ty_cstr or is_integer_like(t) or is_prim_float(float_base(t)) or t == ty_bool
 
 # The expression print shows for a checked value: a call of its type's @display method when it has
 # one, else the value itself. The call is an ordinary method call and costs what the method costs.
@@ -151,7 +153,7 @@ fn check_builtin(c: *CallExpr, name: str, receiver: *Expr, cargs: []*Expr, has_c
     let argp = take(n * 8 + 8) as **Expr
     for i, a in c.args
         argp[i] = a.value
-    let args = argp[0..n]
+    var args = argp[0..n]
 
     if check_gpu_builtin(c, name, args, cargs, has_cargs, scope, expected)
         c.ordered.clear()
@@ -170,7 +172,9 @@ fn check_builtin(c: *CallExpr, name: str, receiver: *Expr, cargs: []*Expr, has_c
         return
 
     if name == "print" or name == "write"
-        arity(c, name, args, 0, 1)
+        # Several values print with a space between them: print(a, b) is print("{a} {b}").
+        if args.len > 1
+            args = joined_values(args)
         if args.len == 1 and args[0].kind == EStr: (args[0] as *StrLit).printed = true
         each(args, scope, null)
         if args.len == 1
@@ -590,3 +594,26 @@ fn check_builtin(c: *CallExpr, name: str, receiver: *Expr, cargs: []*Expr, has_c
     c.ordered.clear()
     for a in args
         c.ordered.push(a)
+
+# print(a, b, c) and write(a, b, c) as one interpolated string, "{a} {b} {c}": its values are
+# checked and printed as the string's would be, a str or a literal as its text.
+fn joined_values(args: []*Expr) -> []*Expr
+    let s = new_expr(EStr, sizeof(StrLit), args[0].pos) as *StrLit
+    let parts = take((args.len * 2) * sizeof(*StrPart)) as **StrPart
+    var n = 0
+    for i, a in args
+        if i > 0
+            let gap = take(sizeof(StrPart)) as *StrPart
+            gap.text = " "
+            parts[n] = gap
+            n += 1
+        let p = take(sizeof(StrPart)) as *StrPart
+        p.is_interp = true
+        p.expr = a
+        parts[n] = p
+        n += 1
+    s.parts = parts[0..n]
+    s.raw = ""
+    let one = take(sizeof(*Expr) + 8) as **Expr
+    one[0] = s as *Expr
+    return one[0..1]
