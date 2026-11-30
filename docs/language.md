@@ -605,6 +605,8 @@ let q: Pair[f32, bool] = Pair(0.5, true)
   `in Stack[Enemy].total, called at line 15`.
 - A field may point to its own instance: `next: *Node[T]`.
 - An `extend` block cannot add methods to a generic struct; they go in its declaration.
+- A generic struct may share its name with a type that is not generic, as C#'s `List<T>` does with
+  `List`: `Box[int]` names the generic one and `Box` alone the other.
 
 ## Generators and sequences
 
