@@ -143,7 +143,8 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   Hex, binary and `~` constants may use every bit (`let m: i32 = 0xFFFFFFFF`, `x & ~7`), and
   `3000000000 as int` keeps the low bits on purpose. A float constant next to an `f32` stays `f32`.
 - **Division follows C.** `7 / 2` is 3 and `-7 % 3` is -1. `7 / 2.0` is 3.5.
-- **Floats print with 3 decimals.** `{x}` of 3.5 prints `3.500`; write `{x:.1}`, `{x:8.2}`.
+- **Floats print exactly.** `{x}` is the shortest text that reads back as the value, as in Python:
+  `3.5`, `100.0`, and `0.1 + 0.2` gives `0.30000000000000004`. Round with `{x:.2}` or `{x:8.2}`.
 - **`{` starts interpolation in every string.** A literal brace is `\{` or `{{`. A string inside
   the braces is written plainly: `print("{label("x")}")`.
 - **Interpolated text lasts until the end of its block.** `"n{n}"` passes to any `str` or `cstr`
@@ -224,7 +225,7 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   8; numbers, text and enums alike), `{name:-12}` (left-aligned in 12), `{n:05}`, `{n:x}`,
   `{code:c}`, and a literal inside: `{"Total":-20}`. `read_line()` gives `(str, bool)`.
   `print(a, b)` prints values with a space between them, and a struct or tuple prints its fields:
-  `Vec(x: 1.000, y: 2.000)`.
+  `Vec(x: 1.0, y: 2.0)`.
 - **Threads.** `let t = spawn(work, &data)` runs `fn work(d: *T)`; `join(t)`. `atomic_add(&x, 1)`
   and the other atomics; `lock(&flag)`/`unlock(&flag)`.
 - **C.** `extern include "x.h"`, `extern fn puts(s: cstr) -> int`, `extern struct`, `extern

@@ -33,7 +33,7 @@ The language reference ([language.md](language.md)) shows how the built-ins fit 
 
 | Built-in | Result | Notes |
 |---|---|---|
-| `print(text)`, `print(a, b, ...)` | | Writes `text`, or the values with a space between them, and a line break to standard output. A struct prints as its name and fields, `Vec(x: 1.000, y: 2.000)`, and a tuple as its items. |
+| `print(text)`, `print(a, b, ...)` | | Writes `text`, or the values with a space between them, and a line break to standard output. A struct prints as its name and fields, `Vec(x: 1.0, y: 2.0)`, and a tuple as its items. |
 | `write(text)`, `write(a, b, ...)` | | The same without a line break. |
 | `format(&buffer, text)` | `str` | Writes what `print` would into a `[N]u8` (through a pointer) or a `[]u8`, and returns the part written. Text that does not fit is cut off; the buffer always ends with a zero byte, so `result.ptr as cstr` passes it to C. |
 | `flush()` | | Flushes standard output. `print` and `write` already flush after every call. |
@@ -57,7 +57,7 @@ interpolated string:
 |---|---|
 | flags | `-` left-aligns, `0` pads with zeros, `+` always shows the sign, a space puts one before positive numbers |
 | width | the minimum width in characters |
-| precision | digits after the point for floats; floats show 3 by default |
+| precision | digits after the point for floats. Without one, a float shows the shortest text that reads back as its value, as Python writes it: `0.1`, `3.5`, `100.0`, `1e-05`; a `0`, `+` or space flag, or the `e` or `g` kind, gives 3 digits instead |
 | kind | `x` and `X` hexadecimal, `c` the character with that code, `e` and `g` exponent forms for floats |
 
 Integers print in decimal, bools as `true` or `false`, enums by member name, and values of a type

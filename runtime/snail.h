@@ -224,6 +224,25 @@ static int sn_str_cmp(str a, str b)
     return c != 0 ? c : a.len < b.len ? -1 : a.len > b.len;
 }
 
+// The shortest text that reads back as d, as Python writes a float: 0.1, 3.5, 100.0, 1e-05, nan,
+// inf. single reads it back as an f32, which needs at most 9 digits; a double needs at most 17. Any
+// decimal of at most 15 digits (6 for an f32) that reads back equals the value rounded to that many,
+// and %g drops trailing zeros, so the first precision tried that reads back is the shortest.
+static const char *sn_float_text(char *buf, double d, int single)
+{
+    if (d != d) return "nan";
+    if (d == 1.0 / 0.0) return "inf";
+    if (d == -1.0 / 0.0) return "-inf";
+    for (int p = single ? 6 : 15; p <= (single ? 9 : 17); p++)
+    {
+        snprintf(buf, 32, "%.*g", p, d);
+        double back = strtod(buf, 0);
+        if (single ? (float)back == (float)d : back == d) break;
+    }
+    if (!strpbrk(buf, ".e")) strcat(buf, ".0");
+    return buf;
+}
+
 // Bytes lo to hi, exclusive; not bounds-checked.
 SN_INLINE str sn_str_slice(str s, i64 lo, i64 hi) { return (str){ s.ptr + lo, hi - lo }; }
 
