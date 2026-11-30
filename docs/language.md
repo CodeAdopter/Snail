@@ -689,7 +689,8 @@ with a space between them, as `print("{a} {b} {c}")` does. A struct prints as it
 fields, `Item(name: coin, at: Vec(x: 0.500, y: 1.000))`, a tuple as its items, a list or slice as
 its length and a pointer as its address; a union cannot be printed whole.
 
-An interpolated string is also a value of its own, wherever a `str` or a `cstr` is wanted:
+An interpolated string is also a value of its own, wherever a `str` or a `cstr` is wanted, and so
+is `a + b` of two `str`, which is the interpolated text `"{a}{b}"`:
 
 ```snail
 draw_text(16, 16, "score {score}")

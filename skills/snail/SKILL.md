@@ -153,8 +153,9 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   `ref out: [..]u8` and does `out += "${d}.{c:02}"`. `str(list)` views the list's bytes, valid until
   the list grows or is freed, so hold one list per text kept at once. Or `format(&buf, "...")`
   into a `var buf: [64]u8`.
-- **No `+` on strings.** Join with interpolation (`"{a}{b}"`). Strings compare with `<` by their
-  bytes, so `names.sort()` works, and `match` takes string labels: `"quit", "q": stop()`.
+- **Strings join, compare and match.** `a + b` is the interpolated text `"{a}{b}"`, with its
+  lifetime (above). Strings compare with `<` by their bytes, so `names.sort()` works, and
+  `match` takes string labels: `"quit", "q": stop()`.
 - **Structs have no `==`** until you declare `fn ==(a: Cell, b: Cell) -> bool`; the error says so.
 - **No `if` expression.** Use `cond ? a : b`, or a `match` expression.
 - **Comparisons do not chain.** `0 < a < 2` is an error: `0 < a and a < 2`. Operators bind as in

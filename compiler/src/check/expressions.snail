@@ -533,6 +533,12 @@ fn check_binary(b: *BinaryExpr, scope: *Scope, expected: *Ty)
 
     check_expr(b.left, scope, expected)
     check_expr(b.right, scope, b.left.ty.kind == KEnum or b.left.ty.kind == KVec ? b.left.ty : expected)
+    # Two pieces of text join as interpolated text does, "{a}{b}", with the same lifetime.
+    if op == Plus and is_text(b.left.ty) and is_text(b.right.ty)
+        b.joined = joined_text(b.left, b.right, b.pos)
+        b.ty = ty_str
+        note_temp_text(b.pos, scope)
+        return
     if b.left.ty.kind == KStruct or b.right.ty.kind == KStruct
         b.op_call = operator_call(op_text(op), two(b.left, b.right), b.pos)
         b.ty = b.op_call.ty
@@ -544,3 +550,29 @@ fn check_binary(b: *BinaryExpr, scope: *Scope, expected: *Ty)
     # shifts in zeros. Evaluated as a signed -1 it would keep every bit set.
     if op == Shr and b.ty == ty_untyped_int and expected != null and is_integer_like(expected) and expected.kind != KEnum and not repr(expected).is_signed()
         b.ty = expected
+
+fn is_text(t: *Ty) -> bool
+    return t == ty_str or t == ty_cstr
+
+# The interpolated text a + b stands for, "{a}{b}". A side that is itself a + b gives its own
+# pieces, so a + b + c is one text of three pieces.
+fn joined_text(left: *Expr, right: *Expr, pos: Pos) -> *StrLit
+    var pieces: [..]*Expr
+    for side in [left, right]
+        if side.kind == EBinary and (side as *BinaryExpr).joined != null
+            for part in (side as *BinaryExpr).joined.parts
+                pieces.push(part.expr)
+        else
+            pieces.push(side)
+    let s = new_expr(EStr, sizeof(StrLit), pos) as *StrLit
+    let parts = take(pieces.len * sizeof(*StrPart) + 8) as **StrPart
+    for i, piece in pieces
+        let p = take(sizeof(StrPart)) as *StrPart
+        p.is_interp = true
+        p.expr = piece
+        parts[i] = p
+    s.parts = parts[0..pieces.len]
+    s.raw = ""
+    s.ty = ty_str
+    pieces.free()
+    return s
