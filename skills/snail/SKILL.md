@@ -230,7 +230,8 @@ Each of these is a compile error or a wrong value that costs a build cycle.
 - **Fields of a struct.** `for f in fields(T)` writes its body out per field at compile time:
   `f.name`, `f.index`, `x.(f)` (the field, typed), `f.has("skip")` and `f.tag("json")` read tags
   written on fields (`hp: int @json("health")`). `if f.name == "hp": x.(f) += 1` is checked only
-  in hp's copy. One generic function then prints, saves or compares any struct.
+  in hp's copy. One generic function then prints, saves or compares any struct. `if T is int:
+  return ...` in a generic function picks code per type, and the rest is left to other types.
 - **Sequences.** `fn evens() -> seq[int]` with `yield`; a parameter `seq[T]` takes a generator or
   any array, list or `str`. To let a loop change items, yield pointers: `-> seq[*Item]` with
   `yield &items[i]`. Nothing is allocated: the loop is written out in place. `use base/seq`

@@ -558,6 +558,18 @@ apply(21, |x| x * 2)        # T is int, and U is int from the lambda's body
 - A generic function named where a function value is expected takes its type arguments from the
   expected type: `xs.sort(less)` with `fn less[T](a: T, b: T) -> bool`.
 - Methods may be generic too: `fn get[T](key: str) -> T`.
+- `T is int` tests a type at compile time. In an instance, a branch the test rules out is not
+  checked, so it may hold code for other types, and an `if` decided to return ends its block:
+
+  ```snail
+  fn hash_of[T](x: T) -> u64
+      if T is int: return mix(0, x as u64)        # the int instance stops here
+      if T is str: return hash_text(x)
+      var h: u64 = 0
+      for f in fields(T)                          # any struct, field by field
+          h = mix(h, hash_of(x.(f)))
+      return h
+  ```
 
 ### Generic structs
 
