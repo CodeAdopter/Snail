@@ -267,6 +267,40 @@ cache-line-aligned `T`.
 read by number, `t.0` and `t.1`, and `t.0.1` reads element 1 of element 0. A tuple type has two or
 more elements; a single type in parentheses, `(int)`, is that type.
 
+### Optional values
+
+`T?` holds a `T` or nothing, so a function that can fail says so in its type, and the caller looks
+before it uses the value:
+
+```snail
+fn port_of(text: str) -> int?
+    if text.len == 0: return null           # null is none
+    return parse_int(text)                  # a T becomes a T? where one is wanted
+
+let port = port_of(text) or 8080            # the value, or the one after or
+let port = port_of(text) or return          # or leave: return [value], break, continue
+let port = port_of(text) or panic("no port in {text}")
+if port_of(text) == null: print("none")
+let (value, ok) = port_of(text)             # both parts, as of a tuple
+```
+
+- `?` applies to the whole type before it: `[]u8?` is an optional slice, and a slice of optionals
+  is `[](u8?)`. A type that can be null already (a pointer, a `cstr`, a function value) takes no
+  `?`, and neither does a `T?`.
+- A `T?` takes a `T` or `null` wherever one is wanted: a return, an argument, a field, a variable.
+  It starts as none, as every variable starts zeroed.
+- `a or b` after a `T?` gives `a`'s value, or `b` when there is none: a `T`, or another `T?` to try
+  in turn (`a or b or 0`). `a ?? b` reads the same. After `or` may also come `return` (with a value
+  or not), `break`, `continue` or a call that gives nothing, such as `panic(...)`, which runs when
+  there is none; a call that returns there panics, as there is no value to go on with.
+- The statement and call forms of `or` also work after a value that can be null, as in
+  `let node = find(key) or return`, and after a `bool`, which runs them when it is false:
+  `write_text(path, text) or return false`. `a or b` of two pointers is the `bool` it always was.
+- A `T?` compares with `null` only, has no fields, and does not print by itself: print its value,
+  `{port ?? 0}`.
+- A call that gives a `T?` cannot stand alone as a statement: use what it gives, or drop it with
+  `let _ = call()`.
+
 ### Function values
 
 A parameter of type `fn(int) -> bool` accepts a function's name or a lambda: `|i| i < limit`. A
@@ -342,7 +376,8 @@ The generated C is always fully parenthesized.
 - `i in bits` tests whether bit `i` of an integer is set.
 - `a ?? b` gives `a` unless it is null, and otherwise `b`, which must have `a`'s type. It applies
   to the values that can be null: pointers, `cstr`, distinct types over pointers, C function
-  pointers and function values. `a` is evaluated once and `b` only when `a` is null, so
+  pointers and function values, and to a `T?`, where it gives the value or `b`
+  ([optional values](#optional-values)). `a` is evaluated once and `b` only when `a` is null, so
   `node.next ?? &sentinel` and `f ?? default_handler` cost one test.
 - A float constant takes the type of the float it meets, so `f32` code stays `f32`: with `a: f32`,
   `a * 2.0` and `clamp(a, 0.0, 1.0)` are `f32` and written as `2.0f` in the C. Mixed with an

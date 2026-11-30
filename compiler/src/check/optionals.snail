@@ -1,0 +1,124 @@
+# Optional values. T? holds a T or nothing, so a function that can fail says so in its type and its
+# caller has to look before it uses the value:
+#
+#     fn port_of(text: str) -> int?
+#         let (n, ok) = parse_int(text)
+#         if not ok or n < 1 or n > 65535: return null
+#         return n                                # a T becomes a T? where one is wanted
+#
+#     let port = port_of(text) or 8080            # the value, or the one after or
+#     let port = port_of(text) or return          # or leave the function (break, continue too)
+#     let port = port_of(text) or panic("no port in {text}")
+#     let port = port_of(text) ?? 8080            # ?? reads as or does with a value
+#     if port_of(text) == null: ...               # whether there is none
+#     let (port, ok) = port_of(text)              # both parts, as a tuple's
+#
+# T? is the tuple (T, bool) marked optional, so it has a tuple's layout and C type, and zeroed
+# memory, as every variable starts, is none. A T that can be null already (a pointer, a cstr, a
+# function value) needs no ?, and or after it runs return, break, continue or a call when it is
+# null; a or b of two pointers stays the bool it always was. A call that gives a T? cannot stand
+# alone: its result is used, or dropped with let _ = call().
+
+use base/text
+use base/error
+use check/types
+use check/builtin_types
+use check/type_interning
+use check/symbols
+use check/scopes
+use check/relations
+use syntax/tokens
+use syntax/ast_stmts
+use syntax/ast_exprs
+
+fn is_optional(t: *Ty) -> bool
+    return t != null and t.kind == KTuple and (t as *TupleTy).optional
+
+fn optional_elem(t: *Ty) -> *Ty
+    return (t as *TupleTy).elems[0]
+
+# Whether a value of type t can be null, which ?? and or test.
+fn is_nullable(t: *Ty) -> bool
+    return is_pointer_like(t) or t.kind == KFn
+
+# The type T? written at pos, for T elem.
+fn optional_type(elem: *Ty, pos: Pos) -> *Ty
+    if elem == ty_void: fail(pos, "void? holds nothing; a function that can fail with nothing to give returns a bool")
+    if is_optional(elem): fail(pos, cat2(ty_name(elem), "? is one ? too many"))
+    if is_nullable(elem)
+        fail(pos, cat2(ty_name(elem), " can be null already, so it takes no ?; test it with == null, ?? or or"))
+    if elem.kind == KSeq or elem.kind == KMeta: fail(pos, cat2(ty_name(elem), " cannot be optional"))
+    return optional_of(elem)
+
+# a ?? b where a is a T?: a's value when it has one, else b, a T, or a T? to try in turn.
+fn check_optional_coalesce(b: *BinaryExpr, scope: *Scope)
+    let t = b.left.ty
+    let elem = optional_elem(t)
+    check_expr(b.right, scope, elem)
+    if b.right.ty == t or b.right.ty == ty_null
+        b.ty = t
+        return
+    require_assignable(b.right, elem)
+    b.ty = elem
+
+# a or ..., checked once a is: false when it is the or of two conditions, which the caller checks.
+# After a T? or a value that can be null, or gives a's value, and what follows runs when a has
+# none: return, break or continue, or a call that gives nothing, such as panic(...). After a T? it
+# may also be a value that takes a's place, a T, or a T? to try in turn. After a bool, a statement
+# or such a call runs when it is false, as in write_text(path, text) or return false.
+fn check_or(b: *BinaryExpr, scope: *Scope) -> bool
+    let t = b.left.ty
+    let opt = is_optional(t)
+    if b.tail != null
+        if not (opt or is_nullable(t) or t == ty_bool)
+            fail(b.left.pos, cat(["or ", tail_word(b.tail), " needs a T?, a value that can be null or a bool before it, and this is ", ty_name(t)]))
+        if b.right.kind == ENull: check_expr(b.right, scope, null)
+        check_stmt(b.tail, scope)
+        b.unwraps = t != ty_bool
+        b.guards = t == ty_bool
+        b.ty = t == ty_bool ? ty_void : opt ? optional_elem(t) : t
+        return true
+    if opt
+        let elem = optional_elem(t)
+        check_expr(b.right, scope, elem)
+        b.unwraps = true
+        if b.right.ty == ty_void
+            require_call_after_or(b.right)
+            b.ty = elem
+        elif b.right.ty == t or b.right.ty == ty_null
+            b.ty = t
+        else
+            require_assignable(b.right, elem)
+            b.ty = elem
+        return true
+    check_expr(b.right, scope, ty_bool)
+    if b.right.ty != ty_void: return false
+    if not (is_nullable(t) or t == ty_bool)
+        fail(b.left.pos, cat2("or before a call that gives nothing needs a T?, a value that can be null or a bool, and this is ", ty_name(t)))
+    require_call_after_or(b.right)
+    b.unwraps = t != ty_bool
+    b.guards = t == ty_bool
+    b.ty = t == ty_bool ? ty_void : t
+    return true
+
+fn require_call_after_or(e: *Expr)
+    if e.kind != ECall
+        fail(e.pos, "after or comes a value, return, break, continue or a call such as panic(...)")
+
+fn tail_word(s: *Stmt) -> str
+    return s.kind == SReturn ? "return" : s.kind == SBreak ? "break" : "continue"
+
+# A statement that is only an expression: a call, which must not drop a T?, or an or that runs
+# a statement or a call when its left side has nothing.
+fn check_alone(e: *Expr)
+    if e.kind == EBinary
+        let b = e as *BinaryExpr
+        if b.guards or b.unwraps and (b.tail != null or b.right.ty == ty_void): return
+    if e.kind != ECall: fail(e.pos, "this expression does nothing; only calls can stand alone")
+    if is_optional(e.ty)
+        fail(e.pos, cat3("this call gives ", ty_name(e.ty), ", which may be none: use it, as in call() or return, or drop it with let _ = call()"))
+
+# Printing a T? is an error: it may have no value to show.
+fn require_printable_value(e: *Expr)
+    if is_optional(e.ty)
+        fail(e.pos, cat2(ty_name(e.ty), " may have no value to print; print its value with ?? or or, as in {{x ?? 0}, or test it with == null"))

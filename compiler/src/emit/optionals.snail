@@ -1,0 +1,76 @@
+# Optional values in C (check/optionals.snail). A T? is its tuple (T, bool): _0 the value and _1
+# whether there is one, so {0} is none and a T becomes ((Tuple_T_bool){ value, 1 }).
+
+use base/mem
+use base/text
+use check/types
+use check/builtin_types
+use check/type_interning
+use check/optionals
+use syntax/tokens
+use syntax/ast_stmts
+use syntax/ast_exprs
+use emit/emitter
+
+# e, a T or null, as the T? want.
+fn em_wrapped(e: *Expr, want: *Ty) -> str
+    need_type(want)
+    if e.ty == ty_null: return cat3("((", c_type(want), "){{0})")
+    return cat5("((", c_type(want), "){{ ", em_expr(e, optional_elem(want)), ", 1 })")
+
+# a == null or a != null for a T?.
+fn em_optional_null_test(b: *BinaryExpr) -> str
+    let side = is_optional(b.left.ty) ? b.left : b.right
+    return cat4(b.op == EqEq ? "(!" : "(", paren(em_expr(side, null)), "._1", ")")
+
+# a ?? b and a or b of a T? a with a value b: a is held once, and b is evaluated only when a has
+# none. The result is a's value, or a itself when b is a T? too.
+fn em_optional_fallback(b: *BinaryExpr) -> str
+    let t = b.left.ty
+    need_type(t)
+    let held = temp()
+    let l = em_expr(b.left, null)
+    let r = em_expr(b.right, b.ty)
+    let value = b.ty == t ? held : cat2(held, "._0")
+    return cat9("({{ ", c_decl(t, held), " = ", l, "; ", held, "._1 ? ", value, cat3(" : ", paren(r), "; })"))
+
+# a or return, break or continue, or a or a call that gives nothing: a is held once, and when it
+# has no value (none, null, or false for a bool) the statement or the call runs. The result is
+# a's value; after a bool there is none, as such an or stands alone.
+fn em_or_else(b: *BinaryExpr) -> str
+    let t = b.left.ty
+    need_type(t)
+    let held = temp()
+    let l = em_expr(b.left, null)
+    var missing = cat2("!", held)
+    var value = held
+    if is_optional(t)
+        missing = cat3("!", held, "._1")
+        value = cat2(held, "._0")
+    elif t.kind == KFn
+        missing = cat3("!", held, ".fn")
+    if t == ty_bool: value = "(void)0"
+    var body = ""
+    if b.tail != null
+        body = written_apart(b.tail)
+    else
+        # A call after or must not go on: panic and exit do not, and any other is caught here.
+        body = cat6(em_expr(b.right, null), "; sn_panic_at(", str_const(place_text(b.right.pos)), ", ",
+            str_const("the call after or returned, so there is no value to go on with"), ");\n")
+    return cat(["({{ ", c_decl(t, held), " = ", l, "; if (", missing, ") {{\n", body, "} ", value, "; })"])
+
+# The C of statement s, written apart from the C being written now, for a statement expression.
+fn written_apart(s: *Stmt) -> str
+    let outer = em.sb
+    let depth = em.indent
+    let text = take(sizeof(Text)) as *Text
+    em.sb = text
+    em.indent = 1
+    em.presumed_line = -1
+    emit_stmt(s)
+    em.sb = outer
+    em.indent = depth
+    em.presumed_line = -1
+    let r = keep(text.view())
+    text.free_all()
+    return r

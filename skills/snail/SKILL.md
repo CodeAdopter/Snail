@@ -188,6 +188,11 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   `*T` pointers dereference on `.`; `&x` and `&xs[i]` give one. `new T` gives a zeroed `*T`,
   `alloc[T](n)` a zeroed block to `free(p)`, `null` is the empty pointer, `p ?? q` picks the first
   that is not null. Tuples: `(int, str)`, `t.0`, `let (a, b) = f()`. `x as T` converts.
+- **Optionals.** `fn port_of(s: str) -> int?` returns a value or `null` (none); `[]u8?` is an
+  optional slice. Use one with `port_of(s) or 8080`, `?? 8080`, `or return` / `break` /
+  `continue`, `or panic("...")`, `== null`, or `let (port, ok) = port_of(s)`. `p or return` works
+  on pointers and `ok or return false` on bools too. A call giving a `T?` cannot stand alone
+  (`let _ = f()` drops it), and a `T?` prints only through its value: `{port ?? 0}`.
 - **Lists.** `push`, `pop`, `add()` (a pointer to a new zeroed item), `remove(i)` (keeps order),
   `swap_remove(i)` (constant time), `retain(keep)`, `resize(n)`, `reserve(n)`, `clear()`,
   `free()`, `sort()`, `sort(|a, b| a.score > b.score)` (true when `a` goes first), `len`. There

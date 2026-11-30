@@ -19,6 +19,7 @@ use check/operators
 use check/statements
 use check/keyed_arrays
 use check/soft_floats
+use check/optionals
 
 # Checks an expression and sets its type. `expected` is the type the context wants, or null. It
 # guides inference (untyped constants, enum members written without their enum, lambda parameters)
@@ -54,6 +55,7 @@ fn check_expr(e: *Expr, scope: *Scope, expected: *Ty)
                 # A struct or tuple prints its fields (emit/printing.snail); a union's fields share
                 # its bytes, so it is printed through the one in use.
                 let k = part.expr.ty.kind
+                require_printable_value(part.expr)
                 if k == KStruct and struct_is_union(part.expr.ty as *StructTy)
                     fail(part.expr.pos, cat(["cannot print the union ", ty_name(part.expr.ty), "; print the field in use"]))
                 if k == KMeta or k == KArray or k == KSlice or k == KList or k == KVec or k == KFn or k == KCFn or k == KSeq or part.expr.ty == ty_void
@@ -490,17 +492,28 @@ fn check_index(ix: *IndexExpr, scope: *Scope)
 
 fn check_binary(b: *BinaryExpr, scope: *Scope, expected: *Ty)
     let op = b.op
-    if op == And or op == Or
+    if op == And
         check_condition(b.left, scope)
         check_condition(b.right, scope)
+        b.ty = ty_bool
+        return
+    # or gives the value of a T? or a pointer, with what follows it for none (check/optionals).
+    if op == Or
+        check_expr(b.left, scope, null)
+        if check_or(b, scope): return
+        require_condition(b.left)
+        require_condition(b.right)
         b.ty = ty_bool
         return
 
     if op == QuestionQuestion
         check_expr(b.left, scope, expected)
         let t = b.left.ty
+        if is_optional(t)
+            check_optional_coalesce(b, scope)
+            return
         if not (is_pointer_like(t) or t.kind == KFn)
-            fail(b.left.pos, cat(["?? gives its left side unless it is null, so that side must be able to be null, such as a pointer, a cstr or a function value; ", ty_name(t), " cannot be null"]))
+            fail(b.left.pos, cat(["?? gives its left side unless it is null, so that side must be a T? or able to be null, such as a pointer, a cstr or a function value; ", ty_name(t), " cannot be null"]))
         check_expr(b.right, scope, t)
         require_assignable(b.right, t)
         b.ty = t
@@ -622,6 +635,12 @@ fn compare_checked(b: *BinaryExpr)
         b.ty = binary_result(op, b.left, b.right, b.pos)
         return
     let eq = op == EqEq or op == NotEq
+    # A T? compares with null only: == null says it has no value.
+    if is_optional(l) or is_optional(r)
+        if not (eq and (r == ty_null or l == ty_null))
+            fail(b.pos, cat2(ty_name(is_optional(l) ? l : r), " compares with null only; take its value first with or, ?? or let (value, ok) = ..."))
+        b.ty = ty_bool
+        return
     let ok = is_integer_like(l) and is_integer_like(r) and (l.kind != KPacked or l == r or r == ty_untyped_int) and (r.kind != KPacked or l == r or l == ty_untyped_int) or (is_prim_float(l) or distinct_over_float(l) or is_integer_like(l)) and (is_prim_float(r) or distinct_over_float(r) or is_integer_like(r)) or l == ty_bool and r == ty_bool and eq or l == ty_str and r == ty_str or (is_pointer_like(l) or l == ty_null) and (is_pointer_like(r) or r == ty_null) or eq and (l.kind == KFn and r == ty_null or r.kind == KFn and l == ty_null)
     if not ok: fail(b.pos, cat(["cannot compare ", ty_name(l), " with ", ty_name(r)]))
     if l.kind == KEnum and r.kind == KEnum and l != r
