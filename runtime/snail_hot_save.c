@@ -12,7 +12,7 @@
 // in a reset, so a game keeps its window and its GPU device; and what the program allocated after
 // the save is left as it is, never freed.
 
-#ifdef _WIN32
+#ifdef SN_HOT_OS
 
 extern int sn_hot_main_now;
 static void sn_hot_reset(void);
@@ -137,7 +137,7 @@ static void sn_hot_release(sn_hot_checkpoint *c)
     {
         sn_hot_saved_block *b = &c->blocks[i];
         sn_hot_held_add(b->at, -1);
-        if (!sn_hot_is_held(b->at) && !sn_hot_block_live(b->at)) _aligned_free((void *)b->at);
+        if (!sn_hot_is_held(b->at) && !sn_hot_block_live(b->at)) sn_hot_aligned_free((void *)b->at);
         free(b->copy);
     }
     sn_hot_unlock_blocks();
@@ -146,20 +146,13 @@ static void sn_hot_release(sn_hot_checkpoint *c)
     memset(c, 0, sizeof *c);
 }
 
-static double sn_hot_ms_since(LARGE_INTEGER t0)
-{
-    LARGE_INTEGER t1, hz;
-    QueryPerformanceCounter(&t1);
-    QueryPerformanceFrequency(&hz);
-    return (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)hz.QuadPart;
-}
+static double sn_hot_ms_since(double t0) { return sn_hot_clock_ms() - t0; }
 
 // Saves the program's state as the checkpoint name, replacing one of that name. Writes the answer
 // for the session into text: "ok" and what was saved, or "error" and why.
 static int sn_hot_save(const char *name, char *text, size_t size)
 {
-    LARGE_INTEGER t0;
-    QueryPerformanceCounter(&t0);
+    double t0 = sn_hot_clock_ms();
     sn_hot_checkpoint c;
     memset(&c, 0, sizeof c);
     snprintf(c.name, sizeof c.name, "%s", name);
@@ -377,8 +370,7 @@ static int sn_hot_marked(const sn_hot_marks *marks, uintptr_t at)
 // cannot be made for certain leaves a mixed state, so the program starts over then, as in a reset.
 static int sn_hot_restore(const char *name, char *text, size_t size)
 {
-    LARGE_INTEGER t0;
-    QueryPerformanceCounter(&t0);
+    double t0 = sn_hot_clock_ms();
     sn_hot_checkpoint *c = sn_hot_checkpoint_named(name);
     if (!c)
     {

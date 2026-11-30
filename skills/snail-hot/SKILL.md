@@ -1,6 +1,6 @@
 ---
 name: snail-hot
-description: Change a running Snail program without restarting it, with snailc run --hot (Windows). Use when building or tuning a Snail game live, when asked to open a hot window or keep a game running while editing it, or when a session prints Patched, Kept, Paused, Reset, Saved, Restored, Error, Note or Restarting lines. Tells how to drive a session with snailc hot wait, what patches, what waits for a reset, how to save and restore the game's state, and what to do after a crash.
+description: Change a running Snail program without restarting it, with snailc run --hot (Windows and Linux). Use when building or tuning a Snail game live, when asked to open a hot window or keep a game running while editing it, or when a session prints Patched, Kept, Paused, Reset, Saved, Restored, Error, Note or Restarting lines. Tells how to drive a session with snailc hot wait, what patches, what waits for a reset, how to save and restore the game's state, and what to do after a crash.
 ---
 
 # Hot mode: changing a running program
@@ -11,7 +11,7 @@ functions go into the running program at its next frame, about 0.1 seconds after
 function bodies changed, however large the program, and up to a second or so in a large program
 when a declaration changed. The window, the game's state and where the player was all stay, through new struct
 fields, new parameters and crashes too: a whole game can be built in one window that never closes.
-Windows only for now. The language is in `snailc guide`, games in `snailc guide game`.
+It works on Windows and Linux. The language is in `snailc guide`, games in `snailc guide game`.
 
 ## Running a session as an agent
 
@@ -38,7 +38,8 @@ Windows only for now. The language is in `snailc guide`, games in `snailc guide 
 8. The session ends when the program does: when the window is closed or the program's process is
    stopped. The program runs as `main.exe` (named after the main file) in
    `%LOCALAPPDATA%\snailc\builds\main-hot-<hash>\`. Stop it by its id:
-   `Get-Process main | Select-Object Id, Path`, then `Stop-Process -Id <id>`.
+   `Get-Process main | Select-Object Id, Path`, then `Stop-Process -Id <id>`. On Linux it is `main`
+   in `~/.cache/snailc/builds/main-hot-<hash>/`: `pgrep -af main-hot`, then `kill <id>`.
 
 | Line | Means |
 |---|---|

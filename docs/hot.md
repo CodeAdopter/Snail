@@ -11,8 +11,8 @@ This page describes what exists, how it works, what comes next and the ideas kep
 
 ## What exists
 
-`snailc run --hot` (Windows) builds a hot build, starts it, and keeps it running while its code
-changes, as [tooling.md](tooling.md) shows from the outside. The parts:
+`snailc run --hot` (Windows and Linux) builds a hot build, starts it, and keeps it running while its
+code changes, as [tooling.md](tooling.md) shows from the outside. The parts:
 - **A hot build** is a debug build in a folder of its own whose functions can be replaced while it
   runs. `snailc build --hot` makes one without running it.
 - **`hot_point()`**, a built-in, is where replacements come in. lib/game's `Window.frame` and
@@ -114,19 +114,26 @@ program did not link.
   precede (`-fpatchable-function-entry=16,14`). A patch writes an absolute jump to the new copy
   into the 14 bytes, which no thread runs, then swaps the 2-byte nop for a short jump back to them
   in one write. A thread sees either the old function or the new one, never half of either.
-- **One heap.** The C runtime is a DLL (`-fms-runtime-lib=dll`), so a patch and the program share
-  one heap and one set of files.
-- **Names.** The link writes a map of every name beside the executable, statics included.
-- **Patches are object files.** The runtime (`runtime/snail_hot.c`, built as `sn_hot.c`) loads
-  them itself: no link step, and no import library. It places the code near the program's image,
-  so 32-bit offsets reach the program's functions and globals. It resolves names from the map,
-  earlier patches and the loaded DLLs, applies the relocations and registers the unwind data.
+- **One heap.** On Windows the C runtime is a DLL (`-fms-runtime-lib=dll`), so a patch and the
+  program share one heap and one set of files, as they always do on Linux.
+- **Names.** On Windows the link writes a map of every name beside the executable, statics
+  included; on Linux the runtime reads the executable's own symbol table, from `/proc/self/exe`.
+- **Patches are object files**, COFF on Windows (`runtime/snail_hot_coff.c`) and ELF on Linux
+  (`runtime/snail_hot_elf.c`). The runtime (`runtime/snail_hot.c`, built as `sn_hot.c` with the
+  platform's view of the system, `runtime/snail_hot_os.h`) loads them itself: no link step, and no
+  import library. It places the code near the program's image, so 32-bit offsets reach the
+  program's functions and globals. It resolves names from the program's own, earlier patches and
+  the loaded libraries, giving a library's function a jump within reach and a global reached
+  through the offset table a slot of its own, applies the relocations, and on Windows registers
+  the unwind data.
 - **Every copy follows.** Every older copy of a function, the program's and earlier patches', jumps
   to the newest. A pointer kept to an old copy, or a lambda stored in a list, reaches the new code
   too.
-- **All at once.** The program's other threads are suspended while the jumps are written, so no
-  thread runs half a patch. `NtGetNextThread` lists the process's threads in microseconds; a
-  Toolhelp snapshot lists the whole machine's 11k threads and took 67 ms.
+- **All at once.** On Windows the program's other threads are suspended while the jumps are
+  written, so no thread runs half a patch. `NtGetNextThread` lists the process's threads in
+  microseconds; a Toolhelp snapshot lists the whole machine's 11k threads and took 67 ms. On Linux
+  the other threads go on meanwhile: each function changes in one write, but another thread may
+  see a patch's functions change one after another.
 - **Nothing is unloaded.** A thread still inside an old function finishes it safely, and its next
   call goes to the new copy.
 - **Globals stay where they are.** A global a patch defines that the program or an earlier patch
@@ -152,15 +159,18 @@ program did not link.
   `fn(*Enemy)` has when `Enemy` changes, names its function's thunk; it moves to the patch's thunk
   of the same name. The session then puts the change in without moving values and resets
   the program.
-- **Back to the C main.** The C main of a hot build calls `main` after a `setjmp`. A vectored
-  exception handler takes a crash on the main thread, in the program's or a patch's code while
-  `main` runs, and points the thread at the `setjmp` with the registers it saved; a panic does the
-  same with `RtlRestoreContext`. Nothing is unwound, as C has nothing to run on the way out. The C
-  main then reports the crash and waits, handling the windows' messages, until a patch, a reset or
-  a request to go on arrives. A crash on another thread, or in a DLL's code, ends the program as
-  before, and the session starts it again. The watchdog, a thread of the runtime, counts hot points;
-  when none came for three seconds within the first 600 after a patch, it suspends the main thread,
-  and if that is in the program's own code, it points it at the `setjmp` the same way.
+- **Back to the C main.** The C main of a hot build calls `main` after a `setjmp`. A crash on the
+  main thread, in the program's or a patch's code while `main` runs, goes back to the `setjmp`:
+  on Windows a vectored exception handler points the thread at it with the registers it saved, and
+  a panic does the same with `RtlRestoreContext`; on Linux the signal's handler, on a stack of its
+  own so a stack overflow is taken too, leaves for it with `longjmp`, as a panic does. Nothing is
+  unwound, as C has nothing to run on the way out. The C main then reports the crash and waits,
+  handling the window's events, until a patch, a reset or a request to go on arrives. A crash on
+  another thread, or in a library's code, ends the program as before, and the session starts it
+  again. The watchdog, a thread of the runtime, counts hot points; when none came for three
+  seconds within the first 600 after a patch and the main thread is in the program's own code, it
+  points the thread at the `setjmp` the same way: on Windows by suspending it and setting its
+  registers, on Linux with SIGUSR2.
 - **Starting values for a reset.** The runtime copies each root's starting value as the program
   starts and as each patch adds roots, and takes a global's new starting value from the patch that
   gives it one. A reset copies those back, except into what `@keep` marks, and runs the newest
@@ -219,6 +229,8 @@ Measured on Slime Slash (431k lines, 3,019 files):
 - The fast way takes 104 ms: the saved file 8 ms, checking and writing its changed function under
   1 ms, splitting the shared header and data again 24 ms, comparing them 9 ms, and clang 60 ms.
 - Loading and applying a patch takes under 1 ms.
+- On Linux (WSL), a change to one function of a small program is running 18 to 32 ms after the
+  save, the fast way, and a patch that moves a struct's values to a new layout 50 ms.
 - Before hot builds, a one-line edit took 1.63 s to a new executable, then a restart and the way
   back to where you were.
 
@@ -248,7 +260,8 @@ global keeps them for the program starting over.
 ## Next
 
 1. **A starter** that opens a hot window of an empty scene for an agent to build into.
-2. **Linux**, with ELF objects, `mprotect`, signals and inotify.
+2. **Watching files** by the system's notice of a change (inotify, ReadDirectoryChangesW) instead
+   of looking at each file's time every 20 ms, which a program of thousands of files feels.
 
 ## Later
 

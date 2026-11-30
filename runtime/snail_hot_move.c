@@ -23,18 +23,10 @@
 // type into memory sn_alloc did not give out, a union holding a changed type, or an enum member
 // that is gone while a value holds it, refuses the patch before anything changes, with the reason.
 //
-// snailc puts this file between runtime/snail_hot_types.h and runtime/snail_hot_save.c in a hot
+// snailc puts this file between runtime/snail_hot_os.h and runtime/snail_hot_save.c in a hot
 // build's sn_hot.c.
 
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#define _CRT_SECURE_NO_WARNINGS
-#include <windows.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#ifdef SN_HOT_OS
 
 // ---- The blocks sn_alloc gave out ---------------------------------------------------------------
 
@@ -44,14 +36,14 @@ typedef struct { uintptr_t at; unsigned long long bytes; } sn_hot_block;
 static sn_hot_block *sn_hot_blocks;
 static size_t sn_hot_block_cap;
 static size_t sn_hot_block_used;    // live and removed slots
-static volatile LONG sn_hot_block_lock;
+static volatile int sn_hot_block_lock;
 
 static void sn_hot_lock_blocks(void)
 {
-    while (InterlockedExchange(&sn_hot_block_lock, 1)) YieldProcessor();
+    while (__atomic_exchange_n(&sn_hot_block_lock, 1, __ATOMIC_ACQUIRE)) sn_hot_pause();
 }
 
-static void sn_hot_unlock_blocks(void) { InterlockedExchange(&sn_hot_block_lock, 0); }
+static void sn_hot_unlock_blocks(void) { __atomic_store_n(&sn_hot_block_lock, 0, __ATOMIC_RELEASE); }
 
 static size_t sn_hot_block_slot(uintptr_t at)
 {
@@ -123,7 +115,7 @@ static void *sn_hot_alloc(unsigned long long bytes)
 {
     unsigned long long size = (bytes + 63) & ~63ull;
     if (size == 0) size = 64;
-    void *p = _aligned_malloc((size_t)size, 64);
+    void *p = sn_hot_aligned((size_t)size);
     if (!p) return 0;
     memset(p, 0, (size_t)size);
     sn_hot_note_alloc(p, bytes);

@@ -159,7 +159,7 @@ These override `snail.toml`.
 | `--lib folder` | Mount a library. |
 | `--dxc dxc.exe` | The HLSL compiler for `shader()`. |
 | `--gpu-arch sm_NN,...` | The NVIDIA architectures `@kernel` code is compiled for (default `sm_75,sm_80`, see [gpu.md](gpu.md)). |
-| `--hot` | A hot build (Windows): a debug build whose functions can be replaced while it runs. With `run`, the program takes each change saved while it runs (see below). |
+| `--hot` | A hot build (Windows and Linux): a debug build whose functions can be replaced while it runs. With `run`, the program takes each change saved while it runs (see below). |
 | `--check list` | Build in clang's sanitizers, which stop the program at the first bug they find and name its Snail line (see [Checks](#checks)). `list` is `address`, `undefined`, `thread` or `none`, comma-separated. `snailc test` uses `address,undefined` unless told otherwise. |
 | `-q`, `--quiet` | No step lines on standard error; errors are still reported. |
 
