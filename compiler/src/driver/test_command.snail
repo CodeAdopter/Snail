@@ -1,0 +1,127 @@
+# snailc test: builds the program's test blocks into one executable (emit/tests.snail) and runs
+# each test in a process of its own, as many at once as there are cores. A test passes when its
+# process exits with code 0. A failed assert, a panic or a crash ends only that test's process, and
+# the report shows what the test printed and how it ended. Passing tests print nothing.
+
+use base/mem
+use base/text
+use base/sys
+use base/paths
+use base/error
+use base/process
+use syntax/ast_decls
+use check/symbols
+use check/checker
+use emit/emitter
+use driver/options
+use driver/program
+use driver/builder
+use driver/debug_build
+use driver/status
+
+# Builds and runs the tests. entry is the program's main file, or for a library folder a stand-in
+# program that uses every file of the library at root. Only tests whose title contains filter run,
+# when filter is not null. Returns the exit code: 0 when every test that ran passed.
+fn test_command(entry: str, root: str, filter: str, release: bool, options: *Options, clock: f64) -> int
+    options.testing = true
+    options.test_root = root
+    options.debug = not release
+    options.split = not release
+    let name = is_null(root) ? build_name(entry, options) : file_name_of(root)
+    let dir = build_folder(entry, release ? "test-release" : "test")
+    let exe = combine(dir, exe_name(cat2(name, "-test")))
+    if release
+        options.build_dir = dir
+    # The C of a debug build names Snail lines, so a failed bounds check reports where it was.
+    let line_file = release ? null_text() : "split"
+    let c = compile_program(entry, not release, line_file, options)
+    status("Checking", cat4(name, ": ", int_text(ck.files.len), " files"), now_ms() - clock)
+    if em.tests.len == 0
+        status("Tested", cat2(name, ": no tests"), -1.0)
+        return 0
+    if release
+        if not build_c(c, exe, options): return 1
+    elif not build_split(exe, dir, options)
+        return 1
+
+    # The tests to run, by their number in the executable.
+    var chosen: [..]i64
+    for i, t in em.tests
+        if is_null(filter) or contains_ignore_case(t.init.title, filter)
+            chosen.push(i)
+    if chosen.len == 0
+        status("Tested", cat(["no test of ", int_text(em.tests.len), " in ", name, " has '", filter, "' in its title"]), -1.0)
+        return 1
+    var commands: [..]str
+    for i in chosen
+        commands.push(command_line(exe, [int_text(i)]))
+    let started = now_ms()
+    status("Testing", cat3(name, ": ", count_text(chosen.len, "test")), -1.0)
+    let results = run_all(commands.ptr[0..commands.len])
+
+    var failed = 0
+    for k, i in chosen
+        let r = &results[k]
+        if r.code == 0: continue
+        failed += 1
+        report_failure(em.tests[i].init, r)
+    var summary = cat2(count_text(chosen.len - failed, "passed"), failed > 0 ? cat2(", ", count_text(failed, "failed")) : "")
+    if chosen.len < em.tests.len
+        summary = cat([summary, ", ", int_text(em.tests.len - chosen.len), " left out by '", filter, "'"])
+    status(failed > 0 ? "Failed" : "Tested", cat3(name, ": ", summary), now_ms() - started)
+    return failed > 0 ? 1 : 0
+
+# "3 passed", "1 test": a count and its word, with a plural s for a noun.
+fn count_text(n: i64, word: str) -> str
+    let plural = word == "test" and n != 1
+    return cat3(int_text(n), " ", plural ? "tests" : word)
+
+# Prints a failed test: where it is and its title, then what it wrote, indented, and how it ended
+# when its output does not already say.
+fn report_failure(d: *InitDecl, r: *RunResult)
+    let on = stderr_colors()
+    var t: Text
+    t.add(cat5("     ", error_color(on, "1;31"), "FAIL", error_color(on, "0"), "  "))
+    t.add(cat5(shown_path(file_name(d.pos.file)), ":", int_text(d.pos.line), ": ", d.title))
+    t.ch('\n')
+    # Panics name files by full path; below the current folder, the relative path is enough.
+    let here = cat2(current_dir(), sep_text())
+    add_indented(&t, replace_text(r.out, here, ""))
+    add_indented(&t, replace_text(r.err, here, ""))
+    if not contains_text(r.err, "panic:")
+        t.add(cat3("           ", ended_text(r.code), "\n"))
+    write_stderr(t.view())
+    t.free_all()
+
+fn add_indented(t: *Text, text: str)
+    var start: i64 = 0
+    for i in 0..text.len + 1
+        if i < text.len and text[i] != '\n': continue
+        var piece = text[start..i]
+        if piece.len > 0 and piece[piece.len - 1] == '\r'
+            piece = piece[0..piece.len - 1]
+        if piece.len > 0 or i < text.len
+            t.add("           ")
+            t.add(piece)
+            t.ch('\n')
+        start = i + 1
+
+# How a test process ended, from its exit code: a crash names the Windows exception or POSIX
+# signal that ended it.
+fn ended_text(code: int) -> str
+    let windows = code as u32
+    if windows == 0xC0000005: return "crashed: access violation (0xC0000005), as from a null or dangling pointer"
+    if windows == 0xC00000FD: return "crashed: stack overflow (0xC00000FD)"
+    if windows == 0xC0000094: return "crashed: integer division by zero (0xC0000094)"
+    if windows == 0xC0000095: return "crashed: integer overflow (0xC0000095)"
+    if windows == 0xC000001D: return "crashed: illegal instruction (0xC000001D)"
+    if windows == 0xC0000409: return "crashed: the program stopped itself (0xC0000409)"
+    if windows >= 0xC0000000: return keep(format(&scratch, "crashed: exception 0x{windows:08X}"))
+    if not on_windows() and code > 128
+        let signal = code - 128
+        if signal == 11: return "crashed: segmentation fault (signal 11), as from a null or dangling pointer"
+        if signal == 8: return "crashed: arithmetic error (signal 8), as from a division by zero"
+        if signal == 6: return "crashed: aborted (signal 6)"
+        if signal == 4: return "crashed: illegal instruction (signal 4)"
+        return cat2("crashed: signal ", int_text(signal))
+    return cat2("exited with code ", int_text(code))

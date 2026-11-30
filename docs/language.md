@@ -484,6 +484,29 @@ each exit.
 
 `init` blocks run once at startup, dependencies first, typically to build tables.
 
+### test
+
+A `test` block checks the code beside it. Its title says what it checks, and its body fails the
+test with a failed `assert`, a `panic` or a crash:
+
+```snail
+fn total(points: []int) -> int
+    var sum = 0
+    for p in points
+        sum += p
+    return sum
+
+test "an empty list adds to zero"
+    var none: [..]int
+    assert(total(none.ptr[0..0]) == 0)
+```
+
+`snailc test` builds the test blocks and runs each one in a process of its own (see
+[tooling.md](tooling.md#tests)). Every other command checks test blocks for errors but leaves them
+out of the program, so they cost a normal build nothing. A test sees every declaration of the
+program, its file's `private` ones included. Its title is plain text, used once per file. `test`
+is not a keyword: a function or variable may still be called `test`.
+
 ## Functions
 
 - Parameters may have defaults: `fn noise(duration: f32, q: f32 = 1.0, gain: f32 = 0.5)`. Calls

@@ -18,6 +18,7 @@ games run `snailc guide game`, and for changing a running game `snailc guide hot
 | `snailc run` | Debug build, then run. Bounds checks stop with the Snail file and line |
 | `snailc run -- a b` | Passes `a b` to the program (`arg(1)`, `arg(2)`) |
 | `snailc build -c release` | Optimized executable, in `build/` |
+| `snailc test`, `snailc test combo` | Runs the `test` blocks, each in its own process; a word runs only titles with it |
 | `snailc check file.snail`, `snailc run file.snail` | A lone file, with no `snail.toml` |
 | `snailc run file.snail --lib base` | A lone file, with the `base` library mounted |
 | `snailc init name`, `snailc init --game name` | A new project folder that runs at once |
@@ -211,6 +212,10 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   may follow a colon: `if done: break`.
 - **Clean-up.** `defer stmt` runs when the block is left however it is left. `with r = open(x)`
   calls `r.end()` at the end of its block. `init` blocks run once at startup, to fill tables.
+- **Tests.** A top-level `test "what it checks"` block, beside the code, fails on a failed `assert`,
+  a `panic` or a crash. Only `snailc test` runs tests; other commands just check them. Passing tests
+  print nothing, a failed one shows its title, line, output and how it ended. A library's tests run
+  with its folder as the target: `snailc test lib/base`.
 - **Functions.** Defaults (`fn noise(q: f32 = 1.0)`), named arguments (`noise(q: 0.5)`), `ref`
   parameters (`bump(ref total)`), tuples returned (`return q, r`). Lambdas: `|x| x * 2`, one
   expression, capturing surrounding variables by reference. Type parameters: `fn f[T](...)`,

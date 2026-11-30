@@ -15,6 +15,7 @@ project files, libraries and build configurations.
 | `snailc run [options] [target] [args...]` | Build, then run the program with `args`. |
 | `snailc serve [options] [target] [args...]` | Release build, then run `<exe> serve [args...]` from the executable's folder. |
 | `snailc check [target]` | Check the program, including clang's view of the generated C, without building. |
+| `snailc test [options] [target] [title]` | Build the program's `test` blocks and run each in a process of its own (see [Tests](#tests)). |
 | `snailc emit [target] [-o out.c]` | Write the generated C. |
 | `snailc size [target] [options]` | Report machine-code size by function, compile-time copy, inlined call and line. |
 | `snailc uses [target \| library]` | Report `use` lines each file should add or remove. |
@@ -213,6 +214,35 @@ different CPU generation, and selects the best one at startup:
 `cpu_variant()` tells the program which copy is running. Setting `SNAIL_CPU` to a variant name
 forces it; a variant the CPU cannot run is refused with a message. Files from `embed` are stored
 once, not once per copy.
+
+## Tests
+
+`snailc test` builds the `test` blocks of the program's own files into one executable and runs
+each test in a process of its own, as many at once as the machine has cores. Each test starts
+from fresh globals, after the program's `init` blocks, and a failed `assert`, a `panic` or a crash
+ends only that test. Passing tests print nothing; a failed one shows its file, line and title,
+everything it printed, and how it ended:
+
+```
+    Testing  game: 42 tests
+     FAIL  src\score.snail:19: a combo doubles the points
+           combo: 3
+           panic: src\score.snail:22:11: assertion failed
+     Failed  game: 41 passed, 1 failed                          130 ms
+```
+
+The command exits 0 when every test passed and 1 otherwise.
+
+- The program's own files are those its main file reaches through `use` lines, apart from
+  libraries. A library's tests check the library, so they run only when the target is its folder:
+  `snailc test lib/base`.
+- A *title* after the target runs only the tests whose titles contain it, ignoring case:
+  `snailc test combo`.
+- Tests build as a debug build by default, with bounds checks naming Snail lines; `-c release`
+  runs them optimized.
+- A test program's executable can also be run directly, under a debugger: with test numbers as its
+  arguments it runs those tests, and with none it runs every test in order. It is kept in the
+  program's build folder (see [Build configurations](#build-configurations)).
 
 ## Diagnostics and reports
 

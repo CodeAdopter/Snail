@@ -23,6 +23,7 @@ alter the generated code.
 | `embed/` | `embed()`. |
 | `tune/` | Tune builds and their errors. |
 | `debug/` | Debug-build bounds and alignment checks report the Snail line. |
+| `testing/` | `snailc test`: the report of tests that pass, fail an assert, panic and crash, the title filter and a release build. The runner also runs `snailc test lib/base`, the tests in `lib/base/tests/`. |
 | `windows_header/` | A program that includes `windows.h` before the runtime (Windows only). |
 | `shaders/`, `shader_lib/`, `shader_space/`, `shared/` | `shader()` with DXC, includes from libraries, register-space errors. |
 | `hlsl_headers/` | HLSL headers written from `@hlsl`, shared by several Snail files. |
