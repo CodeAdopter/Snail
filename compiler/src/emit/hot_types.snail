@@ -1,0 +1,221 @@
+# What a hot build's data looks like, written for its runtime (runtime/snail_hot_move.c).
+#
+# When a change gives a struct new fields, its values must move to the new layout while the program
+# runs: the globals and main's variables that hold them, and the lists, arrays and objects they
+# reach. The C says nothing about layout at run time, so a hot build writes it down: a table of its
+# roots, every global and every local of main kept outside main's frame (emit/hot_main.snail), each
+# with its address and type, and a description of each type the roots reach: its size, its kind,
+# its fields with their names, offsets and types, an enum's members, and a value with a struct's
+# field defaults, which a new field starts at.
+#
+# The build's own tables go in sn_data.c; a patch's tables describe the roots it adds
+# (driver/hot_patch.snail). Each table is static and named sn_hot_roots, which the runtime finds
+# by name: in the program through its map, in a patch among the object file's symbols.
+
+use base/mem
+use base/text
+use base/map
+use check/types
+use check/builtin_types
+use check/symbols
+use check/checker
+use check/relations
+use emit/emitter
+use emit/c_types
+use emit/defaults
+
+# The kinds of sn_hot_type, as runtime/snail_hot_types.h numbers them.
+const HotBytes = 0      # copied as it is: text, vectors, C types, C function pointers
+const HotInt = 1
+const HotUint = 2
+const HotFloat = 3
+const HotBool = 4
+const HotEnum = 5
+const HotStruct = 6
+const HotUnion = 7
+const HotArray = 8
+const HotList = 9
+const HotSlice = 10
+const HotPtr = 11
+const HotFn = 12
+
+# The C of the descriptions of the types roots reach and of the table of roots, named table. The
+# build's table is sn_data.c's, which declares the storage of main's locals first; a patch's is
+# static, as each patch has one of the same name.
+fn hot_tables(roots: *[..]HotRoot, table: str, declare: bool) -> str
+    var w: HotWriter
+    for r in roots
+        w.describe(r.ty)
+    var out: Text
+    out.add("\n// What the data looks like, for the runtime (emit/hot_types.snail).\n")
+    for i in 0..w.count
+        out.add(cat3("static const sn_hot_type sn_ht_", int_text(i), ";\n"))
+    out.add(w.defs.view())
+    if declare
+        for r in roots
+            if r.kind == RootGlobal or r.kind == RootKept: continue
+            out.add(cat3("extern ", c_decl(r.ty, r.name), ";\n"))
+            if r.flag.len > 0
+                out.add(cat3("extern bool ", r.flag, ";\n"))
+    let linkage = declare ? "const sn_hot_root " : "static const sn_hot_root "
+    out.add(cat3(linkage, table, "[] __attribute__((used)) =\n{{\n"))
+    for r in roots
+        let flag = r.flag.len > 0 ? cat2("&", r.flag) : "0"
+        let ty = int_text(w.index_of(r.ty))
+        out.add(cat(["    {{ \"", r.name, "\", (void *)&", r.name, ", &sn_ht_", ty, ", ", flag, ", ", int_text(r.kind),
+            r.plain ? ", 1" : ", 0", " },\n"]))
+    out.add("    {{ 0, 0, 0, 0, 0, 0 }\n};\n")
+    let r = keep(out.view())
+    out.free_all()
+    w.defs.free_all()
+    return r
+
+# sn_hot_reinit, which computes the starting values of the program's globals again as the program
+# started, for a reset (runtime/snail_hot.c): the lines of sn_init and the init blocks, leaving out
+# the globals marked @keep. A patch has one as well, for the program it holds.
+fn hot_reinit_text() -> str
+    var kept: Map
+    for g in ck.global_order
+        if g.is_kept: kept.add(g.cname)
+    var out: Text
+    out.add("\n// The starting values computed again, for a reset (emit/hot_types.snail).\n")
+    out.add("static void sn_hot_reinit(void)\n{{\n")
+    for s in em.hot_global_inits.entries
+        if s.live() and not kept.has(s.key)
+            out.add(s.text)
+    for init in ck.inits
+        out.add(cat3("    ", init.cname, "();\n"))
+    out.add("}\n")
+    let r = keep(out.view())
+    out.free_all()
+    return r
+
+# Writes the descriptions, each type once, numbered in the order first reached.
+struct HotWriter
+    known: Map          # type address -> its number, in num
+    count: i64
+    defs: Text
+
+    fn index_of(t: *Ty) -> i64
+        return known.find_id(described(t) as u64).num
+
+    # The number of t's description, written with those of the types it holds.
+    fn describe(t: *Ty) -> i64
+        let d = described(t)
+        let found = known.find_id(d as u64)
+        if found != null: return found.num
+        let n = count
+        count += 1
+        let (s, _) = known.put_id(d as u64)
+        s.num = n
+        write(d, n)
+        return n
+
+    fn write(t: *Ty, n: i64)
+        let name = cat2("sn_ht_", int_text(n))
+        let c = trim_end_text(c_decl(t, ""))
+        var kind = HotBytes
+        var elem = "0"
+        var length: i64 = 0
+        var fields = "0"
+        var members = "0"
+        var start = "0"
+        var items: i64 = 0
+        match t.kind
+            KPrim: kind = prim_kind(t as *PrimTy)
+            KPacked: kind = HotUint
+            KEnum
+                let et = t as *EnumTy
+                kind = HotEnum
+                items = et.members.len
+                if items > 0
+                    var b: Text
+                    for m in et.members
+                        b.add(cat5("{{ \"", m.name, "\", ", int_text(m.value), " }, "))
+                    members = cat2("sn_hm_", int_text(n))
+                    defs.add(cat5("static const sn_hot_member ", members, "[] = {{ ", b.view(), "};\n"))
+                    b.free_all()
+            KStruct
+                let st = t as *StructTy
+                if ty_is_extern(t)
+                    kind = HotBytes
+                else
+                    kind = struct_is_union(st) ? HotUnion : HotStruct
+                    items = st.fields.len
+                    var b: Text
+                    for f in st.fields
+                        let ft = describe(f.ty)
+                        b.add(cat7("{{ \"", f.name, "\", __builtin_offsetof(", c, ", ", f.cname, "), "))
+                        b.add(cat3("&sn_ht_", int_text(ft), " }, "))
+                    if items > 0
+                        fields = cat2("sn_hf_", int_text(n))
+                        defs.add(cat5("static const sn_hot_field ", fields, "[] = {{ ", b.view(), "};\n"))
+                    b.free_all()
+                    let init = default_init(t)
+                    if not is_null(init)
+                        start = cat2("&sn_hs_", int_text(n))
+                        defs.add(cat6("static const ", c, " sn_hs_", int_text(n), " = ", cat2(init, ";\n")))
+            KTuple
+                let tt = t as *TupleTy
+                kind = HotStruct
+                items = tt.elems.len
+                var b: Text
+                for i, e in tt.elems
+                    let et = describe(e)
+                    b.add(cat7("{{ \"", int_text(i), "\", __builtin_offsetof(", c, ", _", int_text(i), "), "))
+                    b.add(cat3("&sn_ht_", int_text(et), " }, "))
+                fields = cat2("sn_hf_", int_text(n))
+                defs.add(cat5("static const sn_hot_field ", fields, "[] = {{ ", b.view(), "};\n"))
+                b.free_all()
+            KArray
+                let a = t as *ArrayTy
+                kind = HotArray
+                length = a.length
+                elem = cat2("&sn_ht_", int_text(describe(a.elem)))
+            KList
+                kind = HotList
+                elem = cat2("&sn_ht_", int_text(describe((t as *ListTy).elem)))
+            KSlice
+                kind = HotSlice
+                elem = cat2("&sn_ht_", int_text(describe((t as *SliceTy).elem)))
+            KPtr
+                kind = HotPtr
+                let to = (t as *PtrTy).elem
+                # A pointer to nothing in particular, or to a C type, which may be opaque, is copied
+                # as it is.
+                let raw = to.kind == KPrim and ((to as *PrimTy).prim == Void or (to as *PrimTy).prim == U8)
+                if not raw and not ty_is_extern(to)
+                    elem = cat2("&sn_ht_", int_text(describe(to)))
+            KFn: kind = HotFn
+            else: kind = HotBytes
+        defs.add(cat7("static const sn_hot_type ", name, " = {{ \"", type_label(t), "\", ", int_text(kind), ", "))
+        # A struct marked @keep is left as it is by a reset, such as a library's open GPU device.
+        let kept = t.kind == KStruct and (t as *StructTy).decl != null and (t as *StructTy).decl.has_attr("keep")
+        defs.add(cat9(int_text(items), kept ? ", 1" : ", 0", ", sizeof(", c, "), _Alignof(", c, "), ", elem, ""))
+        defs.add(cat9(", ", int_text(length), ", ", fields, ", ", members, ", ", start, " };\n"))
+
+# The type a description stands for: a distinct type is described as the type it is made of.
+fn described(t: *Ty) -> *Ty
+    var x = t
+    while x.kind == KDistinct
+        x = (x as *DistinctTy).base
+    return x
+
+fn prim_kind(p: *PrimTy) -> int
+    match p.prim
+        I8, I16, I32, I64: return HotInt
+        U8, U16, U32, U64: return HotUint
+        F32, F64: return HotFloat
+        Bool: return HotBool
+        else: return HotBytes
+
+# The name a description carries: the type's C name, versioned (emit/hot_names.snail), so two
+# descriptions with one name describe the same layout. A pointer or array is spelled from its
+# element.
+fn type_label(t: *Ty) -> str
+    match t.kind
+        KPtr: return cat2("*", type_label((t as *PtrTy).elem))
+        KArray
+            let a = t as *ArrayTy
+            return cat4("[", int_text(a.length), "]", type_label(a.elem))
+        else: return c_type(t)

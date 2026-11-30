@@ -2,14 +2,23 @@
 # SNAIL_HOT naming its folder and watches every file the build read. On a save it compiles the
 # program again in a fresh snailc (driver/hot_patch.snail), lists the object file of the functions
 # that changed in the folder's patches.txt, and waits for the program to take it at its next hot
-# point (runtime/snail_hot.c). A change a patch cannot carry builds the program again and starts
-# it over.
+# point (runtime/snail_hot.c).
+#
+# The program never ends because of a change while the session runs. A crash or panic in main
+# pauses it at its frame loop until a fix comes in. A change whose values cannot move to a new
+# layout comes in with a reset instead, which starts the program over in the same process and the
+# same window. Only a change to the C headers the program includes, or a crash outside main, builds
+# the program again and starts a new process.
 #
 # The session's folder, beside the build's C:
 #   index.txt     the functions the program runs and a hash of each one's C (driver/hot_index.snail)
-#   patches.txt   a line a patch: its number and its object file
-#   applied.txt   the program's answer for each patch, "0 ready" when it starts taking them
+#   patches.txt   a line a request: its number, its flags and its object file, or "-" for none
+#   applied.txt   the program's answer for each request, "0 ready" when it starts taking them, and
+#                 a line "crash <what>" for each crash
 #   patch-<n>.*   each patch's C, object file and what it holds
+#   pch.txt       when the C headers the program includes changed, the base path of the newer
+#                 shared header (.h) and its precompiled form (.pch) patches compile against
+# and the files `snailc hot` reads and writes (driver/hot_files.snail).
 
 use base/mem
 use base/text
@@ -22,6 +31,7 @@ use driver/builder
 use driver/status
 use driver/hot_index
 use driver/hot_patch
+use driver/hot_files
 
 # A file the build read, as it was when last looked at.
 struct WatchedFile
@@ -34,14 +44,7 @@ fn watched_files(manifest: str) -> [..]WatchedFile
     var files: [..]WatchedFile
     let (data, ok) = read_file(manifest)
     if not ok: return files
-    let text = data as str
-    var start: i64 = 0
-    while start < text.len
-        var end = start
-        while end < text.len and text[end] != '\n'
-            end += 1
-        let line = text[start..end]
-        start = end + 1
+    for line in text_lines(data as str)
         if line.len < 2 or line[0] != 'F': continue
         let f = fields(line)
         if f.len != 4: continue
@@ -61,6 +64,13 @@ fn files_changed(files: *[..]WatchedFile) -> bool
             w.ticks = ticks
     return changed
 
+# The newest write time among the files.
+fn newest_ticks(files: *[..]WatchedFile) -> i64
+    var newest: i64 = 0
+    for w in files
+        newest = max(newest, w.ticks)
+    return newest
+
 struct HotSession
     entry: str
     exe: str
@@ -72,21 +82,53 @@ struct HotSession
     program: Started
     files: [..]WatchedFile
     listed: Text        # patches.txt's lines
-    next: int           # the number the next patch takes
+    next: int           # the number the next request takes
     running: bool
+    change: int         # the number of the change being taken, which the log's lines carry
+    log: Text           # log.txt
+    crashes: int        # crash lines of applied.txt reported
+    applied_size: i64   # applied.txt's size when crashes were last counted
+    requests: int       # requests.txt's lines taken
+    requests_size: i64
+    paused: bool
 
-    # A fresh session for the build just made: the index is the build's, and no patches are listed.
+    # A fresh session for the build just made: the index is the build's, and nothing is listed.
     fn begin(manifest: str)
         make_dirs_for(folder)
         let (index, ok) = read_file(build_index_path(dir))
         write_text(combine(folder, "index.txt"), ok ? index as str : "")
         write_text(combine(folder, "patches.txt"), "")
         write_text(combine(folder, "applied.txt"), "")
+        # Patches compile against the build's own header until the C headers change.
+        write_text(combine(folder, "pch.txt"), "")
         listed.clear()
+        crashes = 0
+        applied_size = 0
+        paused = false
         files = watched_files(manifest)
+        var watched: Text
+        for w in files
+            watched.add(w.path)
+            watched.ch('\n')
+        write_text(combine(folder, "watched.txt"), watched.view())
+        watched.free_all()
         program = start_program(exe, run_args)
         running = program.handle != 0
         if not running: write_stderr(cat3("snailc: cannot start ", shown_path(exe), "\n"))
+        set_state(cat3("idle ", int_text(change), cat2(" ", int_text(newest_ticks(&files)))))
+
+    # Prints a status line and keeps it in the log, under the change being taken.
+    fn say(step: str, text: str, ms: f64)
+        status(step, text, ms)
+        log.add(cat(["", int_text(change), "\t", step, "\t", text, "\t", int_text(ms as i64), "\n"]))
+        write_text(combine(folder, "log.txt"), log.view())
+
+    fn set_state(text: str)
+        write_text(combine(folder, "state.txt"), text)
+
+    fn set_idle()
+        if paused: return
+        set_state(cat4("idle ", int_text(change), " ", int_text(newest_ticks(&files))))
 
     # A snailc of its own for each compile, as the compiler keeps what it reads for good.
     fn snailc(extra: []str) -> RunResult
@@ -99,7 +141,7 @@ struct HotSession
             args.push(a)
         return run_command(command_line(self_path(), args.ptr[0..args.len]), 1, "", false)
 
-    # The program's answer for patch n, waiting up to ms for it while the program runs. A program
+    # The program's answer for request n, waiting up to ms for it while the program runs. A program
     # can take a patch and exit at once, so its answers are read once more after it has ended.
     fn answer(n: int, ms: f64) -> str
         let until = now_ms() + ms
@@ -125,10 +167,18 @@ struct HotSession
             if end < text.len and starts_with(line, want): return line[want.len..line.len]
         return ""
 
-    # Builds the program again and starts it over, when a change cannot be patched or a patch was
-    # refused.
+    # Lists a request for the program and gives its number.
+    fn request(flags: str, path: str) -> int
+        let n = next
+        next += 1
+        listed.add(cat6(int_text(n), " ", flags, " ", path, "\n"))
+        write_text(combine(folder, "patches.txt"), listed.view())
+        return n
+
+    # Builds the program again and starts it over in a new process, when the change needs a new
+    # build or the program ended in a crash.
     fn restart(reason: str)
-        status("Restarting", reason, -1.0)
+        say("Restarting", reason, -1.0)
         if running
             program.stop()
             running = false
@@ -137,60 +187,167 @@ struct HotSession
         if r.out.len > 0: write_stderr(r.out)
         if r.err.len > 0: write_stderr(r.err)
         if r.code != 0
-            status("Waiting", "the program starts again once it builds", -1.0)
+            say("Waiting", "the program starts again once it builds", -1.0)
             return
-        status("Built", shown, now_ms() - clock)
+        say("Built", shown, now_ms() - clock)
         begin(manifest_path(dir, "build", exe))
 
     # Compiles the change just saved and hands it to the program.
     fn take_change()
         let clock = now_ms()
+        change += 1
+        set_state(cat2("busy ", int_text(change)))
         if not running
             restart("the last build failed")
+            set_idle()
             return
         let base = combine(folder, cat2("patch-", int_text(next)))
         let r = snailc(["--hot-patch", base])
         if r.out.len > 0: write_stderr(r.out)
-        if r.err.len > 0: write_stderr(r.err)
+        if r.err.len > 0
+            write_stderr(r.err)
+            log_errors(r.err)
         let (data, _) = read_file(cat2(base, ".txt"))
         let info = data as str
         if r.code == PatchErrors
-            status("Error", "the program goes on with its last good code", -1.0)
-            return
-        if r.code == PatchNothing
-            status("Unchanged", "the running program has this code already", now_ms() - clock)
+            say("Error", "the program goes on with its last good code", -1.0)
+        elif r.code == PatchNothing
+            say("Unchanged", "the running program has this code already", now_ms() - clock)
             show_notes(info)
-            return
-        if r.code == PatchRestart
+        elif r.code == PatchRestart
             restart(info_field(info, "restart"))
-            return
-        if r.code != PatchReady
-            status("Error", cat2("the patch's compile ended with code ", int_text(r.code)), -1.0)
-            return
-        listed.add(cat4(int_text(next), " ", cat2(base, ".obj"), "\n"))
-        write_text(combine(folder, "patches.txt"), listed.view())
-        let n = next
-        next += 1
+        elif r.code != PatchReady
+            say("Error", cat2("the patch's compile ended with code ", int_text(r.code)), -1.0)
+        else
+            hand_over(base, info, clock)
+        set_idle()
+
+    # Lists the patch just compiled and reports how the program took it.
+    fn hand_over(base: str, info: str, clock: f64)
+        # A patch that changes what data looks like waits for the moment between frames (q).
+        let obj = cat2(base, ".obj")
+        let n = request(info_has(info, "quiet") ? "q" : "-", obj)
         let reply = answer(n, 3000.0)
+        # A crash while the patch waited, such as a loop that did not end, came first.
+        look_for_crashes()
         if starts_with(reply, "ok")
-            status("Patched", patched_names(info), now_ms() - clock)
-            show_notes(info)
+            patched(info, reply, clock)
+        elif starts_with(reply, "error refused: ")
+            # The values cannot move to the new layout for certain: the change comes in, and the
+            # program starts over in the same window.
+            let why = reply[15..reply.len]
+            let again = request("qf", obj)
+            let second = answer(again, 3000.0)
+            if starts_with(second, "ok")
+                patched(info, second, clock)
+                say("Reset", cat2(why, "; the program started over in its window"), -1.0)
+            else
+                restart(cat2("the program refused the patch: ", second.len > 0 ? second : why))
         elif reply.len > 0
             restart(cat2("the program refused the patch: ", reply))
         elif running and not program.ended(0).0
-            status("Waiting", "the program has not reached a hot point; its frame loop takes changes when it calls hot_point()", -1.0)
+            say("Waiting", "the program has not reached a hot point; its frame loop takes changes when it calls hot_point()", -1.0)
 
-    # Runs the program until it exits, taking each change saved meanwhile.
+    fn patched(info: str, reply: str, clock: f64)
+        say("Patched", patched_names(info), now_ms() - clock)
+        # What moved to a new layout follows the counts: "ok 0.4 ms, 2 replaced, 0 new; world;
+        # Shot: new speed" (runtime/snail_hot_move.c).
+        let more = index_of_text(reply, "; ")
+        if more > 0: say("Kept", reply[more + 2..reply.len], -1.0)
+        show_notes(info)
+        # A paused program goes on once a change is in.
+        if paused
+            paused = false
+            say("Resumed", "the program goes on with the new code", -1.0)
+
+    # Keeps the compile's error lines in the log, for snailc hot wait.
+    fn log_errors(err: str)
+        for line in text_lines(err)
+            if contains_text(line, ": error: ") or contains_text(line, ": warning: ")
+                log.add(cat5(int_text(change), "\t\t", line, "\t-1", "\n"))
+        write_text(combine(folder, "log.txt"), log.view())
+
+    fn show_notes(info: str)
+        for line in text_lines(info)
+            if starts_with(line, "note\t"): say("Note", line[5..line.len], -1.0)
+
+    # Reports the crashes the program noted since the last look: it waits, paused at its frame loop.
+    fn look_for_crashes()
+        let path = combine(folder, "applied.txt")
+        let (size, _, _) = file_stat(path)
+        if size == applied_size: return
+        applied_size = size
+        let (data, ok) = read_file(path)
+        if not ok: return
+        var seen = 0
+        for line in text_lines(data as str)
+            if not starts_with(line, "crash "): continue
+            seen += 1
+            if seen <= crashes: continue
+            crashes = seen
+            paused = true
+            let what = line[6..line.len]
+            say("Paused", cat2(what, "; save a fix, or run snailc hot resume or snailc hot reset"), -1.0)
+            set_state(cat4("paused ", int_text(change), " ", what))
+
+    # Carries out the requests snailc hot wrote since the last look (driver/hot_command.snail).
+    fn take_requests()
+        let path = combine(folder, "requests.txt")
+        let (size, _, _) = file_stat(path)
+        if size == requests_size: return
+        requests_size = size
+        let (data, ok) = read_file(path)
+        if not ok: return
+        var k = 0
+        for line in text_lines(data as str)
+            k += 1
+            if k <= requests: continue
+            requests = k
+            let space = index_of(line, ' ')
+            if space < 0: continue
+            change += 1
+            let what = line[space + 1..line.len]
+            var reply = ""
+            if what == "reset"
+                let n = request("r", "-")
+                reply = answer(n, 3000.0)
+                if starts_with(reply, "ok")
+                    paused = false
+                    say("Reset", "the program started over in its window", -1.0)
+            elif what == "resume"
+                let n = request("c", "-")
+                reply = answer(n, 3000.0)
+                if starts_with(reply, "ok") and paused
+                    paused = false
+                    say("Resumed", "the program goes on with the code it has", -1.0)
+            else
+                reply = cat2("unknown request ", what)
+            if reply.len == 0
+                reply = "no answer: the program has not reached a hot point"
+                say("Waiting", reply, -1.0)
+            let (old, _) = read_file(combine(folder, "replies.txt"))
+            write_text(combine(folder, "replies.txt"), cat4(old as str, line[0..space], " ", cat2(reply, "\n")))
+            set_idle()
+
+    # Runs the program until it exits, taking each change saved meanwhile. A program that ends in a
+    # crash is started again.
     fn run() -> int
-        status("Hot", cat2(shown, ": save a change to its code and the running program takes it"), -1.0)
+        say("Hot", cat2(shown, ": save a change to its code and the running program takes it"), -1.0)
         while true
             # Each look reads every file's size and time, so larger programs are looked at less often.
             let wait = max(20, (files.len / 20) as int)
             if running
                 let (ended, code) = program.ended(wait)
-                if ended: return code
+                if ended
+                    if not crashed(code): return code
+                    say("Crashed", cat2("the program ended with exception ", hex_code(code)), -1.0)
+                    running = false
+                    restart("the crash was outside main's frame loop")
+                    continue
             else
                 sleep_ms(wait)
+            look_for_crashes()
+            take_requests()
             if not files_changed(&files): continue
             # A save can take a few writes, and an editor can save several files at once.
             sleep_ms(15)
@@ -198,41 +355,41 @@ struct HotSession
             take_change()
         return 0
 
-# Each note of a patch's .txt, as a status line.
-fn show_notes(info: str)
-    var start: i64 = 0
-    while start < info.len
-        var end = start
-        while end < info.len and info[end] != '\n'
-            end += 1
-        let line = info[start..end]
-        start = end + 1
-        if starts_with(line, "note\t"): status("Note", line[5..line.len], -1.0)
+# Whether an exit code is a Windows exception's, as an unhandled crash leaves. A program stopped
+# from outside, as Task Manager does, ends with another code.
+fn crashed(code: int) -> bool
+    let c = code as u32
+    return on_windows() and c >= 0xC0000000 and c <= 0xCFFFFFFF
+
+fn hex_code(code: int) -> str
+    let digits = "0123456789ABCDEF"
+    var t: Text
+    t.add("0x")
+    let v = code as u32
+    for i in 0..8
+        t.ch(digits[((v >> ((7 - i) * 4)) & 15) as i64])
+    let r = t.done()
+    t.free_all()
+    return r
 
 # The text after the first line with tag in a patch's .txt, or "".
 fn info_field(info: str, tag: str) -> str
-    var start: i64 = 0
-    while start < info.len
-        var end = start
-        while end < info.len and info[end] != '\n'
-            end += 1
-        let line = info[start..end]
-        start = end + 1
+    for line in text_lines(info)
         if starts_with(line, tag) and line.len > tag.len and line[tag.len] == '\t'
             return line[tag.len + 1..line.len]
     return ""
+
+# Whether a patch's .txt has a line that is tag alone.
+fn info_has(info: str, tag: str) -> bool
+    for line in text_lines(info)
+        if line == tag: return true
+    return false
 
 # The functions a patch holds, as "name (file:line)", the first three and how many more.
 fn patched_names(info: str) -> str
     var t: Text
     var count = 0
-    var start: i64 = 0
-    while start < info.len
-        var end = start
-        while end < info.len and info[end] != '\n'
-            end += 1
-        let line = info[start..end]
-        start = end + 1
+    for line in text_lines(info)
         if not starts_with(line, "fn\t"): continue
         let rest = line[3..line.len]
         let tab = index_of(rest, '\t')
@@ -258,6 +415,9 @@ fn hot_session(entry: str, exe: str, dir: str, manifest: str, shown: str, run_ar
     s.run_args = run_args
     s.passed = passed
     s.next = 1
+    make_dirs_for(s.folder)
+    for f in ["log.txt", "requests.txt", "replies.txt"]
+        write_text(combine(s.folder, f), "")
     set_env_var("SNAIL_HOT", s.folder)
     s.begin(manifest)
     if not s.running: return 1

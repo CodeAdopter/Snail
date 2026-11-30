@@ -7,11 +7,12 @@
 # finds with their values, runs the declarations of the locals that are new, skips the rest of
 # what ran before the loop, and goes on at the same loop.
 #
-# A local's storage is named after the local and its type, and for a let also after the C of its
-# declaration, so a let written differently is a new local and runs again, while a var keeps its
-# value. A let holding a lambda that captures variables stays on the stack and is made again each
-# time main starts, as the lambda's environment is on the stack where it is written; so does a
-# slice of an array literal, whose items are.
+# A local's storage is named after the local and its type, and for a let also after its declaration
+# as written in Snail, so a let written differently is a new local and runs again, while a var
+# keeps its value. When only the type changed, as when a struct got a field, the runtime moves the
+# value to the new storage (runtime/snail_hot_move.c). A let holding a lambda that captures variables stays
+# on the stack and is made again each time main starts, as the lambda's environment is on the
+# stack where it is written; so does a slice of an array literal, whose items are.
 
 use base/mem
 use base/text
@@ -24,6 +25,7 @@ use syntax/ast_stmts
 use syntax/ast_exprs
 use emit/emitter
 use emit/c_types
+use emit/hot_names
 
 # Whether f is the program's main and its top level has a loop to go on at.
 fn resumes_main(f: *FnSym) -> bool
@@ -51,11 +53,13 @@ fn emit_hot_main_body(block: *Block)
         if s.kind == SWhile or s.kind == SLoop: loops += 1
     var setup: Text
     var k = 0
-    for stmt in block.stmts
+    for i, stmt in block.stmts
         let outer = em.snail_pos
         em.snail_pos = stmt.pos
+        # A statement's Snail text runs up to the next statement's line.
+        let end_line = i + 1 < block.stmts.len ? block.stmts[i + 1].pos.line : stmt.pos.line + 1
         if stmt.kind == SLet
-            emit_main_let(stmt as *LetStmt)
+            emit_main_let(stmt as *LetStmt, statement_text(stmt.pos, end_line))
         elif stmt.kind == SWhile or stmt.kind == SLoop
             k += 1
             emit_main_loop(stmt, k, k == loops)
@@ -66,9 +70,8 @@ fn emit_hot_main_body(block: *Block)
             line("if (sn_hot_at == 0)")
             line("{{")
             em.indent += 1
-            let mark = em.sb.len
             emit_stmt_at(stmt)
-            if k == 0: setup.add(em.sb.view()[mark..em.sb.len])
+            if k == 0: setup.add(statement_text(stmt.pos, end_line))
             em.indent -= 1
             line("}")
         em.snail_pos = outer
@@ -79,8 +82,51 @@ fn emit_hot_main_body(block: *Block)
         if not jumps_last
             run_defers(scope)
     em.defer_scopes.pop()
-    em.hot_setup = hex_hash(shape(setup.view()))
+    em.hot_setup = hex_hash(setup.view())
     setup.free_all()
+
+# The source files main's statements are in, read once: file number -> text.
+var hot_sources: Map
+
+# What the statement at pos says in Snail, from its line up to end_line, with comments and spaces
+# left out, so it reads the same whatever C it makes, as when a struct it makes got a field.
+fn statement_text(pos: Pos, end_line: int) -> str
+    let (s, fresh) = hot_sources.put_id(pos.file as u64)
+    if fresh
+        let (data, ok) = read_file(file_name(pos.file))
+        s.text = ok ? data as str : ""
+    let text = s.text
+    var out: Text
+    var line_no = 1
+    var i: i64 = 0
+    while i < text.len and line_no < max(end_line, pos.line + 1)
+        let c = text[i]
+        i += 1
+        if c == '\n'
+            line_no += 1
+            continue
+        if line_no < pos.line: continue
+        if c == '#'
+            while i < text.len and text[i] != '\n'
+                i += 1
+            continue
+        if c == '"'
+            # A string is kept whole, # and spaces in it too.
+            out.ch(c)
+            while i < text.len and text[i] != '"' and text[i] != '\n'
+                if text[i] == '\\' and i + 1 < text.len
+                    out.ch(text[i])
+                    i += 1
+                out.ch(text[i])
+                i += 1
+            if i < text.len and text[i] == '"'
+                out.ch('"')
+                i += 1
+            continue
+        if c != ' ' and c != '\t' and c != '\r': out.ch(c)
+    let r = out.done()
+    out.free_all()
+    return r
 
 # Loop k of main's top level. It runs from the beginning, or when main goes on at it; the last loop
 # also takes a main that went on at a loop the new main no longer has. Its head returns when main
@@ -91,6 +137,8 @@ fn emit_main_loop(stmt: *Stmt, k: int, last: bool)
     line("{{")
     em.indent += 1
     line("sn_hot_at = 0;")
+    # A crash in the loop comes back to it once the code is fixed (runtime/snail_hot.c).
+    line(cat3("sn_hot_main_now = ", n, ";"))
     line("for (;;)")
     line("{{")
     em.indent += 1
@@ -117,7 +165,8 @@ fn emit_main_loop(stmt: *Stmt, k: int, last: bool)
 
 # A let or var of main's top level: written as always, in a block that runs only when one of its
 # locals has no storage yet, and copied into the storage, which the locals are then named by.
-fn emit_main_let(l: *LetStmt)
+# snail_text is what the statement says in Snail (statement_text).
+fn emit_main_let(l: *LetStmt, snail_text: str)
     if not fixable(l)
         emit_let(l)
         return
@@ -131,22 +180,29 @@ fn emit_main_let(l: *LetStmt)
     emit_let(l)
     em.indent -= 1
     em.sb = outer
-    let declared = shape(decl.view())
+    let declared = hex_hash(snail_text)
     var storage: [..]str
     var flags: [..]str
     for i, sym in l.syms
         if l.names.len > i and l.names[i] == "_"
             storage.push("")
             continue
+        # The storage's name ends in a hash of the type, so a changed struct gets storage of its
+        # own, which the runtime moves the value to (runtime/snail_hot_move.c): what comes before
+        # it names the same local across changes. A let's also holds a hash of its Snail
+        # declaration, so a let written differently is a new one, made again.
         let type_text = c_decl(sym.ty, "")
-        let key = sym.mutable ? type_text : cat3(type_text, "|", declared)
-        let name = cat4("snk_m_", sym.cname, "_", hex_hash(key))
+        var name = cat4("snk_m_", sym.cname, "_", hex_hash(type_text))
+        if not sym.mutable
+            name = cat6("snk_m_", sym.cname, "_", declared, "_", hex_hash(type_text))
         storage.push(name)
         flags.push(cat2(name, "_set"))
         em.hot_storage.add(cat2(c_decl(sym.ty, name), ";\n"))
         em.hot_storage.add(cat3("bool ", name, "_set;\n"))
+        let kind = sym.mutable ? RootMainVar : RootMainLet
+        em.hot_roots.push(HotRoot(name, sym.ty, cat2(name, "_set"), kind, l.init == null))
         if sym.mutable
-            em.hot_vars.push(HotVar(name, sym.name, hex_hash(declared)))
+            em.hot_vars.push(HotVar(name, sym.name, declared))
     var test: Text
     for i, f in flags
         if i > 0: test.add(" || ")
@@ -198,40 +254,6 @@ fn raw_line(text: str)
 fn hex_hash(text: str) -> str
     let h = hash_bytes(text.ptr, text.len)
     return keep(format(&scratch, "{h:X}"))
-
-# text as its hash sees it: without #line directives, and with the hidden names numbered per
-# function (_z1, _q2, _with3) numbered from where text starts, so a statement hashes the same when
-# the code before it changes.
-fn shape(text: str) -> str
-    var out: Text
-    var names: Map
-    var i: i64 = 0
-    while i < text.len
-        if (i == 0 or text[i - 1] == '\n') and starts_with(text[i..text.len], "#line")
-            while i < text.len and text[i] != '\n'
-                i += 1
-            i += 1
-            continue
-        let c = text[i]
-        if c == '_' and (i == 0 or not ident_char(text[i - 1]))
-            var j = i + 1
-            while j < text.len and text[j] >= 'a' and text[j] <= 'z'
-                j += 1
-            var d = j
-            while d < text.len and is_digit(text[d])
-                d += 1
-            if j > i + 1 and d > j and (d == text.len or not ident_char(text[d]))
-                let (s, fresh) = names.put(text[i..d])
-                if fresh: s.num = names.size()
-                out.add(text[i..j])
-                out.add_int(s.num)
-                i = d
-                continue
-        out.ch(c)
-        i += 1
-    let r = keep(out.view())
-    out.free_all()
-    return r
 
 fn ident_char(c: u8) -> bool
     return c == '_' or is_digit(c) or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')

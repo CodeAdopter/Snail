@@ -15,8 +15,11 @@ use base/sys
 use base/paths
 use base/process
 use check/symbols
+use check/checker
 use emit/emitter
 use emit/split
+use emit/hot_names
+use emit/hot_types
 use driver/options
 use driver/program
 use driver/builder
@@ -41,16 +44,43 @@ fn hot_patch_command(entry: str, options: *Options, base: str) -> int
     var names = c_names()
     var notes: Text
 
-    # The types and declarations may grow, but what the running code was made for stays.
-    let (old_header, has_header) = read_file(combine(dir, "sn_common.h"))
+    # The types and declarations may grow, but what the running code was made for stays. A hot
+    # build's C names hold a hash of what they name (emit/hot_names.snail), so a changed struct,
+    # signature or constant is a new name, which the patch adds beside the old one.
+    # A patch compiles against the build's shared header, precompiled, or against the newer one a
+    # change to the C headers the program includes made; session/pch.txt names that one.
+    var header_path = combine(dir, "sn_common.h")
+    var pch = combine(dir, "sn_common.pch")
+    let (newer, has_newer) = read_file(combine(session, "pch.txt"))
+    if has_newer and (newer as str).len > 0
+        header_path = cat2(newer as str, ".h")
+        pch = cat2(newer as str, ".pch")
+    let (old_header, has_header) = read_file(header_path)
     let (old_data, has_data) = read_file(combine(dir, "sn_data.c"))
     if not has_header or not has_data
         return restart(info, "the build's C is gone")
     var header: DeclChange
     if old_header as str != split_files[0].text
         header = compare_decls(old_header as str, split_files[0].text, "h:", true, &index)
-        if header.changed.len > 0
-            return restart(info, change_reason(header.changed[0], &names))
+        var includes_changed = false
+        for d in header.changed
+            # A function's name says its signature, so a prototype that changed under the same
+            # name changed only its attributes, such as @noinline.
+            if is_prototype(d): continue
+            if d.key == "runtime"
+                includes_changed = true
+                continue
+            return restart(info, change_reason(d, &names))
+        # The C headers the program includes changed: the patch compiles against the whole new
+        # header, precompiled, which declares everything, and so do the patches after it. Every
+        # name in it says what it names, so what it shares with the running program is the same.
+        if includes_changed
+            let made = cat2(base, "-header")
+            if not make_patch_pch(split_files[0].text, made, options): return PatchErrors
+            write_text(combine(session, "pch.txt"), made)
+            pch = cat2(made, ".pch")
+            header.fresh.clear()
+            notes.add("note\tthe C headers changed; changes compile against the new ones from now on\n")
     # Of the data, new globals and functions come in, and a global whose starting value changed
     # keeps its value.
     var data: DeclChange
@@ -58,18 +88,38 @@ fn hot_patch_command(entry: str, options: *Options, base: str) -> int
     if old_data as str != split_files[1].text
         data = compare_decls(old_data as str, split_files[1].text, "d:", false, &index)
         for d in data.added
-            data_code.push(d)
+            if not hot_table_decl(d): data_code.push(d)
         for d in data.changed
-            if d.key == "sn_init"
-                return restart(info, "a global that starts at a computed value changed or was added, and that value is computed as the program starts")
+            # The starting values computed as the program starts are compared one by one below,
+            # and the description of the build's data is the running program's own.
+            if d.key == "sn_init" or hot_table_decl(d): continue
             if d.is_fn
-                if not starts_with(d.key, "snl_"): return restart(info, change_reason(d, &names))
+                if not starts_with(d.key, "snl_") and not starts_with(d.key, "sn_")
+                    return restart(info, change_reason(d, &names))
                 data_code.push(d)
             elif starts_with(d.text, "const ")
                 return restart(info, change_reason(d, &names))
             else
-                notes.add(cat3("note\t", snail_name_of(d.key, &names),
-                    " keeps its value; its new starting value applies at the next start\n"))
+                # The patch's definition is bound to the running global, whose value stays; the
+                # runtime takes the patch's value as the one a reset goes back to.
+                data_code.push(d)
+                notes.add(cat3("note\t", snail_name_of(d.key, &names), cat2(
+                    " keeps its value; its new starting value applies at the next reset", " (snailc hot reset)\n")))
+
+    # A type or a variable that is there under another version changed what its data looks like:
+    # the patch waits for the moment between frames, when the runtime moves the variable's value
+    # to the new layout (runtime/snail_hot_move.c).
+    var quiet = false
+    var running = running_names(old_header as str, &index)
+    for d in header.added
+        let stable = without_version(d.key)
+        if stable == d.key or not running.has(stable): continue
+        if starts_with(d.text, "typedef") or starts_with(d.text, "extern ") and not starts_with(d.text, "extern const")
+            quiet = true
+    if retyped_main_vars(&index): quiet = true
+    if quiet and not em.hot_main_resumes
+        return restart(info, "what the program's data looks like changed, and main has no frame loop to take that at")
+    let init = new_global_inits(&header, &index, &running, &notes)
 
     var changed: [..]SortItem
     for inst in em.instance_list
@@ -103,11 +153,22 @@ fn hot_patch_command(entry: str, options: *Options, base: str) -> int
         c.ch('\n')
     for item in changed
         c.add(instance_c(item.ptr as *Instance))
+    # The runtime calls sn_hot_init once the patch is in, to compute the starting values of the
+    # globals it adds.
+    if init.len > 0
+        c.add(cat3("\nvoid sn_hot_init(void)\n{{\n", init, "}\n"))
+    # How the program as it is now computes its globals' starting values, for a reset.
+    c.add(hot_reinit_text())
+    # The storage the patch adds, which takes the value of the storage it replaces when a type
+    # changed (emit/hot_types.snail).
+    var roots = patch_roots(&header, &changed)
+    if roots.len > 0
+        c.add(hot_tables(&roots, "sn_hot_roots", false))
     let c_file = cat2(base, ".c")
     write_text(c_file, c.view())
     c.free_all()
     var args = debug_flags(options)
-    for a in ["-include-pch", combine(dir, "sn_common.pch"), "-c", c_file, "-o", cat2(base, ".obj")]
+    for a in ["-include-pch", pch, "-c", c_file, "-o", cat2(base, ".obj")]
         args.push(a)
     if not run_tool(find_tool("clang", options.cc), args.ptr[0..args.len])
         return PatchErrors
@@ -115,12 +176,17 @@ fn hot_patch_command(entry: str, options: *Options, base: str) -> int
     var t: Text
     for item in changed
         let inst = item.ptr as *Instance
-        let (s, _) = index.put(inst.cname)
+        let (s, fresh) = index.put(inst.cname)
         s.text = c_hash(instance_c(inst))
         t.add(cat(["fn\t", inst.fn_sym.display(), "\t", file_name_of(item.key), ":", int_text(item.a), "\n"]))
         # A main that does not go on at a loop finishes as it started.
         if inst.fn_sym.name == "main" and inst.fn_sym.owner == null and not em.hot_main_resumes
             t.add("note\tmain is running, so its own code changes at the next start\n")
+        # An init block runs as the program starts, which it did already.
+        if inst.fn_sym.init != null and fresh
+            t.add("note\ta new init block runs at the next reset (snailc hot reset)\n")
+    if quiet
+        t.add("quiet\n")
     for d in header.added
         record(&index, "h:", d)
     for d in data.added
@@ -139,20 +205,120 @@ fn record(index: *Map, prefix: str, d: CDecl)
     let (s, _) = index.put(cat2(prefix, d.key))
     s.text = c_hash(d.text)
 
-# What of main's changes waits for the next start: the declaration of a var, which keeps its value,
-# and the code before main's loop, which ran already (emit/hot_main.snail).
+# What of main's changes waits for a reset: the declaration of a var, which keeps its value, and the
+# code before main's loop, which ran already (emit/hot_main.snail).
 fn main_notes(index: *Map, t: *Text)
     if not em.hot_main_resumes: return
     for v in em.hot_vars
         let (s, fresh) = index.put(cat2("var:", v.storage))
         if not fresh and s.text != v.declared
-            t.add(cat3("note\t", v.name, " keeps its value; its new declaration applies at the next start\n"))
+            t.add(cat3("note\t", v.name, cat2(" keeps its value; its new declaration applies at the next reset",
+                " (snailc hot reset)\n")))
         s.text = v.declared
     let (s, fresh) = index.put("setup:main")
     if not fresh and s.text != em.hot_setup
-        t.add("note\tthe code before main's loop ran already, so a change to it applies at the next start\n")
+        t.add(cat2("note\tthe code before main's loop ran already; a change to it applies at the next reset",
+            " (snailc hot reset)\n"))
     s.text = em.hot_setup
 
 fn restart(info: str, reason: str) -> int
     write_text(info, cat3("restart\t", reason, "\n"))
     return PatchRestart
+
+# The roots a patch defines: the globals it adds, and when it replaces main, main's locals kept
+# outside its frame. The runtime passes over those the program has already.
+fn patch_roots(header: *DeclChange, changed: *[..]SortItem) -> [..]HotRoot
+    var roots: [..]HotRoot
+    var added: Map
+    for d in header.added
+        if starts_with(d.text, "extern ") and not starts_with(d.text, "extern const")
+            added.add(d.key)
+    for g in ck.global_order
+        if added.has(g.cname) and not g.is_tuned
+            roots.push(HotRoot(g.cname, g.ty, "", g.is_kept ? RootKept : RootGlobal, false))
+    for item in changed
+        let f = (item.ptr as *Instance).fn_sym
+        if f.name == "main" and f.owner == null and em.hot_main_resumes
+            for r in em.hot_roots
+                roots.push(r)
+    return roots
+
+# Whether a declaration of sn_data.c belongs to the description of the build's data for its runtime
+# (emit/hot_types.snail): the descriptions, the table of roots, the declarations of main's
+# locals it names, and sn_hot_reinit. A patch writes its own of each.
+fn hot_table_decl(d: CDecl) -> bool
+    for prefix in ["sn_ht_", "sn_hf_", "sn_hm_", "sn_hs_", "sn_hot_base_roots", "sn_hot_reinit"]
+        if starts_with(d.key, prefix): return true
+    return starts_with(d.key, "snk_m_") and starts_with(d.text, "extern")
+
+# Writes a shared header as base.h and precompiles it into base.pch, as a hot build's own is.
+fn make_patch_pch(text: str, base: str, options: *Options) -> bool
+    let h = cat2(base, ".h")
+    write_text(h, text)
+    var args = debug_flags(options)
+    for a in ["-x", "c-header", h, "-o", cat2(base, ".pch")]
+        args.push(a)
+    return run_tool(find_tool("clang", options.cc), args.ptr[0..args.len])
+
+# Whether a declaration of the shared header is a function's prototype.
+fn is_prototype(d: CDecl) -> bool
+    if d.is_fn or index_of(d.text, '(') < 0: return false
+    if starts_with(d.text, "typedef") or starts_with(d.text, "extern") or starts_with(d.text, "static"): return false
+    return starts_with(d.key, "snl_") or starts_with(d.key, "sn_")
+
+# The names the running program's header declarations have without their versions: its build's,
+# and those earlier patches added, which the index holds under "h:".
+fn running_names(old_header: str, index: *Map) -> Map
+    var names: Map
+    for d in c_decls(old_header, true)
+        names.add(without_version(d.key))
+    for s in index.entries
+        if s.live() and starts_with(s.key, "h:")
+            names.add(without_version(s.key[2..s.key.len]))
+    return names
+
+# Whether one of main's vars has new storage because its type changed: its storage is named after
+# the var and its type (emit/hot_main.snail), and the index holds the storage of the running main's
+# vars under "var:".
+fn retyped_main_vars(index: *Map) -> bool
+    if not em.hot_main_resumes: return false
+    var old: Map
+    for s in index.entries
+        if s.live() and starts_with(s.key, "var:")
+            old.add(storage_name(s.key[4..s.key.len]))
+    for v in em.hot_vars
+        if index.find(cat2("var:", v.storage)) == null and old.has(storage_name(v.storage)): return true
+    return false
+
+# A main var's storage name without the hash of its type: snk_m_<name>.
+fn storage_name(storage: str) -> str
+    var k = storage.len - 1
+    while k > 0 and storage[k] != '_'
+        k -= 1
+    return k > 0 ? storage[0..k] : storage
+
+# The lines of sn_init that compute the starting values of the globals the patch adds, in the order
+# the program declares them. A global the running program has keeps its value, and a change to how
+# its starting value is computed is noted; one whose type changed gets its old value moved to the
+# new layout instead. The index holds a hash of each line under "gi:".
+fn new_global_inits(header: *DeclChange, index: *Map, running: *Map, notes: *Text) -> str
+    var added: Map
+    for d in header.added
+        let global = starts_with(d.text, "extern ") and not starts_with(d.text, "extern const")
+        if global and not running.has(without_version(d.key))
+            added.add(d.key)
+    var t: Text
+    for g in ck.global_order
+        let line = em.hot_global_inits.find(g.cname)
+        if line == null: continue
+        let (s, fresh) = index.put(cat2("gi:", g.cname))
+        let hash = c_hash(line.text)
+        if added.has(g.cname)
+            t.add(line.text)
+        elif not fresh and s.text != hash
+            notes.add(cat3("note\t", g.name, cat2(" keeps its value; its new starting value applies at the next reset",
+                " (snailc hot reset)\n")))
+        s.text = hash
+    let r = t.done()
+    t.free_all()
+    return r

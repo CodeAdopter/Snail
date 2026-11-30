@@ -1,0 +1,439 @@
+# C names in a hot build (docs/hot.md), each made of the Snail name and a hash of what it names.
+#
+# A running hot build takes each change as a patch compiled against the declarations it was built
+# with (driver/hot_patch.snail). When a struct's fields, a function's parameters, a global's type or
+# a constant's value change, the changed one is a different C name: its name, "__v" and a hash of
+# what it is. The old declaration and the new one then live side by side, and the code written for
+# each meets only what it was written for. An old copy of a function is never sent to a new one
+# that takes other arguments, a global whose type changed gets storage of its own, and a struct
+# with new fields is a new C struct, so a patch never redefines what the running program has.
+#
+# The part of a name before "__v" names the same Snail declaration across changes, which is how
+# the runtime pairs a global's old storage with its new one (runtime/snail_hot.c).
+#
+# A type's hash covers the types its fields name, through pointers too, since its C definition
+# names them. Types that name each other in a cycle, such as a node pointing to its parent, share
+# one hash over all of them.
+
+use base/mem
+use base/text
+use base/map
+use base/sort
+use check/types
+use check/builtin_types
+use check/symbols
+use check/checker
+use check/relations
+use syntax/ast_exprs
+use emit/emitter
+use emit/globals
+
+const VersionMark = "__v"
+
+# The name's version: "__v" and eight hex digits of a hash of key.
+fn version_suffix(key: str) -> str
+    let h = hash_bytes(key.ptr, key.len)
+    let v = (h ^ (h >> 32)) & 0xFFFFFFFF
+    let digits = "0123456789ABCDEF"
+    var t: Text
+    t.add(VersionMark)
+    for i in 0..8
+        t.ch(digits[((v >> ((7 - i) * 4)) & 15) as i64])
+    let r = t.done()
+    t.free_all()
+    return r
+
+# Gives every named type, global and text constant of the program its versioned C name. Runs
+# before anything is written, so every piece of C names them the same way.
+fn version_hot_names()
+    version_types()
+    for g in ck.global_order
+        g.cname = cat2(g.cname, version_suffix(cat2(hot_type_key(g.ty), global_align(g))))
+    for c in ck.const_order
+        if c.is_string and not c.is_extern()
+            c.cname = cat2(c.cname, version_suffix(cat2("str:", (c.decl.value as *StrLit).parts[0].text)))
+
+# The suffix of a function's C name: a hash of its C signature.
+fn hot_fn_suffix(f: *FnSym) -> str
+    var t: Text
+    if f.ret.kind == KFn
+        t.add("env;")
+    if f.self != null
+        t.add("self:")
+        t.add(hot_type_key(f.self.ty))
+        t.ch(';')
+    t.ch('(')
+    for p in f.params
+        if p.is_ref
+            t.ch('&')
+        t.add(hot_type_key(p.ty))
+        t.ch(',')
+    t.add(")->")
+    t.add(hot_type_key(f.ret))
+    let r = version_suffix(t.view())
+    t.free_all()
+    return r
+
+# Whether a function's C name is versioned: the program's own functions are, and main, init
+# blocks, externs and the GPU's kernels keep the names that C and the runtime call them by.
+fn hot_versioned_fn(cname: str) -> bool
+    return em.hot and not em.device and starts_with(cname, "snl_")
+
+# A type as its C names spell it, for hashing: named types by their C names, the rest by their
+# structure.
+fn hot_type_key(t: *Ty) -> str
+    var out: Text
+    add_hot_type_key(t, &out)
+    let r = out.done()
+    out.free_all()
+    return r
+
+fn add_hot_type_key(t: *Ty, out: *Text)
+    match t.kind
+        KPrim: out.add(t.named)
+        KEnum, KStruct, KPacked, KDistinct: out.add((t as *NamedTy).type_name)
+        KPtr
+            out.ch('*')
+            add_hot_type_key((t as *PtrTy).elem, out)
+        KArray
+            let a = t as *ArrayTy
+            out.ch('[')
+            out.add_int(a.length)
+            out.ch(']')
+            add_hot_type_key(a.elem, out)
+        KSlice
+            out.add("[]")
+            add_hot_type_key((t as *SliceTy).elem, out)
+        KList
+            out.add("[..]")
+            add_hot_type_key((t as *ListTy).elem, out)
+        KFn, KCFn
+            let f = t as *FnTy
+            out.add(t.kind == KFn ? "fn(" : "cfn(")
+            for p in f.params
+                add_hot_type_key(p, out)
+                out.ch(',')
+            out.add(")->")
+            add_hot_type_key(f.ret, out)
+        KTuple
+            out.ch('(')
+            for e in (t as *TupleTy).elems
+                add_hot_type_key(e, out)
+                out.ch(',')
+            out.ch(')')
+        KVec: out.add(ty_name(t))
+        else: out.ch('?')
+
+# ---- Types ---------------------------------------------------------------------------------------
+
+# A named type in the graph of types that name each other, for Tarjan's strongly connected
+# components.
+struct TypeNode
+    t: *NamedTy
+    stable: str         # the C name before its version
+    deps: [..]i64       # the nodes its definition names
+    index: i64          # visit order, -1 until visited
+    low: i64
+    on_stack: bool
+
+# A node being visited and the next of its dependencies to look at.
+struct TypeVisit
+    node: i64
+    next: i64
+
+# Whether a named type is the program's to name: not an extern C type, and not a built-in with a
+# fixed C name the runtime uses.
+fn versioned_type(t: *Ty) -> bool
+    if not (t.kind == KStruct or t.kind == KEnum or t.kind == KPacked or t.kind == KDistinct): return false
+    return (t as *NamedTy).decl != null and not ty_is_extern(t)
+
+fn version_types()
+    var nodes: [..]TypeNode
+    var at: Map         # type address -> node index, in num
+    var types: [..]*NamedTy
+    for i in 0..ck.types.entries.len
+        let s = &ck.types.entries[i]
+        if s.live(): types.push(s.ptr as *NamedTy)
+    for st in ck.struct_instances
+        types.push(st as *NamedTy)
+    for t in types
+        # Messages and printed values keep showing the Snail name, which ty_name gives from named.
+        if t.named.len == 0: t.named = t.type_name
+        if not versioned_type(t as *Ty): continue
+        let (s, fresh) = at.put_id(t as u64)
+        if not fresh: continue
+        s.num = nodes.len
+        nodes.push(TypeNode(t: t, stable: t.type_name, index: -1))
+    for i in 0..nodes.len
+        var named: [..]*Ty
+        named_by_definition(nodes[i].t, &named)
+        for d in named
+            let s = at.find_id(d as u64)
+            if s != null: nodes[i].deps.push(s.num)
+        named.free()
+
+    # Tarjan's algorithm, without recursion: a component is complete once every component its
+    # types name is, so each is versioned after the ones it depends on.
+    var counter: i64 = 0
+    var stack: [..]i64
+    var visits: [..]TypeVisit
+    for root in 0..nodes.len
+        if nodes[root].index >= 0: continue
+        enter_node(&nodes, root, &counter, &stack, &visits)
+        while visits.len > 0
+            let v = visits[visits.len - 1].node
+            let k = visits[visits.len - 1].next
+            if k < nodes[v].deps.len
+                visits[visits.len - 1].next = k + 1
+                let w = nodes[v].deps[k]
+                if nodes[w].index < 0
+                    enter_node(&nodes, w, &counter, &stack, &visits)
+                elif nodes[w].on_stack
+                    nodes[v].low = min(nodes[v].low, nodes[w].index)
+                continue
+            visits.pop()
+            if visits.len > 0
+                let parent = visits[visits.len - 1].node
+                nodes[parent].low = min(nodes[parent].low, nodes[v].low)
+            if nodes[v].low != nodes[v].index: continue
+            var members: [..]i64
+            loop
+                let w = stack.pop()
+                nodes[w].on_stack = false
+                members.push(w)
+                if w == v: break
+            version_component(&nodes, &members)
+            members.free()
+    stack.free()
+    visits.free()
+    types.free()
+
+fn enter_node(nodes: *[..]TypeNode, n: i64, counter: *i64, stack: *[..]i64, visits: *[..]TypeVisit)
+    nodes[n].index = counter[0]
+    nodes[n].low = counter[0]
+    counter[0] += 1
+    nodes[n].on_stack = true
+    stack.push(n)
+    visits.push(TypeVisit(node: n, next: 0))
+
+# Names the types of one component. Their definitions name the types outside the component by
+# their versioned names already, and each other by their names before versioning.
+fn version_component(nodes: *[..]TypeNode, members: *[..]i64)
+    var items: [..]SortItem
+    for m in members
+        items.push(SortItem(key: nodes[m].stable, key2: definition_key(nodes[m].t), a: m))
+    sort_items(&items)
+    var all: Text
+    for item in items
+        all.add(item.key)
+        all.ch('=')
+        all.add(item.key2)
+        all.ch(';')
+    for item in items
+        let t = nodes[item.a].t
+        t.type_name = cat2(item.key, version_suffix(cat3(all.view(), "#", item.key)))
+    all.free_all()
+    items.free()
+
+# What a named type's C definition says: its kind, and its fields or members with their types.
+fn definition_key(t: *NamedTy) -> str
+    var out: Text
+    match t.kind
+        KStruct
+            let st = t as *StructTy
+            out.add(struct_is_union(st) ? "union{{" : "struct{{")
+            for f in st.fields
+                out.add(f.cname)
+                out.ch(':')
+                add_hot_type_key(f.ty, &out)
+                if f.align > 0
+                    out.add("@align")
+                    out.add_int(f.align)
+                if f.is_volatile
+                    out.add(" volatile")
+                out.ch(';')
+            out.ch('}')
+        KEnum
+            let et = t as *EnumTy
+            out.add("enum ")
+            add_hot_type_key(et.base, &out)
+            out.ch('{')
+            for m in et.members
+                out.add(m.name)
+                out.ch('=')
+                out.add_int(m.value)
+                out.ch(';')
+            out.ch('}')
+        KPacked
+            let pk = t as *PackedTy
+            out.add("packed ")
+            add_hot_type_key(pk.base, &out)
+            out.ch('{')
+            for f in pk.fields
+                out.add(f.name)
+                out.ch(':')
+                out.add_int(f.offset)
+                out.ch(':')
+                out.add_int(f.width)
+                out.ch(':')
+                add_hot_type_key(f.ty, &out)
+                out.ch(';')
+            out.ch('}')
+        KDistinct
+            out.add("distinct ")
+            add_hot_type_key((t as *DistinctTy).base, &out)
+        else: out.ch('?')
+    let r = out.done()
+    out.free_all()
+    return r
+
+# The named types a named type's definition names, through any pointer, array, list or function
+# type.
+fn named_by_definition(t: *NamedTy, out: *[..]*Ty)
+    match t.kind
+        KStruct
+            for f in (t as *StructTy).fields
+                add_named(f.ty, out)
+        KEnum: add_named((t as *EnumTy).base, out)
+        KPacked
+            add_named((t as *PackedTy).base, out)
+            for f in (t as *PackedTy).fields
+                add_named(f.ty, out)
+        KDistinct: add_named((t as *DistinctTy).base, out)
+        else: return
+
+fn add_named(t: *Ty, out: *[..]*Ty)
+    match t.kind
+        KEnum, KStruct, KPacked, KDistinct: out.push(t)
+        KPtr: add_named((t as *PtrTy).elem, out)
+        KArray: add_named((t as *ArrayTy).elem, out)
+        KSlice: add_named((t as *SliceTy).elem, out)
+        KList: add_named((t as *ListTy).elem, out)
+        KFn, KCFn
+            let f = t as *FnTy
+            for p in f.params
+                add_named(p, out)
+            add_named(f.ret, out)
+        KTuple
+            for e in (t as *TupleTy).elems
+                add_named(e, out)
+        else: return
+
+# ---- Constants -----------------------------------------------------------------------------------
+
+# Gives each struct and array constant its versioned name, a hash of its C initializer, once the
+# initializers are written. An initializer may name another constant, as a slice of an array
+# constant does, so the names are settled over a few rounds, each initializer read with the names
+# of the round before, and the initializers then name the final ones.
+fn version_hot_consts(aggregate_inits: *[..]str, array_inits: *[..]str)
+    var consts: [..]*ConstSym
+    var inits: [..]str
+    var k: i64 = 0
+    for c in ck.const_order
+        if not c.is_aggregate: continue
+        consts.push(c)
+        inits.push(aggregate_inits[k])
+        k += 1
+    k = 0
+    for c in ck.const_order
+        if not c.is_array: continue
+        consts.push(c)
+        inits.push(array_inits[k])
+        k += 1
+    if consts.len == 0: return
+    var stable: Map         # C name before versioning -> index
+    var names: [..]str
+    for i, c in consts
+        let (s, _) = stable.put(c.cname)
+        s.num = i
+        names.push(c.cname)
+    for round in 0..8
+        var changed = false
+        for i, c in consts
+            let text = rename_idents(inits[i], &stable, &names)
+            let name = cat2(c.cname, version_suffix(cat3(hot_type_key(c.ty), "=", text)))
+            if name != names[i]
+                names[i] = name
+                changed = true
+        if not changed: break
+    for i in 0..consts.len
+        inits[i] = rename_idents(inits[i], &stable, &names)
+    k = 0
+    for i, c in consts
+        if c.is_aggregate
+            aggregate_inits[k] = inits[i]
+            k += 1
+    k = 0
+    for i, c in consts
+        if c.is_array
+            array_inits[k] = inits[i]
+            k += 1
+    for i, c in consts
+        c.cname = names[i]
+    consts.free()
+    inits.free()
+
+# text with each identifier that stable holds replaced by names[its index], outside string and
+# character literals.
+fn rename_idents(text: str, stable: *Map, names: *[..]str) -> str
+    var out: Text
+    var i: i64 = 0
+    while i < text.len
+        let c = text[i]
+        if c == '"' or c == '\''
+            var j = i + 1
+            while j < text.len and text[j] != c
+                j += text[j] == '\\' ? 2 : 1
+            j = min(j + 1, text.len)
+            out.add(text[i..j])
+            i = j
+            continue
+        if ident_start(c) and (i == 0 or not ident_part(text[i - 1]))
+            var j = i + 1
+            while j < text.len and ident_part(text[j])
+                j += 1
+            let word = text[i..j]
+            let s = stable.find(word)
+            out.add(s != null ? names[s.num] : word)
+            i = j
+            continue
+        out.ch(c)
+        i += 1
+    let r = out.done()
+    out.free_all()
+    return r
+
+fn ident_start(c: u8) -> bool
+    return c == '_' or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+
+fn ident_part(c: u8) -> bool
+    return ident_start(c) or (c >= '0' and c <= '9')
+
+# C text with the versions of its names left out: each "__v" and the eight hex digits after it.
+fn without_versions(text: str) -> str
+    var out: Text
+    var i: i64 = 0
+    while i < text.len
+        if text[i] == '_' and i + 11 <= text.len and text[i + 1] == '_' and text[i + 2] == 'v' and hex8_at(text, i + 3)
+            i += 11
+            continue
+        out.ch(text[i])
+        i += 1
+    let r = out.done()
+    out.free_all()
+    return r
+
+fn hex8_at(text: str, at: i64) -> bool
+    for k in at..at + 8
+        let c = text[k]
+        if not ((c >= '0' and c <= '9') or (c >= 'A' and c <= 'F')): return false
+    return at + 8 == text.len or not ident_part(text[at + 8])
+
+# A C name without its version: the part before the last "__v" followed only by hex digits.
+fn without_version(name: str) -> str
+    var k = name.len - 1
+    while k >= 0 and ((name[k] >= '0' and name[k] <= '9') or (name[k] >= 'A' and name[k] <= 'F'))
+        k -= 1
+    if k >= 2 and k < name.len - 1 and name[k] == 'v' and name[k - 1] == '_' and name[k - 2] == '_'
+        return name[0..k - 2]
+    return name

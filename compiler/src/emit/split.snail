@@ -26,6 +26,7 @@ use emit/globals
 use emit/literals
 use emit/c_types
 use emit/tests
+use emit/hot_types
 
 struct SplitFile
     name: str
@@ -88,6 +89,16 @@ fn split_program(headers: *[..]str, runtime: str, list_runtime: str, simd_runtim
         wrapper_prototypes.push(prototype)
         data.add(prototype)
         data.add(body)
+    # A hot build's roots and what their data looks like, for its runtime (emit/hot_types.snail).
+    if em.hot
+        var roots: [..]HotRoot
+        for g in ck.global_order
+            if not g.is_tuned
+                roots.push(HotRoot(g.cname, g.ty, "", g.is_kept ? RootKept : RootGlobal, false))
+        for r in em.hot_roots
+            roots.push(r)
+        data.add(hot_tables(&roots, "sn_hot_base_roots", true))
+        roots.free()
     data.add("\nstatic void sn_init(void)\n{{\n")
     data.add(global_inits.view())
     for init in ck.inits
@@ -97,18 +108,13 @@ fn split_program(headers: *[..]str, runtime: str, list_runtime: str, simd_runtim
     if em.testing
         data.add(test_main_text())
     elif em.hot
-        # A hot build's main returns early when a patch replaced it, to be called again as the new
-        # main, which goes on where it was (emit/hot_main.snail).
-        if main.ret == ty_void
-            call_main = cat3("do ", main_instance.cname, "(); while (sn_hot_main_loop != 0);\n    sn_flush();\n    return 0;")
-        else
-            call_main = cat3("int sn_code = 0;\n    do sn_code = (int)", main_instance.cname,
-                "(); while (sn_hot_main_loop != 0);\n    sn_flush();\n    return sn_code;")
+        data.add(hot_reinit_text())
+        data.add(hot_c_main(main, main_instance))
     elif main.ret == ty_void
         call_main = cat2(main_instance.cname, "();\n    sn_flush();\n    return 0;")
     else
         call_main = cat3("int sn_code = (int)", main_instance.cname, "();\n    sn_flush();\n    return sn_code;")
-    if not em.testing
+    if not em.testing and not em.hot
         data.add(cat3("int main(int argc, char **argv)\n{{\n    sn_start(argc, argv);\n    sn_init();\n    ",
             call_main, "\n}\n"))
 
@@ -121,6 +127,10 @@ fn split_program(headers: *[..]str, runtime: str, list_runtime: str, simd_runtim
     if headers.len > 0
         h.ch('\n')
     h.add(split_runtime(runtime))
+    # What a hot build's data looks like is described in C its runtime reads too.
+    if em.hot
+        h.ch('\n')
+        h.add(hot_types_runtime_text())
     # A hot build has every part of the runtime from the start, so a patch that uses one for the
     # first time, such as the program's first list, adds only declarations (driver/hot_decls.snail).
     var any_list = em.hot
@@ -215,6 +225,19 @@ fn split_program(headers: *[..]str, runtime: str, list_runtime: str, simd_runtim
     h.free_all()
     return ""
 
+# A hot build's C main (runtime/snail_hot.c). main returns early when a patch replaced it, or when
+# a patch waits for a moment when no Snail code runs; between the calls the runtime puts in what
+# waited, and main is called again, as the new copy if it changed, to go on where it was
+# (emit/hot_main.snail). A crash or panic in main comes back to the setjmp, where the program waits
+# for the code to be fixed, then goes on at the same loop.
+fn hot_c_main(main: *FnSym, main_instance: *Instance) -> str
+    let call = main.ret == ty_void ? cat2(main_instance.cname, "();") : cat3("sn_code = (int)", main_instance.cname, "();")
+    return cat(["int main(int argc, char **argv)\n{{\n    sn_start(argc, argv);\n    sn_hot_begin(sn_hot_reinit);\n",
+        "    sn_init();\n    volatile int sn_code = 0;\n    for (;;)\n    {{\n        if (setjmp(sn_hot_crash_point) == 0)\n",
+        "        {{\n            sn_hot_guarded = 1;\n            ", call, "\n            sn_hot_guarded = 0;\n",
+        "            if (sn_hot_main_loop == 0) break;\n        }\n        else\n            sn_hot_crashed();\n",
+        "        sn_hot_settle();\n    }\n    sn_flush();\n    return sn_code;\n}\n"])
+
 # The runtime with its program-wide state (sn_argc, sn_argv, sn_large_pages_active) declared
 # extern instead of static; sn_data.c defines it.
 fn split_runtime(runtime: str) -> str
@@ -249,7 +272,7 @@ fn wrapper_text(f: *FnSym) -> (str, str)
     var result = "void"
     if f.ret != ty_void
         result = cat5("__typeof__(", f.cname, "(", dummies.view(), "))")
-    let prototype = cat6(result, " sn_x_", f.cname, "(", params.view(), ")")
+    let prototype = cat6(result, " ", wrapper_name(f), "(", params.view(), ")")
     let body = f.ret == ty_void ? cat3("\n{{\n    ", call, ";\n}\n") : cat3("\n{{\n    return ", call, ";\n}\n")
     let r = keep(prototype)
     let b = keep(body)

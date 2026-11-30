@@ -1,0 +1,132 @@
+# snailc hot: talks to a program's hot session (driver/hot_session.snail) from another terminal,
+# so an agent that changes the code can tell what came of it without reading the session's output.
+#
+#   snailc hot wait     waits until the session has taken every change saved so far, then prints
+#                       what it said about the last one: Patched and Kept, the compile's errors,
+#                       Notes, or Paused when the new code crashed. Exits 1 after an error or a
+#                       crash, 0 otherwise.
+#   snailc hot reset    starts the running program over, in the same process and window
+#   snailc hot resume   lets a program paused after a crash go on with the code it has
+#   snailc hot status   prints what the session said about the last change, and its state
+#
+# Each takes the program as run does: a .snail file, a project folder, or the project of the
+# current folder. The session's files are described in driver/hot_files.snail.
+
+use base/mem
+use base/text
+use base/sys
+use base/paths
+use driver/project
+use driver/status
+use driver/hot_files
+
+fn hot_command_run(args: *[..]str) -> int
+    if args.len < 2
+        write_stderr("usage: snailc hot wait|reset|resume|status [file.snail | project folder]\n")
+        return 2
+    let what = args[1]
+    let entry = hot_entry(args.len > 2 ? args[2] : "")
+    if is_null(entry): return 2
+    let folder = hot_session_folder(entry)
+    if not file_exists(combine(folder, "state.txt"))
+        write_stderr(cat3("snailc hot: no hot session has run for ", shown_path(entry),
+            "; start one with snailc run --hot\n"))
+        return 1
+    if what == "wait": return hot_wait(folder)
+    if what == "status": return hot_status(folder)
+    if what == "reset" or what == "resume": return hot_ask(folder, what)
+    write_stderr(cat3("snailc hot: unknown command '", what, "'; the commands are wait, reset, resume and status\n"))
+    return 2
+
+# The main file of the program named, as run finds it, or null after saying why.
+fn hot_entry(target: str) -> str
+    if target.len > 0 and ends_with_ignore_case(target, ".snail"): return full_path(target)
+    var folder = current_dir()
+    if target.len > 0
+        if not dir_exists(target)
+            write_stderr(cat3("snailc hot: '", target, "' is neither a .snail file nor a folder\n"))
+            return null_text()
+        folder = full_path(target)
+    let project = find_project(folder)
+    if project == null
+        write_stderr("snailc hot: name a .snail file, or run inside a folder with a snail.toml\n")
+        return null_text()
+    let main = project.find("main")
+    if main == null
+        write_stderr("snailc hot: the snail.toml has no main\n")
+        return null_text()
+    return full_path(combine(directory_name(project.path), main.value))
+
+# The session's state.txt, split into its words.
+fn hot_state(folder: str) -> [..]str
+    let (data, _) = read_file(combine(folder, "state.txt"))
+    return words(data as str)
+
+fn hot_wait(folder: str) -> int
+    # The newest save among the files the session watches is the one to wait for.
+    var newest: i64 = 0
+    let (watched, _) = read_file(combine(folder, "watched.txt"))
+    for path in text_lines(watched as str)
+        let (_, ticks, ok) = file_stat(path)
+        if ok: newest = max(newest, ticks)
+    let until = now_ms() + 60000.0
+    loop
+        let state = hot_state(folder)
+        if state.len >= 3 and state[0] == "idle" and parse_int(state[2]) >= newest: break
+        if state.len >= 2 and state[0] == "paused": break
+        if now_ms() > until
+            write_stderr("snailc hot: the session has not taken the change within a minute; is it running?\n")
+            return 1
+        sleep_ms(10)
+    # New code that crashes mostly does so within a few frames of coming in; a later crash shows in
+    # snailc hot status.
+    sleep_ms(300)
+    return hot_status(folder)
+
+# Prints the session's lines about its last change and gives 1 when they hold an error or a crash.
+fn hot_status(folder: str) -> int
+    let state = hot_state(folder)
+    if state.len < 2: return 0
+    let change = state[1]
+    var failed = false
+    var paused = false
+    let (log, _) = read_file(combine(folder, "log.txt"))
+    for line in text_lines(log as str)
+        let f = tab_fields(line)
+        if f.len < 4 or f[0] != change: continue
+        if f[1].len == 0
+            write_stderr(cat2(f[2], "\n"))
+            failed = true
+            continue
+        if f[1] == "Error" or f[1] == "Restarting": failed = true
+        # A crash counts unless the program went on after it.
+        if f[1] == "Paused": paused = true
+        if f[1] == "Resumed" or f[1] == "Reset": paused = false
+        status(f[1], f[2], parse_int(f[3]) as f64)
+    if state[0] == "paused" and not paused
+        status("Paused", "the program waits for a fix after a crash", -1.0)
+        paused = true
+    return failed or paused ? 1 : 0
+
+# Asks the session for a reset or to resume, and prints its answer.
+fn hot_ask(folder: str, what: str) -> int
+    let path = combine(folder, "requests.txt")
+    let (old, _) = read_file(path)
+    let n = text_lines(old as str).len + 1
+    write_text(path, cat5(old as str, int_text(n), " ", what, "\n"))
+    let want = cat2(int_text(n), " ")
+    let until = now_ms() + 10000.0
+    while now_ms() < until
+        let (replies, _) = read_file(combine(folder, "replies.txt"))
+        for line in text_lines(replies as str)
+            if not starts_with(line, want): continue
+            let reply = line[want.len..line.len]
+            if starts_with(reply, "ok")
+                if what == "reset": status("Reset", "the program started over in its window", -1.0)
+                else: status("Resumed", "the program goes on", -1.0)
+                return 0
+            write_stderr(cat3("snailc hot: ", reply, "\n"))
+            return 1
+        sleep_ms(10)
+    write_stderr("snailc hot: the session did not answer; is it running?\n")
+    return 1

@@ -23,11 +23,20 @@
 //   - main runs for as long as the program does, so a patch that replaces it counts in
 //     sn_hot_main_gen. main's loops see the count change and return, and the C main calls main
 //     again, which is then the new copy and goes on at the same loop (emit/hot_main.snail).
+//   - A patch that changes what data looks like, such as a struct's fields, waits for the moment
+//     between two calls of main, when no Snail code runs (sn_hot_settle), so no frame runs half
+//     with the old code and half with the new.
+//   - A patch's sn_hot_init, if it has one, computes the starting values of the globals it adds.
 //
 // The outcome of each patch is appended to the folder's applied.txt, which the session reads.
 
+#include <setjmp.h>
+
 int sn_hot_main_gen;
 int sn_hot_main_loop;
+
+// The build's roots, in sn_data.c (compiler/src/emit/hot_types.snail).
+extern const sn_hot_root sn_hot_base_roots[];
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -36,6 +45,7 @@ int sn_hot_main_loop;
 #include <windows.h>
 #include <tlhelp32.h>
 #include <psapi.h>
+#include <malloc.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -277,6 +287,48 @@ static void sn_hot_resume(sn_hot_threads *t)
 static uint16_t sn_hot_u16(const unsigned char *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 static uint32_t sn_hot_u32(const unsigned char *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
+// The C main's place to come back to after a crash, whether main is running, and the loop of
+// main's top level it is in (runtime/snail.h). busy is set while the runtime loads a patch, when a
+// crash is the runtime's own.
+jmp_buf sn_hot_crash_point;
+volatile int sn_hot_guarded;
+int sn_hot_main_now;
+static volatile int sn_hot_busy;
+
+// Hot points reached so far, and until which count the watchdog looks for new code that never
+// comes back to one: a patch's first few seconds, at a frame a hot point.
+#define SN_HOT_WATCH_POINTS 600
+static volatile long long sn_hot_points;
+static volatile long long sn_hot_watch_until;
+
+// The code a crash in goes back to main's frame loop from: the program's image and the patches.
+typedef struct { uintptr_t at; uintptr_t end; } sn_hot_region;
+
+static sn_hot_region *sn_hot_regions;
+static int sn_hot_region_count;
+static int sn_hot_region_cap;
+
+static void sn_hot_add_region(void *at, size_t size)
+{
+    if (sn_hot_region_count == sn_hot_region_cap)
+    {
+        sn_hot_region_cap = sn_hot_region_cap ? sn_hot_region_cap * 2 : 64;
+        sn_hot_regions = (sn_hot_region *)realloc(sn_hot_regions, (size_t)sn_hot_region_cap * sizeof(sn_hot_region));
+    }
+    sn_hot_regions[sn_hot_region_count++] = (sn_hot_region){ (uintptr_t)at, (uintptr_t)at + size };
+}
+
+static int sn_hot_in_code(uintptr_t pc)
+{
+    unsigned char *image = (unsigned char *)GetModuleHandleA(0);
+    uint32_t nt = *(const uint32_t *)(image + 0x3C);
+    uint32_t image_size = *(const uint32_t *)(image + nt + 24 + 56);
+    if (pc >= (uintptr_t)image && pc < (uintptr_t)image + image_size) return 1;
+    for (int i = 0; i < sn_hot_region_count; i++)
+        if (pc >= sn_hot_regions[i].at && pc < sn_hot_regions[i].end) return 1;
+    return 0;
+}
+
 // Memory for size bytes within reach of 32-bit offsets from the program's image.
 static unsigned char *sn_hot_near(size_t size)
 {
@@ -316,14 +368,20 @@ static const char *sn_hot_section_name(const unsigned char *s, const char *strin
 static int sn_hot_starts(const char *s, const char *prefix) { return strncmp(s, prefix, strlen(prefix)) == 0; }
 
 // What loading a patch did.
-typedef struct { int replaced; int added; } sn_hot_result;
+typedef struct { int replaced; int added; char moved[1024]; } sn_hot_result;
+
+// The function that computes the globals' starting values again for a reset: the build's, or the
+// newest patch's (compiler/src/emit/hot_types.snail).
+static void (*sn_hot_reinit_fn)(void);
 
 // Loads the object file at path into the program and sends each function it replaces to it.
-// Gives 0 with the reason in error when it cannot, before anything is replaced.
-static int sn_hot_load(const char *path, sn_hot_result *result, char *error, size_t error_size)
+// Gives 0 with the reason in error when it cannot, before anything is replaced. With force, the
+// roots it adds do not take the values of those they replace; a reset follows.
+static int sn_hot_load(const char *path, int force, sn_hot_result *result, char *error, size_t error_size)
 {
     result->replaced = 0;
     result->added = 0;
+    result->moved[0] = 0;
     FILE *f = fopen(path, "rb");
     if (!f) { snprintf(error, error_size, "cannot read %s", path); return 0; }
     fseek(f, 0, SEEK_END);
@@ -383,8 +441,13 @@ static int sn_hot_load(const char *path, sn_hot_result *result, char *error, siz
             memcpy(base + place[i], data + raw, sn_hot_u32(s + 16));
     }
 
+    sn_hot_add_region(base, total);
+
     // Each symbol's address, 0 for one in a section left out.
     uint64_t *address = (uint64_t *)calloc(symbol_count + 1, sizeof(uint64_t));
+    typedef struct { sn_hot_root_entry *root; const unsigned char *value; } sn_hot_restart;
+    sn_hot_restart restarts[64];
+    int restart_count = 0;
     for (uint32_t i = 0; i < symbol_count; i += 1 + symbols[i * 18 + 17])
     {
         const unsigned char *s = symbols + (size_t)i * 18;
@@ -393,12 +456,20 @@ static int sn_hot_load(const char *path, sn_hot_result *result, char *error, siz
         if (section > 0)
         {
             if (place[section - 1] == (size_t)-1) continue;
-            // a global the program or an earlier patch defines already is that one
+            // a global the program or an earlier patch defines already is that one; the value the
+            // patch gives it is its starting value from now on, which a reset goes back to
             if (storage == 2 && !(sn_hot_u32(sections + (section - 1) * 40 + 36) & 0x20))
             {
                 const char *name = sn_hot_symbol_name(s, strings, short_name);
                 void *at = sn_hot_find(name, strlen(name));
-                if (at) { address[i] = (uint64_t)(uintptr_t)at; continue; }
+                if (at)
+                {
+                    address[i] = (uint64_t)(uintptr_t)at;
+                    sn_hot_root_entry *e = sn_hot_root_named(name);
+                    if (e && e->start && restart_count < 64)
+                        restarts[restart_count++] = (sn_hot_restart){ e, base + place[section - 1] + sn_hot_u32(s + 8) };
+                    continue;
+                }
             }
             address[i] = (uint64_t)(uintptr_t)(base + place[section - 1] + sn_hot_u32(s + 8));
             continue;
@@ -570,6 +641,41 @@ static int sn_hot_load(const char *path, sn_hot_result *result, char *error, siz
         free(sends);
         return 0;
     }
+    // The roots it adds: storage whose old values move to it, when their types changed
+    // (runtime/snail_hot_move.c). The move is planned before anything is sent, so a move that
+    // cannot be done leaves the program as it was.
+    const sn_hot_root *roots = 0;
+    void (*reinit)(void) = 0;
+    for (uint32_t i = 0; i < symbol_count; i += 1 + symbols[i * 18 + 17])
+    {
+        const unsigned char *s = symbols + (size_t)i * 18;
+        if ((int16_t)sn_hot_u16(s + 12) <= 0 || !address[i]) continue;
+        const char *name = sn_hot_symbol_name(s, strings, short_name);
+        if (strcmp(name, "sn_hot_roots") == 0) roots = (const sn_hot_root *)(uintptr_t)address[i];
+        if (strcmp(name, "sn_hot_reinit") == 0) reinit = (void (*)(void))(uintptr_t)address[i];
+    }
+    // The starting values of the roots it adds, as the patch gives them, for a reset.
+    void **starts = 0;
+    if (roots)
+    {
+        int n = 0;
+        while (roots[n].name) n++;
+        starts = (void **)calloc((size_t)n + 1, sizeof(void *));
+        for (int k = 0; k < n; k++)
+            if (!sn_hot_root_named(roots[k].name)) starts[k] = sn_hot_copy_of(roots[k].at, roots[k].type->size);
+    }
+    sn_hot_mover mover;
+    memset(&mover, 0, sizeof mover);
+    if (roots && !force && !sn_hot_plan_move(&mover, roots))
+    {
+        sn_hot_copy_count = copies_before;
+        snprintf(error, error_size, "refused: %s", mover.error);
+        sn_hot_cancel_move();
+        sn_hot_free_mover(&mover);
+        free(sends);
+        free(starts);
+        return 0;
+    }
     sn_hot_threads threads;
     sn_hot_suspend(&threads);
     for (size_t k = 0; k < send_count; k++)
@@ -579,26 +685,56 @@ static int sn_hot_load(const char *path, sn_hot_result *result, char *error, siz
     free(sends);
     if (replaces_main) sn_hot_main_gen++;
     // What it defines that was not there before is there for the patches after it.
+    void (*init)(void) = 0;
     for (uint32_t i = 0; i < symbol_count; i += 1 + symbols[i * 18 + 17])
     {
         const unsigned char *s = symbols + (size_t)i * 18;
         if ((int16_t)sn_hot_u16(s + 12) <= 0 || s[16] != 2 || !address[i]) continue;
         const char *name = sn_hot_symbol_name(s, strings, short_name);
+        if (strcmp(name, "sn_hot_init") == 0) init = (void (*)(void))(uintptr_t)address[i];
         if (name == short_name) name = _strdup(name);
         sn_hot_put(name, strlen(name), (void *)(uintptr_t)address[i]);
     }
+    for (int k = 0; k < restart_count; k++)
+        memcpy(restarts[k].root->start, restarts[k].value, (size_t)restarts[k].root->root->type->size);
+    if (reinit) sn_hot_reinit_fn = reinit;
     free(place);
     free(address);
+    // The starting values of the globals the patch adds that are computed as the program starts,
+    // computed now, with the new code in place (driver/hot_patch.snail).
+    if (init) init();
+    if (roots)
+    {
+        sn_hot_finish_move(&mover, roots, starts);
+        snprintf(result->moved, sizeof result->moved, "%s", mover.report);
+    }
+    sn_hot_free_mover(&mover);
+    free(starts);
     return 1;
 }
 
 // ---- Hot points ---------------------------------------------------------------------------------
 
-static int sn_hot_state;            // 0 before the first hot point, 1 taking patches, 2 not
+static int sn_hot_state;            // 0 before sn_hot_begin, 1 taking patches, 2 not
 static char sn_hot_list[MAX_PATH];  // the session's patches.txt
 static char sn_hot_log[MAX_PATH];   // its applied.txt
 static FILETIME sn_hot_list_seen;
-static int sn_hot_loaded;           // the number of the last patch loaded
+static int sn_hot_loaded;           // the number of the last line of the list taken in
+
+// A line of the list: a patch to load, or a request. Its flags say what it asks for:
+//   q  a patch that changes what data looks like, which waits for a moment when no Snail code runs
+//   f  a patch to put in without moving values to new layouts, followed by a reset
+//   r  a reset: the program starts over, in the same process, keeping what @keep marks
+//   c  go on after a crash, without a change
+typedef struct { int number; char flags[8]; char path[MAX_PATH]; } sn_hot_request;
+
+// Requests waiting for a moment when no Snail code runs, which sn_hot_settle takes in order: the
+// moment between two calls of main. One that changes what data looks like waits, so no frame runs
+// half with the old code and half with the new, and those listed after it wait with it, as they
+// build on it.
+static sn_hot_request *sn_hot_queue;
+static int sn_hot_queue_count;
+static int sn_hot_queue_cap;
 
 static void sn_hot_report(int number, const char *text)
 {
@@ -608,10 +744,366 @@ static void sn_hot_report(int number, const char *text)
     fclose(f);
 }
 
-// The first hot point reads SNAIL_HOT and the program's map; a program started without it takes no
-// patches.
-static void sn_hot_start(void)
+// Loads patch number from path and reports how it went; gives whether it is in.
+static int sn_hot_take(int number, const char *path, int force)
 {
+    LARGE_INTEGER t0, t1, hz;
+    QueryPerformanceCounter(&t0);
+    sn_hot_result result;
+    char error[1024];
+    sn_hot_busy = 1;
+    int ok = sn_hot_load(path, force, &result, error, sizeof error);
+    sn_hot_busy = 0;
+    QueryPerformanceCounter(&t1);
+    QueryPerformanceFrequency(&hz);
+    char text[2200];
+    if (ok)
+        snprintf(text, sizeof text, "ok %.2f ms, %d replaced, %d new%s%s",
+            (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)hz.QuadPart, result.replaced, result.added,
+            result.moved[0] ? "; " : "", result.moved);
+    else
+        snprintf(text, sizeof text, "error %s", error);
+    sn_hot_report(number, text);
+    // New code that never comes back to a hot point is looked for over the next few seconds.
+    if (ok) sn_hot_watch_until = sn_hot_points + SN_HOT_WATCH_POINTS;
+    return ok;
+}
+
+// Starts the program over in the same process: every root goes back to its starting value except
+// those marked @keep, the globals computed as the program starts are computed again, and main
+// starts at its top. What the old values reached is left as it is, never freed.
+static void sn_hot_reset(void)
+{
+    for (int i = 0; i < sn_hot_root_count; i++)
+    {
+        sn_hot_root_entry *e = &sn_hot_roots_known[i];
+        const sn_hot_root *r = e->root;
+        if (e->retired || r->kind == 4 || !e->start) continue;
+        void *now = sn_hot_copy_of(r->at, r->type->size);
+        if (!now) continue;
+        if (r->plain && r->set)
+        {
+            // A local of main declared without a value takes its type's defaults, as its
+            // declaration would give, and keeps what @keep structs in it hold: its declaration does
+            // not run again, so an engine's App keeps its open window and GPU device.
+            sn_hot_start_value((unsigned char *)r->at, r->type);
+        }
+        else
+        {
+            memcpy(r->at, e->start, (size_t)r->type->size);
+            if (r->set) *r->set = 0;
+        }
+        sn_hot_keep_back((unsigned char *)r->at, (const unsigned char *)now, r->type, 0);
+        free(now);
+    }
+    sn_hot_main_loop = 0;
+    sn_hot_main_now = 0;
+    // A crash computing a starting value comes back to the C main as one in main does.
+    sn_hot_guarded = 1;
+    if (sn_hot_reinit_fn) sn_hot_reinit_fn();
+    sn_hot_guarded = 0;
+}
+
+// Carries out a request at a moment when no Snail code runs. Gives whether the program goes on
+// from a crash: the request put a change in, reset the program, or asked to go on.
+static int sn_hot_do(const sn_hot_request *r)
+{
+    if (strchr(r->flags, 'r'))
+    {
+        sn_hot_report(r->number, "ok reset");
+        sn_hot_reset();
+        return 1;
+    }
+    if (strchr(r->flags, 'c'))
+    {
+        sn_hot_report(r->number, "ok");
+        return 1;
+    }
+    int force = strchr(r->flags, 'f') != 0;
+    int ok = sn_hot_take(r->number, r->path, force);
+    if (ok && force) sn_hot_reset();
+    return ok;
+}
+
+static void sn_hot_wait(const sn_hot_request *r)
+{
+    if (sn_hot_queue_count == sn_hot_queue_cap)
+    {
+        sn_hot_queue_cap = sn_hot_queue_cap ? sn_hot_queue_cap * 2 : 8;
+        sn_hot_queue = (sn_hot_request *)realloc(sn_hot_queue, (size_t)sn_hot_queue_cap * sizeof(sn_hot_request));
+    }
+    sn_hot_queue[sn_hot_queue_count++] = *r;
+    // main's loops return at their head when the count changes, and the C main then settles.
+    if (sn_hot_queue_count == 1) sn_hot_main_gen++;
+}
+
+void sn_hot_settle(void)
+{
+    for (int i = 0; i < sn_hot_queue_count; i++)
+        sn_hot_do(&sn_hot_queue[i]);
+    sn_hot_queue_count = 0;
+}
+
+// Takes the lines of the list added since it was read last. While main runs, a line is done at once
+// unless it must wait for the end of the frame; while the program is paused after a crash, every
+// line is done at once. Gives whether one let the paused program go on.
+static int sn_hot_read_list(int paused)
+{
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExA(sn_hot_list, GetFileExInfoStandard, &a)) return 0;
+    if (CompareFileTime(&a.ftLastWriteTime, &sn_hot_list_seen) == 0) return 0;
+    FILE *f = fopen(sn_hot_list, "rb");
+    if (!f) return 0;   // being written: read it again next time
+    sn_hot_list_seen = a.ftLastWriteTime;
+    int go_on = 0;
+    // one line a request: its number, its flags ("-" for none) and its object file ("-" for none).
+    // A line without its end is still being written, so the list is read again next time.
+    char line[MAX_PATH + 32];
+    while (fgets(line, sizeof line, f))
+    {
+        char *end = line + strlen(line);
+        if (end == line || end[-1] != '\n')
+        {
+            memset(&sn_hot_list_seen, 0, sizeof sn_hot_list_seen);
+            break;
+        }
+        while (end > line && (end[-1] == '\n' || end[-1] == '\r')) *--end = 0;
+        char *flags = strchr(line, ' ');
+        if (!flags) continue;
+        char *path = strchr(flags + 1, ' ');
+        if (!path) continue;
+        *path++ = 0;
+        int number = atoi(line);
+        if (number <= sn_hot_loaded) continue;
+        sn_hot_loaded = number;
+        sn_hot_request r;
+        r.number = number;
+        snprintf(r.flags, sizeof r.flags, "%s", flags + 1);
+        snprintf(r.path, sizeof r.path, "%s", path);
+        if (paused)
+        {
+            if (sn_hot_do(&r)) go_on = 1;
+        }
+        else if (sn_hot_queue_count > 0 || strpbrk(r.flags, "qfr")) sn_hot_wait(&r);
+        else if (strchr(r.flags, 'c')) sn_hot_report(number, "ok");
+        else sn_hot_take(number, path, 0);
+    }
+    fclose(f);
+    return go_on;
+}
+
+void sn_hot_point(void)
+{
+    if (sn_hot_state != 1) return;
+    sn_hot_points++;
+    sn_hot_read_list(0);
+}
+
+// ---- Starting, crashes and pauses ---------------------------------------------------------------
+
+static DWORD sn_hot_main_thread;
+static char sn_hot_crash_text[600];
+static DWORD sn_hot_crash_code;     // the exception's code, or 0 for a panic
+
+// The name of the function pc is in: the name the program or a patch defines nearest below it,
+// among the program's names and every copy of a function a patch brought, without snl_ and its
+// version; "" when none is near.
+static void sn_hot_place_name(uintptr_t pc, char *out, size_t size)
+{
+    const char *best = 0;
+    uintptr_t best_at = 0;
+    for (size_t i = 0; i < sn_hot_name_cap; i++)
+    {
+        const sn_hot_name *e = &sn_hot_names[i];
+        if (!e->name || (uintptr_t)e->at > pc || (uintptr_t)e->at < best_at) continue;
+        best = e->name;
+        best_at = (uintptr_t)e->at;
+    }
+    for (size_t i = 0; i < sn_hot_copy_count; i++)
+    {
+        uintptr_t at = (uintptr_t)sn_hot_copies[i].at;
+        if (at > pc || at < best_at) continue;
+        best = sn_hot_copies[i].name;
+        best_at = at;
+    }
+    out[0] = 0;
+    if (!best || pc - best_at > 1 << 20) return;
+    const char *name = best;
+    if (strncmp(name, "snl_", 4) == 0) name += 4;
+    snprintf(out, size, "%s", name);
+    char *v = strstr(out, "__v");
+    while (v && strstr(v + 1, "__v")) v = strstr(v + 1, "__v");
+    if (v) *v = 0;
+}
+
+// Points c at the C main's setjmp, as if it returned 1: the registers it saved come back and the
+// frames above it are left, as C has nothing to run on the way out.
+static void sn_hot_back_to_main(CONTEXT *c)
+{
+    const _JUMP_BUFFER *j = (const _JUMP_BUFFER *)sn_hot_crash_point;
+    c->Rbx = j->Rbx;
+    c->Rsp = j->Rsp;
+    c->Rbp = j->Rbp;
+    c->Rsi = j->Rsi;
+    c->Rdi = j->Rdi;
+    c->R12 = j->R12;
+    c->R13 = j->R13;
+    c->R14 = j->R14;
+    c->R15 = j->R15;
+    c->Rip = j->Rip;
+    c->Rax = 1;
+    c->MxCsr = j->MxCsr;
+    memcpy(&c->Xmm6, &j->Xmm6, 10 * sizeof(SETJMP_FLOAT128));
+}
+
+// A crash on the main thread in the program's own code, while main runs, goes back to the C main.
+static LONG CALLBACK sn_hot_exception(EXCEPTION_POINTERS *e)
+{
+    const char *what = 0;
+    switch (e->ExceptionRecord->ExceptionCode)
+    {
+    case EXCEPTION_ACCESS_VIOLATION: what = "an access violation"; break;
+    case EXCEPTION_INT_DIVIDE_BY_ZERO: what = "an integer division by zero"; break;
+    case EXCEPTION_INT_OVERFLOW: what = "an integer overflow"; break;
+    case EXCEPTION_ILLEGAL_INSTRUCTION: what = "a trap"; break;
+    case EXCEPTION_PRIV_INSTRUCTION: what = "a privileged instruction"; break;
+    case EXCEPTION_STACK_OVERFLOW: what = "a stack overflow"; break;
+    case EXCEPTION_ARRAY_BOUNDS_EXCEEDED: what = "an index out of bounds"; break;
+    default: return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (sn_hot_state != 1 || !sn_hot_guarded || sn_hot_busy || GetCurrentThreadId() != sn_hot_main_thread)
+        return EXCEPTION_CONTINUE_SEARCH;
+    uintptr_t pc = (uintptr_t)e->ContextRecord->Rip;
+    if (!sn_hot_in_code(pc)) return EXCEPTION_CONTINUE_SEARCH;
+    char place[256];
+    sn_hot_place_name(pc, place, sizeof place);
+    if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && e->ExceptionRecord->NumberParameters >= 2)
+        snprintf(sn_hot_crash_text, sizeof sn_hot_crash_text, "%s %s address 0x%llx%s%s", what,
+            e->ExceptionRecord->ExceptionInformation[0] == 1 ? "writing" : "reading",
+            (unsigned long long)e->ExceptionRecord->ExceptionInformation[1], place[0] ? " in " : "", place);
+    else
+        snprintf(sn_hot_crash_text, sizeof sn_hot_crash_text, "%s%s%s", what, place[0] ? " in " : "", place);
+    sn_hot_crash_code = e->ExceptionRecord->ExceptionCode;
+    sn_hot_back_to_main(e->ContextRecord);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+// A panic on the main thread while main runs goes back to the C main; elsewhere it ends the
+// program.
+void sn_hot_panicked(void)
+{
+    if (sn_hot_state != 1 || !sn_hot_guarded || sn_hot_busy || GetCurrentThreadId() != sn_hot_main_thread) return;
+    snprintf(sn_hot_crash_text, sizeof sn_hot_crash_text, "a panic");
+    sn_hot_crash_code = 0;
+    fflush(stderr);
+    CONTEXT c;
+    RtlCaptureContext(&c);
+    sn_hot_back_to_main(&c);
+    RtlRestoreContext(&c, 0);
+}
+
+// Handles the messages of the program's windows, so a paused game's window still answers.
+static void sn_hot_pump(void)
+{
+    static BOOL (WINAPI *peek)(MSG *, HWND, UINT, UINT, UINT);
+    static BOOL (WINAPI *translate)(const MSG *);
+    static LRESULT (WINAPI *dispatch)(const MSG *);
+    if (!peek)
+    {
+        HMODULE user = GetModuleHandleA("user32.dll");
+        if (!user) return;   // a program without windows
+        translate = (BOOL (WINAPI *)(const MSG *))(void *)GetProcAddress(user, "TranslateMessage");
+        dispatch = (LRESULT (WINAPI *)(const MSG *))(void *)GetProcAddress(user, "DispatchMessageW");
+        peek = (BOOL (WINAPI *)(MSG *, HWND, UINT, UINT, UINT))(void *)GetProcAddress(user, "PeekMessageW");
+        if (!translate || !dispatch) peek = 0;
+        if (!peek) return;
+    }
+    MSG m;
+    while (peek(&m, 0, 0, 0, PM_REMOVE))
+    {
+        translate(&m);
+        dispatch(&m);
+    }
+}
+
+// Called by the C main when main crashed or panicked: reports it, then waits until a change comes
+// in, a reset is asked for, or going on is (snailc hot resume). main then goes on at the loop it
+// was in, with the values it had.
+void sn_hot_crashed(void)
+{
+    sn_hot_guarded = 0;
+    if (sn_hot_crash_code == EXCEPTION_STACK_OVERFLOW) _resetstkoflw();
+    fflush(stdout);
+    fflush(stderr);
+    sn_hot_main_loop = sn_hot_main_now;
+    char text[700];
+    snprintf(text, sizeof text, "crash %s", sn_hot_crash_text);
+    FILE *f = fopen(sn_hot_log, "ab");
+    if (f)
+    {
+        fprintf(f, "%s\n", text);
+        fclose(f);
+    }
+    // What waited for the end of the frame comes in now.
+    sn_hot_settle();
+    for (;;)
+    {
+        sn_hot_pump();
+        if (sn_hot_read_list(1)) return;
+        Sleep(15);
+    }
+}
+
+// The watchdog: when new code keeps the main thread from every hot point for three seconds, as a
+// loop that never ends does, and the thread is in the program's own code, it is pointed back at the
+// C main as a crash would be, and the program pauses. Only the first few seconds after a patch are
+// watched, so a long job the program does later is left alone.
+static DWORD WINAPI sn_hot_watchdog(void *unused)
+{
+    (void)unused;
+    DWORD access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT;
+    HANDLE main = OpenThread(access, FALSE, sn_hot_main_thread);
+    if (!main) return 0;
+    long long seen = -1;
+    int still = 0;
+    for (;;)
+    {
+        Sleep(250);
+        long long now = sn_hot_points;
+        if (now != seen || !sn_hot_guarded || sn_hot_busy || now >= sn_hot_watch_until)
+        {
+            seen = now;
+            still = 0;
+            continue;
+        }
+        still += 250;
+        if (still < 3000 || SuspendThread(main) == (DWORD)-1) continue;
+        CONTEXT c;
+        memset(&c, 0, sizeof c);
+        c.ContextFlags = CONTEXT_FULL;
+        if (sn_hot_guarded && !sn_hot_busy && GetThreadContext(main, &c) && sn_hot_in_code((uintptr_t)c.Rip))
+        {
+            char place[256];
+            sn_hot_place_name((uintptr_t)c.Rip, place, sizeof place);
+            snprintf(sn_hot_crash_text, sizeof sn_hot_crash_text, "a loop that does not end%s%s: 3 s without a frame",
+                place[0] ? " in " : "", place);
+            sn_hot_crash_code = 0;
+            sn_hot_back_to_main(&c);
+            SetThreadContext(main, &c);
+            sn_hot_watch_until = 0;
+        }
+        ResumeThread(main);
+        still = 0;
+    }
+}
+
+// Called first in the C main, before the globals get their starting values. Under a session
+// (SNAIL_HOT names its folder) it reads the program's map, notes the roots with their starting
+// values, and takes crashes back to main; a program started without one takes no patches.
+void sn_hot_begin(void (*reinit)(void))
+{
+    sn_hot_reinit_fn = reinit;
+    sn_hot_main_thread = GetCurrentThreadId();
     sn_hot_state = 2;
     const char *dir = getenv("SNAIL_HOT");
     if (!dir || !*dir) return;
@@ -627,61 +1119,27 @@ static void sn_hot_start(void)
         sn_hot_report(0, error);
         return;
     }
+    // The build's own roots: its globals and main's locals (compiler/src/emit/hot_types.snail).
+    for (const sn_hot_root *r = sn_hot_base_roots; r->name; r++)
+        sn_hot_add_root(r, 0);
+    AddVectoredExceptionHandler(0, sn_hot_exception);
+    HANDLE watchdog = CreateThread(0, 64 * 1024, sn_hot_watchdog, 0, 0, 0);
+    if (watchdog) CloseHandle(watchdog);
     sn_hot_report(0, "ready");
     sn_hot_state = 1;
 }
 
-void sn_hot_point(void)
-{
-    if (sn_hot_state == 2) return;
-    if (sn_hot_state == 0)
-    {
-        sn_hot_start();
-        if (sn_hot_state != 1) return;
-    }
-    WIN32_FILE_ATTRIBUTE_DATA a;
-    if (!GetFileAttributesExA(sn_hot_list, GetFileExInfoStandard, &a)) return;
-    if (CompareFileTime(&a.ftLastWriteTime, &sn_hot_list_seen) == 0) return;
-    FILE *f = fopen(sn_hot_list, "rb");
-    if (!f) return;   // being written: read it again at the next hot point
-    sn_hot_list_seen = a.ftLastWriteTime;
-    // one line a patch: its number and its object file. A line without its end is still being
-    // written, so the list is read again at the next hot point.
-    char line[MAX_PATH + 32];
-    while (fgets(line, sizeof line, f))
-    {
-        char *end = line + strlen(line);
-        if (end == line || end[-1] != '\n')
-        {
-            memset(&sn_hot_list_seen, 0, sizeof sn_hot_list_seen);
-            break;
-        }
-        while (end > line && (end[-1] == '\n' || end[-1] == '\r')) *--end = 0;
-        char *space = strchr(line, ' ');
-        if (!space) continue;
-        int number = atoi(line);
-        if (number <= sn_hot_loaded) continue;
-        LARGE_INTEGER t0, t1, hz;
-        QueryPerformanceCounter(&t0);
-        sn_hot_result result;
-        char error[1024];
-        int ok = sn_hot_load(space + 1, &result, error, sizeof error);
-        QueryPerformanceCounter(&t1);
-        QueryPerformanceFrequency(&hz);
-        sn_hot_loaded = number;
-        char text[1100];
-        if (ok)
-            snprintf(text, sizeof text, "ok %.2f ms, %d replaced, %d new", (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)hz.QuadPart,
-                result.replaced, result.added);
-        else
-            snprintf(text, sizeof text, "error %s", error);
-        sn_hot_report(number, text);
-    }
-    fclose(f);
-}
-
 #else
 
+jmp_buf sn_hot_crash_point;
+volatile int sn_hot_guarded;
+int sn_hot_main_now;
 void sn_hot_point(void) {}
+void sn_hot_settle(void) {}
+void sn_hot_begin(void (*reinit)(void)) { (void)reinit; }
+void sn_hot_crashed(void) {}
+void sn_hot_panicked(void) {}
+void sn_hot_note_alloc(void *p, unsigned long long bytes) { (void)p; (void)bytes; }
+void sn_hot_note_free(void *p) { (void)p; }
 
 #endif

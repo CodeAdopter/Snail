@@ -85,6 +85,22 @@ struct HotVar
     name: str
     declared: str
 
+# The kinds of a hot build's roots (emit/hot_types.snail).
+const RootGlobal = 1
+const RootMainVar = 2
+const RootMainLet = 3
+const RootKept = 4         # a global marked @keep, which a reset leaves as it is
+
+# A root of a hot build: storage that lives as long as the program, a global or a local of main
+# kept outside its frame (emit/hot_main.snail), which the runtime moves to a new layout when its
+# type changes.
+struct HotRoot
+    name: str       # its C name
+    ty: *Ty
+    flag: str       # a local of main: the C name of the flag that says it has a value; else ""
+    kind: int
+    plain: bool     # a local of main declared without a value, which starts at its type's defaults
+
 # A C constant's name and the value Snail declares for it, checked with _Static_assert.
 struct ExternCheck
     name: str
@@ -160,6 +176,8 @@ struct Emitter
     hot_storage: Text
     hot_vars: [..]HotVar
     hot_setup: str
+    hot_global_inits: Map       # a global computed at startup: its C name -> its line of sn_init
+    hot_roots: [..]HotRoot      # main's locals kept outside its frame
     writing: *Instance          # the function whose body is being written; null between them
     split_thunks: Text          # thunks and trampolines, with external linkage
     split_prototypes: [..]str   # their prototypes, for the header
@@ -187,7 +205,7 @@ var em: Emitter
 const ZeroingNoteBytes: i64 = 256
 
 # A debug build's bounds check: the runtime's sn_check, but reporting the file and line.
-const DebugCheck = "#undef sn_check\nstatic i64 sn_check_failed_at(i64 index, i64 length, const char *file, int line)\n{{\n    fflush(stdout);\n    fprintf(stderr, \"panic: index %lld out of range 0..%lld at %s:%d\\n\", (long long)index, (long long)length, file, line);\n    exit(1);\n}\n#define sn_check(i, n) ({{ i64 sn_i_ = (i64)(i); i64 sn_n_ = (i64)(n); (u64)sn_i_ < (u64)sn_n_ ? sn_i_ : sn_check_failed_at(sn_i_, sn_n_, __FILE__, __LINE__); })\nstatic void *sn_misaligned_at(u64 address, i64 bytes, const char *file, int line)\n{{\n    fflush(stdout);\n    fprintf(stderr, \"panic: address 0x%llx is not aligned to %lld bytes at %s:%d\\n\", (unsigned long long)address, (long long)bytes, file, line);\n    exit(1);\n}\n#define sn_check_aligned(p, bytes) ({{ void *sn_p_ = (void *)(p); ((u64)sn_p_ & (u64)((bytes) - 1)) == 0 ? sn_p_ : sn_misaligned_at((u64)sn_p_, (bytes), __FILE__, __LINE__); })"
+const DebugCheck = "#undef sn_check\nstatic i64 sn_check_failed_at(i64 index, i64 length, const char *file, int line)\n{{\n    fflush(stdout);\n    fprintf(stderr, \"panic: index %lld out of range 0..%lld at %s:%d\\n\", (long long)index, (long long)length, file, line);\n    SN_PANICKED();\n    exit(1);\n}\n#define sn_check(i, n) ({{ i64 sn_i_ = (i64)(i); i64 sn_n_ = (i64)(n); (u64)sn_i_ < (u64)sn_n_ ? sn_i_ : sn_check_failed_at(sn_i_, sn_n_, __FILE__, __LINE__); })\nstatic void *sn_misaligned_at(u64 address, i64 bytes, const char *file, int line)\n{{\n    fflush(stdout);\n    fprintf(stderr, \"panic: address 0x%llx is not aligned to %lld bytes at %s:%d\\n\", (unsigned long long)address, (long long)bytes, file, line);\n    SN_PANICKED();\n    exit(1);\n}\n#define sn_check_aligned(p, bytes) ({{ void *sn_p_ = (void *)(p); ((u64)sn_p_ & (u64)((bytes) - 1)) == 0 ? sn_p_ : sn_misaligned_at((u64)sn_p_, (bytes), __FILE__, __LINE__); })"
 
 fn new_env() -> *Env
     return take(sizeof(Env)) as *Env
@@ -216,6 +234,10 @@ fn sync_line()
     em.presumed_line = em.snail_pos.line
 
 fn emit_program(runtime: str, list_runtime: str, simd_runtime: str) -> str
+    # A hot build's C names say what they name (emit/hot_names.snail), settled before any C is
+    # written.
+    if em.hot
+        version_hot_names()
     var none: []Value
     var main: *FnSym = null
     var main_instance: *Instance = null
@@ -236,6 +258,16 @@ fn emit_program(runtime: str, list_runtime: str, simd_runtime: str) -> str
         if c.is_aggregate or c.is_array
             need_type(c.ty)
 
+    # A hot build names its struct and array constants after their initializers, so it writes them
+    # before the globals' initializers, which may name them.
+    var aggregate_inits: [..]str
+    var array_inits: [..]str
+    if em.hot
+        em.fn_sym = null
+        em.env = new_env()
+        const_inits(&aggregate_inits, &array_inits)
+        version_hot_consts(&aggregate_inits, &array_inits)
+
     # Global initializers that are not constant run at startup in sn_init, before the init blocks.
     # A global without an initializer whose type has field defaults starts at its default value:
     # through a static initializer, or for an array, a fill loop that runs before the other
@@ -250,9 +282,7 @@ fn emit_program(runtime: str, list_runtime: str, simd_runtime: str) -> str
             let fill = default_fill(g.cname, g.ty)
             if not is_null(fill)
                 if g.is_tuned: fail(g.decl.pos, TunedStart)
-                global_inits.add("    ")
-                global_inits.add(fill)
-                global_inits.ch('\n')
+                add_global_init(&global_inits, g, cat3("    ", fill, "\n"))
                 continue
         let start = default_init(g.ty)
         if not is_null(start)
@@ -265,21 +295,13 @@ fn emit_program(runtime: str, list_runtime: str, simd_runtime: str) -> str
         em.env = new_env()
         # C cannot assign an array, so an array computed at startup is copied in with memcpy.
         if g.ty.kind == KArray
-            global_inits.add(cat7("    memcpy(", g.cname, ", ", em_expr(g.decl.init, g.ty),
+            add_global_init(&global_inits, g, cat7("    memcpy(", g.cname, ", ", em_expr(g.decl.init, g.ty),
                 ", sizeof(", g.cname, "));\n"))
             continue
-        global_inits.add(cat5("    ", g.cname, " = ", em_expr(g.decl.init, g.ty), ";\n"))
+        add_global_init(&global_inits, g, cat5("    ", g.cname, " = ", em_expr(g.decl.init, g.ty), ";\n"))
 
-    # Struct and array constant initializers are built before the bodies are emitted, so the
-    # functions they name are queued for emission too.
-    var aggregate_inits: [..]str
-    for c in ck.const_order
-        if c.is_aggregate
-            aggregate_inits.push(static_init(c.decl.value, c.ty))
-    var array_inits: [..]str
-    for c in ck.const_order
-        if c.is_array
-            array_inits.push(static_init(c.decl.value, c.ty))
+    if not em.hot
+        const_inits(&aggregate_inits, &array_inits)
 
     # Emitting a body may require more instances, which join the queue.
     while em.pending_head < em.pending.len
@@ -420,6 +442,24 @@ fn emit_program(runtime: str, list_runtime: str, simd_runtime: str) -> str
         call_main, "\n}\n"))
     global_inits.free_all()
     return output.view()
+
+# Struct and array constant initializers are built before the bodies are emitted, so the
+# functions they name are queued for emission too.
+fn const_inits(aggregate_inits: *[..]str, array_inits: *[..]str)
+    for c in ck.const_order
+        if c.is_aggregate
+            aggregate_inits.push(static_init(c.decl.value, c.ty))
+    for c in ck.const_order
+        if c.is_array
+            array_inits.push(static_init(c.decl.value, c.ty))
+
+# Adds the line of sn_init that computes g's starting value. A hot build also keeps it by name, so a
+# patch can run it for a global the running program does not have yet (driver/hot_patch.snail).
+fn add_global_init(global_inits: *Text, g: *GlobalSym, text: str)
+    global_inits.add(text)
+    if em.hot
+        let (s, _) = em.hot_global_inits.put(g.cname)
+        s.text = text
 
 # Writes one line of C at the current indentation, after a #line directive when needed.
 fn line(text: str)

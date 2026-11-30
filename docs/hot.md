@@ -3,7 +3,9 @@
 A hot build is a debug build that takes changes to its code while it runs. The goal is a window
 that stays open while you, or an AI, write the game into it. "Make a square" puts a square on the
 screen, and "make it shoot on click" makes it shoot, without the window ever being built again,
-fast enough to feel immediate. That holds for a 40k-line game and a 400k-line one alike.
+fast enough to feel immediate. That holds for a 40k-line game and a 400k-line one alike, and for
+every kind of change a game goes through as it grows: new functions, new fields, new parameters,
+new enum members, new constants, and the crashes in between.
 
 This page describes what exists, how it works, what comes next and the ideas kept for later.
 
@@ -21,22 +23,56 @@ changes, as [tooling.md](tooling.md) shows from the outside. The parts:
   function's C with what the program runs (`driver/hot_index.snail`). The functions that changed
   become one object file, which the program loads at its next hot point. The new declarations and
   data they need go in with them: new functions, types, globals and strings, and the library
-  functions used for the first time (`driver/hot_decls.snail`). A change to what the running
-  program already has, such as a struct's fields or a function's parameters, builds the program
-  again and starts it over.
+  functions used for the first time (`driver/hot_decls.snail`). A global computed as the program
+  starts that a change adds is computed when the change arrives.
+- **Names that say what they name** (`emit/hot_names.snail`). In a hot build each C name of a type,
+  function, global or constant ends in a hash of what it is: a struct's fields, a function's
+  signature, a global's type, a constant's value. A changed struct or signature is then a new name
+  beside the old one, never a redefinition, so the patch adds it and the code that uses it moves to
+  it. The old copy of a function keeps its own callers' arguments.
+- **Values move to a new layout** (`emit/hot_types.snail`, `runtime/snail_hot_move.c`). A change
+  to a struct's fields or an enum's members waits for the end of a frame, between two calls of
+  `main`, when no Snail code runs. Then every value of the struct moves to the new layout, matched
+  field by field by name, in the globals and `main`'s variables that hold it and in the lists,
+  arrays, structs and objects they reach. Pointers into what moved, `&shot.pos` included, point to
+  the new places.
 - **`main` goes on where it was** (`emit/hot_main.snail`). A lib/game program is `main`: its
   locals, then `while win.frame()`. In a hot build those locals live outside `main`'s stack frame,
   and when a patch replaces `main` its loop returns at its head and the new `main` is entered at
   the same loop. The locals it finds keep their values, and new ones run their declarations. Code
   before the loop does not run again, and neither does a `var`'s changed declaration, so its value
-  stays. A `let` written differently is a new local and runs again. The session notes what waits
-  for a restart.
+  stays. A `let` written differently in Snail is a new local and runs again. The session notes
+  what waits for a reset.
+- **Crashes pause** (`runtime/snail_hot.c`). A panic, an access violation, a division by zero or
+  a stack overflow in `main`'s code goes back to the C main instead of ending the program, which
+  waits there with its window and its state, its messages still handled. The session prints
+  `Paused` and what happened, such as "an access violation reading address 0x0 in update". The next
+  change that comes in lets it go on at the loop it was in. New code that keeps the game from its
+  next frame for three seconds, as a loop that never ends does, is paused the same way by a
+  watchdog, which watches the first seconds after each change.
+- **A reset in the same window.** `snailc hot reset` starts the program over in the same process:
+  every global and `main` variable goes back to its starting value, as the newest code gives it,
+  and `main` runs from the top. lib/game keeps its window, and lib/engine its window, GPU device
+  and sound output, so the game draws again at once. A global or a struct marked `@keep` is left as
+  it is. A change whose values cannot move for certain comes in with a reset too.
+- **Commands for an agent** (`driver/hot_command.snail`). `snailc hot wait` waits until the session
+  has taken every change saved so far and prints what it said about the last one, with the
+  compile's errors and a crash that followed within a few frames; it exits 1 after an error or a
+  crash. `snailc hot reset`, `snailc hot resume` and `snailc hot status` do what they say. They talk
+  to the session through files in its folder (`driver/hot_files.snail`).
 
-That makes the loop work from an empty window: "make a square", then "make it shoot on click".
-Each change, such as a new struct and a list of shots in `main`, a new function, or a first call
-to `win.circle`, is running in the window about 90 ms after the save, and the window never closes.
-On the survivors example, a saved change to one function takes 77 to 139 ms. That time is mostly
-the second `snailc` and clang starting, plus waiting for the next frame.
+That makes the loop work from an empty window: "make a square", then "make it shoot on click",
+then "give the shots a lifetime". Each change, such as a new struct and a list of shots in `main`,
+a new field on it, a new function, or a first call to `win.circle`, is running in the window about
+90 ms after the save, and the window never closes. On the survivors example, a saved change to one
+function takes 77 to 139 ms. That time is mostly the second `snailc` and clang starting, plus
+waiting for the next frame. On Shape TD, a lib/engine game of 28k lines, a change to one function
+takes about 200 ms, and a new field on its `Game` struct, which 825 functions use, 800 ms, with
+the game's state moved to the new layout.
+
+The only changes that start a new process are those the program cannot take: a crash outside
+`main`'s frame loop, or a patch the runtime cannot load, such as one that needs a C library the
+program did not link.
 
 ## How it works
 
@@ -62,8 +98,43 @@ the second `snailc` and clang starting, plus waiting for the next frame.
 - **Globals stay where they are.** A global a patch defines that the program or an earlier patch
   has already is bound to that one, so a value is never split between two copies.
 - **What changed, by name.** The header and data file are compared one top-level C declaration at
-  a time, each named by what it declares: a struct's fields, a function's parameters and a
-  global's type are recognized as changes, and anything new as an addition.
+  a time, each named by what it declares. Since a name holds a hash of what it names, almost every
+  change is an addition: only a change to the C headers the program includes is not.
+- **A description of the data.** A hot build lists its roots, every global and every local of
+  `main`, with their addresses and types, and describes each type they reach: its size and kind,
+  its fields with their names, offsets and types, an enum's members, and a struct's field defaults.
+  A patch lists the roots it adds. A new root whose name before its version is an old root's takes
+  the old one's value: fields by name, numbers converted, an enum's value by member, new fields at
+  their defaults.
+- **Where each object begins.** In a hot build `sn_alloc`, which `new`, `alloc` and lists use,
+  tells the runtime the address and size of every block. A list of a changed struct gets new items;
+  an object reached through a pointer moves with its whole block; then every pointer the program's
+  data holds into what moved is pointed at the new place, through the types that did not change as
+  well. Old memory is never freed.
+- **Certain or not at all.** The move is worked out in new memory first. Anything it cannot account
+  for, such as a pointer to a changed struct into memory no block holds, a union holding a changed
+  type, or an enum member that is gone while a value holds it, refuses the move with the reason
+  before anything changes. The session then puts the change in without moving values and resets
+  the program.
+- **Back to the C main.** The C main of a hot build calls `main` after a `setjmp`. A vectored
+  exception handler takes a crash on the main thread, in the program's or a patch's code while
+  `main` runs, and points the thread at the `setjmp` with the registers it saved; a panic does the
+  same with `RtlRestoreContext`. Nothing is unwound, as C has nothing to run on the way out. The C
+  main then reports the crash and waits, handling the windows' messages, until a patch, a reset or
+  a request to go on arrives. A crash on another thread, or in a DLL's code, ends the program as
+  before, and the session starts it again. The watchdog, a thread of the runtime, counts hot points;
+  when none came for three seconds within the first 600 after a patch, it suspends the main thread,
+  and if that is in the program's own code, it points it at the `setjmp` the same way.
+- **Starting values for a reset.** The runtime copies each root's starting value as the program
+  starts and as each patch adds roots, and takes a global's new starting value from the patch that
+  gives it one. A reset copies those back, except into what `@keep` marks, and runs the newest
+  patch's `sn_hot_reinit`, which computes the starting values computed as the program starts. A
+  `main` variable declared without a value takes its type's defaults and keeps its `@keep` parts
+  without running its declaration again, which is how `var app: App` keeps its GPU device.
+- **New C headers.** When the C headers the program includes change, the patch compiles against a
+  new precompiled header made from the whole new shared header, and so do the patches after it.
+  Every program name in it holds a hash of what it names, so what it shares with the running
+  program is the same.
 
 Measured on Slime Slash (431k lines, 3,019 files):
 - One function compiles against the build's 22 MB precompiled header in 38 ms.
@@ -78,39 +149,37 @@ while a frame in flight still uses them. Here:
 - **No half-written code.** The jump is in place before the one 2-byte write that enables it, and
   other threads are suspended meanwhile.
 - **No layout mismatch.** snailc compiles the whole program, so it knows every struct layout,
-  signature, global type and closure layout before and after a change. A change that live data or
-  a running frame could see is not patched; the program restarts instead.
+  signature, global type and closure layout before and after a change. Code written for a layout
+  only meets data in that layout: a changed type is a new C type, the data moves to it between
+  frames, and a move that is not certain is not made.
 - **No GPU object freed while in use.** Code patches touch no GPU objects. The engine's shader
   reload already works between frames: it waits for the GPU and swaps each pipeline in place.
 
 What cannot be guaranteed is meaning: new code meeting state the old code made. Code that already
-ran, such as setup, does not run again, so a patch to it shows only after a restart. The session
-says so.
+ran, such as setup, does not run again, so a change to it shows after a reset. The session says
+so. A reset leaves open what the old state opened, such as a file or a database, and other threads
+the program started go on running; a program keeps such things in a `@keep` global.
 
 ## Next
 
-1. **Commands for an AI.** `snailc hot wait` blocks until the last edit is in and gives "patched
-   `Game.frame` in 84 ms" or the errors with their lines. `snailc hot do "wait 1" "shot name"` drives
-   the engine's remote (lib/engine/platform/remote) and gives its replies and screenshot paths. A
-   starter for "open a hot window of an empty scene" comes with them.
-2. **Fields added to structs without a restart.** Values of a changed struct in `main`'s locals,
-   globals and lists are moved to the new layout field by field. Anything it cannot account for
-   for certain means a restart instead of a guess.
-3. **Large programs at the speed of small ones.** A compile server stays running with the program
+1. **Driving the game from outside.** `snailc hot do "wait 1" "shot name"` drives the engine's
+   remote (lib/engine/platform/remote) and gives its replies and screenshot paths, and a starter
+   opens a hot window of an empty scene.
+2. **Large programs at the speed of small ones.** A compile server stays running with the program
    checked. On a change it parses the changed files again, and when only function bodies changed
    it checks and emits just those. It records which functions folded which constant, one-line
    function, inline expansion or field default, so a tweak reaches exactly its users. After each
    fast patch a fresh full compile runs behind it. That compile patches anything the fast path
    missed, a second later, and becomes the next server. The estimate is about 90 ms from save to
    screen at any size.
-4. **Checkpoints.** A key or a command saves the whole state of the running game, and restoring it
-   later runs the newest code: the same moment, new code. In a hot build, memory from `sn_alloc`
-   comes from one reserved range, globals live in one section, and `main`'s locals are fixed, so a
-   checkpoint is a copy of those and every pointer stays valid. In loop mode, after each patch the
-   checkpoint comes back and the engine replays the input recorded since it.
-5. **A crash shield.** A panic in patched code pauses the game instead of ending the session. Fix
-   the code, and it goes on.
-6. **Linux**, with ELF objects, `mprotect` and inotify.
+3. **Checkpoints.** A key or a command saves the whole state of the running game, and restoring it
+   later runs the newest code: the same moment, new code. The roots, their types and the blocks of
+   `sn_alloc` are already described for moving values; a checkpoint copies what they reach. In loop
+   mode, after each patch the checkpoint comes back and the engine replays the input recorded
+   since it.
+4. **Resources through a reset.** Functions a library marks to run before a reset, closing what the
+   old state opened.
+5. **Linux**, with ELF objects, `mprotect`, signals and inotify.
 
 ## Later
 

@@ -66,6 +66,7 @@ static __attribute__((unused)) i64 sn_list_empty(void)
 {
     fflush(stdout);
     fprintf(stderr, "panic: pop from an empty list\n");
+    SN_PANICKED();
     exit(1);
 }
 

@@ -188,6 +188,16 @@ __attribute__((format(printf, 1, 2))) static void sn_print(const char *format, .
     fflush(stdout);
 }
 
+// A panic in a running hot build goes back to main's frame loop, where the program waits for the
+// code to be fixed, instead of ending (runtime/snail_hot.c). sn_hot_panicked returns when it
+// cannot, and the program then ends as any other does.
+#ifdef SN_HOT
+void sn_hot_panicked(void);
+#define SN_PANICKED() sn_hot_panicked()
+#else
+#define SN_PANICKED() ((void)0)
+#endif
+
 // sn_exit and sn_panic flush stdout first, so output printed before a panic precedes its message
 // on stderr. noreturn and cold keep the failure path out of the caller's hot code.
 __attribute__((noreturn, cold)) static void sn_exit(int code)
@@ -200,6 +210,7 @@ __attribute__((noreturn, cold)) static void sn_panic(str message)
 {
     fflush(stdout);
     fprintf(stderr, "panic: %.*s\n", (int)message.len, (const char *)message.ptr);
+    SN_PANICKED();
     exit(1);
 }
 
@@ -209,6 +220,7 @@ __attribute__((noreturn, cold)) static void sn_panic_at(str where, str message)
     fflush(stdout);
     fprintf(stderr, "panic: %.*s: %.*s\n", (int)where.len, (const char *)where.ptr, (int)message.len,
         (const char *)message.ptr);
+    SN_PANICKED();
     exit(1);
 }
 
@@ -242,6 +254,7 @@ static i64 sn_check_failed(i64 index, i64 length)
 {
     fflush(stdout);
     fprintf(stderr, "panic: index %lld out of range 0..%lld\n", (long long)index, (long long)length);
+    SN_PANICKED();
     exit(1);
 }
 
@@ -464,6 +477,13 @@ static f64 sn_now_ms(void) { return (f64)sn_now_ns() / 1e6; }
 
 // ---- Memory ------------------------------------------------------------------------------------
 
+#ifdef SN_HOT
+// A hot build's runtime knows where each block begins and how large it is, to move the values in
+// it when their struct changes (runtime/snail_hot_move.c).
+void sn_hot_note_alloc(void *p, unsigned long long bytes);
+void sn_hot_note_free(void *p);
+#endif
+
 // alloc(): zeroed memory aligned to a 64-byte cache line. The size is rounded up to a multiple of
 // 64, at least 64, because aligned_alloc requires a multiple of the alignment. Panics when out of
 // memory. Release with sn_free, since Windows memory from _aligned_malloc needs _aligned_free.
@@ -483,11 +503,17 @@ static void *sn_alloc(u64 bytes)
     }
     memset(p, 0, size);
     sn_poison((u8 *)p + bytes, size - bytes);
+#ifdef SN_HOT
+    sn_hot_note_alloc(p, bytes);
+#endif
     return p;
 }
 
 static void sn_free(void *p)
 {
+#ifdef SN_HOT
+    sn_hot_note_free(p);
+#endif
 #ifdef _WIN32
     _aligned_free(p);
 #else
@@ -838,13 +864,345 @@ static void sn_lock(i32 *lock)
 
 static void sn_unlock(i32 *lock) { __atomic_store_n(lock, 0, __ATOMIC_RELEASE); }
 
+// ---- Crash reports -----------------------------------------------------------------------------
+
+// A crash (an access violation or segmentation fault, a stack overflow, an integer division by
+// zero, an illegal instruction) prints what happened and the stack as offsets in each module to
+// standard error, writes the same report to crash-<date>-<time>.txt beside the executable (and a
+// minidump beside it on Windows), then ends the program as the crash would have, with the same
+// exit code. The program holds no symbols, so this costs nothing until a crash: snailc run and
+// snailc test, and snailc crash for a saved report, turn the offsets into Snail files and lines
+// from the build's debug information (compiler/src/driver/crash_reports.snail). A hot build
+// handles its own crashes (runtime/snail_hot.c), and a sanitizer of --check reports them itself.
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define SN_SANITIZED 1
+#endif
+#endif
+#if !defined(SN_HOT) && !defined(SN_SANITIZED)
+#define SN_CRASH_REPORTS 1
+#endif
+
+#ifdef SN_CRASH_REPORTS
+#include <time.h>
+
+// The report is built in static memory, since the heap may be what failed.
+static char sn_crash_text[16384];
+static int sn_crash_len;
+
+__attribute__((format(printf, 1, 2))) static void sn_crash_add(const char *format, ...)
+{
+    if (sn_crash_len >= (int)sizeof sn_crash_text - 1) return;
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(sn_crash_text + sn_crash_len, sizeof sn_crash_text - (size_t)sn_crash_len, format, args);
+    va_end(args);
+    if (n > 0) sn_crash_len += n;
+    if (sn_crash_len > (int)sizeof sn_crash_text - 1) sn_crash_len = (int)sizeof sn_crash_text - 1;
+}
+
+// The report's file name, "crash-20261130-151202", from the time in seconds (UTC), computed by hand:
+// the C library's time functions are not safe in a signal handler.
+static void sn_crash_name(char *out, size_t size, long long seconds)
+{
+    long long days = seconds / 86400 + 719468, rest = seconds % 86400;
+    long long era = days / 146097, day_of_era = days - era * 146097;
+    long long year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+    long long day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    long long m5 = (5 * day_of_year + 2) / 153, day = day_of_year - (153 * m5 + 2) / 5 + 1;
+    long long month = m5 < 10 ? m5 + 3 : m5 - 9, year = year_of_era + era * 400 + (month <= 2);
+    snprintf(out, size, "crash-%04lld%02lld%02lld-%02lld%02lld%02lld", year, month, day, rest / 3600, rest / 60 % 60,
+        rest % 60);
+}
+
+// The report's path without its extension: beside the executable, whose path is exe.
+static void sn_crash_base(char *out, size_t size, const char *exe)
+{
+    const char *end = exe;
+    for (const char *p = exe; *p; p++)
+        if (*p == '/' || *p == '\\') end = p + 1;
+    char name[64];
+    sn_crash_name(name, sizeof name, (long long)time(0));
+    snprintf(out, size, "%.*s%s", (int)(end - exe), exe, name);
+}
+#endif
+
+#if defined(SN_CRASH_REPORTS) && defined(_WIN32)
+// EXCEPTION_RECORD and EXCEPTION_POINTERS, declared by hand like the other Win32 types here.
+typedef struct sn_exception_record
+{
+    unsigned long code;
+    unsigned long flags;
+    struct sn_exception_record *next;
+    void *address;
+    unsigned long parameter_count;
+    unsigned long long parameters[15];
+} sn_exception_record;
+typedef struct { sn_exception_record *record; void *context; } sn_exception_pointers;
+
+// MINIDUMP_EXCEPTION_INFORMATION, which dbghelp.h packs to 4 bytes.
+#pragma pack(push, 4)
+typedef struct { unsigned long thread; sn_exception_pointers *pointers; int client_pointers; } sn_minidump_exception;
+#pragma pack(pop)
+typedef int (__stdcall *sn_minidump_writer)(void *process, unsigned long process_id, void *file, int type,
+    sn_minidump_exception *exception, void *user_streams, void *callback);
+
+#ifndef SN_WINDOWS_H
+__declspec(dllimport) void *__stdcall SetUnhandledExceptionFilter(void *filter);
+__declspec(dllimport) unsigned short __stdcall RtlCaptureStackBackTrace(unsigned long skip, unsigned long count,
+    void **trace, unsigned long *hash);
+__declspec(dllimport) void *__stdcall RtlPcToFileHeader(void *pc, void **base);
+__declspec(dllimport) unsigned long __stdcall GetModuleFileNameA(void *module, char *name, unsigned long size);
+__declspec(dllimport) int __stdcall SetThreadStackGuarantee(unsigned long *size);
+__declspec(dllimport) void *__stdcall LoadLibraryA(const char *name);
+__declspec(dllimport) void *__stdcall GetProcAddress(void *module, const char *name);
+__declspec(dllimport) void *__stdcall CreateFileA(const char *name, unsigned long access, unsigned long share,
+    void *security, unsigned long disposition, unsigned long flags, void *template_file);
+__declspec(dllimport) unsigned long __stdcall GetCurrentProcessId(void);
+__declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void);
+#endif
+
+static const char *sn_crash_kind(unsigned long code)
+{
+    switch (code)
+    {
+    case 0xC00000FD: return "stack overflow";
+    case 0xC0000094: return "integer division by zero";
+    case 0xC0000095: return "integer overflow";
+    case 0xC000001D: return "illegal instruction";
+    case 0xC0000096: return "privileged instruction";
+    case 0x80000002: return "misaligned data access";
+    case 0xC000008C: return "array bounds exceeded";
+    case 0xC000008E: case 0xC0000090: case 0xC0000091: case 0xC0000093: return "floating-point error";
+    default: return "unhandled exception";
+    }
+}
+
+// Writes the minidump that a debugger opens with the program's PDB. dbghelp is loaded only now,
+// so a program that never crashes never loads it.
+static void sn_crash_dump(const char *path, sn_exception_pointers *pointers)
+{
+    void *dbghelp = LoadLibraryA("dbghelp.dll");
+    if (!dbghelp) return;
+    sn_minidump_writer write_dump = (sn_minidump_writer)GetProcAddress(dbghelp, "MiniDumpWriteDump");
+    if (!write_dump) return;
+    // GENERIC_WRITE, no sharing, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL.
+    void *file = CreateFileA(path, 0x40000000, 0, 0, 2, 0x80, 0);
+    if (file == (void *)(long long)-1) return;
+    sn_minidump_exception exception = { GetCurrentThreadId(), pointers, 0 };
+    write_dump(GetCurrentProcess(), GetCurrentProcessId(), file, 0, &exception, 0, 0);
+    CloseHandle(file);
+}
+
+static long __stdcall sn_crash_filter(sn_exception_pointers *pointers)
+{
+    // A crash while reporting one is left to Windows.
+    static long reporting;
+    if (__atomic_exchange_n(&reporting, 1, __ATOMIC_SEQ_CST)) return 0;
+    sn_exception_record *r = pointers->record;
+    fflush(stdout);
+    if (r->code == 0xC0000005 && r->parameter_count >= 2)
+    {
+        const char *access = r->parameters[0] == 1 ? "writing" : r->parameters[0] == 8 ? "executing" : "reading";
+        sn_crash_add("crash: access violation %s address 0x%llx (exception 0xC0000005)\n", access, r->parameters[1]);
+    }
+    else
+        sn_crash_add("crash: %s (exception 0x%08lX)\n", sn_crash_kind(r->code), r->code);
+
+    // The walk starts in this filter and passes through the exception dispatch, so the program's
+    // frames start at the faulting instruction.
+    void *frames[64];
+    int count = RtlCaptureStackBackTrace(0, 64, frames, 0);
+    int first = 0;
+    for (int i = 0; i < count; i++)
+        if (frames[i] == r->address)
+        {
+            first = i;
+            break;
+        }
+    for (int i = first; i < count; i++)
+    {
+        void *base = 0;
+        RtlPcToFileHeader(frames[i], &base);
+        char module[520] = "?";
+        if (base) GetModuleFileNameA(base, module, sizeof module);
+        sn_crash_add("    0x%llx %s\n", (unsigned long long)((char *)frames[i] - (char *)base), module);
+    }
+
+    char exe[520], path[600];
+    GetModuleFileNameA(0, exe, sizeof exe);
+    sn_crash_base(path, sizeof path - 8, exe);
+    size_t base_length = strlen(path);
+    strcpy(path + base_length, ".txt");
+    FILE *file = fopen(path, "wb");
+    if (file)
+    {
+        fwrite(sn_crash_text, 1, (size_t)sn_crash_len, file);
+        fclose(file);
+        sn_crash_add("report: %s\n", path);
+    }
+    fwrite(sn_crash_text, 1, (size_t)sn_crash_len, stderr);
+    fflush(stderr);
+    strcpy(path + base_length, ".dmp");
+    sn_crash_dump(path, pointers);
+    // EXCEPTION_EXECUTE_HANDLER: the program ends with the exception's code.
+    return 1;
+}
+
+static void sn_crash_install(void)
+{
+    // Room for the filter to run after a stack overflow has used up the stack.
+    unsigned long reserve = 32768;
+    SetThreadStackGuarantee(&reserve);
+#ifdef SN_WINDOWS_H
+    SetUnhandledExceptionFilter((LPTOP_LEVEL_EXCEPTION_FILTER)(void *)sn_crash_filter);
+#else
+    SetUnhandledExceptionFilter((void *)sn_crash_filter);
+#endif
+}
+#elif defined(SN_CRASH_REPORTS)
+#include <signal.h>
+#include <fcntl.h>
+#if defined(__GLIBC__)
+#include <execinfo.h>
+#define SN_BACKTRACE 1
+#endif
+
+// The stack a crash report is written on, so a stack overflow can still be reported.
+static char sn_crash_stack[65536];
+static char sn_crash_maps[65536];
+
+// The load address of the module holding address, and its path, from /proc/self/maps: the start
+// of the first mapping of that file. Only read and open, which are safe in a signal handler.
+static unsigned long long sn_crash_module(unsigned long long address, char *path, size_t size)
+{
+    int fd = open("/proc/self/maps", O_RDONLY);
+    if (fd < 0) return 0;
+    int length = 0, n;
+    while (length < (int)sizeof sn_crash_maps - 1 && (n = (int)read(fd, sn_crash_maps + length,
+        sizeof sn_crash_maps - 1 - (size_t)length)) > 0)
+        length += n;
+    close(fd);
+    sn_crash_maps[length] = 0;
+    // One line per mapping: "start-end perms offset device inode path".
+    for (int i = 0; i < length; i++)
+        if (sn_crash_maps[i] == '\n') sn_crash_maps[i] = 0;
+    path[0] = '?';
+    path[1] = 0;
+    int found = 0;
+    for (char *line = sn_crash_maps; line < sn_crash_maps + length; line += strlen(line) + 1)
+    {
+        char *dash = strchr(line, '-');
+        char *file = strchr(line, '/');
+        if (!dash || !file) continue;
+        unsigned long long start = strtoull(line, 0, 16), end = strtoull(dash + 1, 0, 16);
+        if (address >= start && address < end)
+        {
+            snprintf(path, size, "%s", file);
+            found = 1;
+            break;
+        }
+    }
+    if (!found) return 0;
+    // The maps are in address order, so the file's first mapping is its load address.
+    for (char *line = sn_crash_maps; line < sn_crash_maps + length; line += strlen(line) + 1)
+    {
+        char *file = strchr(line, '/');
+        if (file && strcmp(file, path) == 0) return strtoull(line, 0, 16);
+    }
+    return 0;
+}
+
+static void sn_crash_signal(int signal_number, siginfo_t *info, void *context)
+{
+    (void)context;
+    const char *what = signal_number == SIGSEGV ? "segmentation fault" : signal_number == SIGBUS ? "bus error"
+        : signal_number == SIGILL ? "illegal instruction"
+        : info->si_code == FPE_INTDIV ? "integer division by zero" : "arithmetic error";
+    if (signal_number == SIGSEGV || signal_number == SIGBUS)
+        sn_crash_add("crash: %s at address %p (signal %d)\n", what, info->si_addr, signal_number);
+    else
+        sn_crash_add("crash: %s (signal %d)\n", what, signal_number);
+#ifdef SN_BACKTRACE
+    // The walk starts in this handler and passes through the signal frame; the program's frames
+    // start at the faulting instruction.
+    void *frames[64];
+    int count = backtrace(frames, 64);
+    int first = 0;
+#if defined(__x86_64__)
+    unsigned long long pc = (unsigned long long)((ucontext_t *)context)->uc_mcontext.gregs[16];
+    for (int i = 0; i < count; i++)
+        if ((unsigned long long)frames[i] == pc)
+        {
+            first = i;
+            break;
+        }
+#endif
+    for (int i = first; i < count; i++)
+    {
+        char module[512];
+        unsigned long long base = sn_crash_module((unsigned long long)frames[i], module, sizeof module);
+        sn_crash_add("    0x%llx %s\n", (unsigned long long)frames[i] - base, module);
+    }
+#endif
+    char exe[512], path[600];
+    long n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n > 0)
+    {
+        exe[n] = 0;
+        sn_crash_base(path, sizeof path - 8, exe);
+        strcat(path, ".txt");
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0)
+        {
+            if (write(fd, sn_crash_text, (size_t)sn_crash_len) < 0) {}
+            close(fd);
+            sn_crash_add("report: %s\n", path);
+        }
+    }
+    if (write(2, sn_crash_text, (size_t)sn_crash_len) < 0) {}
+    // SA_RESETHAND restored the default action, so the faulting instruction runs again and ends
+    // the program with the signal.
+}
+
+static void sn_crash_install(void)
+{
+    stack_t alternate = { 0 };
+    alternate.ss_sp = sn_crash_stack;
+    alternate.ss_size = sizeof sn_crash_stack;
+    sigaltstack(&alternate, 0);
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_sigaction = sn_crash_signal;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
+    sigemptyset(&action.sa_mask);
+    int signals[] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL };
+    for (int i = 0; i < 4; i++)
+        sigaction(signals[i], &action, 0);
+}
+#else
+static void sn_crash_install(void) {}
+#endif
+
 #ifdef SN_HOT
 // hot_point(): where a hot build loads the patches that have arrived (runtime/snail_hot.c).
 void sn_hot_point(void);
+// Called by the C main between two calls of main, when no Snail code runs: puts in the patches
+// that waited for such a moment.
+void sn_hot_settle(void);
 // Counts the patches that replaced main; the loop of main's top level that main returned from to
-// be called again as its new copy, or 0 (emit/hot_main.snail).
+// be called again as its new copy, or 0 (emit/hot_main.snail); and the loop main is in.
 extern int sn_hot_main_gen;
 extern int sn_hot_main_loop;
+extern int sn_hot_main_now;
+// The C main's place to come back to when main crashes or panics, and whether main is running.
+// Called first, with the function that computes the globals' starting values again on a reset;
+// then, after a crash, it waits for the code to be fixed.
+#include <setjmp.h>
+extern jmp_buf sn_hot_crash_point;
+extern volatile int sn_hot_guarded;
+void sn_hot_begin(void (*reinit)(void));
+void sn_hot_crashed(void);
 #endif
 
 // Called first in main. stdout gets a 64 KB, fully buffered stream (see sn_print); the buffer is
@@ -855,4 +1213,5 @@ static void sn_start(int argc, char **argv)
     sn_argv = argv;
     static char out[1 << 16];
     setvbuf(stdout, out, _IOFBF, sizeof out);
+    sn_crash_install();
 }

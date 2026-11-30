@@ -16,6 +16,7 @@ project files, libraries and build configurations.
 | `snailc serve [options] [target] [args...]` | Release build, then run `<exe> serve [args...]` from the executable's folder. |
 | `snailc check [target]` | Check the program, including clang's view of the generated C, without building. |
 | `snailc test [options] [target] [title]` | Build the program's `test` blocks and run each in a process of its own (see [Tests](#tests)). |
+| `snailc hot wait \| reset \| resume \| status [target]` | Talk to a running `snailc run --hot` session: wait for the last save and see what came of it, start the program over in its window, or let it go on after a crash (see [Changing a running program](#changing-a-running-program)). |
 | `snailc emit [target] [-o out.c]` | Write the generated C. |
 | `snailc size [target] [options]` | Report machine-code size by function, compile-time copy, inlined call and line. |
 | `snailc uses [target \| library]` | Report `use` lines each file should add or remove. |
@@ -204,9 +205,13 @@ were in it all stay.
     Patched  twice (main.snail:6), main (main.snail:9)          92 ms
 main.snail:23:9: error: operator '+' cannot combine int and str
       Error  the program goes on with its last good code
-       Note  speed keeps its value; its new declaration applies at the next start
- Restarting  the fields of Shot changed
-      Built  mygame                                            453 ms
+    Patched  Shot.move (shots.snail:12), fire (shots.snail:20)    96 ms
+       Kept  shots; Shot: new life
+       Note  speed keeps its value; its new declaration applies at the next reset (snailc hot reset)
+panic: index 3 out of range 0..3 at shots.snail:14
+     Paused  a panic; save a fix, or run snailc hot resume or snailc hot reset
+    Patched  Shot.move (shots.snail:12)                         93 ms
+    Resumed  the program goes on with the new code
 ```
 
 - **Where changes come in.** A program takes changes where it calls `hot_point()`. lib/game's
@@ -216,13 +221,26 @@ main.snail:23:9: error: operator '+' cannot combine int and str
   to `main` at once and goes on at the same loop. Its variables keep their values, and a new one
   starts at its declaration. A `let` whose value is written differently is made again, while a
   `var` keeps its value; the session says so.
+- **New fields, parameters and members.** A struct's fields, an enum's members, a function's
+  parameters and any constant can change: at the end of the frame the program's values move to
+  the new layout, field by field, in globals, `main`'s variables, lists and objects made with
+  `new`, and the `Kept` line names what moved.
 - **Errors.** A change that does not compile is reported, and the program goes on running its last
   good code.
-- **Restarts.** A change the running program's data or code was made for, such as a struct's
-  fields or a function's parameters, builds the program again and starts it over, and the session
-  says why.
+- **Crashes.** A panic or crash in the program's frame loop pauses it with its window and state;
+  the next change that comes in lets it go on.
 - **Code that runs once.** Code that already ran, such as setup before a game's loop or a global's
-  starting value, is not run again; the session says so.
+  starting value, is not run again; the session says so, and a reset runs it.
+
+From another terminal, as an AI agent works, `snailc hot` talks to the session of the program
+named as for `run`, or of the current project:
+
+| Command | Purpose |
+|---|---|
+| `snailc hot wait` | Wait until the session has taken every change saved so far, then print what it said about the last one, with the compile's errors or a crash that followed. Exits 1 after an error or a crash. |
+| `snailc hot reset` | Start the program over in the same process and window: every global and `main` variable back at its starting value, except what `@keep` marks. lib/game's window and lib/engine's window, GPU device and sound stay open. |
+| `snailc hot resume` | Let a program paused after a crash go on with the code it has. |
+| `snailc hot status` | Print the session's lines about the last change again. |
 
 How it works, and what comes next, is in [hot.md](hot.md).
 
