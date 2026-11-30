@@ -244,7 +244,7 @@ named as for `run`, or of the current project:
 | `snailc hot resume` | Let a program paused after a crash go on with the code it has. |
 | `snailc hot save [name]` | Save the program's whole state as a checkpoint, `1` unless named, at the end of its frame. |
 | `snailc hot restore [name]` | Put a checkpoint back, for the newest code to go on from; a struct that changed since comes back in its new layout. What `@keep` marks stays as it is. |
-| `snailc hot loop [name \| off]` | Start every change at a checkpoint: one saved now, or the one named, put back now. `off` ends it. |
+| `snailc hot loop [name \| off]` | Start every change at a checkpoint: one saved now, or the one named, put back now. A lib/engine game then plays the input since the checkpoint again. `off` ends it. |
 | `snailc hot status` | Print the session's lines about the last change again. |
 | `snailc hot shot [file.png]` | Save a picture of the program's next frame and print its path; a program with lib/game's or lib/engine's frame loop answers it. Without a file, the picture goes in the session's folder. |
 | `snailc hot send <message>` | Send the program a message, which its code takes with `hot_message()` and answers with `hot_reply()`, and print the answer. |

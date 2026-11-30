@@ -769,7 +769,7 @@ static int sn_hot_loaded;           // the number of the last line of the list t
 //   r  a reset: the program starts over, in the same process, keeping what @keep marks
 //   c  go on after a crash, without a change
 //   s  save the program's state as the checkpoint the path names (runtime/snail_hot_save.c)
-//   l  put that checkpoint back
+//   l  put that checkpoint back; with p, have the input since it played again
 typedef struct { int number; char flags[8]; char path[MAX_PATH]; } sn_hot_request;
 
 // Requests waiting for a moment when no Snail code runs, which sn_hot_settle takes in order: the
@@ -854,8 +854,14 @@ static void sn_hot_reset(void)
     sn_hot_guarded = 0;
 }
 
+static void sn_hot_add_message(int number, const char *text);
+
 // Carries out a request at a moment when no Snail code runs. Gives whether the program goes on
-// from a crash: the request put a change in, reset the program, or asked to go on.
+// from a crash: the request put a change in, reset the program, or asked to go on. After a
+// checkpoint is saved or comes back, the program's next message, before its next frame, says so:
+// "checkpoint saved <name>", "checkpoint restored <name>", or "checkpoint replay <name>" when the
+// request asks that the input since it be played again, which lib/engine does
+// (lib/engine/platform/recorder.snail).
 static int sn_hot_do(const sn_hot_request *r)
 {
     if (strchr(r->flags, 'r'))
@@ -872,7 +878,12 @@ static int sn_hot_do(const sn_hot_request *r)
     if (strchr(r->flags, 's'))
     {
         char text[300];
-        sn_hot_save(r->path, text, sizeof text);
+        if (sn_hot_save(r->path, text, sizeof text))
+        {
+            char told[MAX_PATH + 32];
+            snprintf(told, sizeof told, "checkpoint saved %s", r->path);
+            sn_hot_add_message(0, told);
+        }
         sn_hot_report(r->number, text);
         return 0;
     }
@@ -880,6 +891,12 @@ static int sn_hot_do(const sn_hot_request *r)
     {
         char text[2400];
         int ok = sn_hot_restore(r->path, text, sizeof text);
+        if (ok && strncmp(text, "ok", 2) == 0)
+        {
+            char told[MAX_PATH + 32];
+            snprintf(told, sizeof told, "checkpoint %s %s", strchr(r->flags, 'p') ? "replay" : "restored", r->path);
+            sn_hot_add_message(0, told);
+        }
         sn_hot_report(r->number, text);
         return ok;
     }

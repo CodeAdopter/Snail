@@ -83,9 +83,10 @@ changes, as [tooling.md](tooling.md) shows from the outside. The parts:
   state at the end of a frame, and `snailc hot restore [name]` puts it back, for the newest code to
   go on from: the same moment, new code. A struct that changed since comes back in its new layout.
   `snailc hot loop` saves one and starts every change after it at it, and `snailc hot loop <name>`
-  does the same at one saved before; `snailc hot loop off` ends that. What `@keep` marks stays as
-  it is, as in a reset, so the window and the GPU device stay. A checkpoint lasts as long as the
-  program's process.
+  does the same at one saved before; `snailc hot loop off` ends that. In a lib/engine game the
+  loop then plays the input since the checkpoint again, so the change is seen in the same moments
+  of play. What `@keep` marks stays as it is, as in a reset, so the window and the GPU device
+  stay. A checkpoint lasts as long as the program's process.
 
 That makes the loop work from an empty window: "make a square", then "make it shoot on click",
 then "give the shots a lifetime". Each change, such as a new struct and a list of shots in `main`,
@@ -205,6 +206,12 @@ program did not link.
   moves to the root that took its place, as in a patch. The roots and the parts marked `@keep`
   stay as they are, and so do the blocks they reach through their types, since what reaches them
   is not put back. What the program allocated after the save is left, never freed.
+- **Replay.** After a save or a restore, the runtime gives the program a message before its next
+  frame: `checkpoint saved <name>`, `checkpoint restored <name>`, or, for a loop's restore,
+  `checkpoint replay <name>`. lib/engine's `App` records the input of every frame from a save or a
+  restore on, with the steps its clock ran, in a `HotTake` marked `@keep`, which the checkpoint
+  coming back leaves as it is. On a replay it plays that recording from its start, as its recorder
+  plays a run bit for bit, and goes on recording live input after it, up to five minutes.
 
 Measured on Slime Slash (431k lines, 3,019 files):
 - A full compile of a one-line change takes 1.2 s: parsing 225 ms, checking 175 ms, writing the C
@@ -241,11 +248,7 @@ global keeps them for the program starting over.
 ## Next
 
 1. **A starter** that opens a hot window of an empty scene for an agent to build into.
-2. **Replay in a loop.** After the checkpoint comes back, lib/engine plays the input recorded since
-   it, so a change is seen in the same moments of play. The engine's recorder already plays a run
-   again bit for bit; it would record from the checkpoint on and keep its recording through the
-   restore.
-3. **Linux**, with ELF objects, `mprotect`, signals and inotify.
+2. **Linux**, with ELF objects, `mprotect`, signals and inotify.
 
 ## Later
 

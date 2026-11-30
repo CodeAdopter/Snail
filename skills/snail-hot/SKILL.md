@@ -33,7 +33,8 @@ Windows only for now. The language is in `snailc guide`, games in `snailc guide 
    the session's last lines again. Each takes the program as `run` does, or the current project.
 7. To work on one moment of a game, such as a boss fight, get there and run `snailc hot save`;
    `snailc hot restore` puts that state back whenever you want, under the newest code. `snailc hot
-   loop` saves it and then starts every change there, until `snailc hot loop off`.
+   loop` saves it and then starts every change there, until `snailc hot loop off`; a lib/engine
+   game also plays the input since the checkpoint again, so the change is seen in the same play.
 8. The session ends when the program does: when the window is closed or the program's process is
    stopped. The program runs as `main.exe` (named after the main file) in
    `%LOCALAPPDATA%\snailc\builds\main-hot-<hash>\`. Stop it by its id:

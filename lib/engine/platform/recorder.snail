@@ -129,3 +129,51 @@ struct Recording
         position = 0
         free_file(data)
         return true
+
+# The input since a hot session's checkpoint (docs/hot.md), recorded so that a loop can play it
+# again once the checkpoint comes back under new code, and the change is seen in the same moments
+# of play. The hot runtime tells App of each checkpoint with a message that comes before the next
+# frame (App.take_message). Marked @keep, so the checkpoint coming back leaves it as it is: it holds
+# the run that came after the checkpoint.
+const HotTakeFrames = 18000     # five minutes at 60 frames a second
+
+@keep
+struct HotTake
+    recording: Recording
+    name: [64]u8
+    name_len: int
+    on: bool
+    replaying: bool
+    captured: bool      # the frame begun last was recorded, so its end is kept too
+
+    # A checkpoint of the hot runtime: "saved" or "restored" records from this frame on, and
+    # "replay" plays what was recorded since the checkpoint name, then goes on recording.
+    fn checkpoint(what: str, named: str, clock: *Clock)
+        let same = named.len == name_len and named == name[0..name_len] as str
+        captured = false
+        if what == "replay" and same and recording.count > 0
+            recording.rewind()
+            clock.rewind_to(recording.first_step)
+            replaying = true
+            return
+        if recording.capacity == 0: recording.init(HotTakeFrames)
+        recording.clear()
+        recording.first_step = clock.steps
+        name_len = min(named.len, 64)
+        for i in 0..name_len
+            name[i] = named[i]
+        on = true
+        replaying = false
+
+    fn capture(input: *Input)
+        captured = on and not replaying and not recording.full()
+        if captured: recording.capture(input)
+
+    fn close_frame(clock: *Clock)
+        if captured: recording.close_frame(clock)
+
+    # Gives the next frame's input from the recording; the recording goes on from where the replay
+    # ends.
+    fn play(input: *Input, clock: *Clock)
+        recording.play(input, clock)
+        if recording.finished(): replaying = false

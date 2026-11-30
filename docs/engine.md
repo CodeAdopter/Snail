@@ -115,7 +115,10 @@ the player's, `"press Space"`, `"hold Right 30"` (frames) or `"click 400 300"` (
 runs a remote command: `pause`, `play`, `step 1`, `speed 0.5`, `knobs`, `get name` and `set name
 value`. Any other command waits for the game, which takes it from `app.remote.next` as it takes the
 remote folder's. A reset (`snailc hot reset`) keeps the window, the GPU device and the sound
-output, so `app.open` finds them open.
+output, so `app.open` finds them open, and so does a checkpoint coming back (`snailc hot restore`).
+From a checkpoint on, the app records the input of each frame (`app.hot_take`); in a loop
+(`snailc hot loop`), when a change brings the checkpoint back, it plays that input again, so the
+game reaches the same moments under the new code.
 
 ## Drawing cheaply
 
