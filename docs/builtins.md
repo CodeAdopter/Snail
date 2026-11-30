@@ -222,7 +222,7 @@ every access but is not atomic.
 |---|---|---|
 | `assert(cond)` | | Checked in every build. A failure prints `panic: file:line:col: assertion failed` and exits with code 1. |
 | `static_assert(cond)`, `static_assert(cond, "message")` | | Checked at compile time. See below. |
-| `panic(message)` | | Flushes standard output, prints `panic: message` to standard error and exits with code 1. |
+| `panic(message)` | | Flushes standard output, prints `panic: file:line:col: message` to standard error, naming where the call is, and exits with code 1. A place in these messages is relative to the main file's folder, or starts with the library's name (`base/text.snail:40:9`). |
 | `caller()` | `str` | Where it is written, as `"file:line:col"`. As a parameter's default, where each call that leaves the argument out is written. See below. |
 | `exit(code)` | | Flushes standard output and exits with `code`. |
 | `unreachable()` | | Marks a point the program never reaches. See below. |

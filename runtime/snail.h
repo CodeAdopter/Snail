@@ -203,6 +203,15 @@ __attribute__((noreturn, cold)) static void sn_panic(str message)
     exit(1);
 }
 
+// panic(message): where is the Snail place of the call, "file:line:col", so the report names it.
+__attribute__((noreturn, cold)) static void sn_panic_at(str where, str message)
+{
+    fflush(stdout);
+    fprintf(stderr, "panic: %.*s: %.*s\n", (int)where.len, (const char *)where.ptr, (int)message.len,
+        (const char *)message.ptr);
+    exit(1);
+}
+
 // assert(cond, where): where is the "file:line: assertion failed" message. The failure call is
 // cold and out of line, and the condition is marked unlikely.
 __attribute__((cold)) static void sn_assert_failed(str where)

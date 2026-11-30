@@ -285,6 +285,7 @@ the: 3, words: 5
 ## Reading errors
 
 An error names the Snail file, line and column, shows the line, and usually says what to write
-instead. Fix the first error and check again: later ones often follow from it. A debug build
-that panics names the line too (`panic: index 5 out of range 0..3 at main.snail:12`). Notes about
-padding or zeroing are hints, not errors.
+instead. Fix the first error and check again: later ones often follow from it. A panic names its
+line too: `panic: main.snail:9:14: out of lives` from `panic(...)`, and in a debug build
+`panic: index 5 out of range 0..3 at main.snail:12`. Notes about padding or zeroing are hints, not
+errors.

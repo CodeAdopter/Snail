@@ -257,7 +257,7 @@ everything it printed, and how it ended:
     Testing  game: 42 tests
      FAIL  src\score.snail:19: a combo doubles the points
            combo: 3
-           panic: src\score.snail:22:11: assertion failed
+           panic: src/score.snail:22:11: assertion failed
      Failed  game: 41 passed, 1 failed                          130 ms
 ```
 
