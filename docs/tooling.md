@@ -328,6 +328,19 @@ Debug builds keep line tables for this. A release build keeps them with `--debug
 `debug_info = true` in `snail.toml`); without it a report shows only offsets. A hot build handles
 crashes itself (see [hot.md](hot.md)), and so do the sanitizers of `--check`.
 
+A program may name one function to run its last words, such as saving the game:
+
+```snail
+@on_panic
+fn save_before_exit()
+    write_text("autosave.dat", game.encode())
+```
+
+It runs once, after the message or the crash report, on the thread that panicked or crashed, and
+the program then ends as it would have. A panic or crash inside it, or in another thread while it
+runs, ends the program at once. It runs for a panic, a failed `assert`, a bounds check and a crash,
+in debug and release builds, but not in a hot build, which pauses instead, nor in `snailc test`.
+
 ## Diagnostics and reports
 
 A compile error is one line in the form editors and terminals link to the source, then the line

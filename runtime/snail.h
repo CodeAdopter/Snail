@@ -188,14 +188,31 @@ __attribute__((format(printf, 1, 2))) static void sn_print(const char *format, .
     fflush(stdout);
 }
 
+// @on_panic: the function a program names to run its last words when it panics or crashes, such as
+// saving the game, before it ends. The compiler defines SN_ON_PANIC and sn_on_panic, which calls the
+// function (compiler/src/emit/panic_hook.snail). It runs once: a panic or a crash inside it, or in
+// another thread meanwhile, ends the program without running it again.
+#ifdef SN_ON_PANIC
+void sn_on_panic(void);
+#endif
+static void sn_on_panic_run(void)
+{
+#ifdef SN_ON_PANIC
+    static int started;
+    if (__atomic_exchange_n(&started, 1, __ATOMIC_SEQ_CST)) return;
+    sn_on_panic();
+    fflush(stdout);
+#endif
+}
+
 // A panic in a running hot build goes back to main's frame loop, where the program waits for the
 // code to be fixed, instead of ending (runtime/snail_hot.c). sn_hot_panicked returns when it
-// cannot, and the program then ends as any other does.
+// cannot, and the program then ends as any other does. Any other build runs @on_panic first.
 #ifdef SN_HOT
 void sn_hot_panicked(void);
 #define SN_PANICKED() sn_hot_panicked()
 #else
-#define SN_PANICKED() ((void)0)
+#define SN_PANICKED() sn_on_panic_run()
 #endif
 
 // sn_exit and sn_panic flush stdout first, so output printed before a panic precedes its message
@@ -1005,9 +1022,9 @@ static void sn_crash_dump(const char *path, sn_exception_pointers *pointers)
     CloseHandle(file);
 }
 
-// Writes the report of a crash: what happened, the stack, the report file and the minidump.
-// Returns false when a report is already being written: a crash while reporting one, or in
-// another thread meanwhile, is left to Windows.
+// Writes the report of a crash: what happened, the stack, the report file and the minidump, then
+// runs @on_panic. Returns false when a report is already being written: a crash while reporting
+// one, or in another thread meanwhile, is left to Windows.
 static int sn_crash_report(sn_exception_pointers *pointers)
 {
     static long reporting;
@@ -1058,6 +1075,7 @@ static int sn_crash_report(sn_exception_pointers *pointers)
     fflush(stderr);
     strcpy(path + base_length, ".dmp");
     sn_crash_dump(path, pointers);
+    sn_on_panic_run();
     return 1;
 }
 
@@ -1211,6 +1229,7 @@ static void sn_crash_signal(int signal_number, siginfo_t *info, void *context)
         }
     }
     if (write(2, sn_crash_text, (size_t)sn_crash_len) < 0) {}
+    sn_on_panic_run();
     // SA_RESETHAND restored the default action, so the faulting instruction runs again and ends
     // the program with the signal.
 }
