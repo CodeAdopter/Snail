@@ -199,6 +199,17 @@ static void sn_hot_add_copy(const char *name, unsigned char *at)
     sn_hot_copies[sn_hot_copy_count++] = (sn_hot_copy){ name, at };
 }
 
+// Every copy of every function, newest first, for the function values a restore moves
+// (runtime/snail_hot_save.c). The caller frees the list.
+static sn_hot_function *sn_hot_functions_newest(int *count)
+{
+    sn_hot_function *list = (sn_hot_function *)malloc((sn_hot_copy_count + 1) * sizeof(sn_hot_function));
+    *count = 0;
+    for (size_t i = sn_hot_copy_count; i-- > 0;)
+        list[(*count)++] = (sn_hot_function){ sn_hot_copies[i].name, sn_hot_copies[i].at };
+    return list;
+}
+
 // The name the program or a patch gives the function at, or 0.
 static const char *sn_hot_name_at(uintptr_t at)
 {
@@ -757,6 +768,8 @@ static int sn_hot_loaded;           // the number of the last line of the list t
 //   f  a patch to put in without moving values to new layouts, followed by a reset
 //   r  a reset: the program starts over, in the same process, keeping what @keep marks
 //   c  go on after a crash, without a change
+//   s  save the program's state as the checkpoint the path names (runtime/snail_hot_save.c)
+//   l  put that checkpoint back
 typedef struct { int number; char flags[8]; char path[MAX_PATH]; } sn_hot_request;
 
 // Requests waiting for a moment when no Snail code runs, which sn_hot_settle takes in order: the
@@ -855,6 +868,20 @@ static int sn_hot_do(const sn_hot_request *r)
     {
         sn_hot_report(r->number, "ok");
         return 1;
+    }
+    if (strchr(r->flags, 's'))
+    {
+        char text[300];
+        sn_hot_save(r->path, text, sizeof text);
+        sn_hot_report(r->number, text);
+        return 0;
+    }
+    if (strchr(r->flags, 'l'))
+    {
+        char text[2400];
+        int ok = sn_hot_restore(r->path, text, sizeof text);
+        sn_hot_report(r->number, text);
+        return ok;
     }
     int force = strchr(r->flags, 'f') != 0;
     int ok = sn_hot_take(r->number, r->path, force);
@@ -976,7 +1003,7 @@ static int sn_hot_read_list(int paused)
         {
             if (sn_hot_do(&r)) go_on = 1;
         }
-        else if (sn_hot_queue_count > 0 || strpbrk(r.flags, "qfr")) sn_hot_wait(&r);
+        else if (sn_hot_queue_count > 0 || strpbrk(r.flags, "qfrsl")) sn_hot_wait(&r);
         else if (strchr(r.flags, 'c')) sn_hot_report(number, "ok");
         else sn_hot_take(number, path, 0);
     }
@@ -1236,6 +1263,6 @@ typedef struct { unsigned char *ptr; long long len; } sn_hot_text;
 sn_hot_text sn_hot_message(void) { return (sn_hot_text){ 0, 0 }; }
 void sn_hot_reply(sn_hot_text text) { (void)text; }
 void sn_hot_note_alloc(void *p, unsigned long long bytes) { (void)p; (void)bytes; }
-void sn_hot_note_free(void *p) { (void)p; }
+int sn_hot_note_free(void *p) { (void)p; return 0; }
 
 #endif

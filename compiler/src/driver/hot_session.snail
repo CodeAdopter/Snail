@@ -110,6 +110,7 @@ struct HotSession
     server_state: int   # ServerNone, ServerBusy or ServerReady
     server_base: str    # where a busy server's own patch goes
     server_checks: bool # whether the busy server checks a fast patch, or else began the session
+    loop_name: str      # the checkpoint each change starts at (snailc hot loop), or ""
     server_text: Text   # what the server wrote that is not taken yet
 
     # A fresh session for the build just made: the index is the build's, and nothing is listed.
@@ -139,6 +140,10 @@ struct HotSession
         # The server compiles the program as it was built, to wait for its first change.
         saved.clear()
         start_server(false)
+        # A new process has no checkpoints, so a loop at one ends.
+        if loop_name.len > 0
+            loop_name = ""
+            say("Loop", "the program started again in a new process, without its checkpoints", -1.0)
 
     # Prints a status line and keeps it in the log, under the change being taken.
     fn say(step: str, text: str, ms: f64)
@@ -425,6 +430,19 @@ struct HotSession
         if paused
             paused = false
             say("Resumed", "the program goes on with the new code", -1.0)
+        # In a loop, the change starts at its checkpoint.
+        if loop_name.len > 0: restore(loop_name)
+
+    # Puts the checkpoint name back (runtime/snail_hot_save.c) and gives the program's answer.
+    fn restore(name: str) -> str
+        let n = request("l", name)
+        let reply = answer(n, 10000.0)
+        if starts_with(reply, "ok ")
+            paused = false
+            say("Restored", reply[3..reply.len], -1.0)
+        elif starts_with(reply, "error ")
+            say("Error", reply[6..reply.len], -1.0)
+        return reply
 
     # Keeps the compile's error lines in the log, for snailc hot wait.
     fn log_errors(err: str)
@@ -486,6 +504,29 @@ struct HotSession
                 if starts_with(reply, "ok") and paused
                     paused = false
                     say("Resumed", "the program goes on with the code it has", -1.0)
+            elif starts_with(what, "save ")
+                let name = what[5..what.len]
+                let n = request("s", name)
+                reply = answer(n, 10000.0)
+                if starts_with(reply, "ok "): say("Saved", reply[3..reply.len], -1.0)
+            elif starts_with(what, "restore ")
+                reply = restore(what[8..what.len])
+            elif what == "loop off"
+                loop_name = ""
+                reply = "ok no loop"
+                say("Loop", "changes go on from where the program is", -1.0)
+            elif starts_with(what, "loop ")
+                # A loop starts at a checkpoint saved now, or at the one named, put back now.
+                let name = what[5..what.len]
+                if name == "loop"
+                    let n = request("s", name)
+                    reply = answer(n, 10000.0)
+                    if starts_with(reply, "ok "): say("Saved", reply[3..reply.len], -1.0)
+                else
+                    reply = restore(name)
+                if starts_with(reply, "ok ")
+                    loop_name = keep(name)
+                    say("Loop", cat3("each change starts at checkpoint ", name, "; snailc hot loop off ends it"), -1.0)
             elif starts_with(what, "send ")
                 # A message for the program's own code, which hot_message() gives it.
                 let n = request("m", what[5..what.len])

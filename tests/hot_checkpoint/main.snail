@@ -1,0 +1,75 @@
+# The program of the hot checkpoint test (tools/test/builds.snail), run by snailc run --hot with its
+# own folder as its argument. It asks the session to save a checkpoint, as snailc hot save does,
+# then changes its state: a global, a list that grows into new memory and frees its old block, an
+# item's list freed, and a new field on Thing, which helper2.snail brings in as a patch that moves
+# the values to the new layout. Then it asks for the checkpoint back, as snailc hot restore does,
+# and prints the state, which is the saved one in the new layout. What the test has done is kept
+# in @keep globals, which the checkpoint leaves as they are.
+
+use base/text
+use base/sys
+use base/paths
+use helper
+
+var count = 0
+@keep var stage = 0
+@keep var done = false
+
+fn main()
+    let folder = arg(1)
+    let (session, hot) = env_var("SNAIL_HOT")
+    if not hot: exit(3)
+    var things: [..]Thing
+    let start = now_ms()
+    while not done and now_ms() - start < 30000.0
+        hot_point()
+        if stage == 0
+            count = 5
+            var first: Thing
+            first.a = 1
+            first.tags.push(1)
+            first.tags.push(2)
+            things.push(first)
+            var second: Thing
+            second.a = 2
+            second.tags.push(3)
+            things.push(second)
+            write_text(combine(session, "requests.txt"), "1 save a\n")
+            stage = 1
+        elif stage == 1 and answered(session, "1 ok")
+            count = 99
+            things[0].a = 50
+            for i in 0..100
+                things[0].tags.push(i)
+            things[1].tags.free()
+            var third: Thing
+            third.a = 3
+            things.push(third)
+            let (data, ok) = read_file(combine(folder, "helper2.snail"))
+            if not ok: exit(3)
+            write_text(combine(folder, "helper.snail"), data as str)
+            stage = 2
+        elif stage == 2 and thing_b(&things[0]) != -1
+            print("moved b {thing_b(&things[0])} count {count} things {things.len}")
+            write_text(combine(session, "requests.txt"), "1 save a\n2 restore a\n")
+            stage = 3
+        elif stage == 3 and answered(session, "2 ok")
+            var tags: Text
+            for t in things
+                tags.add(" ")
+                for i, x in t.tags
+                    if i > 0: tags.add(",")
+                    tags.add(int_text(x))
+            print("restored count {count} things {things.len} a {things[0].a} tags{tags.view()} b {thing_b(&things[0])}")
+            done = true
+        sleep_ms(5)
+    if not done
+        print("the test did not finish at stage {stage}")
+        exit(1)
+
+# Whether the session's replies to requests.txt have a line that starts with want.
+fn answered(session: str, want: str) -> bool
+    let (data, ok) = read_file(combine(session, "replies.txt"))
+    if not ok: return false
+    let text = data as str
+    return starts_with(text, want) or contains_text(text, cat2("\n", want))

@@ -17,7 +17,7 @@ project files, libraries and build configurations.
 | `snailc check [target]` | Check the program, including clang's view of the generated C, without building. |
 | `snailc test [options] [target] [title]` | Build the program's `test` blocks and run each in a process of its own (see [Tests](#tests)). |
 | `snailc crash <report>` | Show a saved crash report's stack at its Snail lines (see [Crash reports](#crash-reports)). |
-| `snailc hot wait \| reset \| resume \| status [target]` | Talk to a running `snailc run --hot` session: wait for the last save and see what came of it, start the program over in its window, or let it go on after a crash (see [Changing a running program](#changing-a-running-program)). |
+| `snailc hot wait \| reset \| resume \| save \| restore \| loop \| status [target]` | Talk to a running `snailc run --hot` session: wait for the last save and see what came of it, start the program over in its window, let it go on after a crash, or save its state and put it back (see [Changing a running program](#changing-a-running-program)). |
 | `snailc emit [target] [-o out.c]` | Write the generated C. |
 | `snailc size [target] [options]` | Report machine-code size by function, compile-time copy, inlined call and line. |
 | `snailc uses [target \| library]` | Report `use` lines each file should add or remove. |
@@ -242,6 +242,9 @@ named as for `run`, or of the current project:
 | `snailc hot wait` | Wait until the session has taken every change saved so far, then print what it said about the last one, with the compile's errors or a crash that followed. Exits 1 after an error or a crash. |
 | `snailc hot reset` | Start the program over in the same process and window: every global and `main` variable back at its starting value, except what `@keep` marks. lib/game's window and lib/engine's window, GPU device and sound stay open. |
 | `snailc hot resume` | Let a program paused after a crash go on with the code it has. |
+| `snailc hot save [name]` | Save the program's whole state as a checkpoint, `1` unless named, at the end of its frame. |
+| `snailc hot restore [name]` | Put a checkpoint back, for the newest code to go on from; a struct that changed since comes back in its new layout. What `@keep` marks stays as it is. |
+| `snailc hot loop [name \| off]` | Start every change at a checkpoint: one saved now, or the one named, put back now. `off` ends it. |
 | `snailc hot status` | Print the session's lines about the last change again. |
 | `snailc hot shot [file.png]` | Save a picture of the program's next frame and print its path; a program with lib/game's or lib/engine's frame loop answers it. Without a file, the picture goes in the session's folder. |
 | `snailc hot send <message>` | Send the program a message, which its code takes with `hot_message()` and answers with `hot_reply()`, and print the answer. |

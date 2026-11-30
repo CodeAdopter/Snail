@@ -1,6 +1,6 @@
 ---
 name: snail-hot
-description: Change a running Snail program without restarting it, with snailc run --hot (Windows). Use when building or tuning a Snail game live, when asked to open a hot window or keep a game running while editing it, or when a session prints Patched, Kept, Paused, Reset, Error, Note or Restarting lines. Tells how to drive a session with snailc hot wait, what patches, what waits for a reset, and what to do after a crash.
+description: Change a running Snail program without restarting it, with snailc run --hot (Windows). Use when building or tuning a Snail game live, when asked to open a hot window or keep a game running while editing it, or when a session prints Patched, Kept, Paused, Reset, Saved, Restored, Error, Note or Restarting lines. Tells how to drive a session with snailc hot wait, what patches, what waits for a reset, how to save and restore the game's state, and what to do after a crash.
 ---
 
 # Hot mode: changing a running program
@@ -31,7 +31,10 @@ Windows only for now. The language is in `snailc guide`, games in `snailc guide 
    `"step 1"`, `"speed 0.5"` or `"set name value"` for a knob.
 6. `snailc hot reset` starts the program over in the same window, and `snailc hot status` prints
    the session's last lines again. Each takes the program as `run` does, or the current project.
-7. The session ends when the program does: when the window is closed or the program's process is
+7. To work on one moment of a game, such as a boss fight, get there and run `snailc hot save`;
+   `snailc hot restore` puts that state back whenever you want, under the newest code. `snailc hot
+   loop` saves it and then starts every change there, until `snailc hot loop off`.
+8. The session ends when the program does: when the window is closed or the program's process is
    stopped. The program runs as `main.exe` (named after the main file) in
    `%LOCALAPPDATA%\snailc\builds\main-hot-<hash>\`. Stop it by its id:
    `Get-Process main | Select-Object Id, Path`, then `Stop-Process -Id <id>`.
@@ -44,6 +47,8 @@ Windows only for now. The language is in `snailc guide`, games in `snailc guide 
 | `Paused  a panic; save a fix, ...` | The new code crashed; the program waits at its frame loop with its state. Save a fix and it goes on (`Resumed`) |
 | `Note  ...` | Part of the change waits for a reset; the note says which |
 | `Reset  the program started over in its window` | `snailc hot reset`, or a change whose values could not move: fresh state, same window |
+| `Saved  1: 23 values and 349 blocks, 113.4 MB, in 22.7 ms` | `snailc hot save`: a checkpoint of the whole state |
+| `Restored  1, in 8.7 ms` | A checkpoint came back, by `snailc hot restore` or after a change in a loop |
 | `Unchanged  the running program has this code already` | The save changed nothing that runs, such as a comment, or it undid an error |
 | `Waiting  the program has not reached a hot point...` | The program is not in its frame loop: it is paused in a dialog, or it is not a game |
 | `Restarting  <reason>`, then `Built  <name>  450 ms` | Rare: a crash outside main's frame loop, or a change the program cannot take; a new process |

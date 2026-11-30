@@ -498,7 +498,7 @@ static f64 sn_now_ms(void) { return (f64)sn_now_ns() / 1e6; }
 // A hot build's runtime knows where each block begins and how large it is, to move the values in
 // it when their struct changes (runtime/snail_hot_move.c).
 void sn_hot_note_alloc(void *p, unsigned long long bytes);
-void sn_hot_note_free(void *p);
+int sn_hot_note_free(void *p);
 #endif
 
 // alloc(): zeroed memory aligned to a 64-byte cache line. The size is rounded up to a multiple of
@@ -529,7 +529,8 @@ static void *sn_alloc(u64 bytes)
 static void sn_free(void *p)
 {
 #ifdef SN_HOT
-    sn_hot_note_free(p);
+    // A block a checkpoint holds stays, so the checkpoint can come back (runtime/snail_hot_save.c).
+    if (sn_hot_note_free(p)) return;
 #endif
 #ifdef _WIN32
     _aligned_free(p);

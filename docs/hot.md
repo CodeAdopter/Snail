@@ -79,6 +79,13 @@ changes, as [tooling.md](tooling.md) shows from the outside. The parts:
   program can take messages of its own, such as a level to load.
 - **Resources through a reset.** A function marked `@on_reset` runs first in a reset, to close what
   the old state opened, such as a file, a database or a thread, before the program starts over.
+- **Checkpoints** (`runtime/snail_hot_save.c`). `snailc hot save [name]` saves the program's whole
+  state at the end of a frame, and `snailc hot restore [name]` puts it back, for the newest code to
+  go on from: the same moment, new code. A struct that changed since comes back in its new layout.
+  `snailc hot loop` saves one and starts every change after it at it, and `snailc hot loop <name>`
+  does the same at one saved before; `snailc hot loop off` ends that. What `@keep` marks stays as
+  it is, as in a reset, so the window and the GPU device stay. A checkpoint lasts as long as the
+  program's process.
 
 That makes the loop work from an empty window: "make a square", then "make it shoot on click",
 then "give the shots a lifetime". Each change, such as a new struct and a list of shots in `main`,
@@ -93,7 +100,8 @@ change to a function's body:
 
 The fast way's time is mostly clang compiling the patch against the program's precompiled
 header, 45 to 60 ms. A new field on Shape TD's `Game` struct, which 825 functions use, takes
-800 ms, with the game's state moved to the new layout.
+800 ms, with the game's state moved to the new layout. A checkpoint of Shape TD, 349 blocks and
+113 MB, saves in 23 ms and comes back in 9 ms.
 
 The only changes that start a new process are those the program cannot take: a crash outside
 `main`'s frame loop, or a patch the runtime cannot load, such as one that needs a C library the
@@ -188,6 +196,15 @@ program did not link.
   the compiler's time.
 - **Pipes.** The session talks with its server through the server's standard input and output
   (`start_piped` in lib/base's `stream`), and the server's errors come through the same pipe.
+- **Checkpoints in place.** A save, at the moment between two calls of `main`, copies every root,
+  with whether each `main` local has a value yet and the loop `main` is at, and every block
+  `sn_alloc` gave out. The checkpoint then holds those blocks: one the program frees is free for
+  the program, but `sn_free` keeps its memory. So a restore copies everything back to the same
+  addresses, and every pointer, whether a type says it is one or not, points where it did. A root
+  that a patch retired since, because its type changed, comes back in its old storage and then
+  moves to the root that took its place, as in a patch. The roots and the parts marked `@keep`
+  stay as they are, and so do the blocks they reach through their types, since what reaches them
+  is not put back. What the program allocated after the save is left, never freed.
 
 Measured on Slime Slash (431k lines, 3,019 files):
 - A full compile of a one-line change takes 1.2 s: parsing 225 ms, checking 175 ms, writing the C
@@ -211,6 +228,10 @@ while a frame in flight still uses them. Here:
 - **No GPU object freed while in use.** Code patches touch no GPU objects. The engine's shader
   reload already works between frames: it waits for the GPU and swaps each pipeline in place.
 
+A checkpoint puts back only what the program's own memory holds. Other threads go on as they
+were and see the state change under them, and what the program opened or released since the save,
+such as a file or a texture the GPU holds, is not put back.
+
 What cannot be guaranteed is meaning: new code meeting state the old code made. Code that already
 ran, such as setup, does not run again, so a change to it shows after a reset. The session says
 so. A reset leaves open what the old state opened, such as a file or a database, and other threads
@@ -220,11 +241,10 @@ global keeps them for the program starting over.
 ## Next
 
 1. **A starter** that opens a hot window of an empty scene for an agent to build into.
-2. **Checkpoints.** A key or a command saves the whole state of the running game, and restoring it
-   later runs the newest code: the same moment, new code. The roots, their types and the blocks of
-   `sn_alloc` are already described for moving values; a checkpoint copies what they reach. In loop
-   mode, after each patch the checkpoint comes back and the engine replays the input recorded
-   since it.
+2. **Replay in a loop.** After the checkpoint comes back, lib/engine plays the input recorded since
+   it, so a change is seen in the same moments of play. The engine's recorder already plays a run
+   again bit for bit; it would record from the checkpoint on and keep its recording through the
+   restore.
 3. **Linux**, with ELF objects, `mprotect`, signals and inotify.
 
 ## Later

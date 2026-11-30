@@ -23,8 +23,8 @@
 // type into memory sn_alloc did not give out, a union holding a changed type, or an enum member
 // that is gone while a value holds it, refuses the patch before anything changes, with the reason.
 //
-// snailc puts this file between runtime/snail_hot_types.h and runtime/snail_hot.c in a hot build's
-// sn_hot.c.
+// snailc puts this file between runtime/snail_hot_types.h and runtime/snail_hot_save.c in a hot
+// build's sn_hot.c.
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -88,6 +88,9 @@ static void sn_hot_block_put(uintptr_t at, unsigned long long bytes)
     sn_hot_blocks[k].bytes = bytes;
 }
 
+// Whether a checkpoint holds the block at (runtime/snail_hot_save.c).
+static int sn_hot_is_held(uintptr_t at);
+
 // sn_alloc in a hot build tells the runtime of each block it gives out and takes back.
 void sn_hot_note_alloc(void *p, unsigned long long bytes)
 {
@@ -96,9 +99,10 @@ void sn_hot_note_alloc(void *p, unsigned long long bytes)
     sn_hot_unlock_blocks();
 }
 
-void sn_hot_note_free(void *p)
+// Gives whether sn_free must keep the block's memory, which a checkpoint holds.
+int sn_hot_note_free(void *p)
 {
-    if (!p) return;
+    if (!p) return 0;
     sn_hot_lock_blocks();
     if (sn_hot_block_cap)
     {
@@ -109,7 +113,9 @@ void sn_hot_note_free(void *p)
             k = (k + 1) & (sn_hot_block_cap - 1);
         }
     }
+    int held = sn_hot_is_held((uintptr_t)p);
     sn_hot_unlock_blocks();
+    return held;
 }
 
 // Memory as sn_alloc gives it: zeroed, aligned to 64 bytes, and noted.
