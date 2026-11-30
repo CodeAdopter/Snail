@@ -1,0 +1,82 @@
+# The program of the hot fast test (tools/test/builds.snail), run by snailc run --hot with its own
+# folder as its argument. It changes helper.snail while it runs, waiting for each change to come
+# in: value()'s body, which the session's compile server takes the fast way (driver/hot_fast.snail);
+# an error in that body, and its fix, which the same server takes the fast way too; a new function
+# value() calls, which needs a full compile; and value()'s body again. Each patch's .txt in the
+# session's folder says "fast" when it was. The server's own compile of the program is the patch
+# after each fast one, and the first, so each change waits for that.
+
+use base/text
+use base/sys
+use base/paths
+use helper
+
+fn main()
+    let path = combine(arg(1), "helper.snail")
+    let (folder, hot) = env_var("SNAIL_HOT")
+    if not hot: exit(3)
+    var turn = 0
+    var seen = 0
+    wait_for_file(combine(folder, "patch-1.txt"))
+    change(path, "turn * 0 + 1", "turn * 0 + 2")
+    if not wait_for(&turn, 2): exit(1)
+    let first = patch_kind(folder, &seen)
+    wait_for_file(combine(folder, "patch-{seen + 1}.txt"))
+    change(path, "turn * 0 + 2", "turn * 0 + nope")
+    wait_for_file_text(combine(folder, "log.txt"), "\tError\t")
+    change(path, "turn * 0 + nope", "turn * 0 + 3")
+    if not wait_for(&turn, 3): exit(1)
+    let second = patch_kind(folder, &seen)
+    wait_for_file(combine(folder, "patch-{seen + 1}.txt"))
+    change(path, "return turn * 0 + 3", "return extra(turn)\n\nfn extra(turn: int) -> int\n    return turn * 0 + 4")
+    if not wait_for(&turn, 4): exit(1)
+    let third = patch_kind(folder, &seen)
+    change(path, "return extra(turn)", "return extra(turn) + 1")
+    if not wait_for(&turn, 5): exit(1)
+    let fourth = patch_kind(folder, &seen)
+    print("patches {first} {second} {third} {fourth}")
+
+fn change(path: str, from: str, to: str)
+    let (data, ok) = read_file(path)
+    if not ok: exit(3)
+    write_text(path, replace_text(data as str, from, to))
+
+# Runs frames until the file at path exists, for at most 20 seconds. The file is read, as
+# file_exists can answer from a listing of its folder made before the session wrote the file.
+fn wait_for_file(path: str)
+    let start = now_ms()
+    while now_ms() - start < 20000.0
+        let (_, there) = read_file(path)
+        if there: return
+        hot_point()
+        sleep_ms(5)
+
+# Runs frames until the file at path holds text, for at most 20 seconds.
+fn wait_for_file_text(path: str, text: str)
+    let start = now_ms()
+    while now_ms() - start < 20000.0
+        let (data, ok) = read_file(path)
+        if ok and contains_text(data as str, text): return
+        hot_point()
+        sleep_ms(5)
+
+# Runs frames until value() gives want, for at most 20 seconds.
+fn wait_for(turn: *int, want: int) -> bool
+    let start = now_ms()
+    while now_ms() - start < 20000.0
+        hot_point()
+        if value(*turn) == want: return true
+        *turn += 1
+        sleep_ms(5)
+    print("value never became {want}")
+    return false
+
+# Whether the newest patch since seen that changed value() was fast or full.
+fn patch_kind(folder: str, seen: *int) -> str
+    var kind = "none"
+    for k in *seen + 1..100
+        let (data, ok) = read_file(combine(folder, "patch-{k}.txt"))
+        if ok and contains_text(data as str, "fn\tvalue\t")
+            kind = contains_text(data as str, "\nfast\n") ? "fast" : "full"
+            *seen = k
+    return kind

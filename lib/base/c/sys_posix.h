@@ -14,8 +14,10 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -880,6 +882,72 @@ static int64_t snc_spawn(const char *command, int command_len, int64_t *output)
     *output = outp[0];
     return (int64_t)pid;
 }
+
+// As snc_spawn, with the child's standard error going into the same pipe as its output, and its
+// standard input coming from a second pipe, whose write end is returned in *input: a program this
+// one talks with, as a hot session talks with its compiler.
+static int64_t snc_spawn_piped(const char *command, int command_len, int64_t *output, int64_t *input)
+{
+    char **argv = snc_split_command(command, command_len);
+    int outp[2] = { -1, -1 }, inp[2] = { -1, -1 };
+    while (__atomic_exchange_n(&snc_spawning, 1, __ATOMIC_ACQUIRE)) sched_yield();
+    signal(SIGPIPE, SIG_IGN);
+    snc_pipe(outp);
+    snc_pipe(inp);
+    if (outp[0] < 0 || inp[0] < 0)
+    {
+        if (outp[0] >= 0) { close(outp[0]); close(outp[1]); }
+        if (inp[0] >= 0) { close(inp[0]); close(inp[1]); }
+        __atomic_store_n(&snc_spawning, 0, __ATOMIC_RELEASE);
+        free(argv);
+        return -1;
+    }
+    fcntl(outp[0], 1031, 1 << 20);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, outp[1], 1);
+    posix_spawn_file_actions_adddup2(&actions, outp[1], 2);
+    posix_spawn_file_actions_adddup2(&actions, inp[0], 0);
+    posix_spawnattr_t attributes;
+    posix_spawnattr_init(&attributes);
+    sigset_t defaults;
+    sigemptyset(&defaults);
+    sigaddset(&defaults, SIGPIPE);
+    posix_spawnattr_setsigdefault(&attributes, &defaults);
+    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGDEF);
+    pid_t pid = 0;
+    int started = argv[0][0] && posix_spawnp(&pid, argv[0], &actions, &attributes, argv, environ) == 0;
+    posix_spawnattr_destroy(&attributes);
+    posix_spawn_file_actions_destroy(&actions);
+    close(outp[1]);
+    close(inp[0]);
+    __atomic_store_n(&snc_spawning, 0, __ATOMIC_RELEASE);
+    free(argv);
+    if (!started)
+    {
+        close(outp[0]);
+        close(inp[1]);
+        return -1;
+    }
+    *output = outp[0];
+    *input = inp[1];
+    return (int64_t)pid;
+}
+
+// The bytes a pipe holds, which a read takes without waiting: 0 while none has come, -1 once its
+// writer has closed it and every byte is read, or on an error.
+static int64_t snc_waiting(int64_t handle)
+{
+    int n = 0;
+    if (ioctl((int)handle, FIONREAD, &n) != 0) return -1;
+    if (n > 0) return n;
+    struct pollfd p = { (int)handle, POLLIN, 0 };
+    if (poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR))) return -1;
+    return 0;
+}
+
+// This process's standard input.
+static int64_t snc_stdin(void) { return 0; }
 
 // Waits for a process from snc_spawn to end and returns its exit code, 128 plus the signal number
 // when a signal ended it.

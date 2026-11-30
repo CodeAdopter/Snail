@@ -107,6 +107,8 @@ __declspec(dllimport) int __stdcall CompareStringOrdinal(const snc_wchar *a, int
 
 __declspec(dllimport) int __stdcall CreatePipe(void **read, void **write, snc_security *security, unsigned long size);
 __declspec(dllimport) int __stdcall SetHandleInformation(void *handle, unsigned long mask, unsigned long flags);
+__declspec(dllimport) int __stdcall PeekNamedPipe(void *pipe, void *buffer, unsigned long size, unsigned long *read,
+    unsigned long *available, unsigned long *left);
 __declspec(dllimport) int __stdcall CreateProcessW(const snc_wchar *app, snc_wchar *command, snc_security *process,
     snc_security *thread, int inherit, unsigned long flags, void *environment, const snc_wchar *folder,
     snc_startup *startup, snc_process_info *info);
@@ -914,6 +916,67 @@ static long long snc_spawn(const char *command, int command_len, long long *outp
     *output = (long long)out_read;
     return (long long)info.process;
 }
+
+// As snc_spawn, with the child's standard error going into the same pipe as its output, and its
+// standard input coming from a second pipe, whose write end is returned in *input: a program this
+// one talks with, as a hot session talks with its compiler.
+static long long snc_spawn_piped(const char *command, int command_len, long long *output, long long *input)
+{
+    while (__atomic_exchange_n(&snc_spawning, 1, __ATOMIC_ACQUIRE)) Sleep(0);
+    snc_security inherit = { sizeof(snc_security), NULL, 1 };
+    void *out_read = NULL, *out_write = NULL, *in_read = NULL, *in_write = NULL;
+    if (!CreatePipe(&out_read, &out_write, &inherit, 1 << 20))
+    {
+        __atomic_store_n(&snc_spawning, 0, __ATOMIC_RELEASE);
+        return -1;
+    }
+    if (!CreatePipe(&in_read, &in_write, &inherit, 1 << 16))
+    {
+        CloseHandle(out_read);
+        CloseHandle(out_write);
+        __atomic_store_n(&snc_spawning, 0, __ATOMIC_RELEASE);
+        return -1;
+    }
+    SetHandleInformation(out_read, 1, 0);
+    SetHandleInformation(in_write, 1, 0);
+    snc_startup startup;
+    memset(&startup, 0, sizeof startup);
+    startup.cb = sizeof startup;
+    startup.flags = 0x100; // STARTF_USESTDHANDLES
+    startup.std_input = in_read;
+    startup.std_output = out_write;
+    startup.std_error = out_write;
+    snc_wchar *w = snc_wide(command, command_len);
+    snc_process_info info;
+    memset(&info, 0, sizeof info);
+    int started = CreateProcessW(NULL, w, NULL, NULL, 1, 0, NULL, NULL, &startup, &info);
+    free(w);
+    CloseHandle(out_write);
+    CloseHandle(in_read);
+    __atomic_store_n(&snc_spawning, 0, __ATOMIC_RELEASE);
+    if (!started)
+    {
+        CloseHandle(out_read);
+        CloseHandle(in_write);
+        return -1;
+    }
+    CloseHandle(info.thread);
+    *output = (long long)out_read;
+    *input = (long long)in_write;
+    return (long long)info.process;
+}
+
+// The bytes a pipe holds, which a read takes without waiting: 0 while none has come, -1 once its
+// writer has closed it and every byte is read, or on an error.
+static long long snc_waiting(long long handle)
+{
+    unsigned long n = 0;
+    if (!PeekNamedPipe((void *)handle, NULL, 0, NULL, &n, NULL)) return -1;
+    return (long long)n;
+}
+
+// This process's standard input.
+static long long snc_stdin(void) { return (long long)GetStdHandle((unsigned long)-10); }
 
 // Waits for a process from snc_spawn to end, releases it, and returns its exit code.
 static int snc_wait(long long process)

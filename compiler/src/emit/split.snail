@@ -43,10 +43,34 @@ const HotRuntimeFile = "sn_hot.c"
 const SplitMost = 64
 const SplitBytes = 196608
 
+# What a hot build's split was made from, which a hot session's fast patch splits again once it has
+# written the functions that changed (driver/hot_fast.snail): none of it comes from a function's
+# body.
+struct SplitInputs
+    headers: [..]str
+    runtime: str
+    list_runtime: str
+    simd_runtime: str
+    global_inits: Text
+    global_starts: Map
+    aggregate_inits: [..]str
+    array_inits: [..]str
+    main: *FnSym
+    main_instance: *Instance
+
+var split_inputs: SplitInputs
+
+# Set while split_again runs: the function files are left out, as a patch is made from the shared
+# header and the data alone.
+var split_shared_only = false
+
 # Writes the program as split files into split_files. Returns "", since there is no single text.
 fn split_program(headers: *[..]str, runtime: str, list_runtime: str, simd_runtime: str,
         global_inits: *Text, global_starts: *Map, aggregate_inits: *[..]str, array_inits: *[..]str,
         main: *FnSym, main_instance: *Instance) -> str
+    if em.hot and headers != &split_inputs.headers
+        split_inputs = SplitInputs(*headers, runtime, list_runtime, simd_runtime, *global_inits, *global_starts,
+            *aggregate_inits, *array_inits, main, main_instance)
     split_files.clear()
     # The types are written first, since writing the data below may need more of them.
     var types: Text
@@ -187,6 +211,14 @@ fn split_program(headers: *[..]str, runtime: str, list_runtime: str, simd_runtim
         h.add(";\n")
     split_files.push(SplitFile("sn_common.h", keep(h.view())))
     split_files.push(SplitFile("sn_data.c", keep(data.view())))
+    if split_shared_only
+        prototypes.free()
+        wrappers.free()
+        wrapper_prototypes.free()
+        types.free_all()
+        data.free_all()
+        h.free_all()
+        return ""
 
     # sn_fNN.c: a hash of the Snail file's path picks each function's file, and each file holds its
     # functions in source order (path, line, column), independent of discovery order.
@@ -226,6 +258,15 @@ fn split_program(headers: *[..]str, runtime: str, list_runtime: str, simd_runtim
     data.free_all()
     h.free_all()
     return ""
+
+# Splits a hot build's shared header and data again from what its first split was made from, once
+# more functions are written.
+fn split_again()
+    let s = &split_inputs
+    split_shared_only = true
+    split_program(&s.headers, s.runtime, s.list_runtime, s.simd_runtime, &s.global_inits, &s.global_starts,
+        &s.aggregate_inits, &s.array_inits, s.main, s.main_instance)
+    split_shared_only = false
 
 # A hot build's C main (runtime/snail_hot.c). main returns early when a patch replaced it, or when
 # a patch waits for a moment when no Snail code runs; between the calls the runtime puts in what

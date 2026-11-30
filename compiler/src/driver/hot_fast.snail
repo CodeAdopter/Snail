@@ -1,0 +1,408 @@
+# A hot session's fast patch: a change to function bodies alone, taken into the program a compile
+# server holds checked and written (driver/hot_serve.snail), so that a large program's change is
+# compiled at the speed of a small one's.
+#
+# A saved file is lexed as it was and as it is. Outside its functions' bodies the tokens must be
+# the same: the same uses, types, fields, signatures, constants and globals. The file is then
+# parsed again, each function whose body changed or moved takes the new body, those bodies are
+# checked, their functions written again, and the program split again, from which the patch is
+# made as a full compile's is (driver/hot_serve.snail, driver/hot_patch.snail). What the fast way
+# cannot follow is left to a full compile: a generic function, one written out where it is called,
+# one returning a function value, one a call ran at compile time, or a body that needs a new
+# instance of a generic type or function. The session compiles the whole program again after each
+# fast patch, and patches what the fast one missed (driver/hot_session.snail).
+#
+# An error in the new bodies is reported as a full compile reports it, and the functions take the
+# bodies of the file as it was again, parsed anew, so that the server takes the fix the fast way
+# too.
+
+use base/mem
+use base/text
+use base/map
+use base/sys
+use base/paths
+use base/error
+use syntax/tokens
+use syntax/lexer
+use syntax/parser
+use syntax/ast_decls
+use check/types
+use check/symbols
+use check/checker
+use check/self_writes
+use emit/emitter
+use emit/functions
+use emit/split
+use driver/phases
+
+# What fast_take did with a change.
+const FastTaken = 0         # the changed functions are checked and written, and the program split
+const FastFull = 1          # the change needs a full compile, for the reason fast_reason gives
+const FastErrors = 2        # the new code has errors, reported; the program is as it was
+const FastErrorsEnd = 3     # the new code has errors, reported, which left the program changed
+
+# Why the last change fast_take could not take needs a full compile.
+var fast_reason: str
+
+# The instances fast_take wrote again or for the first time, by address: every other one's C is
+# what the server's last patch compared already.
+var fast_written: Map
+
+# A file's text before fast_take changed it.
+struct KeptText
+    sf: *SourceFile
+    text: []u8
+
+# A function's body in a file's tokens: the token its declaration's keyword is, and the body's first
+# token and one past its last.
+struct BodySpan
+    head: i64
+    start: i64
+    end: i64
+
+# Takes the change to the files at paths into the program: the functions whose bodies changed are
+# checked and written again, and the program split again. Gives one of the Fast codes.
+fn fast_take(paths: []str) -> int
+    phase_start()
+    fast_written.clear()
+    var swapped: [..]*FnSym
+    var kept_writes: [..]u8
+    var before: [..]KeptText
+    for path in paths
+        var sf: *SourceFile = null
+        for f in ck.files
+            if same_path(f.path, path)
+                sf = f
+                break
+        if sf == null
+            fast_reason = cat2(file_name_of(path), " is not one of the program's Snail files")
+            return FastFull
+        let (data, ok) = read_file(path)
+        if not ok
+            fast_reason = cat2(file_name_of(path), " cannot be read")
+            return FastFull
+        let text = normalize_newlines(data)
+        if text as str == sf.text as str: continue
+        # A file that does not lex or parse is reported as a full compile reports it, before any
+        # of its functions changed.
+        var job = SwapJob(sf, text, &swapped, &kept_writes, false)
+        if not try_call(swap_job, &job)
+            report_error()
+            clear_recorded_errors()
+            return roll_back(&before)
+        if not job.ok: return FastFull
+        before.push(KeptText(sf, sf.text))
+        sf.text = text
+    phase_end("fast: take the new bodies")
+    if swapped.len == 0: return FastTaken
+    let instances = ck.struct_instances.len
+    let functions = ck.all_functions.len
+    # The bodies are checked as a full compile checks them.
+    if not try_call(check_job, null)
+        report_error()
+        clear_recorded_errors()
+        held_receivers.clear()
+        if made_instances(instances, functions): return FastErrorsEnd
+        return roll_back(&before)
+    phase_end("fast: check them")
+    # A full compile names a new instance of a generic type or function before it gives the
+    # program's types their versions (emit/hot_names.snail), so it is left to one.
+    if made_instances(instances, functions)
+        fast_reason = "a body uses a generic type or function with types the program did not use it with before"
+        return FastFull
+    # Whether a method changes its struct decides errors in the calls of it, which were checked
+    # with what it did before.
+    for i, f in swapped
+        let before = kept_writes[i]
+        if (before == WritesSelf or before == WritesNot) and writes_self(f) != (before == WritesSelf)
+            fast_reason = cat3("whether ", f.display(), " changes its struct changed")
+            return FastFull
+    write_again(&swapped)
+    phase_end("fast: write their functions")
+    split_again()
+    phase_end("fast: split the program")
+    return FastTaken
+
+fn check_job(env: *void)
+    check_bodies()
+    check_held_receivers()
+
+struct SwapJob
+    sf: *SourceFile
+    text: []u8
+    swapped: *[..]*FnSym
+    kept_writes: *[..]u8
+    ok: bool
+
+fn swap_job(env: *void)
+    let j = env as *SwapJob
+    j.ok = swap_bodies(j.sf, j.text, j.swapped, j.kept_writes)
+
+# After an error in a change, gives the files fast_take changed the bodies they had before, parsed
+# anew, and checks those: the program is then as it was, and the server takes the fix the fast way.
+fn roll_back(before: *[..]KeptText) -> int
+    var back: [..]*FnSym
+    var back_writes: [..]u8
+    for k in before
+        if not swap_bodies(k.sf, k.text, &back, &back_writes): return FastErrorsEnd
+        k.sf.text = k.text
+    if back.len > 0 and not try_call(check_job, null): return FastErrorsEnd
+    return FastErrors
+
+# Whether checking made an instance of a generic type, or of a generic function, since there were
+# the counts given.
+fn made_instances(instances: i64, functions: i64) -> bool
+    if ck.struct_instances.len != instances: return true
+    for i in functions..ck.all_functions.len
+        let f = ck.all_functions[i]
+        if f.template != null and f.expansion_of == null: return true
+    return false
+
+# Gives the functions of sf the bodies text has, adding each one changed to swapped, with whether it
+# changed its struct before; false when the change needs a full compile. sf.text stays the text
+# its functions had before.
+fn swap_bodies(sf: *SourceFile, text: []u8, swapped: *[..]*FnSym, kept_writes: *[..]u8) -> bool
+    let path = sf.path
+    var old_tokens: [..]Token
+    var new_tokens: [..]Token
+    lex(sf.file, sf.text, &old_tokens)
+    lex(sf.file, text, &new_tokens)
+    let a = old_tokens.ptr[0..old_tokens.len]
+    let b = new_tokens.ptr[0..new_tokens.len]
+    var old_spans = body_spans(a)
+    var new_spans = body_spans(b)
+    if not same_outside(a, &old_spans, b, &new_spans)
+        fast_reason = cat2(file_name_of(path), " changed outside its functions' bodies")
+        return false
+    let fresh = take(sizeof(SourceFile)) as *SourceFile
+    fresh.path = sf.path
+    fresh.file = sf.file
+    fresh.module_name = sf.module_name
+    fresh.root = sf.root
+    fresh.library = sf.library
+    parse_file(fresh, text)
+    var old_decls = body_decls(sf)
+    var new_decls = body_decls(fresh)
+    if old_decls.len != old_spans.len or new_decls.len != new_spans.len or old_decls.len != new_decls.len
+        fast_reason = cat2(file_name_of(path), "'s functions could not be paired")
+        return false
+    for i in 0..old_decls.len
+        let o = &old_spans[i]
+        let n = &new_spans[i]
+        if old_decls[i].pos.line != a[o.head].line or new_decls[i].pos.line != b[n.head].line
+            fast_reason = cat2(file_name_of(path), "'s functions could not be paired")
+            return false
+        let body_same = same_tokens(a[o.start..o.end], b[n.start..n.end], false)
+        let placed_same = body_same and same_tokens(a[o.head..o.end], b[n.head..n.end], true)
+        if placed_same: continue
+        let f = decl_sym(old_decls[i])
+        let why = cannot_swap(old_decls[i], f)
+        if not is_null(why)
+            fast_reason = why
+            return false
+        swap_body(old_decls[i], new_decls[i])
+        kept_writes.push(f.self_writes)
+        f.body = body_of(old_decls[i])
+        f.checked = false
+        f.hidden_names = 0
+        f.self_writes = WritesUnknown
+        swapped.push(f)
+    return true
+
+# Why the function of decl cannot take a new body in place, or null when it can.
+fn cannot_swap(decl: *Decl, f: *FnSym) -> str
+    let name = f != null ? f.display() : decl.name
+    if decl.kind == DFn
+        let d = decl as *FnDecl
+        if d.tparams.len > 0 or d.tokens.len > 0 or d.is_inline or f == null or f.generic != null
+            return cat2(name, " is generic or written out where it is called")
+    if f == null: return cat2(name, " has no function to change")
+    if f.ret.kind == KFn: return cat2(name, " returns a function value")
+    if ck.folded.has_id(f as u64): return cat2(name, " was run at compile time where it is called")
+    return null_text()
+
+fn decl_sym(d: *Decl) -> *FnSym
+    if d.kind == DInit or d.kind == DTest: return (d as *InitDecl).sym
+    return (d as *FnDecl).sym
+
+fn body_of(d: *Decl) -> *Block
+    if d.kind == DInit or d.kind == DTest: return (d as *InitDecl).body
+    return (d as *FnDecl).body
+
+# Gives the declaration old the body and the position of now, which is the same declaration parsed
+# from the file as it is now.
+fn swap_body(old: *Decl, now: *Decl)
+    old.pos = now.pos
+    if old.kind == DInit or old.kind == DTest
+        (old as *InitDecl).body = (now as *InitDecl).body
+    else
+        (old as *FnDecl).body = (now as *FnDecl).body
+
+# The declarations with bodies a file has, in the order their bodies come in it: functions, the
+# methods of each type and extend in turn, init blocks and tests.
+fn body_decls(sf: *SourceFile) -> [..]*Decl
+    var out: [..]*Decl
+    for d in sf.decls
+        match d.kind
+            DFn
+                if (d as *FnDecl).body != null: out.push(d)
+            DStruct, DEnum, DPacked, DDistinct, DExtend
+                # A type's and an extend's methods are at the same place in each of their structs.
+                for m in (d as *TypeDecl).methods
+                    if m.body != null: out.push(m as *Decl)
+            DInit, DTest: out.push(d)
+            else: continue
+    return out
+
+# Writes the instances of the functions that took new bodies again, and the instances their new
+# code needs.
+fn write_again(swapped: *[..]*FnSym)
+    var set: Map
+    for f in swapped
+        set.add_id(f as u64)
+    let n = em.instance_list.len
+    for i in 0..n
+        let inst = em.instance_list[i]
+        if not set.has_id(inst.fn_sym as u64): continue
+        # A hot main keeps its locals outside its frame, which writing it collects again.
+        if inst.fn_sym.name == "main" and inst.fn_sym.owner == null
+            em.hot_storage.clear()
+            em.hot_vars.clear()
+            em.hot_roots.clear()
+            em.hot_setup = ""
+            em.hot_main_resumes = false
+        inst.body = ""
+        inst.lambdas.clear()
+        inst.lambda_count = 0
+        emit_instance(inst)
+        fast_written.add_id(inst as u64)
+    while em.pending_head < em.pending.len
+        let inst = em.pending[em.pending_head]
+        em.pending_head += 1
+        emit_instance(inst)
+        fast_written.add_id(inst as u64)
+
+# The bodies of the functions, init blocks and tests a file's tokens declare, in order. A
+# declaration starts a line, after any attributes, private, static and extern; its header ends at a
+# ':' or a line end outside brackets. A body after a ':' runs to the line's end, and on through an
+# indented block that line opens; any other is the indented block after the header's line.
+fn body_spans(tokens: []Token) -> [..]BodySpan
+    var spans: [..]BodySpan
+    var k: i64 = 0
+    # The indentation outside bodies: init blocks and tests are at the top level, where a field
+    # named init is not.
+    var depth = 0
+    while k < tokens.len and tokens[k].kind != Eof
+        let kind = tokens[k].kind
+        if kind == Indent: depth += 1
+        elif kind == Dedent: depth -= 1
+        if is_layout(kind) or k > 0 and not is_layout(tokens[k - 1].kind)
+            k += 1
+            continue
+        var h = k
+        loop
+            if tokens[h].kind == At and h + 2 < tokens.len
+                h = after_attribute(tokens, h)
+            elif (tokens[h].kind == Static or tokens[h].kind == Extern or
+                    tokens[h].kind == Ident and tokens[h].text == "private")
+                h += 1
+            else
+                break
+        let t = tokens[h]
+        # fn: int is a field named fn.
+        let is_fn = t.kind == Fn and h + 1 < tokens.len and tokens[h + 1].kind != Colon
+        let is_init = t.kind == Init and depth == 0
+        let is_test = (depth == 0 and t.kind == Ident and t.text == "test" and h + 1 < tokens.len and
+            tokens[h + 1].kind == String)
+        if not is_fn and not is_init and not is_test
+            k += 1
+            continue
+        var e = h + 1
+        var depth = 0
+        while e < tokens.len
+            let kind = tokens[e].kind
+            if kind == LParen or kind == LBracket: depth += 1
+            elif kind == RParen or kind == RBracket: depth -= 1
+            elif kind == Eof or depth <= 0 and (kind == Colon or kind == Newline): break
+            e += 1
+        if e >= tokens.len or tokens[e].kind == Eof: break
+        var end: i64 = 0
+        if tokens[e].kind == Colon
+            end = line_end(tokens, e + 1)
+            if end + 1 < tokens.len and tokens[end].kind == Newline and tokens[end + 1].kind == Indent
+                end = block_end(tokens, end + 1)
+        else
+            var i = e + 1
+            while i < tokens.len and tokens[i].kind == Newline
+                i += 1
+            if i >= tokens.len or tokens[i].kind != Indent
+                # No body: an extern function.
+                k = e
+                continue
+            end = block_end(tokens, i)
+        spans.push(BodySpan(h, e + 1, end))
+        k = end
+    return spans
+
+fn is_layout(kind: Tok) -> bool
+    return kind == Newline or kind == Indent or kind == Dedent
+
+# The token after the attribute at h: @name, and its arguments in brackets if any. Never past the
+# Eof that ends the tokens.
+fn after_attribute(tokens: []Token, h: i64) -> i64
+    var i = h + 2
+    if tokens[i].kind == LParen
+        var depth = 0
+        while tokens[i].kind != Eof
+            if tokens[i].kind == LParen: depth += 1
+            elif tokens[i].kind == RParen
+                depth -= 1
+                if depth == 0: return i + 1
+            i += 1
+    return i
+
+# The line end at or after i outside brackets: a Newline, or the Dedent or Eof that ends the line.
+fn line_end(tokens: []Token, from: i64) -> i64
+    var i = from
+    var depth = 0
+    while i < tokens.len
+        let kind = tokens[i].kind
+        if kind == LParen or kind == LBracket: depth += 1
+        elif kind == RParen or kind == RBracket: depth -= 1
+        elif kind == Eof or kind == Dedent or depth <= 0 and kind == Newline: return i
+        i += 1
+    return i
+
+# One past the Dedent that closes the Indent at i.
+fn block_end(tokens: []Token, i: i64) -> i64
+    var depth = 0
+    var k = i
+    while k < tokens.len and tokens[k].kind != Eof
+        if tokens[k].kind == Indent: depth += 1
+        elif tokens[k].kind == Dedent
+            depth -= 1
+            if depth == 0: return k + 1
+        k += 1
+    return k
+
+# Whether two files' tokens are the same outside their bodies.
+fn same_outside(a: []Token, sa: *[..]BodySpan, b: []Token, sb: *[..]BodySpan) -> bool
+    if sa.len != sb.len: return false
+    var at_a: i64 = 0
+    var at_b: i64 = 0
+    for i in 0..sa.len + 1
+        let end_a = i < sa.len ? sa.ptr[i].start : a.len
+        let end_b = i < sb.len ? sb.ptr[i].start : b.len
+        if not same_tokens(a[at_a..end_a], b[at_b..end_b], false): return false
+        if i < sa.len
+            at_a = sa.ptr[i].end
+            at_b = sb.ptr[i].end
+    return true
+
+# Whether two runs of tokens are the same tokens, and with placed, at the same lines and columns.
+fn same_tokens(a: []Token, b: []Token, placed: bool) -> bool
+    if a.len != b.len: return false
+    for i in 0..a.len
+        if a[i].kind != b[i].kind or a[i].text != b[i].text: return false
+        if placed and (a[i].line != b[i].line or a[i].col != b[i].col): return false
+    return true

@@ -1,8 +1,14 @@
 # snailc run --hot: the program runs while its code changes. The session starts the hot build with
 # SNAIL_HOT naming its folder and watches every file the build read. On a save it compiles the
-# program again in a fresh snailc (driver/hot_patch.snail), lists the object file of the functions
-# that changed in the folder's patches.txt, and waits for the program to take it at its next hot
-# point (runtime/snail_hot.c).
+# change (driver/hot_patch.snail), lists the object file of the functions that changed in the
+# folder's patches.txt, and waits for the program to take it at its next hot point
+# (runtime/snail_hot.c).
+#
+# A compile server, a snailc that compiled the program and waits (driver/hot_serve.snail), takes a
+# change to function bodies alone the fast way, at the speed of a small program's compile however
+# large the program is. Any other change is compiled in full by a fresh server, which then waits
+# for the next change. After a fast patch, a fresh server compiles the whole program in the
+# background to check it, patches what the fast way missed, and waits for the next change.
 #
 # The program never ends because of a change while the session runs. A crash or panic in main
 # pauses it at its frame loop until a fix comes in. A change whose values cannot move to a new
@@ -31,7 +37,9 @@ use driver/builder
 use driver/status
 use driver/hot_index
 use driver/hot_patch
+use driver/hot_serve
 use driver/hot_files
+use base/stream
 
 # A file the build read, as it was when last looked at.
 struct WatchedFile
@@ -52,8 +60,9 @@ fn watched_files(manifest: str) -> [..]WatchedFile
         files.push(WatchedFile(f[3], size, ticks))
     return files
 
-# Whether any watched file changed since it was last looked at; each is looked at again.
-fn files_changed(files: *[..]WatchedFile) -> bool
+# Whether any watched file changed since it was last looked at; each is looked at again, and each
+# that changed is added to saved once.
+fn files_changed(files: *[..]WatchedFile, saved: *[..]str) -> bool
     var changed = false
     for i in 0..files.len
         let w = &files.ptr[i]
@@ -62,6 +71,10 @@ fn files_changed(files: *[..]WatchedFile) -> bool
             changed = true
             w.size = size
             w.ticks = ticks
+            var listed = false
+            for p in saved
+                if p == w.path: listed = true
+            if not listed: saved.push(w.path)
     return changed
 
 # The newest write time among the files.
@@ -91,6 +104,13 @@ struct HotSession
     requests: int       # requests.txt's lines taken
     requests_size: i64
     paused: bool
+    saved: [..]str      # the files saved since the last change was taken
+    bases: int          # the patches' files made, which name them
+    server: Process     # the compile server (driver/hot_serve.snail)
+    server_state: int   # ServerNone, ServerBusy or ServerReady
+    server_base: str    # where a busy server's own patch goes
+    server_checks: bool # whether the busy server checks a fast patch, or else began the session
+    server_text: Text   # what the server wrote that is not taken yet
 
     # A fresh session for the build just made: the index is the build's, and nothing is listed.
     fn begin(manifest: str)
@@ -116,6 +136,9 @@ struct HotSession
         running = program.handle != 0
         if not running: write_stderr(cat3("snailc: cannot start ", shown_path(exe), "\n"))
         set_state(cat3("idle ", int_text(change), cat2(" ", int_text(newest_ticks(&files)))))
+        # The server compiles the program as it was built, to wait for its first change.
+        saved.clear()
+        start_server(false)
 
     # Prints a status line and keeps it in the log, under the change being taken.
     fn say(step: str, text: str, ms: f64)
@@ -130,7 +153,7 @@ struct HotSession
         if paused: return
         set_state(cat4("idle ", int_text(change), " ", int_text(newest_ticks(&files))))
 
-    # A snailc of its own for each compile, as the compiler keeps what it reads for good.
+    # A snailc of its own for a build, as the compiler keeps what it reads for good.
     fn snailc(extra: []str) -> RunResult
         var args: [..]str
         for a in ["build", entry, "--hot", "-q"]
@@ -179,6 +202,7 @@ struct HotSession
     # build or the program ended in a crash.
     fn restart(reason: str)
         say("Restarting", reason, -1.0)
+        stop_server()
         if running
             program.stop()
             running = false
@@ -201,29 +225,168 @@ struct HotSession
             restart("the last build failed")
             set_idle()
             return
-        let base = combine(folder, cat2("patch-", int_text(next)))
-        let r = snailc(["--hot-patch", base])
-        if r.out.len > 0: write_stderr(r.out)
-        if r.err.len > 0
-            write_stderr(r.err)
-            log_errors(r.err)
-        let (data, _) = read_file(cat2(base, ".txt"))
+        let r = compile_change(clock)
+        if r.said.len > 0
+            write_stderr(r.said)
+            log_errors(r.said)
+        let (data, _) = read_file(cat2(r.base, ".txt"))
         let info = data as str
         if r.code == PatchErrors
             say("Error", "the program goes on with its last good code", -1.0)
         elif r.code == PatchNothing
-            say("Unchanged", "the running program has this code already", now_ms() - clock)
+            if not r.taken: say("Unchanged", "the running program has this code already", now_ms() - clock)
             show_notes(info)
         elif r.code == PatchRestart
             restart(info_field(info, "restart"))
         elif r.code != PatchReady
             say("Error", cat2("the patch's compile ended with code ", int_text(r.code)), -1.0)
         else
-            hand_over(base, info, clock)
+            hand_over(r.base, info, clock, false)
+            # The whole program is compiled again to check the fast patch, and waits for the next
+            # change.
+            if r.fast: start_server(true)
         set_idle()
 
-    # Lists the patch just compiled and reports how the program took it.
-    fn hand_over(base: str, info: str, clock: f64)
+    # A new name for a patch's files, which the compile of a change writes.
+    fn new_base() -> str
+        bases += 1
+        return combine(folder, cat2("patch-", int_text(bases)))
+
+    # Starts a compile server, which compiles the program as it is now into a patch of its own, as
+    # a change's compile does, then waits for the next change. checks says it checks a fast patch.
+    fn start_server(checks: bool) -> bool
+        stop_server()
+        server_checks = checks
+        server_base = new_base()
+        var args: [..]str
+        for a in ["build", entry, "--hot", "-q", "--hot-patch", server_base, "--hot-serve"]
+            args.push(a)
+        for a in passed
+            args.push(a)
+        let (p, ok) = start_piped(self_path(), args.ptr[0..args.len])
+        server = p
+        server_text.clear()
+        server_state = ok ? ServerBusy : ServerNone
+        return ok
+
+    fn stop_server()
+        if server_state != ServerNone: server.stop()
+        server_state = ServerNone
+
+    # The compile of the change just saved at clock: the fast way, by the server waiting for it, or
+    # in full, by a fresh server, which then waits for the next change.
+    fn compile_change(clock: f64) -> Compiled
+        # A server still compiling the whole program may have read this change too, and its patch
+        # then brings it.
+        var taken = false
+        if server_state == ServerBusy
+            let (answer, said) = server_answer(true)
+            # Errors it found are in the code saved now, this change's or not.
+            if starts_with(answer, "ended ")
+                return Compiled(answer_code(answer), said, server_base, false, false)
+            taken = take_check(answer, said, false, clock)
+        if server_state == ServerReady
+            let base = new_base()
+            var line: Text
+            line.add("patch\t")
+            line.add(base)
+            for path in saved
+                line.ch('\t')
+                line.add(path)
+            line.ch('\n')
+            saved.clear()
+            server.input.write(line.view() as []u8)
+            line.free_all()
+            let (answer, said) = server_answer(true)
+            # Errors in the change, after which the server goes on with the program as it was.
+            if answer == "errors"
+                return Compiled(PatchErrors, said, base, true, taken)
+            if starts_with(answer, "done ")
+                let code = answer_code(answer)
+                # A server ends after a patch, and waits on when there was none.
+                if code != PatchNothing
+                    server.wait()
+                    server_state = ServerNone
+                return Compiled(code, said, base, true, taken)
+            if starts_with(answer, "ended ")
+                return Compiled(answer_code(answer), said, base, true, taken)
+            # "full", and why: the change needs the whole program compiled again.
+            server.wait()
+            server_state = ServerNone
+        saved.clear()
+        if not start_server(false)
+            return Compiled(PatchErrors, "snailc: cannot start a compile of the change\n", "", false, taken)
+        let base = server_base
+        let (answer, said) = server_answer(true)
+        let code = answer_code(answer)
+        if starts_with(answer, "done ")
+            if code == PatchReady or code == PatchNothing: server_state = ServerReady
+            else: stop_server()
+        return Compiled(code, said, base, false, taken)
+
+    # The server's next answer, "done <code>" or "full <why>", and what it wrote before it, such as
+    # error messages; "ended <exit code>" once it has ended without one. With wait false, "" while
+    # it has not answered yet.
+    fn server_answer(wait: bool) -> (str, str)
+        var buffer: [4096]u8
+        loop
+            let text = server_text.view()
+            let mark = index_of(text, ServeMark)
+            if mark >= 0
+                let end = index_of(text[mark..text.len], '\n')
+                if end >= 0
+                    let said = keep(text[0..mark])
+                    let answer = keep(text[mark + 1..mark + end])
+                    let rest = keep(text[mark + end + 1..text.len])
+                    server_text.clear()
+                    server_text.add(rest)
+                    if server_state == ServerBusy: server_state = ServerReady
+                    return answer, said
+            let ready = server.output.waiting()
+            if ready == 0 and not wait: return "", ""
+            var n: i64 = -1
+            if ready > 0: n = server.output.read(buffer[0..min(ready, 4096)])
+            elif ready == 0: n = server.output.read(buffer[0..1])
+            if n <= 0
+                let code = server.wait()
+                server_state = ServerNone
+                let said = keep(server_text.view())
+                server_text.clear()
+                return cat2("ended ", int_text(code)), said
+            server_text.add(buffer[0..n] as str)
+
+    # Takes a busy server's answer for its own patch: the program compiled in full, which after a
+    # fast patch checks it, and as the session begins takes what was saved while the program built.
+    # A difference it found is patched now, and reported as one the fast patch missed when checked
+    # says so. True when a patch was handed over.
+    fn take_check(answer: str, said: str, checked: bool, clock: f64) -> bool
+        if said.len > 0
+            write_stderr(said)
+            log_errors(said)
+        let (data, _) = read_file(cat2(server_base, ".txt"))
+        let info = data as str
+        let code = answer_code(answer)
+        if starts_with(answer, "ended ")
+            if code == PatchErrors and checked
+                say("Error", cat2("the full compile found errors the fast one did not; the program goes on with",
+                    " its code"), -1.0)
+            elif code == PatchErrors
+                say("Error", "the program goes on with its last good code", -1.0)
+            elif code != 0
+                say("Error", cat2("the full compile ended with code ", int_text(code)), -1.0)
+            return false
+        if code == PatchReady
+            hand_over(server_base, info, clock, checked)
+            return true
+        if code == PatchRestart
+            restart(info_field(info, "restart"))
+        elif code != PatchNothing
+            stop_server()
+        return false
+
+    # Lists the patch just compiled and reports how the program took it. checked marks a patch the
+    # full compile after a fast one found.
+    fn hand_over(base: str, info: str, clock: f64, checked: bool)
         # A patch that changes what data looks like waits for the moment between frames (q).
         let obj = cat2(base, ".obj")
         let n = request(info_has(info, "quiet") ? "q" : "-", obj)
@@ -231,7 +394,7 @@ struct HotSession
         # A crash while the patch waited, such as a loop that did not end, came first.
         look_for_crashes()
         if starts_with(reply, "ok")
-            patched(info, reply, clock)
+            patched(info, reply, clock, checked)
         elif starts_with(reply, "error refused: ")
             # The values cannot move to the new layout for certain: the change comes in, and the
             # program starts over in the same window.
@@ -239,7 +402,7 @@ struct HotSession
             let again = request("qf", obj)
             let second = answer(again, 3000.0)
             if starts_with(second, "ok")
-                patched(info, second, clock)
+                patched(info, second, clock, checked)
                 say("Reset", cat2(why, "; the program started over in its window"), -1.0)
             else
                 restart(cat2("the program refused the patch: ", second.len > 0 ? second : why))
@@ -248,8 +411,11 @@ struct HotSession
         elif running and not program.ended(0).0
             say("Waiting", "the program has not reached a hot point; its frame loop takes changes when it calls hot_point()", -1.0)
 
-    fn patched(info: str, reply: str, clock: f64)
-        say("Patched", patched_names(info), now_ms() - clock)
+    fn patched(info: str, reply: str, clock: f64, checked: bool)
+        if checked
+            say("Patched", cat2(patched_names(info), ", which the full compile after the fast one found"), -1.0)
+        else
+            say("Patched", patched_names(info), now_ms() - clock)
         # What moved to a new layout follows the counts: "ok 0.4 ms, 2 replaced, 0 new; world;
         # Shot: new speed" (runtime/snail_hot_move.c).
         let more = index_of_text(reply, "; ")
@@ -345,7 +511,9 @@ struct HotSession
             if running
                 let (ended, code) = program.ended(wait)
                 if ended
-                    if not crashed(code): return code
+                    if not crashed(code)
+                        stop_server()
+                        return code
                     say("Crashed", cat2("the program ended with exception ", hex_code(code)), -1.0)
                     running = false
                     restart("the crash was outside main's frame loop")
@@ -354,12 +522,40 @@ struct HotSession
                 sleep_ms(wait)
             look_for_crashes()
             take_requests()
-            if not files_changed(&files): continue
+            # The full compile that checks a fast patch answers when it is done.
+            if server_state == ServerBusy
+                let (answer, said) = server_answer(false)
+                if answer.len > 0: take_check(answer, said, server_checks, now_ms())
+            if not files_changed(&files, &saved): continue
             # A save can take a few writes, and an editor can save several files at once.
             sleep_ms(15)
-            files_changed(&files)
+            files_changed(&files, &saved)
             take_change()
         return 0
+
+const ServerNone = 0       # no compile server
+const ServerBusy = 1       # compiling the whole program
+const ServerReady = 2      # waiting for a change
+
+# A change's compile: its code (driver/hot_patch.snail), what it wrote, such as error messages,
+# where its patch's files are, whether it was the fast way, and whether the change came in before.
+struct Compiled
+    code: int
+    said: str
+    base: str
+    fast: bool
+    taken: bool         # a server compiling the whole program already brought the change in
+
+# The code of a server's answer "done <code>" or "ended <exit code>".
+fn answer_code(answer: str) -> int
+    let space = index_of(answer, ' ')
+    if space < 0: return PatchErrors
+    var n = 0
+    for i in space + 1..answer.len
+        let c = answer[i]
+        if c < '0' or c > '9': break
+        n = n * 10 + (c - '0') as int
+    return n
 
 # Whether an exit code is a Windows exception's, as an unhandled crash leaves. A program stopped
 # from outside, as Task Manager does, ends with another code.

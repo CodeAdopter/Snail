@@ -1,11 +1,11 @@
-# A hot session's patch (driver/hot_session.snail). The program is compiled again, and the functions
-# whose C differs from what the running program has go into one object file for its runtime to
-# load (runtime/snail_hot.c), with the declarations and data the running program lacks
-# (driver/hot_decls.snail).
+# A hot session's patch (driver/hot_session.snail). Once the program is compiled again, in full or
+# by the fast way (driver/hot_serve.snail), the functions whose C differs from what the running
+# program has go into one object file for its runtime to load (runtime/snail_hot.c), with the
+# declarations and data the running program lacks (driver/hot_decls.snail).
 #
-# snailc build main.snail --hot --hot-patch <session>/patch-<n> writes patch-<n>.c, .obj and .txt
-# and exits with one of the codes below. The .txt holds a line a function patched, "fn", its name
-# and where it is declared, and lines of "note" or "restart" with a reason.
+# A patch at <session>/patch-<n> is patch-<n>.c, .obj and .txt, and its compile gives one of the
+# codes below. The .txt holds a line a function patched, "fn", its name and where it is declared;
+# lines of "note" or "restart" with a reason; and "fast" when only the changed bodies were compiled.
 
 use base/mem
 use base/text
@@ -25,22 +25,32 @@ use driver/program
 use driver/builder
 use driver/debug_build
 use driver/hot_index
+use driver/phases
 use driver/hot_decls
+use driver/hot_clang
+use driver/hot_fast
 
 const PatchReady = 0        # the object file is ready
 const PatchErrors = 1       # the program has errors, reported as a build reports them
 const PatchNothing = 2      # no function's code changed
 const PatchRestart = 3      # the change needs a new build, for the reason in the .txt
 
-fn hot_patch_command(entry: str, options: *Options, base: str) -> int
-    watching = false
-    let dir = build_folder(entry, "hot")
+# A compile server's index (driver/hot_serve.snail), kept from one patch to the next, as nothing
+# else writes it meanwhile.
+var kept_index: Map
+var index_kept = false
+
+# Makes the patch at base from the program compiled last, whose build is in dir, and gives the code
+# for it. fast says the compile took only the changed bodies (driver/hot_fast.snail).
+fn make_patch(dir: str, base: str, options: *Options, fast: bool) -> int
     let session = directory_name(base)
     let info = cat2(base, ".txt")
-    delete_file(info)
-    compile_program(entry, true, "split", options)
     let index_path = combine(session, "index.txt")
-    var index = read_hot_index(index_path)
+    if not index_kept
+        kept_index = read_hot_index(index_path)
+        index_kept = options.hot_serve
+    let index = &kept_index
+    phase_end("hot: read the index")
     var names = c_names()
     var notes: Text
 
@@ -61,7 +71,7 @@ fn hot_patch_command(entry: str, options: *Options, base: str) -> int
         return restart(info, "the build's C is gone")
     var header: DeclChange
     if old_header as str != split_files[0].text
-        header = compare_decls(old_header as str, split_files[0].text, "h:", true, &index)
+        header = compare_decls(old_header as str, split_files[0].text, "h:", true, index)
         var includes_changed = false
         for d in header.changed
             # A function's name says its signature, so a prototype that changed under the same
@@ -86,7 +96,7 @@ fn hot_patch_command(entry: str, options: *Options, base: str) -> int
     var data: DeclChange
     var data_code: [..]CDecl
     if old_data as str != split_files[1].text
-        data = compare_decls(old_data as str, split_files[1].text, "d:", false, &index)
+        data = compare_decls(old_data as str, split_files[1].text, "d:", false, index)
         for d in data.added
             if not hot_table_decl(d): data_code.push(d)
         for d in data.changed
@@ -110,19 +120,23 @@ fn hot_patch_command(entry: str, options: *Options, base: str) -> int
     # the patch waits for the moment between frames, when the runtime moves the variable's value
     # to the new layout (runtime/snail_hot_move.c).
     var quiet = false
-    var running = running_names(old_header as str, &index)
+    var running: Map
+    if header.added.len > 0: running = running_names(old_header as str, index)
     for d in header.added
         let stable = without_version(d.key)
         if stable == d.key or not running.has(stable): continue
         if starts_with(d.text, "typedef") or starts_with(d.text, "extern ") and not starts_with(d.text, "extern const")
             quiet = true
-    if retyped_main_vars(&index): quiet = true
+    if retyped_main_vars(index): quiet = true
     if quiet and not em.hot_main_resumes
         return restart(info, "what the program's data looks like changed, and main has no frame loop to take that at")
-    let init = new_global_inits(&header, &index, &running, &notes)
+    let init = new_global_inits(&header, index, &running, &notes)
+    phase_end("hot: compare the declarations")
 
+    # After the fast way, only what it wrote can differ from what the program runs.
     var changed: [..]SortItem
     for inst in em.instance_list
+        if fast and not fast_written.has_id(inst as u64): continue
         let text = instance_c(inst)
         let s = index.find(inst.cname)
         if s != null and s.text == c_hash(text): continue
@@ -137,8 +151,8 @@ fn hot_patch_command(entry: str, options: *Options, base: str) -> int
     if changed.len == 0 and data_fns == 0
         # A global's new starting value is noted once.
         for d in data.changed
-            record(&index, "d:", d)
-        save_hot_index(index_path, &index)
+            record(index, "d:", d)
+        save_hot_index(index_path, index)
         write_text(info, notes.view())
         return PatchNothing
     sort_items(&changed)
@@ -166,14 +180,13 @@ fn hot_patch_command(entry: str, options: *Options, base: str) -> int
     var roots = patch_roots(&header, &changed)
     if roots.len > 0
         c.add(hot_tables(&roots, "sn_hot_roots", false))
+    phase_end("hot: find the functions that changed")
     let c_file = cat2(base, ".c")
     write_text(c_file, c.view())
     c.free_all()
-    var args = debug_flags(options)
-    for a in ["-include-pch", pch, "-c", c_file, "-o", cat2(base, ".obj")]
-        args.push(a)
-    if not run_tool(find_tool("clang", options.cc), args.ptr[0..args.len])
-        return PatchErrors
+    phase_end("hot: write the patch")
+    if not compile_patch_c(c_file, pch, cat2(base, ".obj"), options): return PatchErrors
+    phase_end("hot: compile the patch")
 
     var t: Text
     for item in changed
@@ -189,15 +202,17 @@ fn hot_patch_command(entry: str, options: *Options, base: str) -> int
             t.add("note\ta new init block runs at the next reset (snailc hot reset)\n")
     if quiet
         t.add("quiet\n")
+    if fast
+        t.add("fast\n")
     for d in header.added
-        record(&index, "h:", d)
+        record(index, "h:", d)
     for d in data.added
-        record(&index, "d:", d)
+        record(index, "d:", d)
     for d in data.changed
-        record(&index, "d:", d)
-    main_notes(&index, &t)
+        record(index, "d:", d)
+    main_notes(index, &t)
     t.add(notes.view())
-    save_hot_index(index_path, &index)
+    save_hot_index(index_path, index)
     write_text(info, t.view())
     t.free_all()
     notes.free_all()

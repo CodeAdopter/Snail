@@ -19,12 +19,20 @@ changes, as [tooling.md](tooling.md) shows from the outside. The parts:
   lib/engine's `App.frame` call it once a frame, so a game written with either takes them between
   frames. In any other build it does nothing.
 - **The session** (`driver/hot_session.snail`) watches every file the build read. On a save it
-  compiles the program again in a fresh `snailc` (`driver/hot_patch.snail`) and compares each
-  function's C with what the program runs (`driver/hot_index.snail`). The functions that changed
-  become one object file, which the program loads at its next hot point. The new declarations and
-  data they need go in with them: new functions, types, globals and strings, and the library
-  functions used for the first time (`driver/hot_decls.snail`). A global computed as the program
-  starts that a change adds is computed when the change arrives.
+  has the change compiled and compares each function's C with what the program runs
+  (`driver/hot_patch.snail`, `driver/hot_index.snail`). The functions that changed become one
+  object file, which the program loads at its next hot point. The new declarations and data they
+  need go in with them: new functions, types, globals and strings, and the library functions used
+  for the first time (`driver/hot_decls.snail`). A global computed as the program starts that a
+  change adds is computed when the change arrives.
+- **A compile server** (`driver/hot_serve.snail`) is a `snailc` that compiled the program and
+  waits with it checked and written. A change to function bodies alone, the most common edit, it
+  takes the fast way (`driver/hot_fast.snail`): it parses the saved file again, swaps the changed
+  bodies into the program it holds, and checks and writes just those functions, so a change
+  compiles at the same speed in a program of any size. Any other change, such as a new field,
+  function or parameter, a fresh server compiles in full, and then waits for the next change.
+  After each fast patch a fresh server compiles the whole program in the background, patches
+  whatever the fast way missed, and takes the next change.
 - **Names that say what they name** (`emit/hot_names.snail`). In a hot build each C name of a type,
   function, global or constant ends in a hash of what it is: a struct's fields, a function's
   signature, a global's type, a constant's value. A changed struct or signature is then a new name
@@ -75,11 +83,17 @@ changes, as [tooling.md](tooling.md) shows from the outside. The parts:
 That makes the loop work from an empty window: "make a square", then "make it shoot on click",
 then "give the shots a lifetime". Each change, such as a new struct and a list of shots in `main`,
 a new field on it, a new function, or a first call to `win.circle`, is running in the window about
-90 ms after the save, and the window never closes. On the survivors example, a saved change to one
-function takes 77 to 139 ms. That time is mostly the second `snailc` and clang starting, plus
-waiting for the next frame. On Shape TD, a lib/engine game of 28k lines, a change to one function
-takes about 200 ms, and a new field on its `Game` struct, which 825 functions use, 800 ms, with
-the game's state moved to the new layout.
+90 ms after the save, and the window never closes. The size of the program hardly matters for a
+change to a function's body:
+
+| A change to one function's body | Full compile | The fast way |
+|---|---|---|
+| Shape TD, a lib/engine game of 28k lines: from save to running | about 200 ms | about 70 ms |
+| Slime Slash, 431k lines in 3,019 files: the compile alone | 1,200 ms | 104 ms |
+
+The fast way's time is mostly clang compiling the patch against the program's precompiled
+header, 45 to 60 ms. A new field on Shape TD's `Game` struct, which 825 functions use, takes
+800 ms, with the game's state moved to the new layout.
 
 The only changes that start a new process are those the program cannot take: a crash outside
 `main`'s frame loop, or a patch the runtime cannot load, such as one that needs a C library the
@@ -148,12 +162,41 @@ program did not link.
   new precompiled header made from the whole new shared header, and so do the patches after it.
   Every program name in it holds a hash of what it names, so what it shares with the running
   program is the same.
+- **Bodies only, by their tokens.** The server lexes the saved file as it was and as it is, and
+  sets aside each function's body: from the end of its header to the end of its indented block.
+  When every token outside the bodies is the same, only bodies changed. Each function whose body
+  changed or moved takes the body and position of the file parsed again, its checked state is
+  cleared, and the bodies are checked as a full compile checks them. Its C is written again, the
+  shared header and data are split again, and the patch is made from them as a full compile's is.
+- **What the fast way leaves to a full compile.** A generic function, or one written out where it
+  is called (one taking a `seq`), whose copies are their own; one returning a function value; one
+  a call ran at compile time, whose result is in its callers' C; a body that uses a generic type or
+  function with types the program did not use before, since a full compile names those before it
+  versions the program's types; and a method that changed whether it changes its struct, which
+  decides errors in its callers. The checker records which functions a call ran at compile time.
+- **Errors stay fast.** An error in a change, in its syntax or its checks, is reported as a full
+  compile reports it. The server then puts back the bodies the program runs, parsed anew from the
+  file as it was, and goes on, so the fix comes in the fast way too.
+- **Checked after.** The fresh server that follows a fast patch compiles the whole program and
+  compares it with what the running program has, as for any change. What the fast way missed comes
+  in as a patch a moment later, and the session says so.
+- **The compiler, directly.** The clang driver works out its compiler's command line, `clang -cc1`
+  and some 300 arguments, each time it runs, which on Windows means finding Visual Studio. The
+  session's first patch asks the driver for it (`clang -###`) and keeps it with its file names left
+  open, and every patch after runs the compiler itself (`driver/hot_clang.snail`). A patch has no
+  debug information, which the runtime's loader would leave out: writing it took more than half of
+  the compiler's time.
+- **Pipes.** The session talks with its server through the server's standard input and output
+  (`start_piped` in lib/base's `stream`), and the server's errors come through the same pipe.
 
 Measured on Slime Slash (431k lines, 3,019 files):
-- One function compiles against the build's 22 MB precompiled header in 38 ms.
+- A full compile of a one-line change takes 1.2 s: parsing 225 ms, checking 175 ms, writing the C
+  460 ms, and clang 90 ms.
+- The fast way takes 104 ms: the saved file 8 ms, checking and writing its changed function under
+  1 ms, splitting the shared header and data again 24 ms, comparing them 9 ms, and clang 60 ms.
 - Loading and applying a patch takes under 1 ms.
-- Before this, a one-line edit took 1.63 s to a new executable, then a restart and the way back to
-  where you were.
+- Before hot builds, a one-line edit took 1.63 s to a new executable, then a restart and the way
+  back to where you were.
 
 ## What can go wrong, and what is guaranteed
 
@@ -177,22 +220,19 @@ global keeps them for the program starting over.
 ## Next
 
 1. **A starter** that opens a hot window of an empty scene for an agent to build into.
-2. **Large programs at the speed of small ones.** A compile server stays running with the program
-   checked. On a change it parses the changed files again, and when only function bodies changed
-   it checks and emits just those. It records which functions folded which constant, one-line
-   function, inline expansion or field default, so a tweak reaches exactly its users. After each
-   fast patch a fresh full compile runs behind it. That compile patches anything the fast path
-   missed, a second later, and becomes the next server. The estimate is about 90 ms from save to
-   screen at any size.
-3. **Checkpoints.** A key or a command saves the whole state of the running game, and restoring it
+2. **Checkpoints.** A key or a command saves the whole state of the running game, and restoring it
    later runs the newest code: the same moment, new code. The roots, their types and the blocks of
    `sn_alloc` are already described for moving values; a checkpoint copies what they reach. In loop
    mode, after each patch the checkpoint comes back and the engine replays the input recorded
    since it.
-4. **Linux**, with ELF objects, `mprotect`, signals and inotify.
+3. **Linux**, with ELF objects, `mprotect`, signals and inotify.
 
 ## Later
 
+- **The fast way for more changes.** A changed constant, one-line function or field default could
+  reach exactly the functions that folded it, and a generic function's instances could be checked
+  again from its new tokens, instead of compiling the whole program. A smaller precompiled header
+  for patches, holding only what a patch can name, would take most of clang's time away.
 - **An object picker that knows the code.** A key freezes the frame; pointing at something
   highlights it, and a click selects it. In a hot build each draw carries the source position of
   the Snail code that issued it, so the selection reads like "chair: props/chair.snail:42

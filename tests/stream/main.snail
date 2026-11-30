@@ -1,7 +1,8 @@
 # base/stream: a file written, appended to, read back in pieces, sought in and mapped; empty,
-# missing and folder paths; and a child program's output read as a stream, to its end and stopped
-# early. snail.toml mounts lib/base by name (libs = ["base"]), which a compiler built in the Snail
-# tree finds in the tree's lib folder. tools/test runs it with a temporary folder as its argument.
+# missing and folder paths; a child program's output read as a stream, to its end and stopped
+# early; and a child talked with through its input and output. snail.toml mounts lib/base by name
+# (libs = ["base"]), which a compiler built in the Snail tree finds in the tree's lib folder.
+# tools/test runs it with a temporary folder as its argument.
 
 use base/sys
 use base/paths
@@ -29,9 +30,39 @@ fn child()
         at += n
         piece = piece * 3 + 1
 
+# As "echo": answers each line of standard input with it in capitals on standard output, then a
+# note on standard error, until the input ends.
+fn echo()
+    var input = standard_input()
+    var line: [64]u8
+    var n: i64 = 0
+    var c: [1]u8
+    while input.read(c[0..1]) == 1
+        if c[0] != '\n'
+            if n < 64
+                line[n] = c[0] >= 'a' and c[0] <= 'z' ? c[0] - 32 : c[0]
+                n += 1
+            continue
+        write_stdout(cat2(line[0..n] as str, "\n"))
+        write_stderr("noted\n")
+        n = 0
+    write_stdout("end\n")
+
+# Reads what a piped child wrote until text ends what was read, waiting for it.
+fn read_until(p: *Process, text: str) -> str
+    var got: [..]u8
+    var c: [1]u8
+    while not ends_with(got.ptr[0..got.len] as str, text)
+        if p.output.read(c[0..1]) != 1: break
+        got.push(c[0])
+    return got.ptr[0..got.len] as str
+
 fn main()
     if arg_count() > 1 and arg(1) == "child"
         child()
+        return
+    if arg_count() > 1 and arg(1) == "echo"
+        echo()
         return
     let dir = arg(1)
     let path = combine(dir, "data.bin")
@@ -108,3 +139,17 @@ fn main()
 
     let (_, none) = start_process(combine(dir, exe_name("no-such-program")), [])
     print("no program: {none}")
+
+    # A child talked with: nothing waits before it answers, its error output comes through its
+    # output, and closing its input ends it.
+    var (talk, talking) = start_piped(self_path(), ["echo"])
+    let before = talk.output.waiting()
+    let sent = talk.input.write("hello\n" as []u8)
+    let answer = read_until(&talk, "noted\n")
+    talk.input.write("again\n" as []u8)
+    let second = read_until(&talk, "noted\n")
+    talk.input.close()
+    let last = read_until(&talk, "end\n")
+    let ended = talk.wait()
+    let said = replace_char(cat3(answer, second, last), '\n', '|')
+    print("piped: {talking} {before} {sent}, {said} exit {ended}")

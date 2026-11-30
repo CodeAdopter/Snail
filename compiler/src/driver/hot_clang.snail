@@ -1,0 +1,134 @@
+# A hot patch's C compiled into its object file (driver/hot_patch.snail), by clang's compiler.
+#
+# Each time the clang driver runs, it works out the command of the compiler it then starts, clang
+# -cc1 with some 300 arguments, which on Windows means finding Visual Studio and the Windows SDK:
+# about 10 of the 45 ms a patch's compile takes there. So the first patch of a session asks the
+# driver for that command (clang -###), keeps it in the session's folder with its file names left
+# open, and every patch runs the compiler directly with its own names. A driver whose command
+# cannot be read that way is run as usual.
+#
+# A patch has no debug information: the runtime's loader leaves it out (runtime/snail_hot.c), and
+# writing it took more than half of the compiler's time.
+
+use base/mem
+use base/text
+use base/map
+use base/sys
+use base/paths
+use base/process
+use driver/options
+use driver/builder
+use driver/debug_build
+use driver/hot_files
+
+# The marks a kept command has for the file names each patch fills in.
+const MarkC = "@snailc-c@"          # the C file
+const MarkObj = "@snailc-obj@"      # the object file
+const MarkPch = "@snailc-pch@"      # the precompiled header
+const MarkName = "@snailc-name@"    # the C file's name alone
+
+# Compiles c_file against the precompiled header pch into obj, reporting errors as run_tool does.
+fn compile_patch_c(c_file: str, pch: str, obj: str, options: *Options) -> bool
+    let clang = find_tool("clang", options.cc)
+    var args: [..]str
+    for a in debug_flags(options)
+        if a != "-g" and a != "-gline-tables-only" and a != "-gcodeview": args.push(a)
+    for a in ["-include-pch", pch, "-c", c_file, "-o", obj]
+        args.push(a)
+    let kept_path = combine(directory_name(c_file), "cc1.txt")
+    let key = command_key(clang, &args, c_file, pch, obj)
+    var command = kept_command(kept_path, key)
+    if command.len == 0
+        command = driver_command(clang, &args, c_file, pch, obj)
+        if command.len == 0: return run_tool(clang, args.ptr[0..args.len])
+        var t: Text
+        t.add(key)
+        for a in command
+            t.ch('\n')
+            t.add(a)
+        t.ch('\n')
+        write_text(kept_path, t.view())
+        t.free_all()
+    var run: [..]str
+    for i in 1..command.len
+        run.push(fill_marks(command[i], c_file, pch, obj))
+    return run_tool(command[0], run.ptr[0..run.len])
+
+# What the driver's command depends on: the driver and its arguments, with the file names marked.
+fn command_key(clang: str, args: *[..]str, c_file: str, pch: str, obj: str) -> str
+    var t: Text
+    t.add(clang)
+    for a in args
+        t.ch('\t')
+        t.add(a == c_file ? MarkC : a == pch ? MarkPch : a == obj ? MarkObj : a)
+    let h = hash_text(t.view())
+    t.free_all()
+    return cat2("key ", int_text(h as i64))
+
+# The command kept at path for key: the compiler, then its arguments with the file names marked;
+# none when there is no such file or it was kept for another key.
+fn kept_command(path: str, key: str) -> [..]str
+    var command: [..]str
+    let (data, ok) = read_file(path)
+    if not ok: return command
+    let lines = text_lines(data as str)
+    if lines.len < 2 or lines[0] != key: return command
+    for i in 1..lines.len
+        command.push(lines[i])
+    return command
+
+# The compiler's command as clang -### prints it for args, with the file names marked; none when
+# it prints no single compiler command, or one that names the files in a way not marked.
+fn driver_command(clang: str, args: *[..]str, c_file: str, pch: str, obj: str) -> [..]str
+    var command: [..]str
+    var asked: [..]str
+    for a in args
+        asked.push(a)
+    asked.push("-###")
+    let (ok, out) = capture(clang, asked.ptr[0..asked.len])
+    if not ok: return command
+    var found = ""
+    var count = 0
+    for line in text_lines(out)
+        if contains_text(line, "\"-cc1\"")
+            found = line
+            count += 1
+    if count != 1: return command
+    let parts = quoted_parts(found)
+    let name = file_name_of(c_file)
+    let stem = file_name_without_extension(c_file)
+    for i, p in parts
+        var a = p == name ? MarkName : p
+        a = replace_text(replace_text(replace_text(a, obj, MarkObj), c_file, MarkC), pch, MarkPch)
+        # A name the marks miss would keep this patch's in every later one.
+        if contains_text(a, stem) or i > 0 and contains_text(a, "\n")
+            command.clear()
+            return command
+        command.push(a)
+    if command.len < 2 or command[1] != "-cc1": command.clear()
+    return command
+
+# The words of a line in double quotes, as clang -### prints a command: a backslash takes the next
+# character as it is.
+fn quoted_parts(line: str) -> [..]str
+    var parts: [..]str
+    var i: i64 = 0
+    while i < line.len
+        if line[i] != '"'
+            i += 1
+            continue
+        var t: Text
+        i += 1
+        while i < line.len and line[i] != '"'
+            if line[i] == '\\' and i + 1 < line.len: i += 1
+            t.ch(line[i])
+            i += 1
+        parts.push(t.done())
+        t.free_all()
+        i += 1
+    return parts
+
+fn fill_marks(a: str, c_file: str, pch: str, obj: str) -> str
+    if not contains_text(a, "@snailc-"): return a
+    return replace_text(replace_text(replace_text(replace_text(a, MarkName, file_name_of(c_file)), MarkObj, obj),
+        MarkC, c_file), MarkPch, pch)

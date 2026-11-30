@@ -6,9 +6,10 @@ description: Change a running Snail program without restarting it, with snailc r
 # Hot mode: changing a running program
 
 `snailc run --hot` builds a debug build, starts it, and keeps it running while its code changes.
-Each time a file it was built from is saved, the session compiles the program again and the
-changed functions go into the running program at its next frame, usually 0.1 to 0.3 seconds after
-the save. The window, the game's state and where the player was all stay, through new struct
+Each time a file it was built from is saved, the session compiles the change and the changed
+functions go into the running program at its next frame, about 0.1 seconds after the save when only
+function bodies changed, however large the program, and up to a second or so in a large program
+when a declaration changed. The window, the game's state and where the player was all stay, through new struct
 fields, new parameters and crashes too: a whole game can be built in one window that never closes.
 Windows only for now. The language is in `snailc guide`, games in `snailc guide game`.
 

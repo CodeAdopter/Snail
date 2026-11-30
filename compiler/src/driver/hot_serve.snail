@@ -1,0 +1,81 @@
+# A hot session's compile of a change (driver/hot_session.snail):
+#
+#   snailc build main.snail --hot --hot-patch <session>/patch-<n> [--hot-serve]
+#
+# compiles the program and makes the patch at that base (driver/hot_patch.snail), exiting with its
+# code. With --hot-serve it is the session's compile server: it says the code on a line of its own,
+# then keeps the program it compiled and waits on its standard input for the session's next change,
+# a line
+#
+#   patch <tab> <base> <tab> <path> <tab> <path> ...
+#
+# naming the files saved since. A change to function bodies alone is taken the fast way
+# (driver/hot_fast.snail) and answered with the patch's code; any other is answered "full", for a
+# fresh server to compile in full. The server ends after a patch, as the session then compiles the
+# whole program again to check it, and that compile is the next server. It also ends when its input
+# does. Errors in the program are written as a build writes them. Errors in a fast change are
+# answered "errors" when the server goes on with the program as it was, and end it otherwise.
+
+use base/mem
+use base/text
+use base/sys
+use base/paths
+use base/stream
+use driver/options
+use driver/program
+use driver/builder
+use driver/hot_patch
+use driver/hot_fast
+use driver/hot_files
+
+# Starts each line the server writes for the session, so that its answers stand apart from error
+# messages, which come through the same pipe.
+const ServeMark: u8 = 0x1E
+
+fn hot_patch_command(entry: str, options: *Options, base: str) -> int
+    watching = false
+    let dir = build_folder(entry, "hot")
+    delete_file(cat2(base, ".txt"))
+    compile_program(entry, true, "split", options)
+    let code = make_patch(dir, base, options, false)
+    if not options.hot_serve: return code
+    tell_session(cat2("done ", int_text(code)))
+    if code != PatchReady and code != PatchNothing: return code
+    var input = standard_input()
+    loop
+        let (line, ok) = read_request(&input)
+        if not ok or line == "quit": return 0
+        let parts = tab_fields(line)
+        if parts.len < 2 or parts[0] != "patch": return 2
+        let next = parts[1]
+        delete_file(cat2(next, ".txt"))
+        let taken = fast_take(parts.ptr[2..parts.len])
+        if taken == FastFull
+            tell_session(cat2("full ", fast_reason))
+            return 0
+        if taken == FastErrors
+            tell_session("errors")
+            continue
+        if taken == FastErrorsEnd
+            tell_session(cat2("done ", int_text(PatchErrors)))
+            return PatchErrors
+        let answer = make_patch(dir, next, options, true)
+        tell_session(cat2("done ", int_text(answer)))
+        if answer != PatchNothing: return answer
+
+fn tell_session(text: str)
+    var t: [1]u8
+    t[0] = ServeMark
+    write_stdout(cat3(t[0..1] as str, text, "\n"))
+
+# The session's next line, waiting for it; false once its input has ended.
+fn read_request(input: *File) -> (str, bool)
+    var t: Text
+    var c: [1]u8
+    loop
+        if input.read(c[0..1]) != 1: return "", false
+        if c[0] == '\n': break
+        if c[0] != '\r': t.ch(c[0])
+    let r = t.done()
+    t.free_all()
+    return r, true

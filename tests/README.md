@@ -37,7 +37,7 @@ alter the generated code.
 | `gpu_builtins/` | The integer, hint and ordered-atomic built-ins in GPU code, against the CPU's results. |
 | `gpu_fail/` | A failed `assert`, `panic` or bounds check in GPU code prints its message once. |
 | `engine/` | `lib/engine` (Windows only): each `NAME.snail` built with `--lib engine`, run in a folder of its own without a window, must print `NAME.out`, numbers within float rounding. |
-| `stream/` | `base/stream`: files read, written, appended, sought and mapped, and a child program's output read as a stream; mounts `lib/base` by name. |
+| `stream/` | `base/stream`: files read, written, appended, sought and mapped, a child program's output read as a stream, and a child talked with through pipes; mounts `lib/base` by name. |
 
 `tools/test` also runs every program in `examples/` against its saved output (see
 `examples/README.md`), and `snailc init` in a temporary folder, whose new project must run.

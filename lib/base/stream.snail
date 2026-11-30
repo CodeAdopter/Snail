@@ -26,6 +26,9 @@ extern fn snc_close(handle: i64)
 extern fn snc_map(path: *u8, len: int, size: *i64) -> *u8
 extern fn snc_unmap(data: *u8, size: i64)
 extern fn snc_spawn(command: *u8, len: int, output: *i64) -> i64
+extern fn snc_spawn_piped(command: *u8, len: int, output: *i64, input: *i64) -> i64
+extern fn snc_waiting(handle: i64) -> i64
+extern fn snc_stdin() -> i64
 extern fn snc_wait(process: i64) -> int
 extern fn snc_kill(process: i64)
 extern fn snc_quit(code: int)
@@ -63,6 +66,12 @@ struct File
     # The file's size in bytes, or -1 for a child process's output.
     fn size() -> i64
         return snc_size(handle)
+
+    # For a pipe, such as a child process's output or standard input: the bytes it holds, which a
+    # read takes without waiting. 0 while none has come, -1 once the writer has closed its end and
+    # every byte is read.
+    fn waiting() -> i64
+        return snc_waiting(handle)
 
     fn close()
         if handle >= 0: snc_close(handle)
@@ -102,14 +111,18 @@ fn map_file(path: str) -> (MappedFile, bool)
     m.data = p[0..size]
     return m, true
 
-# A child program started by start_process. Its standard output is read through output.
+# A child program started by start_process or start_piped. Its standard output is read through
+# output, and for start_piped its standard input is written through input.
 struct Process
     handle: i64 = -1
     output: File
+    input: File
 
     # Waits for the program to end and returns its exit code; on Linux, 128 plus the signal's
-    # number when a signal ended it. Closes output.
+    # number when a signal ended it. Closes input first, which a program reading it sees as its end,
+    # then output.
     fn wait() -> int
+        input.close()
         output.close()
         if handle < 0: return -1
         let code = snc_wait(handle)
@@ -118,6 +131,7 @@ struct Process
 
     # Ends the program at once, for when this one has read all it needs, and waits for it.
     fn stop() -> int
+        input.close()
         output.close()
         if handle < 0: return -1
         snc_kill(handle)
@@ -137,3 +151,26 @@ fn start_process(tool: str, args: []str) -> (Process, bool)
     if p.handle < 0: return p, false
     p.output = File(handle: out)
     return p, true
+
+# Starts tool as start_process does, for a program this one talks with: what it writes to its
+# standard output and to its standard error both come through output, and what this one writes
+# through input reaches its standard input, which it reads with standard_input(). Closing input
+# ends that input for it.
+#
+#   let (p, ok) = start_piped("tool", ["--serve"])
+#   p.input.write("ask\n" as []u8)
+fn start_piped(tool: str, args: []str) -> (Process, bool)
+    let command = command_line(tool, args)
+    var p: Process
+    var out: i64 = -1
+    var input: i64 = -1
+    p.handle = snc_spawn_piped(command.ptr, command.len as int, &out, &input)
+    if p.handle < 0: return p, false
+    p.output = File(handle: out)
+    p.input = File(handle: input)
+    return p, true
+
+# This program's standard input: what is typed in its console, or what the program that started it
+# with start_piped writes. A read waits for the bytes to come.
+fn standard_input() -> File
+    return File(handle: snc_stdin())
