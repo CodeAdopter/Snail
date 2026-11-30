@@ -968,6 +968,8 @@ __declspec(dllimport) void *__stdcall CreateFileA(const char *name, unsigned lon
     void *security, unsigned long disposition, unsigned long flags, void *template_file);
 __declspec(dllimport) unsigned long __stdcall GetCurrentProcessId(void);
 __declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void);
+__declspec(dllimport) void *__stdcall AddVectoredExceptionHandler(unsigned long first, void *handler);
+__declspec(dllimport) int __stdcall TerminateProcess(void *process, unsigned int code);
 #endif
 
 static const char *sn_crash_kind(unsigned long code)
@@ -1003,9 +1005,11 @@ static void sn_crash_dump(const char *path, sn_exception_pointers *pointers)
     CloseHandle(file);
 }
 
-static long __stdcall sn_crash_filter(sn_exception_pointers *pointers)
+// Writes the report of a crash: what happened, the stack, the report file and the minidump.
+// Returns false when a report is already being written: a crash while reporting one, or in
+// another thread meanwhile, is left to Windows.
+static int sn_crash_report(sn_exception_pointers *pointers)
 {
-    // A crash while reporting one is left to Windows.
     static long reporting;
     if (__atomic_exchange_n(&reporting, 1, __ATOMIC_SEQ_CST)) return 0;
     sn_exception_record *r = pointers->record;
@@ -1018,8 +1022,8 @@ static long __stdcall sn_crash_filter(sn_exception_pointers *pointers)
     else
         sn_crash_add("crash: %s (exception 0x%08lX)\n", sn_crash_kind(r->code), r->code);
 
-    // The walk starts in this filter and passes through the exception dispatch, so the program's
-    // frames start at the faulting instruction.
+    // The walk starts here and passes through the exception dispatch, so the program's frames start
+    // at the faulting instruction.
     void *frames[64];
     int count = RtlCaptureStackBackTrace(0, 64, frames, 0);
     int first = 0;
@@ -1054,18 +1058,55 @@ static long __stdcall sn_crash_filter(sn_exception_pointers *pointers)
     fflush(stderr);
     strcpy(path + base_length, ".dmp");
     sn_crash_dump(path, pointers);
+    return 1;
+}
+
+// The exceptions that end a program unless something catches them.
+static int sn_crash_fatal(unsigned long code)
+{
+    return code == 0xC0000005 || code == 0xC00000FD || code == 0xC0000094 || code == 0xC0000095
+        || code == 0xC000001D || code == 0xC0000096 || code == 0x80000002 || code == 0x80000003
+        || code == 0xC000008C;
+}
+
+// The base address of the executable's image, where the program's own code is.
+static void *sn_crash_image;
+
+// Called first for every exception, before Windows walks the stack for a handler. A release build
+// has no unwind tables, so that walk cannot get past the program's own frames to the unhandled
+// exception filter; this reports a fatal exception raised in the program's own code, which nothing
+// catches, since Snail code has no exception handlers. An exception raised elsewhere, as by a
+// driver that catches its own, is left to its handlers and to the filter below.
+static long __stdcall sn_crash_vectored(sn_exception_pointers *pointers)
+{
+    sn_exception_record *r = pointers->record;
+    if (!sn_crash_fatal(r->code)) return 0;
+    void *base = 0;
+    RtlPcToFileHeader(r->address, &base);
+    if (base != sn_crash_image || !sn_crash_report(pointers)) return 0;
+    // The program ends with the exception's code, as the crash would have ended it.
+    TerminateProcess(GetCurrentProcess(), (unsigned int)r->code);
+    return 0;
+}
+
+static long __stdcall sn_crash_filter(sn_exception_pointers *pointers)
+{
+    sn_crash_report(pointers);
     // EXCEPTION_EXECUTE_HANDLER: the program ends with the exception's code.
     return 1;
 }
 
 static void sn_crash_install(void)
 {
-    // Room for the filter to run after a stack overflow has used up the stack.
+    // Room for the handlers to run after a stack overflow has used up the stack.
     unsigned long reserve = 32768;
     SetThreadStackGuarantee(&reserve);
+    RtlPcToFileHeader((void *)sn_crash_install, &sn_crash_image);
 #ifdef SN_WINDOWS_H
+    AddVectoredExceptionHandler(0, (PVECTORED_EXCEPTION_HANDLER)(void *)sn_crash_vectored);
     SetUnhandledExceptionFilter((LPTOP_LEVEL_EXCEPTION_FILTER)(void *)sn_crash_filter);
 #else
+    AddVectoredExceptionHandler(0, (void *)sn_crash_vectored);
     SetUnhandledExceptionFilter((void *)sn_crash_filter);
 #endif
 }
