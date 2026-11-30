@@ -58,8 +58,17 @@ changes, as [tooling.md](tooling.md) shows from the outside. The parts:
 - **Commands for an agent** (`driver/hot_command.snail`). `snailc hot wait` waits until the session
   has taken every change saved so far and prints what it said about the last one, with the
   compile's errors and a crash that followed within a few frames; it exits 1 after an error or a
-  crash. `snailc hot reset`, `snailc hot resume` and `snailc hot status` do what they say. They talk
-  to the session through files in its folder (`driver/hot_files.snail`).
+  crash. `snailc hot shot` saves a picture of the next frame and prints its path, so an agent can
+  look at what its change did. `snailc hot reset`, `snailc hot resume` and `snailc hot status` do
+  what they say. They talk to the session through files in its folder (`driver/hot_files.snail`).
+- **Messages to the program.** `snailc hot send <message>` reaches the program's own code, which
+  takes it with the built-in `hot_message()` at its next hot point and answers with `hot_reply()`.
+  lib/game's `Window.frame` and lib/engine's `App.frame` take `shot <file.png>`, which is how
+  `snailc hot shot` works. lib/game also plays input: `press Space` presses a key for one frame,
+  `hold Right 30` holds one for 30 frames, and `click 400 300` clicks there, so an agent can play
+  what it built. A game can take messages of its own, such as a level to load.
+- **Resources through a reset.** A function marked `@on_reset` runs first in a reset, to close what
+  the old state opened, such as a file, a database or a thread, before the program starts over.
 
 That makes the loop work from an empty window: "make a square", then "make it shoot on click",
 then "give the shots a lifetime". Each change, such as a new struct and a list of shots in `main`,
@@ -114,7 +123,9 @@ program did not link.
 - **Certain or not at all.** The move is worked out in new memory first. Anything it cannot account
   for, such as a pointer to a changed struct into memory no block holds, a union holding a changed
   type, or an enum member that is gone while a value holds it, refuses the move with the reason
-  before anything changes. The session then puts the change in without moving values and resets
+  before anything changes. A function value whose parameters changed, as a field of type
+  `fn(*Enemy)` has when `Enemy` changes, names its function's thunk; it moves to the patch's thunk
+  of the same name. The session then puts the change in without moving values and resets
   the program.
 - **Back to the C main.** The C main of a hot build calls `main` after a `setjmp`. A vectored
   exception handler takes a crash on the main thread, in the program's or a patch's code while
@@ -158,13 +169,13 @@ while a frame in flight still uses them. Here:
 What cannot be guaranteed is meaning: new code meeting state the old code made. Code that already
 ran, such as setup, does not run again, so a change to it shows after a reset. The session says
 so. A reset leaves open what the old state opened, such as a file or a database, and other threads
-the program started go on running; a program keeps such things in a `@keep` global.
+the program started go on running, unless a function marked `@on_reset` closes them or a `@keep`
+global keeps them for the program starting over.
 
 ## Next
 
-1. **Driving the game from outside.** `snailc hot do "wait 1" "shot name"` drives the engine's
-   remote (lib/engine/platform/remote) and gives its replies and screenshot paths, and a starter
-   opens a hot window of an empty scene.
+1. **Driving the game from outside.** lib/engine taking the input messages lib/game takes, through
+   its remote's input recording, and a starter that opens a hot window of an empty scene.
 2. **Large programs at the speed of small ones.** A compile server stays running with the program
    checked. On a change it parses the changed files again, and when only function bodies changed
    it checks and emits just those. It records which functions folded which constant, one-line
@@ -177,9 +188,7 @@ the program started go on running; a program keeps such things in a `@keep` glob
    `sn_alloc` are already described for moving values; a checkpoint copies what they reach. In loop
    mode, after each patch the checkpoint comes back and the engine replays the input recorded
    since it.
-4. **Resources through a reset.** Functions a library marks to run before a reset, closing what the
-   old state opened.
-5. **Linux**, with ELF objects, `mprotect`, signals and inotify.
+4. **Linux**, with ELF objects, `mprotect`, signals and inotify.
 
 ## Later
 

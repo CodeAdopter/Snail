@@ -37,6 +37,8 @@ int sn_hot_main_loop;
 
 // The build's roots, in sn_data.c (compiler/src/emit/hot_types.snail).
 extern const sn_hot_root sn_hot_base_roots[];
+// The functions marked @on_reset in the build, which a reset calls first, ending in 0.
+extern void (*const sn_hot_base_resetters[])(void);
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -195,6 +197,16 @@ static void sn_hot_add_copy(const char *name, unsigned char *at)
         sn_hot_copies = (sn_hot_copy *)realloc(sn_hot_copies, sn_hot_copy_cap * sizeof(sn_hot_copy));
     }
     sn_hot_copies[sn_hot_copy_count++] = (sn_hot_copy){ name, at };
+}
+
+// The name the program or a patch gives the function at, or 0.
+static const char *sn_hot_name_at(uintptr_t at)
+{
+    for (size_t i = 0; i < sn_hot_copy_count; i++)
+        if ((uintptr_t)sn_hot_copies[i].at == at) return sn_hot_copies[i].name;
+    for (size_t i = 0; i < sn_hot_name_cap; i++)
+        if (sn_hot_names[i].name && (uintptr_t)sn_hot_names[i].at == at) return sn_hot_names[i].name;
+    return 0;
 }
 
 // Whether the function at from starts as a hot build's functions do: 14 nops and a 2-byte nop, or
@@ -373,6 +385,8 @@ typedef struct { int replaced; int added; char moved[1024]; } sn_hot_result;
 // The function that computes the globals' starting values again for a reset: the build's, or the
 // newest patch's (compiler/src/emit/hot_types.snail).
 static void (*sn_hot_reinit_fn)(void);
+// The functions marked @on_reset: the build's, or the newest patch's.
+static void (*const *sn_hot_resetters)(void);
 
 // Loads the object file at path into the program and sends each function it replaces to it.
 // Gives 0 with the reason in error when it cannot, before anything is replaced. With force, the
@@ -646,6 +660,7 @@ static int sn_hot_load(const char *path, int force, sn_hot_result *result, char 
     // cannot be done leaves the program as it was.
     const sn_hot_root *roots = 0;
     void (*reinit)(void) = 0;
+    void (*const *resetters)(void) = 0;
     for (uint32_t i = 0; i < symbol_count; i += 1 + symbols[i * 18 + 17])
     {
         const unsigned char *s = symbols + (size_t)i * 18;
@@ -653,6 +668,7 @@ static int sn_hot_load(const char *path, int force, sn_hot_result *result, char 
         const char *name = sn_hot_symbol_name(s, strings, short_name);
         if (strcmp(name, "sn_hot_roots") == 0) roots = (const sn_hot_root *)(uintptr_t)address[i];
         if (strcmp(name, "sn_hot_reinit") == 0) reinit = (void (*)(void))(uintptr_t)address[i];
+        if (strcmp(name, "sn_hot_resetters") == 0) resetters = (void (*const *)(void))(uintptr_t)address[i];
     }
     // The starting values of the roots it adds, as the patch gives them, for a reset.
     void **starts = 0;
@@ -666,7 +682,21 @@ static int sn_hot_load(const char *path, int force, sn_hot_result *result, char 
     }
     sn_hot_mover mover;
     memset(&mover, 0, sizeof mover);
-    if (roots && !force && !sn_hot_plan_move(&mover, roots))
+    // The functions it defines, which function values kept in the program's data move to when their
+    // parameters changed.
+    sn_hot_function *fresh = (sn_hot_function *)malloc((symbol_count + 1) * sizeof(sn_hot_function));
+    int fresh_count = 0;
+    for (uint32_t i = 0; i < symbol_count; i += 1 + symbols[i * 18 + 17])
+    {
+        const unsigned char *s = symbols + (size_t)i * 18;
+        if ((int16_t)sn_hot_u16(s + 12) <= 0 || !address[i] || sn_hot_u16(s + 14) != 0x20) continue;
+        const char *name = sn_hot_symbol_name(s, strings, short_name);
+        if (name == short_name) continue;   // eight letters or fewer: no thunk's name
+        fresh[fresh_count++] = (sn_hot_function){ name, (void *)(uintptr_t)address[i] };
+    }
+    int planned = !roots || force || sn_hot_plan_move(&mover, roots, fresh, fresh_count);
+    free(fresh);
+    if (!planned)
     {
         sn_hot_copy_count = copies_before;
         snprintf(error, error_size, "refused: %s", mover.error);
@@ -698,6 +728,7 @@ static int sn_hot_load(const char *path, int force, sn_hot_result *result, char 
     for (int k = 0; k < restart_count; k++)
         memcpy(restarts[k].root->start, restarts[k].value, (size_t)restarts[k].root->root->type->size);
     if (reinit) sn_hot_reinit_fn = reinit;
+    if (resetters) sn_hot_resetters = resetters;
     free(place);
     free(address);
     // The starting values of the globals the patch adds that are computed as the program starts,
@@ -769,11 +800,17 @@ static int sn_hot_take(int number, const char *path, int force)
     return ok;
 }
 
-// Starts the program over in the same process: every root goes back to its starting value except
-// those marked @keep, the globals computed as the program starts are computed again, and main
-// starts at its top. What the old values reached is left as it is, never freed.
+// Starts the program over in the same process: the functions marked @on_reset close what the old
+// state opened, every root goes back to its starting value except those marked @keep, the globals
+// computed as the program starts are computed again, and main starts at its top. What the old
+// values reached is left as it is, never freed.
 static void sn_hot_reset(void)
 {
+    // A crash in one of them comes back to the C main as one in main does.
+    sn_hot_guarded = 1;
+    for (int i = 0; sn_hot_resetters && sn_hot_resetters[i]; i++)
+        sn_hot_resetters[i]();
+    sn_hot_guarded = 0;
     for (int i = 0; i < sn_hot_root_count; i++)
     {
         sn_hot_root_entry *e = &sn_hot_roots_known[i];
@@ -844,6 +881,55 @@ void sn_hot_settle(void)
     sn_hot_queue_count = 0;
 }
 
+// ---- Messages -----------------------------------------------------------------------------------
+
+// Messages snailc hot sends the program (flag m), such as "shot file.png", which the program's code
+// takes with hot_message() and answers with hot_reply(); lib/game and lib/engine take them in
+// their frame(). A str as the program's C spells it.
+typedef struct { unsigned char *ptr; long long len; } sn_hot_text;
+typedef struct { int number; char text[MAX_PATH + 32]; } sn_hot_message_entry;
+
+static sn_hot_message_entry sn_hot_messages[16];
+static int sn_hot_message_count;
+static int sn_hot_message_taken;    // the number of the message hot_reply answers, or 0
+static char sn_hot_message_now[MAX_PATH + 32];
+
+static void sn_hot_add_message(int number, const char *text)
+{
+    if (sn_hot_message_count == 16)
+    {
+        sn_hot_report(number, "error the program has not taken the messages sent before");
+        return;
+    }
+    sn_hot_message_entry *m = &sn_hot_messages[sn_hot_message_count++];
+    m->number = number;
+    snprintf(m->text, sizeof m->text, "%s", text);
+}
+
+// The oldest message not taken yet, or "". Its text lasts until the next call.
+sn_hot_text sn_hot_message(void)
+{
+    if (sn_hot_message_count == 0) return (sn_hot_text){ 0, 0 };
+    sn_hot_message_taken = sn_hot_messages[0].number;
+    snprintf(sn_hot_message_now, sizeof sn_hot_message_now, "%s", sn_hot_messages[0].text);
+    sn_hot_message_count--;
+    memmove(&sn_hot_messages[0], &sn_hot_messages[1], (size_t)sn_hot_message_count * sizeof(sn_hot_message_entry));
+    return (sn_hot_text){ (unsigned char *)sn_hot_message_now, (long long)strlen(sn_hot_message_now) };
+}
+
+// Answers the message taken last: "ok" and text, which snailc hot prints, or the text itself when
+// it starts with "error ".
+void sn_hot_reply(sn_hot_text text)
+{
+    if (!sn_hot_message_taken) return;
+    char line[1100];
+    int n = (int)(text.len < 1000 ? text.len : 1000);
+    int error = n >= 6 && memcmp(text.ptr, "error ", 6) == 0;
+    snprintf(line, sizeof line, "%s%.*s", error ? "" : "ok ", n, (const char *)text.ptr);
+    sn_hot_report(sn_hot_message_taken, line);
+    sn_hot_message_taken = 0;
+}
+
 // Takes the lines of the list added since it was read last. While main runs, a line is done at once
 // unless it must wait for the end of the frame; while the program is paused after a crash, every
 // line is done at once. Gives whether one let the paused program go on.
@@ -880,7 +966,13 @@ static int sn_hot_read_list(int paused)
         r.number = number;
         snprintf(r.flags, sizeof r.flags, "%s", flags + 1);
         snprintf(r.path, sizeof r.path, "%s", path);
-        if (paused)
+        if (strchr(r.flags, 'm'))
+        {
+            // A message for the program's own code, which a paused program cannot take.
+            if (paused) sn_hot_report(number, "error the program is paused after a crash; fix it or reset it first");
+            else sn_hot_add_message(number, r.path);
+        }
+        else if (paused)
         {
             if (sn_hot_do(&r)) go_on = 1;
         }
@@ -1103,6 +1195,7 @@ static DWORD WINAPI sn_hot_watchdog(void *unused)
 void sn_hot_begin(void (*reinit)(void))
 {
     sn_hot_reinit_fn = reinit;
+    sn_hot_resetters = sn_hot_base_resetters;
     sn_hot_main_thread = GetCurrentThreadId();
     sn_hot_state = 2;
     const char *dir = getenv("SNAIL_HOT");
@@ -1139,6 +1232,9 @@ void sn_hot_settle(void) {}
 void sn_hot_begin(void (*reinit)(void)) { (void)reinit; }
 void sn_hot_crashed(void) {}
 void sn_hot_panicked(void) {}
+typedef struct { unsigned char *ptr; long long len; } sn_hot_text;
+sn_hot_text sn_hot_message(void) { return (sn_hot_text){ 0, 0 }; }
+void sn_hot_reply(sn_hot_text text) { (void)text; }
 void sn_hot_note_alloc(void *p, unsigned long long bytes) { (void)p; (void)bytes; }
 void sn_hot_note_free(void *p) { (void)p; }
 

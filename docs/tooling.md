@@ -242,6 +242,8 @@ named as for `run`, or of the current project:
 | `snailc hot reset` | Start the program over in the same process and window: every global and `main` variable back at its starting value, except what `@keep` marks. lib/game's window and lib/engine's window, GPU device and sound stay open. |
 | `snailc hot resume` | Let a program paused after a crash go on with the code it has. |
 | `snailc hot status` | Print the session's lines about the last change again. |
+| `snailc hot shot [file.png]` | Save a picture of the program's next frame and print its path; a program with lib/game's or lib/engine's frame loop answers it. Without a file, the picture goes in the session's folder. |
+| `snailc hot send <message>` | Send the program a message, which its code takes with `hot_message()` and answers with `hot_reply()`, and print the answer. |
 
 How it works, and what comes next, is in [hot.md](hot.md).
 

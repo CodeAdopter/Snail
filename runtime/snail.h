@@ -1212,6 +1212,10 @@ extern jmp_buf sn_hot_crash_point;
 extern volatile int sn_hot_guarded;
 void sn_hot_begin(void (*reinit)(void));
 void sn_hot_crashed(void);
+// hot_message() and hot_reply(text): a message snailc hot sent the program, such as "shot
+// file.png", and the program's answer to the message it took last.
+str sn_hot_message(void);
+void sn_hot_reply(str text);
 #endif
 
 // Called first in main. stdout gets a 64 KB, fully buffered stream (see sn_print); the buffer is

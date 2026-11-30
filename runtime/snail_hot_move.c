@@ -216,6 +216,40 @@ typedef struct
     int is_slice;
 } sn_hot_pending;
 
+// A function a patch defines: its name and where it was placed.
+typedef struct { const char *name; void *at; } sn_hot_function;
+
+// The name the program or a patch gives the function at an address (runtime/snail_hot.c).
+static const char *sn_hot_name_at(uintptr_t at);
+
+// Whether two C names are one name but for their versions, each "__v" and eight hex digits.
+static int sn_hot_same_but_versions(const char *a, const char *b)
+{
+    for (;;)
+    {
+        for (int k = 0; k < 2; k++)
+        {
+            const char **s = k == 0 ? &a : &b;
+            const char *t = *s;
+            if (t[0] == '_' && t[1] == '_' && t[2] == 'v')
+            {
+                int hex = 0;
+                while (hex < 8)
+                {
+                    char c = t[3 + hex];
+                    if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) break;
+                    hex++;
+                }
+                if (hex == 8) *s = t + 11;
+            }
+        }
+        if (*a != *b) return 0;
+        if (!*a) return 1;
+        a++;
+        b++;
+    }
+}
+
 // A pointer to write once the move is certain.
 typedef struct { void **slot; void *value; } sn_hot_write;
 
@@ -237,6 +271,8 @@ typedef struct
     char report[1024];
     const char *noted[64];          // the struct types whose changes the report names
     int noted_count;
+    const sn_hot_function *fresh;   // the functions the patch defines, for function values
+    int fresh_count;
 } sn_hot_mover;
 
 static void sn_hot_fail(sn_hot_mover *m, const char *text, const char *what)
@@ -536,8 +572,26 @@ static void sn_hot_convert(sn_hot_mover *m, const unsigned char *old, const sn_h
         sn_hot_fail(m, "%s holds a union whose types changed, and a union does not say which of them it holds", where);
         return;
     case SN_HOT_FN:
-        sn_hot_fail(m, "%s holds a function value whose parameters changed", where);
+    {
+        // A function value kept in data names a function by its thunk, and captures nothing: it
+        // now names the patch's copy of the same function, whose parameters changed with it.
+        void *fn;
+        memcpy(nw, old, (size_t)nt->size);
+        memcpy(&fn, old, 8);
+        if (!fn) return;
+        const char *name = sn_hot_name_at((uintptr_t)fn);
+        size_t n = name ? strlen(name) : 0;
+        if (n > 7 && strcmp(name + n - 7, "__value") == 0)
+            for (int i = 0; i < m->fresh_count; i++)
+                if (sn_hot_same_but_versions(m->fresh[i].name, name))
+                {
+                    memcpy(nw, &m->fresh[i].at, 8);
+                    return;
+                }
+        sn_hot_fail(m, "%s holds a function value whose parameters changed, and the change has no new copy of it",
+            where);
         return;
+    }
     default:
         sn_hot_start_value(nw, nt);
         return;
@@ -778,9 +832,12 @@ static void sn_hot_walk(sn_hot_mover *m, unsigned char *p, const sn_hot_type *t,
 // Plans the move of every old root a patch's roots replace, writing the new values into the new
 // roots and new memory only. Returns 0 with the reason in m->error when it cannot be done for
 // certain; nothing the program uses has changed then.
-static int sn_hot_plan_move(sn_hot_mover *m, const sn_hot_root *roots)
+static int sn_hot_plan_move(sn_hot_mover *m, const sn_hot_root *roots, const sn_hot_function *fresh,
+    int fresh_count)
 {
     memset(m, 0, sizeof *m);
+    m->fresh = fresh;
+    m->fresh_count = fresh_count;
     int pairs = 0;
     for (const sn_hot_root *r = roots; r->name; r++)
         if (!sn_hot_root_named(r->name) && sn_hot_root_before(r)) pairs++;

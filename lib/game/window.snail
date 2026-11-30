@@ -34,6 +34,7 @@ struct Window
     fullscreen: bool            # filling the screen rather than in a window
     fullscreen_on_f11: bool = true
     input: Input
+    played: Play                # input a hot session's message plays (Messages, below)
     audio: Audio
     running: bool
     started: bool
@@ -88,6 +89,10 @@ struct Window
     # changed while the program runs under snailc run --hot comes in here, between frames.
     fn frame() -> bool
         hot_point()
+        # A message from snailc hot, such as a picture asked for, is answered before the frame
+        # shows.
+        let message = hot_message()
+        if message.len > 0: take_message(message)
         if started: SDL_RenderPresent(renderer)
         started = true
         input.begin_frame()
@@ -98,6 +103,7 @@ struct Window
             if e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN as u32: fullscreen = false
             input.handle(&e)
         input.end_events(renderer)
+        play_input()
         if quit_on_escape and input.pressed(Escape): running = false
         if fullscreen_on_f11 and input.pressed(F11): toggle_fullscreen()
         if frame_limit > 0 and frames >= frame_limit: running = false
@@ -169,3 +175,77 @@ fn window(title: str, width: int, height: int) -> Window
     w.running = true
     w.counter = SDL_GetPerformanceCounter()
     return w
+
+# ---- Messages ------------------------------------------------------------------------------------
+
+# Messages a hot session sends the running game (docs/hot.md), which frame takes, so an agent
+# changing the game can see it and play it from outside:
+#
+#     snailc hot shot                       a picture of the frame, as a PNG
+#     snailc hot send "press Space"         Space goes down for one frame
+#     snailc hot send "hold Right 30"       Right is held for 30 frames
+#     snailc hot send "click 400 300"       the mouse clicks there, in drawing coordinates
+#
+# The game reads played keys and clicks as it reads the player's: pressed, down and clicked.
+
+extend Window
+    # Answers a message snailc hot sent while the program runs.
+    fn take_message(message: str)
+        let (word, rest) = first_word(message)
+        if word == "shot"
+            save_frame(rest)
+            return
+        if word == "press" or word == "hold"
+            let (name, count) = first_word(rest)
+            var key = -1
+            for k in Key
+                if "{k}" == name: key = k as int
+            if key < 0
+                hot_reply("error there is no key named {name}; keys are named as Key's members, such as Space or A")
+                return
+            let frames = word == "press" ? 1 : max(1, parse_int(count) as int)
+            played.key = key
+            played.frames = frames
+            played.held = false
+            hot_reply("{word} {name} for {frames} frame(s)")
+            return
+        if word == "click"
+            let (x, y) = first_word(rest)
+            played.at = Vec2(parse_float(x) as f32, parse_float(y) as f32)
+            played.click = true
+            hot_reply("click at {played.at.x} {played.at.y}")
+            return
+        hot_reply("error a lib/game window takes shot, press, hold and click, not \"{message}\"")
+
+    # Saves the frame drawn since the last frame() as a PNG at path.
+    fn save_frame(path: str)
+        let picture = SDL_RenderReadPixels(renderer, null)
+        if picture == null
+            hot_reply("error cannot read the frame: {str(SDL_GetError())}")
+            return
+        let saved = SDL_SavePNG(picture, "{path}")
+        SDL_DestroySurface(picture)
+        hot_reply(saved ? "shot {path}" : "error cannot save {path}: {str(SDL_GetError())}")
+
+    # Puts the input a message plays into this frame's, after the player's own.
+    fn play_input()
+        if played.key > 0
+            if played.frames > 0
+                if not played.held: input.key_pressed[played.key] = true
+                input.key_down[played.key] = true
+                played.held = true
+                played.frames -= 1
+            else
+                input.key_down[played.key] = false
+                input.key_released[played.key] = true
+                played.key = 0
+        if played.click
+            input.mouse = played.at
+            input.mouse_pressed[MouseLeft as int] = true
+            played.click = false
+
+# The text up to the first space, and what follows it.
+fn first_word(text: str) -> (str, str)
+    for i in 0..text.len
+        if text[i] == ' ': return text[0..i], text[i + 1..text.len]
+    return text, ""

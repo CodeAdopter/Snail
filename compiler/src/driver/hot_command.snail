@@ -1,13 +1,17 @@
 # snailc hot: talks to a program's hot session (driver/hot_session.snail) from another terminal,
 # so an agent that changes the code can tell what came of it without reading the session's output.
 #
-#   snailc hot wait     waits until the session has taken every change saved so far, then prints
-#                       what it said about the last one: Patched and Kept, the compile's errors,
-#                       Notes, or Paused when the new code crashed. Exits 1 after an error or a
-#                       crash, 0 otherwise.
-#   snailc hot reset    starts the running program over, in the same process and window
-#   snailc hot resume   lets a program paused after a crash go on with the code it has
-#   snailc hot status   prints what the session said about the last change, and its state
+#   snailc hot wait           waits until the session has taken every change saved so far, then
+#                             prints what it said about the last one: Patched and Kept, the
+#                             compile's errors, Notes, or Paused when the new code crashed. Exits 1
+#                             after an error or a crash, 0 otherwise.
+#   snailc hot shot [x.png]   saves a picture of the program's next frame and prints its path, for
+#                             a program with lib/game's or lib/engine's frame loop
+#   snailc hot send <text>    sends the program a message, which its code takes with hot_message()
+#                             and answers with hot_reply(), and prints the answer
+#   snailc hot reset          starts the running program over, in the same process and window
+#   snailc hot resume         lets a program paused after a crash go on with the code it has
+#   snailc hot status         prints what the session said about the last change, and its state
 #
 # Each takes the program as run does: a .snail file, a project folder, or the project of the
 # current folder. The session's files are described in driver/hot_files.snail.
@@ -18,14 +22,26 @@ use base/sys
 use base/paths
 use driver/project
 use driver/status
+use driver/builder
 use driver/hot_files
 
 fn hot_command_run(args: *[..]str) -> int
     if args.len < 2
-        write_stderr("usage: snailc hot wait|reset|resume|status [file.snail | project folder]\n")
+        write_stderr("usage: snailc hot wait|shot|send|reset|resume|status [...] [file.snail | project folder]\n")
         return 2
     let what = args[1]
-    let entry = hot_entry(args.len > 2 ? args[2] : "")
+    # The program is named by a .snail file or a project folder; any other argument belongs to the
+    # command, as shot's file and send's message do.
+    var target = ""
+    var rest: Text
+    for i in 2..args.len
+        let a = args[i]
+        if ends_with_ignore_case(a, ".snail") or (dir_exists(a) and file_exists(combine(a, "snail.toml")))
+            target = a
+            continue
+        if rest.len > 0: rest.ch(' ')
+        rest.add(a)
+    let entry = hot_entry(target)
     if is_null(entry): return 2
     let folder = hot_session_folder(entry)
     if not file_exists(combine(folder, "state.txt"))
@@ -35,18 +51,24 @@ fn hot_command_run(args: *[..]str) -> int
     if what == "wait": return hot_wait(folder)
     if what == "status": return hot_status(folder)
     if what == "reset" or what == "resume": return hot_ask(folder, what)
-    write_stderr(cat3("snailc hot: unknown command '", what, "'; the commands are wait, reset, resume and status\n"))
+    if what == "shot": return hot_shot(folder, rest.view())
+    if what == "send"
+        if rest.len == 0
+            write_stderr("usage: snailc hot send <message> [file.snail | project folder]\n")
+            return 2
+        let (ok, reply) = ask_session(folder, cat2("send ", rest.view()))
+        if not ok: return 1
+        write_stdout(cat2(reply, "\n"))
+        return 0
+    write_stderr(cat3("snailc hot: unknown command '", what,
+        "'; the commands are wait, shot, send, reset, resume and status\n"))
     return 2
 
 # The main file of the program named, as run finds it, or null after saying why.
 fn hot_entry(target: str) -> str
     if target.len > 0 and ends_with_ignore_case(target, ".snail"): return full_path(target)
     var folder = current_dir()
-    if target.len > 0
-        if not dir_exists(target)
-            write_stderr(cat3("snailc hot: '", target, "' is neither a .snail file nor a folder\n"))
-            return null_text()
-        folder = full_path(target)
+    if target.len > 0: folder = full_path(target)
     let project = find_project(folder)
     if project == null
         write_stderr("snailc hot: name a .snail file, or run inside a folder with a snail.toml\n")
@@ -110,6 +132,37 @@ fn hot_status(folder: str) -> int
 
 # Asks the session for a reset or to resume, and prints its answer.
 fn hot_ask(folder: str, what: str) -> int
+    let (ok, _) = ask_session(folder, what)
+    if not ok: return 1
+    if what == "reset": status("Reset", "the program started over in its window", -1.0)
+    else: status("Resumed", "the program goes on", -1.0)
+    return 0
+
+# Asks the program for a picture of its next frame, saved at path or in the session's folder, and
+# prints where it is once it is written.
+fn hot_shot(folder: str, path: str) -> int
+    var file = path.len > 0 ? full_path(path) : ""
+    if file.len == 0
+        file = combine(combine(folder, "shots"), cat3("shot-", int_text(now_ms() as i64), ".png"))
+    make_dirs_for(directory_name(file))
+    delete_file(file)
+    let (ok, _) = ask_session(folder, cat2("send shot ", file))
+    if not ok: return 1
+    # The picture is written as the frame ends, a frame or two later.
+    let until = now_ms() + 5000.0
+    while now_ms() < until
+        let (size, _, there) = file_stat(file)
+        if there and size > 0
+            sleep_ms(50)
+            write_stdout(cat2(file, "\n"))
+            return 0
+        sleep_ms(10)
+    write_stderr(cat3("snailc hot: the program answered, but ", file, " did not appear\n"))
+    return 1
+
+# Writes a request for the session and gives whether the program answered "ok", and the rest of its
+# answer. An answer that is not "ok" is printed.
+fn ask_session(folder: str, what: str) -> (bool, str)
     let path = combine(folder, "requests.txt")
     let (old, _) = read_file(path)
     let n = text_lines(old as str).len + 1
@@ -122,11 +175,9 @@ fn hot_ask(folder: str, what: str) -> int
             if not starts_with(line, want): continue
             let reply = line[want.len..line.len]
             if starts_with(reply, "ok")
-                if what == "reset": status("Reset", "the program started over in its window", -1.0)
-                else: status("Resumed", "the program goes on", -1.0)
-                return 0
+                return true, reply.len > 3 ? reply[3..reply.len] : ""
             write_stderr(cat3("snailc hot: ", reply, "\n"))
-            return 1
+            return false, ""
         sleep_ms(10)
     write_stderr("snailc hot: the session did not answer; is it running?\n")
-    return 1
+    return false, ""

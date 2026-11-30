@@ -274,6 +274,8 @@ anyway. In a release build, reaching it is undefined behavior.
 | `cpu_count()` | `int` | The number of logical processors. |
 | `pin(mask)`, `pin(cpus)` | | Restricts the process to some CPUs and raises its priority, so a benchmark is not moved between cores: a mask with a bit per CPU for the first 64, or a list, slice or array of CPU numbers. |
 | `hot_point()` | | Where a hot build (`snailc run --hot`) puts in the changes made to its code while it runs; nothing in any other build. A frame loop calls it once a frame, as lib/game's `Window.frame` and lib/engine's `App.frame` do. |
+| `hot_message()` | `str` | The oldest message `snailc hot send` sent the running hot build that no call took yet, such as `shot frame.png`; `""` when there is none and in any other build. Its text lasts until the next call. lib/game's `Window.frame` and lib/engine's `App.frame` take `shot <file.png>`, which `snailc hot shot` sends. |
+| `hot_reply(text)` | | Answers the message `hot_message()` gave last; `snailc hot` prints `text`, or reports it as an error when it starts with `error `. Nothing in any other build. |
 
 ## Build information
 

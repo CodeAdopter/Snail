@@ -148,6 +148,15 @@ win.play(hit)               # or win.play(hit, 0.5) at half the volume
 
 Sounds are WAV files. Up to 16 play at once; a seventeenth cuts the oldest short.
 
+## Changing a game while it runs
+
+`snailc run --hot` keeps the window open while you change the game: each save comes in at the next
+frame, new struct fields and all, and a crash pauses the game until a fix comes in
+([tooling.md](tooling.md#changing-a-running-program)). From another terminal, `snailc hot shot`
+saves a picture of the next frame, and `snailc hot send "press Space"`, `"hold Right 30"` or
+`"click 400 300"` plays input the game reads as the player's. `snailc hot reset` starts the game
+over in the same window.
+
 ## Testing a game
 
 `SNAIL_GAME_FRAMES=600 snailc run` runs a game for 600 frames without a screen or speakers, then

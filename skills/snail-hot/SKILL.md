@@ -23,9 +23,13 @@ Windows only for now. The language is in `snailc guide`, games in `snailc guide 
    `Note`s, or `Paused` when the new code crashed. It exits 1 after an error or a crash.
 4. Every write of a file is a save. A change made in several edits gets a result per edit, and a
    half-written one prints an Error, which is harmless. Write a whole change at once when you can.
-5. `snailc hot reset` starts the program over in the same window, and `snailc hot status` prints
+5. `snailc hot shot` saves a picture of the game's next frame and prints its path: look at it to
+   see what the change did. `snailc hot shot path.png` saves it there. A lib/game program can be
+   played too: `snailc hot send "press Space"`, `"hold Right 30"` (frames) or `"click 400 300"`
+   (drawing coordinates); then take a shot to see what happened.
+6. `snailc hot reset` starts the program over in the same window, and `snailc hot status` prints
    the session's last lines again. Each takes the program as `run` does, or the current project.
-6. The session ends when the program does: when the window is closed or the program's process is
+7. The session ends when the program does: when the window is closed or the program's process is
    stopped. The program runs as `main.exe` (named after the main file) in
    `%LOCALAPPDATA%\snailc\builds\main-hot-<hash>\`. Stop it by its id:
    `Get-Process main | Select-Object Id, Path`, then `Stop-Process -Id <id>`.
@@ -56,7 +60,7 @@ session's lines, which start with a right-aligned word; give your own prints a p
   struct moves to the new layout: in globals, in `main`'s variables, in lists, arrays and other
   structs, and in objects made with `new` or `alloc`, and pointers into them follow. Fields keep
   their values by name, a new field starts at its default, and a number whose type changed is
-  converted. A `Kept` line names what moved.
+  converted. Function values kept in them follow their function. A `Kept` line names what moved.
 - Add, remove or reorder an enum's members: each value keeps its member.
 - Add functions, structs, enums, globals and constants, and use library functions for the first
   time. A new global computed as the program starts, such as `var seed = now_ms()`, is computed
@@ -97,7 +101,11 @@ session's lines, which start with a right-aligned word; give your own prints a p
 - A program with a loop of its own takes changes where it calls `hot_point()` once a pass.
   lib/game and lib/engine call it in their `frame()`. Elsewhere `hot_point()` does nothing.
 - What a program opens, such as a file or a database, stays open through a reset, held by the old
-  state: open it once and keep it in a `@keep` global.
+  state: close it in a function marked `@on_reset`, which a reset calls first, or open it once and
+  keep it in a `@keep` global.
+- `snailc hot send <message>` reaches the program's own code: `hot_message()` gives the message at
+  the next frame and `hot_reply(text)` answers it, so a game can take commands of its own, such as
+  a level to load. lib/game and lib/engine take `shot <file.png>`.
 
 ```snail
 fn main()
