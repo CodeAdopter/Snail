@@ -59,6 +59,11 @@ fn check_expr(e: *Expr, scope: *Scope, expected: *Ty)
                 if k == KMeta or k == KArray or k == KSlice or k == KList or k == KVec or k == KFn or k == KCFn or k == KSeq or part.expr.ty == ty_void
                     fail(part.expr.pos, cat(["cannot print a ", ty_name(part.expr.ty)]))
             let s = e as *StrLit
+            # Text wanted as a [..]u8 is a new list holding it, which lasts until the program frees it.
+            if wants_owned_text(expected)
+                s.owned = true
+                e.ty = expected
+                return
             if not s.printed and s.is_interpolated(): note_temp_text(e.pos, scope)
             e.ty = ty_str
             return
@@ -509,11 +514,19 @@ fn check_binary(b: *BinaryExpr, scope: *Scope, expected: *Ty)
         b.ty = ty_bool
         return
 
-    check_expr(b.left, scope, expected)
-    check_expr(b.right, scope, b.left.ty.kind == KEnum or b.left.ty.kind == KVec ? b.left.ty : expected)
-    # Two pieces of text join as interpolated text does, "{a}{b}", with the same lifetime.
+    # Text wanted as a [..]u8 is the join of its pieces, which are text themselves.
+    let want = op == Plus and wants_owned_text(expected) ? null : expected
+    check_expr(b.left, scope, want)
+    check_expr(b.right, scope, b.left.ty.kind == KEnum or b.left.ty.kind == KVec ? b.left.ty : want)
+    # Two pieces of text join as interpolated text does, "{a}{b}", with the same lifetime, or as a
+    # new list where a [..]u8 is wanted.
     if op == Plus and is_text(b.left.ty) and is_text(b.right.ty)
         b.joined = joined_text(b.left, b.right, b.pos)
+        if wants_owned_text(expected)
+            b.joined.owned = true
+            b.joined.ty = expected
+            b.ty = expected
+            return
         b.ty = ty_str
         note_temp_text(b.pos, scope)
         return
@@ -632,3 +645,7 @@ fn check_chain(c: *ChainExpr, scope: *Scope)
         pairs[i] = b
     c.pairs = pairs[0..c.ops.len]
     c.ty = ty_bool
+
+# Whether text made where t is wanted is owned: t is [..]u8, so the text is a new list holding it.
+fn wants_owned_text(t: *Ty) -> bool
+    return t != null and t.kind == KList and (t as *ListTy).elem == ty_u8

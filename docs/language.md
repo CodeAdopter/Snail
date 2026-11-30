@@ -716,6 +716,23 @@ built in a `[..]u8` with `+=`. The text is formatted into per-thread scratch mem
 reuses (4 KB that the thread owns, then blocks from `malloc`, freed again when the block that made
 them ends), and it ends with a zero byte past its length, which is what lets it pass as a C string.
 
+Where a `[..]u8` is wanted, interpolated text, a `+` of two `str` or a plain literal is instead a
+new list holding the text, which the program owns and frees: it may be returned, pushed, stored
+in a field or kept anywhere.
+
+```snail
+fn label(n: int) -> [..]u8
+    return "item {n}"           # a new list, for the caller to free
+
+fn main()
+    var names: [..][..]u8
+    names.push(label(1))
+    names.push("plain")
+    print(str(names[0]), str(names[1]))
+    for ref n in names: n.free()
+    names.free()
+```
+
 `format(&buffer, "{fps:.0} fps")` writes the same text into a byte buffer (a `[N]u8` through a
 pointer, or a `[]u8`) and returns it as a `str`. Text that does not fit is truncated, and the
 buffer always ends with a zero byte, so `text.ptr as cstr` hands it to C.
