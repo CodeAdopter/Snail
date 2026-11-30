@@ -120,6 +120,12 @@ struct Particle
         return velocity.length  # fields need no 'self.'
 ```
 
+- A method changes the struct it is called on when it assigns a field, changes a list field's
+  length, takes a field by `ref` or by address, or calls another method that does. Such a method
+  needs a value that may change: a `var`, a `ref` item, a pointer, or a field of one. On a `let`,
+  a constant or a `for` loop's copy of an item it is an error, as assigning a field there is: a
+  `let` never changes, and a loop's copy would change alone. A parameter is the function's own
+  copy and may change. Changing a list's items or what a field points to does not count.
 - A struct literal takes fields by position or by name: `Point(1, 2)`, `Point(y: 2, x: 1)`. A
   literal ending in `..value` copies the fields it does not name from `value`:
   `Style(width: 3, ..base)`. The value after `..` is evaluated first.

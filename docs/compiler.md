@@ -55,6 +55,11 @@ refer to each other in any order:
 5. Constant values, then the HLSL headers that `@hlsl` declarations write and the shader cache
    keys (computed on every core, see below), then global initializers, field defaults and every
    function body.
+6. The method calls on values that may not change (`check/self_writes.snail`). A struct method
+   takes its receiver by pointer, so each call on a `let`, a constant or a loop's copy of an item
+   is noted while bodies are checked. Once every body is checked, a call whose method changes its
+   struct's storage is an error. A method changes it when it assigns a field, changes a list
+   field's length, takes a field by `ref` or address, or calls such a method on itself or a field.
 
 The checker resolves every name and type and records the results in the syntax tree, which the
 emitter reads. It also folds constants and runs functions whose body is a single `return` when

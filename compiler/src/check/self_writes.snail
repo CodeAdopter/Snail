@@ -1,0 +1,241 @@
+# Methods that change their struct, called on values that cannot change. A struct method takes its
+# receiver by pointer, so without this a call on a let or a constant would change it, and a call
+# on a loop's copy of an item would change only the copy, both with no error, although assigning
+# a field of either is one.
+#
+# While bodies are checked, each method call on a value that may not be changed is noted
+# (note_receiver). Once every body is checked, a method writes its struct when its body changes the
+# struct's own storage (writes_self): it assigns a field, changes a list field's length, takes a
+# field by ref or by address, loops over an array field by ref, passes self on, or calls a method
+# that writes the struct on self or on a field. A list's items and what a field points to are
+# elsewhere, so changing them does not count, as assigning them through a let is allowed too.
+
+use base/mem
+use base/text
+use base/error
+use check/types
+use check/symbols
+use syntax/ast_types
+use syntax/ast_stmts
+use syntax/ast_exprs
+
+# A method call whose receiver may not be changed.
+struct HeldReceiver
+    call: *CallExpr
+    method: *FnSym
+    receiver: *Expr
+
+var held_receivers: [..]HeldReceiver
+
+# Self-write states of FnSym.self_writes.
+const WritesUnknown: u8 = 0
+const WritesNot: u8 = 1
+const WritesSelf: u8 = 2
+const WritesComputing: u8 = 3
+
+# Set when a method being computed was reached again, so the answers found meanwhile may lack it.
+var writes_cycle = false
+
+# Notes a struct method call whose receiver is a value that may not be changed.
+fn note_receiver(c: *CallExpr, f: *FnSym, receiver: *Expr)
+    if receiver.ty.kind == KPtr: return
+    if not is_null(unchangeable_root(receiver))
+        held_receivers.push(HeldReceiver(c, f, receiver))
+
+# The reason receiver may not be changed, or null when it may: it is, or is stored in, a let, a
+# loop's copy of an item or a constant. A parameter is the function's own copy and may change, as
+# may a temporary, such as (a - b).
+fn unchangeable_root(e: *Expr) -> str
+    match e.kind
+        EName
+            let n = e as *NameExpr
+            if n.name_kind == NConst: return cat3("'", n.name, "' is a constant")
+            if n.name_kind != NLocal: return null_text()
+            let l = n.target as *LocalSym
+            if l.mutable or l.is_ref: return null_text()
+            if l.item_copy: return cat3("'", l.name, "' is a copy of the loop's item")
+            return cat3("'", l.name, "' cannot be changed")
+        EMember
+            let m = e as *MemberExpr
+            if (m.member_kind == MField or m.member_kind == MTupleField) and not m.through_pointer
+                return unchangeable_root(m.target)
+        EIndex
+            let ix = e as *IndexExpr
+            if ix.target.ty.kind == KArray: return unchangeable_root(ix.target)
+    return null_text()
+
+# Reports every noted call whose method writes its struct, as body errors are reported, and fails
+# with the first.
+fn check_held_receivers()
+    for h in held_receivers
+        if not writes_self(h.method): continue
+        let why = unchangeable_root(h.receiver)
+        let what = h.method.display()
+        var fix = "declare it with 'var'"
+        if ends_with(why, "loop's item")
+            fix = "loop with 'for ref' to change the item"
+        elif ends_with(why, "constant")
+            fix = "copy it into a 'var' first"
+        record_error(h.receiver.pos, cat([why, ", and ", what, " changes its fields; ", fix]))
+    held_receivers.clear()
+    if recorded_errors.len > 0
+        fail(recorded_errors[0].pos, recorded_errors[0].message)
+
+# Whether method f changes its struct's own storage.
+fn writes_self(f: *FnSym) -> bool
+    if f.self_writes == WritesSelf: return true
+    if f.self_writes == WritesNot: return false
+    if f.self_writes == WritesComputing
+        writes_cycle = true
+        return false
+    if f.self == null or f.body == null
+        f.self_writes = WritesNot
+        return false
+    let outer_cycle = writes_cycle
+    writes_cycle = false
+    f.self_writes = WritesComputing
+    let yes = block_writes(f.body, f)
+    # A "no" found while a method it reaches was still being computed is kept only by the first.
+    f.self_writes = yes ? WritesSelf : (writes_cycle ? WritesUnknown : WritesNot)
+    writes_cycle = outer_cycle or writes_cycle
+    return yes
+
+# Whether e names storage of f's own struct: self, a field read bare or through self, or an element
+# or field of one, not reached through another pointer.
+fn is_self_storage(e: *Expr, f: *FnSym) -> bool
+    if e == null: return false
+    match e.kind
+        EName
+            let n = e as *NameExpr
+            if n.name_kind == NSelfField: return true
+            return n.name_kind == NLocal and n.target == f.self
+        EMember
+            let m = e as *MemberExpr
+            if m.member_kind != MField and m.member_kind != MTupleField and m.member_kind != MPackedField
+                return false
+            if m.through_pointer
+                return m.target.kind == EName and (m.target as *NameExpr).target == f.self
+            return is_self_storage(m.target, f)
+        EIndex
+            let ix = e as *IndexExpr
+            return ix.target.ty.kind == KArray and is_self_storage(ix.target, f)
+    return false
+
+fn is_self(e: *Expr, f: *FnSym) -> bool
+    return e != null and e.kind == EName and (e as *NameExpr).name_kind == NLocal and (e as *NameExpr).target == f.self
+
+fn block_writes(b: *Block, f: *FnSym) -> bool
+    if b == null: return false
+    for s in b.stmts
+        if stmt_writes(s, f): return true
+    return false
+
+fn stmt_writes(s: *Stmt, f: *FnSym) -> bool
+    match s.kind
+        SLet: return expr_writes((s as *LetStmt).init, f)
+        SAssign
+            let a = s as *AssignStmt
+            if is_self_storage(a.target, f): return true
+            return expr_writes(a.target, f) or expr_writes(a.value, f)
+        SExpr: return expr_writes((s as *ExprStmt).expr, f)
+        SIf
+            let i = s as *IfStmt
+            for arm in i.arms
+                if expr_writes(arm.cond, f) or block_writes(arm.body, f): return true
+            return block_writes(i.else_body, f)
+        SFor
+            let fs = s as *ForStmt
+            if fs.is_ref and fs.iter != null and fs.iter.ty.kind == KArray and is_self_storage(fs.iter, f)
+                return true
+            return (expr_writes(fs.iter, f) or expr_writes(fs.step, f) or expr_writes(fs.filter, f) or
+                block_writes(fs.body, f))
+        SWhile
+            let w = s as *WhileStmt
+            return expr_writes(w.cond, f) or block_writes(w.body, f)
+        SLoop: return block_writes((s as *LoopStmt).body, f)
+        SReturn: return expr_writes((s as *ReturnStmt).value, f)
+        SYield: return expr_writes((s as *YieldStmt).value, f)
+        SDefer: return stmt_writes((s as *DeferStmt).inner, f)
+        SBlock: return block_writes((s as *BlockStmt).body, f)
+        SWith
+            let w = s as *WithStmt
+            if w.lowered != null: return stmt_writes(w.lowered as *Stmt, f)
+            return expr_writes(w.value, f) or block_writes(w.body, f)
+        SMatch
+            let m = s as *MatchStmt
+            if expr_writes(m.subject, f): return true
+            for arm in m.arms
+                if block_writes(arm.body, f): return true
+            return block_writes(m.else_body, f)
+    return false
+
+fn exprs_write(list: []*Expr, f: *FnSym) -> bool
+    for e in list
+        if expr_writes(e, f): return true
+    return false
+
+fn expr_writes(e: *Expr, f: *FnSym) -> bool
+    if e == null: return false
+    match e.kind
+        ECall
+            let c = e as *CallExpr
+            if call_writes(c, f): return true
+            if c.callee != null and c.callee.kind != EName and expr_writes(c.callee, f): return true
+            for a in c.args
+                if expr_writes(a.value, f): return true
+            return false
+        EMember: return expr_writes((e as *MemberExpr).target, f)
+        EIndex
+            let x = e as *IndexExpr
+            return expr_writes(x.target, f) or exprs_write(x.indices, f)
+        EUnary: return expr_writes((e as *UnaryExpr).operand, f)
+        EBinary
+            let b = e as *BinaryExpr
+            return expr_writes(b.left, f) or expr_writes(b.right, f)
+        ETernary
+            let t = e as *TernaryExpr
+            return expr_writes(t.cond, f) or expr_writes(t.then, f) or expr_writes(t.otherwise, f)
+        ECast: return expr_writes((e as *CastExpr).value, f)
+        ERange
+            let r = e as *RangeExpr
+            return expr_writes(r.lo, f) or expr_writes(r.hi, f)
+        ETuple: return exprs_write((e as *ListExpr).items, f)
+        EArray: return exprs_write((e as *ListExpr).items, f)
+        EAddrOf
+            # A field's address may be written through.
+            let operand = (e as *OperandExpr).operand
+            return is_self_storage(operand, f) or expr_writes(operand, f)
+        EDeref: return expr_writes((e as *OperandExpr).operand, f)
+        EMatch
+            let m = e as *MatchExpr
+            if expr_writes(m.subject, f): return true
+            for arm in m.arms
+                if expr_writes(arm.value, f): return true
+            return expr_writes(m.else_value, f)
+        ELambda
+            let l = e as *LambdaExpr
+            if l.assign != null and stmt_writes(l.assign as *Stmt, f): return true
+            return expr_writes(l.body, f)
+        EStr
+            for part in (e as *StrLit).parts
+                if part.is_interp and expr_writes(part.expr, f): return true
+    return false
+
+# Whether a call changes f's struct: a method of it that writes it, called on self or a field; a
+# built-in that changes a list field's length, an array field's order or an integer field's bits;
+# a field passed by ref; or self passed on as a pointer.
+fn call_writes(c: *CallExpr, f: *FnSym) -> bool
+    if c.call_kind == CMethod and c.fn_sym != null and c.receiver != null
+        let r = c.receiver
+        if (is_self(r, f) or (r.ty.kind != KPtr and is_self_storage(r, f))) and writes_self(c.fn_sym): return true
+    if c.call_kind == CBuiltin and c.callee != null and c.callee.kind == EMember
+        let target = (c.callee as *MemberExpr).target
+        let b = c.builtin
+        let changes = starts_with(b, "list.") or b == "pop" or (b == "sort" and target.ty.kind == KArray)
+        if changes and is_self_storage(target, f): return true
+    for a in c.args
+        if a.is_ref and is_self_storage(a.value, f): return true
+    if c.fn_sym != null
+        for i, v in c.ordered
+            if i < c.fn_sym.params.len and c.fn_sym.params[i].ty.kind == KPtr and is_self(v, f): return true
+    return false

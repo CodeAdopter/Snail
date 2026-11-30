@@ -164,9 +164,9 @@ Each of these is a compile error or a wrong value that costs a build cycle.
 - **`print` takes one value or one interpolated string.** `print(a, b)` is an error:
   `print("{a} {b}")`. A struct cannot be printed; print its fields, or give it a `@display`
   method.
-- **A loop's item is a copy.** `for e in es: e.hp -= 1` is an error. Use `for ref e in es`, or
-  `es[i].hp -= 1`. A method that changes fields, called on the copy (`for e in es: e.hit()`),
-  compiles with no error and changes only the copy: use `for ref` there too. To drop items,
+- **A loop's item is a copy, and a `let` never changes.** `for e in es: e.hp -= 1` is an error,
+  and so is calling a method that changes fields on the copy (`e.hit()`) or on a `let` (even
+  `buf.free_all()`). Use `for ref e in es`, `es[i].hit()`, or `var`. To drop items,
   `es.retain(|e| e.hp > 0)` or `es.swap_remove(i)` walking from the end.
 - **No redeclaring in a block.** `let x = 1` then `let x = 2` is an error. `let` cannot be
   assigned; use `var`.
@@ -198,8 +198,8 @@ Each of these is a compile error or a wrong value that costs a build cycle.
 - **Structs.** Literals by position or name, `..base` copies the rest: `Style(width: 3, ..base)`.
   `union`, `packed Cell: u16` (bit fields: `x: u8 : 6`), `type Port = u16` (distinct, with
   methods), `@bits(Dir) type Dirs = u8` (a set of members), `extend Type` adds methods from another
-  file. Methods assign fields directly (`stock -= n`), and called on `xs[i]`, a `var` or a pointer
-  they change it in place. A method without arguments reads like a field: `v.length`. A static
+  file. Methods assign fields directly (`stock -= n`); called on `xs[i]`, a `var`, a `ref` item or
+  a pointer they change it in place. A method without arguments reads like a field: `v.length`. A static
   method: `static fn origin() -> Vec`, called `Vec.origin`. In `struct Queue[T]`, `T` is a type
   like any other (`items: [..]T`, `fn push(x: T)`), and a zeroed `var q: Queue[Order]` is ready.
 - **Enums.** `enum Dir: u8`, members numbered from 0 or given (`East = 4`), written bare where the
