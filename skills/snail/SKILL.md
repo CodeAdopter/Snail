@@ -262,7 +262,7 @@ Mount it with `libs = ["base"]`, then `use` the files you need:
 | `base/maps` | `Map[K, V]` and `Set[T]`, zeroed and ready: `m.set(k, v)`, `m.get(k)` (panics on a missing key, naming your line), `m.get_or(k, fallback)`, `m.find(k)` (a `*V` or `null`), `let (v, added) = m.put(k)` (a `*V`, zeroed when just added), `m.has(k)`, `m.remove(k)`, `m.len`, `for (k, v) in m.items()` in insertion order; `s.add(x)` (false when already there). Keys: integers, enums, pointers, `str` (kept, not copied: the text must outlive the map; `m.ignore_case = true` for paths) or structs of those |
 | `base/pool` | `Pool[T]` of reusable slots: `let h = p.add(v)` gives a `Handle[T]`, `p.get(h)` a `*T` or `null` once removed, `p.remove(h)`, `for e in p.items()` (pointers). For enemies, bullets, particles |
 | `base/queue` | `Queue[T]` (`push` at the back, `pop` from the front) and `Heap[T]` (`pop` gives the smallest by `<`; a struct declares `fn <(a: T, b: T) -> bool`) |
-| `base/map` | the untyped `Map` the compiler uses, keyed by text through slots; prefer `base/maps` |
+| `base/map` | the untyped `Map` from before generics, keyed by text through slots; prefer `base/maps` |
 | `base/sort` | `sort_ordinal(&names)` for a `[..]str` |
 | `base/seq` | the query methods above |
 

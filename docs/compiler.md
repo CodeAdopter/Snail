@@ -169,7 +169,8 @@ PTX for GPU code and DXIL for shaders are cached in the local data folder, keyed
 Memory comes from a bump arena that is never freed (`lib/base/mem.snail`): a compile is one
 short-lived run, so allocation is a pointer increment. Text built in the arena carries a trailing
 zero byte, so any result can be passed to C. `[..]T` lists grow where a size is not known in
-advance. `base/map` iterates in insertion order, which the determinism rules below depend on.
+advance. Maps and sets are the typed `Map[K, V]` and `Set[T]` of `base/maps`, which iterate in
+insertion order; the determinism rules below depend on that.
 
 ## Generics
 

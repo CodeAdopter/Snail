@@ -10,7 +10,7 @@
 
 use base/mem
 use base/text
-use base/map
+use base/maps
 use base/sys
 use base/paths
 use driver/build_stamps
@@ -22,8 +22,8 @@ struct MemoIncludes
 
 var memo_loaded: bool
 var memo_dirty: bool
-var memo_keys: Map          # description -> key, in text
-var memo_files: Map         # path, ignoring case -> *MemoIncludes
+var memo_keys: Map[str, str]           # description -> key
+var memo_files: Map[str, *MemoIncludes]  # by path, ignoring case
 
 const MemoMostKeys = 60000
 
@@ -34,7 +34,7 @@ fn memo_path() -> str
 fn memo_load()
     if memo_loaded: return
     memo_loaded = true
-    memo_files.fold = paths_ignore_case()
+    memo_files.ignore_case = paths_ignore_case()
     # The memo is a cache, not a build input. Reading it unwatched keeps its rewrite at the end of
     # this build from marking the next build as changed.
     let was = watching
@@ -57,8 +57,7 @@ fn memo_load()
                 fields.push(line[s..i])
                 s = i + 1
         if fields.len == 3 and fields[0] == "K"
-            let (slot, _) = memo_keys.put(fields[1])
-            slot.text = fields[2]
+            memo_keys.set(fields[1], fields[2])
         elif fields.len >= 3 and fields[0] == "I"
             let m = take(sizeof(MemoIncludes)) as *MemoIncludes
             m.stamp = fields[1]
@@ -70,20 +69,18 @@ fn memo_load()
 # The key memoized for a description, or null.
 fn memo_key(description: str) -> str
     memo_load()
-    let s = memo_keys.find(description)
-    return s == null ? null_text() : s.text
+    return memo_keys.get_or(description, null_text())
 
 fn memo_note_key(description: str, key: str)
     memo_load()
-    let (s, _) = memo_keys.put(description)
-    s.text = key
+    memo_keys.set(description, key)
     memo_dirty = true
 
 # The include names memoized for a file, or null when the memo has no entry for the file or its
 # stamp differs.
 fn memo_includes(path: str, stamp: str) -> *[..]str
     memo_load()
-    let m = memo_files.get(path) as *MemoIncludes
+    let m = memo_files.get_or(path, null)
     if m == null or m.stamp != stamp: return null
     return &m.names
 
@@ -104,23 +101,15 @@ fn memo_save()
     if not memo_dirty: return
     memo_dirty = false
     var t: Text
-    var live: i64 = 0
-    for i in 0..memo_keys.entries.len
-        if memo_keys.entries[i].live()
-            live += 1
+    let live = memo_keys.len
     var skip = live > MemoMostKeys ? live - MemoMostKeys : 0
-    for i in 0..memo_keys.entries.len
-        let s = &memo_keys.entries[i]
-        if not s.live(): continue
+    for (description, key) in memo_keys.items()
         if skip > 0
             skip -= 1
             continue
-        t.add(cat5("K\t", s.key, "\t", s.text, "\n"))
-    for i in 0..memo_files.entries.len
-        let s = &memo_files.entries[i]
-        if not s.live(): continue
-        let m = s.ptr as *MemoIncludes
-        t.add(cat4("I\t", m.stamp, "\t", s.key))
+        t.add(cat5("K\t", description, "\t", key, "\n"))
+    for (path, m) in memo_files.items()
+        t.add(cat4("I\t", m.stamp, "\t", path))
         for x in m.names
             t.ch('\t')
             t.add(x)
@@ -133,26 +122,25 @@ fn memo_save()
             delete_file(part)
     t.free_all()
 
-var stamp_texts: Map        # path, ignoring case -> its stamp, in text
+var stamp_texts: Map[str, str]     # path, ignoring case -> its stamp
 
 # A file's length and write time as "length:ticks", or "missing", computed once per compile, since
 # every key description for a shader in the file's folder includes it. The file is watched as
 # read_file would watch it: the memo spares reading the file, but the build still depends on it.
 fn file_stamp_text(path: str) -> str
-    stamp_texts.fold = paths_ignore_case()
+    stamp_texts.ignore_case = paths_ignore_case()
     let known = stamp_texts.find(path)
-    if known != null: return known.text
+    if known != null: return *known
     watch_file(path)
     let (size, ticks, ok) = file_stamp(path)
     let text = ok ? cat3(int_text(size), ":", int_text(ticks)) : "missing"
-    let (s, _) = stamp_texts.put(keep(path))
-    s.text = text
+    stamp_texts.set(keep(path), text)
     return text
 
 # The memo's description of a shader key, hashed: the inputs of shader_key_parts with each file's
 # text replaced by its stamp. Equal descriptions imply equal keys as long as a file's length or
 # write time changes whenever its content does.
-fn key_description(dxc: str, path: str, stage: int, entry: str, libraries: *Map) -> str
+fn key_description(dxc: str, path: str, stage: int, entry: str, libraries: *Map[str, str]) -> str
     var parts: [..]str
     # A version tag: change it when the description's layout changes, so old entries stop matching.
     parts.push("shader key memo 1")

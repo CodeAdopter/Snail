@@ -7,7 +7,7 @@
 
 use base/mem
 use base/text
-use base/map
+use base/maps
 use base/sys
 use base/error
 use base/paths
@@ -98,12 +98,12 @@ struct Binder
     prefixes: [..]str
     skipped: [..]str    # declarations left out, with the reason, reported on stderr
     order: [..]BindOrder
-    typedefs: Map       # name -> *BindTypedef, in the order first seen
-    records: Map        # name -> *BindRecord
-    enums: Map          # name -> *BindEnum
-    functions: Map      # name -> *BindFunction
-    type_names: Map     # name set: the typedefs that can be bound
-    written: Map        # name set: the declarations written so far
+    typedefs: Map[str, *BindTypedef]   # in the order first seen
+    records: Map[str, *BindRecord]
+    enums: Map[str, *BindEnum]
+    functions: Map[str, *BindFunction]
+    type_names: Set[str]    # the typedefs that can be bound
+    written: Set[str]       # the declarations written so far
     checks: [..]BindCheck
 
 var bd: Binder
@@ -211,7 +211,7 @@ fn type_of(d: *Json) -> (str, str)
 fn generate() -> str
     let source = combine(bd.dir, "bind.c")
     write_text(source, cat3("#include \"", bd.header, "\"\n"))
-    bd.typedefs.fold = false
+    bd.typedefs.ignore_case = false
 
     # The syntax tree, filtered by clang to the declarations whose names contain the longest
     # common prefix of the --prefix values; wanted() then applies each prefix exactly.
@@ -256,23 +256,20 @@ fn generate() -> str
     # Snail names C types by their typedefs, since in C a record or enum is usable by a bare name
     # only when a typedef gives it one. Start from every typedef, then repeatedly drop those whose
     # target cannot be bound, until a pass drops none.
-    for k in 0..bd.typedefs.entries.len
-        let s = &bd.typedefs.entries[k]
-        if s.live()
-            bd.type_names.add(s.key)
+    for (name, _) in bd.typedefs.items()
+        bd.type_names.add(name)
     loop
-        var removed = 0
-        for k in 0..bd.type_names.entries.len
-            let s = &bd.type_names.entries[k]
-            if not s.live(): continue
-            if is_null(typedef_target(s.key))
-                bd.type_names.remove(s.key)
-                removed += 1
+        var dropped: [..]str
+        for name in bd.type_names.items()
+            if is_null(typedef_target(name)): dropped.push(name)
+        for name in dropped
+            bd.type_names.remove(name)
+        let removed = dropped.len
+        dropped.free()
         if removed == 0: break
-    for k in 0..bd.typedefs.entries.len
-        let s = &bd.typedefs.entries[k]
-        if s.live() and not bd.type_names.has(s.key)
-            bd.skipped.push(cat3(s.key, ": typedef of ", (s.ptr as *BindTypedef).qual))
+    for (name, t) in bd.typedefs.items()
+        if not bd.type_names.has(name)
+            bd.skipped.push(cat3(name, ": typedef of ", t.qual))
 
     var sb: Text
     sb.add(cat3("# Written by snailc bind from ", bd.header, ", so edits here are lost when it runs again.\n\n"))
@@ -287,9 +284,9 @@ fn generate() -> str
         if kind == "typedef"
             # typedef struct X X is written by the record itself. A typedef of a record under
             # another name is written as that record, with the typedef's name.
-            let t = bd.typedefs.get(name) as *BindTypedef
+            let t = bd.typedefs.get_or(name, null)
             if not bd.type_names.has(name) or t.tag == name: continue
-            let aliased = is_null(t.tag) ? null : bd.records.get(t.tag) as *BindRecord
+            let aliased = is_null(t.tag) ? null : bd.records.get_or(t.tag, null)
             if aliased != null
                 begin_decl(&sb, kind, &last, t.doc.len > 0 ? t.doc : aliased.doc)
                 write_record(&sb, name, aliased)
@@ -299,7 +296,7 @@ fn generate() -> str
             bd.written.add(name)
         elif kind == "record"
             if not bd.type_names.has(name) or bd.written.has(name): continue
-            let record = bd.records.get(name) as *BindRecord
+            let record = bd.records.get_or(name, null)
             begin_decl(&sb, kind, &last, record.doc)
             if record.complete
                 write_record(&sb, name, record)
@@ -308,7 +305,7 @@ fn generate() -> str
             bd.written.add(name)
         elif kind == "enum"
             if not bd.type_names.has(name): continue
-            let e = bd.enums.get(name) as *BindEnum
+            let e = bd.enums.get_or(name, null)
             # A member above the int range needs a u32 enum.
             var big = false
             for m in e.members
@@ -321,7 +318,7 @@ fn generate() -> str
                 bd.checks.push(BindCheck(m.name, int_text(m.value)))
             bd.written.add(name)
         elif kind == "function"
-            let f = bd.functions.get(name) as *BindFunction
+            let f = bd.functions.get_or(name, null)
             let ret = map_type(f.ret)
             var bad: [..]str
             var params: [..]str
@@ -385,7 +382,7 @@ fn read_typedef(d: *Json, name: str)
 # skipped and listed.
 fn read_record(d: *Json, name: str)
     let complete = d.is_true("completeDefinition")
-    let known = bd.records.get(name) as *BindRecord
+    let known = bd.records.get_or(name, null)
     if known != null and (known.complete or not complete): return
     let record = take(sizeof(BindRecord)) as *BindRecord
     record.name = name
@@ -515,7 +512,7 @@ fn parse_ulong(text: str) -> u64
 # fn type (or *void when a part has no Snail type) and a function type *void; void and array
 # types cannot be bound.
 fn typedef_target(name: str) -> str
-    let t = bd.typedefs.get(name) as *BindTypedef
+    let t = bd.typedefs.get_or(name, null)
     if not is_null(t.tag) and t.tag == name
         return bd.records.has(name) or bd.enums.has(name) ? name : null_text()
     if not is_null(t.tag) and bd.records.has(t.tag): return name

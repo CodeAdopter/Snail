@@ -164,8 +164,8 @@ fn is_pointer(t: *Ty) -> bool
 
 The generated C must be identical for identical input, on every machine:
 
-- Never iterate a container in an order that depends on addresses or hashing. `base/map`
-  iterates in insertion order.
+- Never iterate a container in an order that depends on addresses or hashing. The compiler's
+  `Map[K, V]` and `Set[T]` (`base/maps`) iterate in insertion order, even after a removal.
 - Temporaries are numbered in the order C text is produced. Build pieces of C that produce
   temporaries in a fixed order: pass them as separate arguments to `cat3`..`cat12`, which
   Snail evaluates left to right, not as items of an array literal passed to `cat`.

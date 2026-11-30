@@ -9,7 +9,7 @@
 
 use base/mem
 use base/text
-use base/map
+use base/maps
 use base/sort
 use base/sys
 use base/paths
@@ -37,7 +37,7 @@ const PatchRestart = 3      # the change needs a new build, for the reason in th
 
 # A compile server's index (driver/hot_serve.snail), kept from one patch to the next, as nothing
 # else writes it meanwhile.
-var kept_index: Map
+var kept_index: Map[str, str]
 var index_kept = false
 
 # Makes the patch at base from the program compiled last, whose build is in dir, and gives the code
@@ -120,7 +120,7 @@ fn make_patch(dir: str, base: str, options: *Options, fast: bool) -> int
     # the patch waits for the moment between frames, when the runtime moves the variable's value
     # to the new layout (runtime/snail_hot_move.c).
     var quiet = false
-    var running: Map
+    var running: Set[str]
     if header.added.len > 0: running = running_names(old_header as str, index)
     for d in header.added
         let stable = without_version(d.key)
@@ -136,10 +136,10 @@ fn make_patch(dir: str, base: str, options: *Options, fast: bool) -> int
     # After the fast way, only what it wrote can differ from what the program runs.
     var changed: [..]SortItem
     for inst in em.instance_list
-        if fast and not fast_written.has_id(inst as u64): continue
+        if fast and not fast_written.has(inst): continue
         let text = instance_c(inst)
         let s = index.find(inst.cname)
-        if s != null and s.text == c_hash(text): continue
+        if s != null and *s == c_hash(text): continue
         var at: Pos
         let f = inst.fn_sym
         if f.decl != null: at = f.decl.pos
@@ -192,7 +192,7 @@ fn make_patch(dir: str, base: str, options: *Options, fast: bool) -> int
     for item in changed
         let inst = item.ptr as *Instance
         let (s, fresh) = index.put(inst.cname)
-        s.text = c_hash(instance_c(inst))
+        *s = c_hash(instance_c(inst))
         t.add(cat(["fn\t", inst.fn_sym.display(), "\t", file_name_of(item.key), ":", int_text(item.a), "\n"]))
         # A main that does not go on at a loop finishes as it started.
         if inst.fn_sym.name == "main" and inst.fn_sym.owner == null and not em.hot_main_resumes
@@ -218,25 +218,24 @@ fn make_patch(dir: str, base: str, options: *Options, fast: bool) -> int
     notes.free_all()
     return PatchReady
 
-fn record(index: *Map, prefix: str, d: CDecl)
-    let (s, _) = index.put(cat2(prefix, d.key))
-    s.text = c_hash(d.text)
+fn record(index: *Map[str, str], prefix: str, d: CDecl)
+    index.set(cat2(prefix, d.key), c_hash(d.text))
 
 # What of main's changes waits for a reset: the declaration of a var, which keeps its value, and the
 # code before main's loop, which ran already (emit/hot_main.snail).
-fn main_notes(index: *Map, t: *Text)
+fn main_notes(index: *Map[str, str], t: *Text)
     if not em.hot_main_resumes: return
     for v in em.hot_vars
         let (s, fresh) = index.put(cat2("var:", v.storage))
-        if not fresh and s.text != v.declared
+        if not fresh and *s != v.declared
             t.add(cat3("note\t", v.name, cat2(" keeps its value; its new declaration applies at the next reset",
                 " (snailc hot reset)\n")))
-        s.text = v.declared
+        *s = v.declared
     let (s, fresh) = index.put("setup:main")
-    if not fresh and s.text != em.hot_setup
+    if not fresh and *s != em.hot_setup
         t.add(cat2("note\tthe code before main's loop ran already; a change to it applies at the next reset",
             " (snailc hot reset)\n"))
-    s.text = em.hot_setup
+    *s = em.hot_setup
 
 fn restart(info: str, reason: str) -> int
     write_text(info, cat3("restart\t", reason, "\n"))
@@ -246,7 +245,7 @@ fn restart(info: str, reason: str) -> int
 # outside its frame. The runtime passes over those the program has already.
 fn patch_roots(header: *DeclChange, changed: *[..]SortItem) -> [..]HotRoot
     var roots: [..]HotRoot
-    var added: Map
+    var added: Set[str]
     for d in header.added
         if starts_with(d.text, "extern ") and not starts_with(d.text, "extern const")
             added.add(d.key)
@@ -285,24 +284,24 @@ fn is_prototype(d: CDecl) -> bool
 
 # The names the running program's header declarations have without their versions: its build's,
 # and those earlier patches added, which the index holds under "h:".
-fn running_names(old_header: str, index: *Map) -> Map
-    var names: Map
+fn running_names(old_header: str, index: *Map[str, str]) -> Set[str]
+    var names: Set[str]
     for d in c_decls(old_header, true)
         names.add(without_version(d.key))
-    for s in index.entries
-        if s.live() and starts_with(s.key, "h:")
-            names.add(without_version(s.key[2..s.key.len]))
+    for (key, _) in index.items()
+        if starts_with(key, "h:")
+            names.add(without_version(key[2..key.len]))
     return names
 
 # Whether one of main's vars has new storage because its type changed: its storage is named after
 # the var and its type (emit/hot_main.snail), and the index holds the storage of the running main's
 # vars under "var:".
-fn retyped_main_vars(index: *Map) -> bool
+fn retyped_main_vars(index: *Map[str, str]) -> bool
     if not em.hot_main_resumes: return false
-    var old: Map
-    for s in index.entries
-        if s.live() and starts_with(s.key, "var:")
-            old.add(storage_name(s.key[4..s.key.len]))
+    var old: Set[str]
+    for (key, _) in index.items()
+        if starts_with(key, "var:")
+            old.add(storage_name(key[4..key.len]))
     for v in em.hot_vars
         if index.find(cat2("var:", v.storage)) == null and old.has(storage_name(v.storage)): return true
     return false
@@ -318,8 +317,8 @@ fn storage_name(storage: str) -> str
 # the program declares them. A global the running program has keeps its value, and a change to how
 # its starting value is computed is noted; one whose type changed gets its old value moved to the
 # new layout instead. The index holds a hash of each line under "gi:".
-fn new_global_inits(header: *DeclChange, index: *Map, running: *Map, notes: *Text) -> str
-    var added: Map
+fn new_global_inits(header: *DeclChange, index: *Map[str, str], running: *Set[str], notes: *Text) -> str
+    var added: Set[str]
     for d in header.added
         let global = starts_with(d.text, "extern ") and not starts_with(d.text, "extern const")
         if global and not running.has(without_version(d.key))
@@ -329,13 +328,13 @@ fn new_global_inits(header: *DeclChange, index: *Map, running: *Map, notes: *Tex
         let line = em.hot_global_inits.find(g.cname)
         if line == null: continue
         let (s, fresh) = index.put(cat2("gi:", g.cname))
-        let hash = c_hash(line.text)
+        let hash = c_hash(*line)
         if added.has(g.cname)
-            t.add(line.text)
-        elif not fresh and s.text != hash
+            t.add(*line)
+        elif not fresh and *s != hash
             notes.add(cat3("note\t", g.name, cat2(" keeps its value; its new starting value applies at the next reset",
                 " (snailc hot reset)\n")))
-        s.text = hash
+        *s = hash
     let r = t.done()
     t.free_all()
     return r

@@ -11,7 +11,7 @@
 
 use base/mem
 use base/text
-use base/map
+use base/maps
 use base/error
 use check/types
 use check/builtin_types
@@ -54,7 +54,7 @@ struct SeqFrame
     end_label: str          # where a return in the body goes
     result: str             # the C local the result goes in, for a function that gives one
     defer_depth: i64        # em.defer_scopes.len where the body starts
-    args: Map               # parameter LocalSym -> the argument it stays bound to: a seq or a lambda
+    args: Map[*LocalSym, *Expr] # parameter -> the argument it stays bound to: a seq or a lambda
 
 # The body of a loop over a seq, which each item runs, and the frame the loop is written in.
 struct Consumer
@@ -108,7 +108,7 @@ struct ExternCheck
 
 # The instances one instance calls: a set, and a list of them in first-call order.
 struct CallSet
-    set: Map
+    set: Set[*Instance]
     list: [..]*Instance
 
 # All emitter state, held in the global em.
@@ -116,11 +116,11 @@ struct Emitter
     debug: bool
     line_file: str              # the C file's path when #line directives are written, else null
     bodies: Text
-    instances: Map              # key -> *Instance
+    instances: Map[str, *Instance]
     instance_list: [..]*Instance
     pending: [..]*Instance
     pending_head: i64
-    needed: Map                 # Ty set
+    needed: Set[*Ty]
     needed_list: [..]*Ty
     uses_simd: bool             # a built-in that needs runtime/snail_simd.h, such as dot4, is used
     uses_sort: bool             # sort is called, so runtime/snail_sort.h is included
@@ -131,7 +131,7 @@ struct Emitter
     # zeroes: snailc check uses them to report zeroing that runs on every call of a recursive
     # function.
     current: *Instance
-    calls: Map                  # Instance -> *CallSet
+    calls: Map[*Instance, *CallSet]
     zeroed: [..]Zeroed
     # With #line directives: the Snail position of the C being written, and the line number the C
     # compiler assigns to the next C line.
@@ -148,23 +148,23 @@ struct Emitter
     frame: *SeqFrame            # the call being written out in place, or null
     loops: [..]LoopTarget       # the loops being written, innermost last
     extern_checks: [..]ExternCheck   # sorted by name, then value, without duplicates
-    boxes: Map                  # ArrayTy set
+    boxes: Set[*Ty]             # array types
     box_list: [..]*ArrayTy
-    default_inits: Map          # Ty -> initializer text; num 1 when it has none
-    sliced: Map                 # ConstSym set: array constants a static slice points at
+    default_inits: Map[*Ty, str]    # initializer text, null when it has none
+    sliced: Set[*ConstSym]      # array constants a static slice points at
     static_data: Text
-    embedded: Map               # path, case-insensitive -> C name, in text
+    embedded: Map[str, str]     # path, case-insensitive -> C name
     embed_base: str             # the folder #embed paths are relative to; null for absolute paths
-    shaders_written: Map        # key, case-insensitive -> C name, in text
-    enum_names_used: Map        # EnumTy set
-    trampoline_names: Map
+    shaders_written: Map[str, str]  # key, case-insensitive -> C name
+    enum_names_used: Set[*Ty]   # enum types
+    trampoline_names: Set[str]
     trampolines: Text
     lambdas: Text
-    function_values: Map        # FnSym -> its thunk's name, in text
-    reached: *Map               # LocalSym set: the variables the lambda being written captures
-    kept: *Map                  # LocalSym set: those a returned lambda being written keeps copies of
+    function_values: Map[*FnSym, str]   # its thunk's name
+    reached: *Set[*LocalSym]    # the variables the lambda being written captures
+    kept: *Set[*LocalSym]       # those a returned lambda being written keeps copies of
     lambda_count: int
-    thunk_prototypes: Map       # FnSym -> text
+    thunk_prototypes: Map[*FnSym, str]
     early_thunks: [..]*FnSym    # thunks named by static initializers, declared before the globals
     # A split build (split.snail) writes the program as one header and many C files, so the files
     # compile in parallel and only changed files are recompiled.
@@ -176,7 +176,7 @@ struct Emitter
     hot_storage: Text
     hot_vars: [..]HotVar
     hot_setup: str
-    hot_global_inits: Map       # a global computed at startup: its C name -> its line of sn_init
+    hot_global_inits: Map[str, str] # a global computed at startup: its C name -> its line of sn_init
     hot_roots: [..]HotRoot      # main's locals kept outside its frame
     hot_resetters: [..]*Instance    # the functions marked @on_reset, which a reset calls first
     writing: *Instance          # the function whose body is being written; null between them
@@ -184,15 +184,15 @@ struct Emitter
     split_prototypes: [..]str   # their prototypes, for the header
     split_data: [..]str         # the definitions of embedded files and shaders
     split_data_decls: [..]str   # their declarations, for the header
-    wrappers: Map               # FnSym set: externs called through a wrapper
+    wrappers: Set[*FnSym]       # externs called through a wrapper
     wrapper_list: [..]*FnSym
     # Set while the emitter writes the GPU code (emit/device.snail): the @kernel functions and the
     # functions they call, as C for clang's NVPTX target. device_consts records the array and
     # struct constants that GPU code names; the GPU C defines only those.
     device: bool
-    device_consts: Map          # ConstSym set
+    device_consts: Set[*ConstSym]
     device_const_list: [..]*ConstSym
-    device_shared: Map          # GlobalSym set: the @shared globals GPU code names
+    device_shared: Set[*GlobalSym]  # the @shared globals GPU code names
     device_shared_list: [..]*GlobalSym
     # snailc test's program (emit/tests.snail): the chosen test blocks are its roots instead of
     # main, and its main runs them by number.
@@ -215,13 +215,13 @@ fn new_env() -> *Env
 fn new_emitter(debug: bool, line_file: str)
     em.debug = debug
     em.line_file = line_file
-    em.embedded.fold = paths_ignore_case()
-    em.shaders_written.fold = paths_ignore_case()
+    em.embedded.ignore_case = paths_ignore_case()
+    em.shaders_written.ignore_case = paths_ignore_case()
     em.env = new_env()
     em.sb = take(sizeof(Text)) as *Text
     em.defer_scopes = take(sizeof([..]*DeferScope)) as *[..]*DeferScope
-    em.reached = take(sizeof(Map)) as *Map
-    em.kept = take(sizeof(Map)) as *Map
+    em.reached = take(sizeof(Set[*LocalSym])) as *Set[*LocalSym]
+    em.kept = take(sizeof(Set[*LocalSym])) as *Set[*LocalSym]
 
 # Writes a #line directive when the Snail line of the C being written is not the line the C
 # compiler presumes.
@@ -247,7 +247,7 @@ fn emit_program(runtime: str, list_runtime: str, simd_runtime: str) -> str
         for t in em.tests
             em.test_instances.push(require(t, none))
     else
-        main = ck.functions.get("main") as *FnSym
+        main = ck.functions.get_or("main", null)
         if main == null: fail(Pos(file_id("<program>"), 1, 1), "the program has no 'fn main'")
         if main.cparams.len > 0 or main.params.len > 0
             fail(main.decl.pos, "main takes no parameters; use arg_count() and arg(i)")
@@ -281,7 +281,7 @@ fn emit_program(runtime: str, list_runtime: str, simd_runtime: str) -> str
     # through a static initializer, or for an array, a fill loop that runs before the other
     # initializers.
     var global_inits: Text
-    var global_starts: Map      # GlobalSym -> text
+    var global_starts: Map[*GlobalSym, str]
     for g in ck.global_order
         if g.decl.init != null: continue
         em.fn_sym = null
@@ -294,8 +294,7 @@ fn emit_program(runtime: str, list_runtime: str, simd_runtime: str) -> str
                 continue
         let start = default_init(g.ty)
         if not is_null(start)
-            let (s, _) = global_starts.put_id(g as u64)
-            s.text = start
+            global_starts.set(g, start)
     for g in ck.global_order
         if g.decl.init == null or is_static_init(g.decl.init): continue
         if g.is_tuned: fail(g.decl.pos, TunedStart)
@@ -381,10 +380,10 @@ fn emit_program(runtime: str, list_runtime: str, simd_runtime: str) -> str
 
     output.add("\n// ---- globals ----\n\n")
     for f in em.early_thunks
-        output.add(em.thunk_prototypes.find_id(f as u64).text)
+        output.add(em.thunk_prototypes.get(f))
         output.add(";\n")
     for g in ck.global_order
-        if not global_starts.has_id(g as u64)
+        if not global_starts.has(g)
             write_global(&output, g, &global_starts)
     write_tuned(&output)
     for c in ck.const_order
@@ -395,7 +394,7 @@ fn emit_program(runtime: str, list_runtime: str, simd_runtime: str) -> str
     # Array constants that a static slice points at are declared before the constants whose
     # initializers name them.
     for c in ck.const_order
-        if em.sliced.has_id(c as u64)
+        if em.sliced.has(c)
             output.add(cat3("static const ", c_decl(c.ty, c.cname), " __attribute__((aligned(64)));\n"))
     var k: i64 = 0
     for c in ck.const_order
@@ -410,7 +409,7 @@ fn emit_program(runtime: str, list_runtime: str, simd_runtime: str) -> str
         k += 1
     # Globals that start at field defaults come after the constants those defaults may name.
     for g in ck.global_order
-        if global_starts.has_id(g as u64)
+        if global_starts.has(g)
             write_global(&output, g, &global_starts)
     output.add(em.static_data.view())
 
@@ -466,8 +465,7 @@ fn const_inits(aggregate_inits: *[..]str, array_inits: *[..]str)
 fn add_global_init(global_inits: *Text, g: *GlobalSym, text: str)
     global_inits.add(text)
     if em.hot
-        let (s, _) = em.hot_global_inits.put(g.cname)
-        s.text = text
+        em.hot_global_inits.set(g.cname, text)
 
 # Writes one line of C at the current indentation, after a #line directive when needed.
 fn line(text: str)

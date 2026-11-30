@@ -6,7 +6,7 @@
 
 use base/mem
 use base/text
-use base/map
+use base/maps
 use base/sys
 use base/error
 use check/types
@@ -16,50 +16,44 @@ use emit/emitter
 use emit/functions
 
 struct Tarjan
-    index: Map      # Instance -> its index (num)
-    low: Map        # Instance -> its low link (num)
+    index: Map[*Instance, int]
+    low: Map[*Instance, int]    # the low link
     stack: [..]*Instance
-    on_stack: Map
-    under: Map      # Instance -> the cycle member it runs under (ptr)
+    on_stack: Set[*Instance]
+    under: Map[*Instance, *Instance]    # the cycle member each runs under
     under_order: [..]*Instance  # the keys of under, in insertion order
 
 fn callees_of(inst: *Instance) -> *CallSet
-    return em.calls.get_id(inst as u64) as *CallSet
+    return em.calls.get_or(inst, null)
 
 # Tarjan's visit of v. When v closes a strongly connected component that is a cycle (more than one
 # member, or a single member that calls itself), each member is recorded as running under itself.
 fn visit(t: *Tarjan, v: *Instance)
-    let n = t.index.size()
-    let (iv, _) = t.index.put_id(v as u64)
-    iv.num = n
-    let (lv, _) = t.low.put_id(v as u64)
-    lv.num = n
+    let n = t.index.len
+    t.index.set(v, n)
+    t.low.set(v, n)
     t.stack.push(v)
-    t.on_stack.add_id(v as u64)
+    t.on_stack.add(v)
     let callees = callees_of(v)
     if callees != null
         for w in callees.list
-            if not t.index.has_id(w as u64)
+            if not t.index.has(w)
                 visit(t, w)
-                let lw = t.low.find_id(w as u64).num
-                let lvv = t.low.find_id(v as u64)
-                lvv.num = min(lvv.num, lw)
-            elif t.on_stack.has_id(w as u64)
-                let iw = t.index.find_id(w as u64).num
-                let lvv = t.low.find_id(v as u64)
-                lvv.num = min(lvv.num, iw)
-    if t.low.find_id(v as u64).num != t.index.find_id(v as u64).num: return
+                t.low.set(v, min(t.low.get(v), t.low.get(w)))
+            elif t.on_stack.has(w)
+                t.low.set(v, min(t.low.get(v), t.index.get(w)))
+    if t.low.get(v) != t.index.get(v): return
     var component: [..]*Instance
     loop
         let member = t.stack.pop()
-        t.on_stack.remove_id(member as u64)
+        t.on_stack.remove(member)
         component.push(member)
         if member == v: break
-    let cycle = component.len > 1 or callees != null and callees.set.has_id(v as u64)
+    let cycle = component.len > 1 or callees != null and callees.set.has(v)
     if cycle
         for m in component
-            let (s, added) = t.under.put_id(m as u64)
-            s.ptr = m
+            let (s, added) = t.under.put(m)
+            *s = m
             if added
                 t.under_order.push(m)
     component.free()
@@ -68,7 +62,7 @@ fn visit(t: *Tarjan, v: *Instance)
 # everything they reach, each mapped to the cycle member it was first reached from.
 fn recursion_roots(t: *Tarjan)
     for inst in em.instance_list
-        if not t.index.has_id(inst as u64)
+        if not t.index.has(inst)
             visit(t, inst)
     var head: i64 = 0
     while head < t.under_order.len
@@ -76,10 +70,10 @@ fn recursion_roots(t: *Tarjan)
         head += 1
         let callees = callees_of(v)
         if callees == null: continue
-        let root = t.under.get_id(v as u64)
+        let root = t.under.get(v)
         for w in callees.list
-            if t.under.has_id(w as u64): continue
-            t.under.set_id(w as u64, root)
+            if t.under.has(w): continue
+            t.under.set(w, root)
             t.under_order.push(w)
 
 fn function_name(f: *FnSym) -> str
@@ -99,10 +93,10 @@ fn print_zeroing_notes()
     recursion_roots(&t)
     # One note per let, in the order the lets were first met.
     var notes: [..]*ZeroNote
-    var by_let: Map
+    var by_let: Map[*LetStmt, *ZeroNote]
     for z in em.zeroed
-        if not t.under.has_id(z.owner as u64): continue
-        var note = by_let.get_id(z.let_stmt as u64) as *ZeroNote
+        if not t.under.has(z.owner): continue
+        var note = by_let.get_or(z.let_stmt, null)
         if note == null
             note = take(sizeof(ZeroNote)) as *ZeroNote
             note.pos = z.let_stmt.pos
@@ -110,8 +104,8 @@ fn print_zeroing_notes()
             note.ty = z.ty
             note.bytes = z.bytes
             note.function = function_name(z.owner.fn_sym)
-            note.under = function_name((t.under.get_id(z.owner as u64) as *Instance).fn_sym)
-            by_let.set_id(z.let_stmt as u64, note)
+            note.under = function_name(t.under.get(z.owner).fn_sym)
+            by_let.set(z.let_stmt, note)
             notes.push(note)
         var copy: Text
         for k, v in z.owner.cargs

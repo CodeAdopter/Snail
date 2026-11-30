@@ -6,7 +6,7 @@
 
 use base/mem
 use base/text
-use base/map
+use base/maps
 use base/sys
 use base/error
 use base/paths
@@ -46,17 +46,16 @@ fn is_crash_code(code: int) -> bool
 
 # The C names of the program's functions and their Snail names, for the functions the last
 # compile emitted: a test is named by its title.
-fn snail_names() -> Map
-    var names: Map
+fn snail_names() -> Map[str, str]
+    var names: Map[str, str]
     for inst in em.instance_list
         let f = inst.fn_sym
-        let (slot, _) = names.put(inst.cname)
         if f.init != null and f.init.kind == DTest
-            slot.text = cat3("test \"", f.init.title, "\"")
+            names.set(inst.cname, cat3("test \"", f.init.title, "\""))
         elif f.init != null
-            slot.text = "init"
+            names.set(inst.cname, "init")
         else
-            slot.text = f.display()
+            names.set(inst.cname, f.display())
     return names
 
 # The Snail places of a crash's frames, innermost first: "enemy.snail:5 in hurt", an inlined call
@@ -64,13 +63,13 @@ fn snail_names() -> Map
 # place looked up is the byte before it, inside the call. Frames outside Snail code (the C runtime,
 # the system, a library's C) are left out, so the list is empty when nothing could be placed: no
 # llvm-symbolizer, or no debug information, as in a release build without --debug-info.
-fn crash_places(frames: *[..]CrashFrame, names: *Map) -> [..]str
+fn crash_places(frames: *[..]CrashFrame, names: *Map[str, str]) -> [..]str
     var places: [..]str
     let tool = tool_path("llvm-symbolizer")
     if is_null(tool) or tool.len == 0: return places
     # Each module with debug information is asked once, for all of its frames.
-    var answers: Map    # "module|index" -> the symbolizer's lines for that frame
-    var asked: Map
+    var answers: Map[str, str]  # "module|index" -> the symbolizer's lines for that frame
+    var asked: Set[str]
     for i in 0..frames.len
         let module = frames.ptr[i].module
         if asked.has(module) or not file_exists(module): continue
@@ -105,14 +104,13 @@ fn crash_places(frames: *[..]CrashFrame, names: *Map) -> [..]str
                 continue
             if lines.len == 0: continue
             if block < which.len
-                let (slot, _) = answers.put(cat3(module, "|", int_text(which[block])))
-                slot.text = join_list("\n", &lines)
+                answers.set(cat3(module, "|", int_text(which[block])), join_list("\n", &lines))
             block += 1
             lines.clear()
     for k in 0..frames.len
         let answer = answers.find(cat3(frames.ptr[k].module, "|", int_text(k)))
         if answer == null: continue
-        let lines = split_char(answer.text, '\n')
+        let lines = split_char(*answer, '\n')
         var j: i64 = 0
         while j + 1 < lines.len
             let place = snail_place(lines[j + 1])
@@ -134,10 +132,10 @@ fn snail_place(text: str) -> str
 
 # A function's Snail name from its C name: from the program when it is known, and otherwise without
 # the prefix the C names of Snail functions carry.
-fn crash_function_name(c_name: str, names: *Map) -> str
+fn crash_function_name(c_name: str, names: *Map[str, str]) -> str
     if names != null
         let slot = names.find(c_name)
-        if slot != null: return slot.text
+        if slot != null: return *slot
     if c_name == "sn_user_main": return "main"
     if starts_with(c_name, "snl_"): return c_name[4..c_name.len]
     return c_name
@@ -158,8 +156,8 @@ fn write_crash_places(places: *[..]str)
     t.free_all()
 
 # The crash reports in a folder, by name.
-fn crash_files(dir: str) -> Map
-    var found: Map
+fn crash_files(dir: str) -> Set[str]
+    var found: Set[str]
     let (entries, ok) = list_dir(dir)
     if not ok: return found
     for e in entries
@@ -169,17 +167,16 @@ fn crash_files(dir: str) -> Map
 
 # Runs a program as run_program does. When it crashes, the report it saved beside itself is placed
 # at Snail lines, or a note says how to get them.
-fn run_reporting_crashes(exe: str, args: []str, names: *Map) -> int
+fn run_reporting_crashes(exe: str, args: []str, names: *Map[str, str]) -> int
     let dir = directory_name(exe)
     var before = crash_files(dir)
     let code = run_program(exe, args)
     if not is_crash_code(code): return code
     forget_listings()
     var after = crash_files(dir)
-    for i in 0..after.entries.len
-        let s = &after.entries[i]
-        if not s.live() or before.has(s.key): continue
-        let (data, ok) = read_file(combine(dir, s.key))
+    for name in after.items()
+        if before.has(name): continue
+        let (data, ok) = read_file(combine(dir, name))
         if not ok: continue
         var (_, frames) = crash_report_of(data as str)
         var places = crash_places(&frames, names)

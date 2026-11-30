@@ -8,7 +8,7 @@
 
 use base/mem
 use base/text
-use base/map
+use base/maps
 use base/sys
 use base/error
 use base/paths
@@ -52,21 +52,22 @@ struct SizeName
 # Bytes broken down by the compile-time values of the copy they belong to, with the distinct
 # copies (inline contexts) behind each label.
 struct Split
-    labels: Map         # label -> bytes (num) and the set of copies (*Map in ptr)
+    labels: Map[str, LabelBytes]
     total: i64
 
     fn add(label: str, copy: str, bytes: i64)
         total += bytes
-        let (s, added) = labels.put(label)
-        if added
-            s.key = keep(label)
-            let set = take(sizeof(Map)) as *Map
-            s.ptr = set
-        s.num += bytes
-        let set = s.ptr as *Map
-        let (c, fresh) = set.put(copy)
-        if fresh
-            c.key = keep(copy)
+        var s = labels.find(label)
+        if s == null
+            labels.set(keep(label), LabelBytes(0, take(sizeof(Set[str])) as *Set[str]))
+            s = labels.find(label)
+        s.bytes += bytes
+        if not s.copies.has(copy): s.copies.add(keep(copy))
+
+# A label's bytes and the distinct copies behind them.
+struct LabelBytes
+    bytes: i64
+    copies: *Set[str]
 
 # The code one call site inlines: the callee, the site (file:line) and the caller.
 struct SizeCall
@@ -89,29 +90,27 @@ struct CopyGroup
 
 # Totals collected over every instruction.
 struct SizeState
-    names: Map          # cname -> *SizeName
+    names: Map[str, *SizeName]  # by C name
     enums: [..]*EnumTy
     total: i64
     by_kind: [3]i64     # by the CodeOrigin of the innermost frame
-    out_of_line: Map    # cname -> bytes (num)
-    inlined: Map        # cname -> bytes (num)
-    inlined_copies: Map # cname -> *Map set of contexts
-    calls: Map          # key -> *SizeCall
-    call_pairs: Map     # pair -> bytes (num)
-    lines: Map          # key -> *SourceLine
-    by_value: Map       # value -> bytes (num)
+    out_of_line: Map[str, i64]  # C name -> bytes
+    inlined: Map[str, i64]      # C name -> bytes
+    inlined_copies: Map[str, *Set[str]] # C name -> its contexts
+    calls: Map[str, *SizeCall]
+    call_pairs: Map[str, i64]   # pair -> bytes
+    lines: Map[str, *SourceLine]
+    by_value: Map[str, i64]     # value -> bytes
     in_copies: i64      # bytes in functions with compile-time values
     full: bool          # set by --all, so copies columns list every copy group
 
-fn add_num(m: *Map, key: str, bytes: i64)
-    let (s, added) = m.put(key)
-    if added
-        s.key = keep(key)
-    s.num += bytes
-
-fn num_of(m: *Map, key: str) -> i64
+fn add_num(m: *Map[str, i64], key: str, bytes: i64)
     let s = m.find(key)
-    return s == null ? 0 : s.num
+    if s != null: *s += bytes
+    else: m.set(keep(key), bytes)
+
+fn num_of(m: *Map[str, i64], key: str) -> i64
+    return m.get_or(key, 0)
 
 # A function symbol's Snail name: an init block by its file and line, the program's main as "main".
 fn snail_name(f: *FnSym) -> str
@@ -124,7 +123,7 @@ fn snail_name(f: *FnSym) -> str
 # any other symbol is classified by its C name: startup code, thread entry points, enum name tables
 # and other sn_ helpers are runtime, and everything else is the C library.
 fn resolve_name(st: *SizeState, cname: str) -> *SizeName
-    let known = st.names.get(cname) as *SizeName
+    let known = st.names.get_or(cname, null)
     if known != null: return known
     let made = take(sizeof(SizeName)) as *SizeName
     made.values = ""
@@ -146,8 +145,7 @@ fn resolve_name(st: *SizeState, cname: str) -> *SizeName
     else
         made.base = cname
         made.kind = KindLibrary
-    let (s, _) = st.names.put(keep(cname))
-    s.ptr = made
+    st.names.set(keep(cname), made)
     return made
 
 fn enum_named(st: *SizeState, name: str) -> bool
@@ -187,7 +185,7 @@ fn count_frames(st: *SizeState, frames: *[..]Frame, bytes: i64)
     add_num(&st.out_of_line, frames[frames.len - 1].cname, bytes)
 
     # Each distinct compile-time value on the chain counts the bytes once.
-    var tokens: Map
+    var tokens: Set[str]
     var token_list: [..]str
     for n in nm
         if n.values.len == 0: continue
@@ -210,21 +208,21 @@ fn count_frames(st: *SizeState, frames: *[..]Frame, bytes: i64)
 
     # Every frame but the outermost is inlined into the frame outside it. A function inlined more
     # than once on one chain counts the bytes once.
-    var seen: Map
+    var seen: Set[str]
     for k in 1..frames.len
         let callee = frames[k - 1].cname
         let context = context_text(frames, k)
         if seen.add(callee)
             add_num(&st.inlined, callee, bytes)
-        let (cs, added) = st.inlined_copies.put(callee)
-        if added
-            cs.key = keep(callee)
-            cs.ptr = take(sizeof(Map))
-        (cs.ptr as *Map).add(context)
+        var cs = st.inlined_copies.get_or(callee, null)
+        if cs == null
+            cs = take(sizeof(Set[str])) as *Set[str]
+            st.inlined_copies.set(keep(callee), cs)
+        cs.add(context)
 
         let site = cat3(frames[k].file, ":", int_text(frames[k].line))
         let key = cat3(nm[k - 1].base, "|", site)
-        var call = st.calls.get(key) as *SizeCall
+        var call = st.calls.get_or(key, null)
         if call == null
             call = take(sizeof(SizeCall)) as *SizeCall
             call.callee = nm[k - 1].base
@@ -243,7 +241,7 @@ fn count_frames(st: *SizeState, frames: *[..]Frame, bytes: i64)
     elif first.line > 0: where = cat3(first.file, ":", int_text(first.line))
     else: where = cat2(first.file, " (no single line)")
     let line_key = snail_line and first.line == 0 ? cat3(where, "|", nm[0].base) : where
-    var sl = st.lines.get(line_key) as *SourceLine
+    var sl = st.lines.get_or(line_key, null)
     if sl == null
         sl = take(sizeof(SourceLine)) as *SourceLine
         sl.where = where
@@ -483,10 +481,9 @@ fn measure(entry: str, options: *Options, dir: str) -> int
         values.free_all()
         n.kind = KindSnail
         st.names.set(inst.cname, n)
-    for k in 0..ck.types.entries.len
-        let slot = &ck.types.entries[k]
-        if slot.live() and (slot.ptr as *Ty).kind == KEnum
-            st.enums.push(slot.ptr as *EnumTy)
+    for (_, t) in ck.types.items()
+        if t.kind == KEnum
+            st.enums.push(t as *EnumTy)
 
     # An instruction's bytes run to the next instruction, or to the end of its section. In the first
     # section the outermost frame is renamed to the symbol the disassembly puts the instruction in;
@@ -509,13 +506,10 @@ fn measure(entry: str, options: *Options, dir: str) -> int
     let functions = function_rows(&st)
 
     # Bytes per function instance by display name, in first-seen order, for --save and --diff.
-    var fn_instances: Map
-    for k in 0..st.names.entries.len
-        let slot = &st.names.entries[k]
-        if not slot.live(): continue
-        if not st.out_of_line.has(slot.key) and not st.inlined.has(slot.key): continue
-        add_num(&fn_instances, (slot.ptr as *SizeName).display(),
-            num_of(&st.out_of_line, slot.key) + num_of(&st.inlined, slot.key))
+    var fn_instances: Map[str, i64]
+    for (cname, name) in st.names.items()
+        if not st.out_of_line.has(cname) and not st.inlined.has(cname): continue
+        add_num(&fn_instances, name.display(), num_of(&st.out_of_line, cname) + num_of(&st.inlined, cname))
 
     # The summary.
     var out: Text
@@ -528,10 +522,8 @@ fn measure(entry: str, options: *Options, dir: str) -> int
         # The eight values with the most bytes; the stable sort keeps equal values in first-seen
         # order.
         var vals: [..]CopyGroup
-        for k in 0..st.by_value.entries.len
-            let slot = &st.by_value.entries[k]
-            if not slot.live(): continue
-            let g = CopyGroup(slot.key, slot.num, 0)
+        for (value, bytes) in st.by_value.items()
+            let g = CopyGroup(value, bytes, 0)
             var at = vals.len
             vals.push(g)
             while at > 0 and vals[at - 1].bytes < g.bytes
@@ -583,10 +575,7 @@ fn function_rows(st: *SizeState) -> [..]FunctionRow
     # grouped by Snail function in first-seen order, so all instances of a function share a row.
     var bases: [..]str
     var groups: [..]*[..]str
-    for k in 0..st.names.entries.len
-        let slot = &st.names.entries[k]
-        if not slot.live(): continue
-        let cname = slot.key
+    for (cname, _) in st.names.items()
         if not st.out_of_line.has(cname) and not st.inlined.has(cname): continue
         let base = resolve_name(st, cname).base
         var group: *[..]str = null
@@ -614,9 +603,9 @@ fn function_rows(st: *SizeState) -> [..]FunctionRow
             bytes += b
             if st.out_of_line.has(c)
                 outside = true
-            let set = st.inlined_copies.get(c) as *Map
+            let set = st.inlined_copies.get_or(c, null)
             if set != null
-                copies += set.size()
+                copies += set.len
             let n = resolve_name(st, c)
             if n.values.len > 0
                 any_values = true
@@ -649,10 +638,7 @@ fn write_tables(out: *Text, st: *SizeState, functions: *[..]FunctionRow, top: i6
     table(out, ["bytes", "function", "built", "copies"], &rows, functions.len, top)
 
     var call_rows: [..]*SizeCall
-    for k in 0..st.calls.entries.len
-        let slot = &st.calls.entries[k]
-        if not slot.live(): continue
-        let c = slot.ptr as *SizeCall
+    for (_, c) in st.calls.items()
         var at = call_rows.len
         call_rows.push(c)
         while at > 0 and (call_rows[at - 1].split.total < c.split.total
@@ -670,10 +656,7 @@ fn write_tables(out: *Text, st: *SizeState, functions: *[..]FunctionRow, top: i6
     table(out, ["bytes", "call", "at", "in", "copies"], &rows2, call_rows.len, top)
 
     var line_rows: [..]*SourceLine
-    for k in 0..st.lines.entries.len
-        let slot = &st.lines.entries[k]
-        if not slot.live(): continue
-        let l = slot.ptr as *SourceLine
+    for (_, l) in st.lines.items()
         var at = line_rows.len
         line_rows.push(l)
         while at > 0 and (line_rows[at - 1].split.total < l.split.total
@@ -691,21 +674,19 @@ fn write_tables(out: *Text, st: *SizeState, functions: *[..]FunctionRow, top: i6
     table(out, ["bytes", "line", "in", "copies"], &rows3, line_rows.len, top)
 
 # A map's (key, num) pairs, sorted by key in ordinal order.
-fn sorted_nums(m: *Map) -> [](str, i64)
+fn sorted_nums(m: *Map[str, i64]) -> [](str, i64)
     var keys: [..]str
     var nums: [..]i64
-    for k in 0..m.entries.len
-        let slot = &m.entries[k]
-        if not slot.live(): continue
+    for (key, num) in m.items()
         var at = keys.len
-        keys.push(slot.key)
-        nums.push(slot.num)
-        while at > 0 and compare_ordinal(keys[at - 1], slot.key) > 0
+        keys.push(key)
+        nums.push(num)
+        while at > 0 and compare_ordinal(keys[at - 1], key) > 0
             keys[at] = keys[at - 1]
             nums[at] = nums[at - 1]
             at -= 1
-        keys[at] = slot.key
-        nums[at] = slot.num
+        keys[at] = key
+        nums[at] = num
     let p = take(keys.len * 24 + 8) as *(str, i64)
     for k in 0..keys.len
         p[k] = (keys[k], nums[k])

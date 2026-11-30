@@ -14,7 +14,7 @@
 
 use base/mem
 use base/text
-use base/map
+use base/maps
 use base/sys
 use base/error
 use base/paths
@@ -177,7 +177,7 @@ fn device_global(g: *GlobalSym, at: Pos) -> str
     if not g.is_shared
         fail(at, cat(["GPU code (a @kernel and the functions it calls) cannot use the global '", g.name,
             "'; pass the value to the kernel, or mark the global @shared for memory a block shares"]))
-    if em.device_shared.add_id(g as u64)
+    if em.device_shared.add(g)
         em.device_shared_list.push(g)
     let p = ptr_of(g.ty)
     need_type(p)
@@ -188,7 +188,7 @@ fn device_global(g: *GlobalSym, at: Pos) -> str
 fn device_const(c: *ConstSym, at: Pos) -> str
     if c.is_string: fail(at, "GPU code (a @kernel and the functions it calls) has no strings")
     if c.is_extern(): fail(at, cat(["GPU code cannot use the C constant '", c.name, "'"]))
-    if em.device_consts.add_id(c as u64)
+    if em.device_consts.add(c)
         em.device_const_list.push(c)
     return c.cname
 
@@ -219,7 +219,7 @@ fn gpu_ptx_path(at: Pos) -> str
     for file in ck.files
         for d in file.decls
             if d.kind != DFn or not d.has_attr("kernel"): continue
-            let f = find_named(&ck.functions, d.name, d.pos.file) as *FnSym
+            let f = find_named(&ck.functions, d.name, d.pos.file)
             if f != null and is_kernel(f)
                 check_kernel_signature(f)
                 kernels.push(f)
@@ -321,7 +321,7 @@ fn device_program(kernels: *[..]*FnSym) -> str
     # The initializers of the constants GPU code names. static_init expands the struct and array
     # constants an initializer refers to, except that a slice names its array constant and records
     # it in em.sliced.
-    var inits: Map      # ConstSym -> initializer text
+    var inits: Map[*ConstSym, str]  # initializer text
     var k: i64 = 0
     while k < em.device_const_list.len
         let c = em.device_const_list[k]
@@ -330,8 +330,7 @@ fn device_program(kernels: *[..]*FnSym) -> str
         em.env = new_env()
         need_type(c.ty)
         let init = static_init(c.decl.value, c.ty)
-        let (s, _) = inits.put_id(c as u64)
-        s.text = init
+        inits.set(c, init)
     for g in em.device_shared_list
         need_type(g.ty)
 
@@ -344,10 +343,10 @@ fn device_program(kernels: *[..]*FnSym) -> str
     for g in em.device_shared_list
         out.add(cat4("static __attribute__((address_space(3))) ", c_decl(g.ty, g.cname), global_align(g), ";\n"))
     for c in ck.const_order
-        let init = inits.find_id(c as u64)
+        let init = inits.find(c)
         if init == null: continue
         let aligned = c.is_array ? " __attribute__((aligned(64)))" : ""
-        out.add(cat6("static const ", c_decl(c.ty, c.cname), aligned, " = ", init.text, ";\n"))
+        out.add(cat6("static const ", c_decl(c.ty, c.cname), aligned, " = ", *init, ";\n"))
     out.add("\n// ---- functions ----\n\n")
     for inst in em.instance_list
         out.add(inst.prototype)

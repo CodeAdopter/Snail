@@ -6,7 +6,7 @@
 # constants of unknown value; the emitter instantiates it once per argument set used.
 
 use base/mem
-use base/map
+use base/maps
 use base/error
 use base/paths
 use check/types
@@ -23,45 +23,45 @@ use check/tests
 struct Checker
     files: [..]*SourceFile
     # The maps from names hold a private declaration under name@file (check/private_names.snail).
-    types: Map                  # name -> *NamedTy
-    functions: Map              # name -> *FnSym
-    globals: Map                # name -> *GlobalSym
-    consts: Map                 # name -> *ConstSym
-    private_names: Map          # name set: the names some file declares private
+    types: Map[str, *NamedTy]
+    functions: Map[str, *FnSym]
+    globals: Map[str, *GlobalSym]
+    consts: Map[str, *ConstSym]
+    private_names: Set[str]     # the names some file declares private
     inits: [..]*FnSym           # init blocks, in declaration order
     tests: [..]*FnSym           # test blocks, in declaration order (check/tests.snail)
-    test_titles: Map            # Key(file, title) -> *InitDecl, to reject a title twice in a file
+    test_titles: Map[str, *InitDecl]    # "file:title", to reject a title twice in a file
     global_order: [..]*GlobalSym
     const_order: [..]*ConstSym
     all_functions: [..]*FnSym   # every non-extern function, method and init block
     body_of: *FnSym             # the function whose body is being checked, or null
-    operators: Map              # operator text -> *OperatorList
-    file_refs: Map              # Key(from file, to file) -> the first name one refers to in the other
+    operators: Map[str, *OperatorList]  # by operator text
+    file_refs: Set[i64]         # pairs of files, from << 32 | to, with a reference in file_ref_order
     file_ref_order: [..]FileRef # the same references in the order first seen, for `snailc uses`
     options: *Options
-    with_defaults: Map          # *Ty -> num 1 if a value starts with field defaults, else 0
+    with_defaults: Map[*Ty, bool]   # whether a value of the type starts with field defaults
     hidden_names: int           # numbers hidden C names written outside any function (hidden_name)
-    comptime_params: Map        # *LocalSym set: parameters body_is_comptime treats as known
-    comptime_bodies: Map        # *FnSym set: functions body_is_comptime is examining
-    # *FnSym set: functions a call was evaluated through at compile time, whose bodies are then in
+    comptime_params: Set[*LocalSym] # parameters body_is_comptime treats as known
+    comptime_bodies: Set[*FnSym]    # functions body_is_comptime is examining
+    # Functions a call was evaluated through at compile time, whose bodies are then in
     # their callers' code, which a hot session's fast patch must not miss (driver/hot_fast.snail).
-    folded: Map
+    folded: Set[*FnSym]
     shader_code: *StructTy      # the built-in ShaderCode type, made on first use
     dim3: *StructTy             # the built-in Dim3 type, made on first use (check/gpu_calls.snail)
     gpu_args: *StructTy         # the built-in GpuArgs type, made on first use
     shared_order: [..]*GlobalSym    # @shared globals, in declaration order
     enums_final: bool           # every enum's members are known
-    builtin_functions: Map      # name set
-    float_functions: Map        # name -> arity (num)
+    builtin_functions: Set[str]
+    float_functions: Map[str, int]  # name -> arity
     extern_sizes: [..]*Ty       # types with C parts that a constant measured (note_extern_size)
     extern_size_at: [..]Pos     # where each was first measured
-    extern_size_set: Map        # *Ty set of the same
+    extern_size_set: Set[*Ty]   # the same
     loop_header: bool           # checking a condition or filter run on every pass of a loop
     loop_sequence: *Expr        # what the for loop being checked iterates: where text.split() may be
     type_env: *TypeEnv          # the type arguments of the instance being declared or checked
     templates: [..]*FnSym       # generic functions, in declaration order
-    instance_cnames: Map        # name set: the C names given to instances, kept unique
-    struct_templates: Map       # name -> *StructTemplate: the generic structs
+    instance_cnames: Set[str]   # the C names given to instances, kept unique
+    struct_templates: Map[str, *StructTemplate] # the generic structs
     struct_instances: [..]*StructTy
     lazy_methods: bool          # declaring an instance's methods, whose bodies wait for a call
     defaults_ready: bool        # field defaults are checked: an instance made later checks its own
@@ -69,8 +69,8 @@ struct Checker
     local_suffix: str           # the suffix of the expansion being checked, or ""
     naming_callee: bool         # checking the name a call calls, which is no use as a value
     in_defer: bool              # checking a deferred statement
-    seq_methods: Map            # name -> *FnSym: the methods of extend seq[T] blocks
-    item_methods: Map           # name -> *FnSym: the methods of extend []T blocks
+    seq_methods: Map[str, *FnSym]   # the methods of extend seq[T] blocks
+    item_methods: Map[str, *FnSym]  # the methods of extend []T blocks
     field_copies: int           # checking a copy of a loop over fields(T) (check/fields_loops.snail)
 
 struct FileRef
@@ -101,13 +101,7 @@ fn hidden_name() -> int
 # the first name per pair of files is kept. File 0 is no file, as in a synthesized position.
 fn refer(at: Pos, declared: Pos, has_declared: bool, name: str)
     if not has_declared or at.file == 0 or declared.file == 0 or at.file == declared.file: return
-    var k: Key
-    k.add(at.file as u64)
-    k.add(declared.file as u64)
-    let (s, added) = ck.file_refs.put(k.text())
-    if added
-        s.key = keep(k.text())
-        s.text = name
+    if ck.file_refs.add((at.file as i64) << 32 | declared.file as i64)
         ck.file_ref_order.push(FileRef(at.file, declared.file, name))
 
 fn refer_ty(at: Pos, t: *NamedTy, name: str)
@@ -158,21 +152,18 @@ fn new_checker(files: [..]*SourceFile, options: *Options)
             ("atan", 1), ("atan2", 2), ("sinh", 1), ("cosh", 1), ("tanh", 1), ("exp", 1), ("exp2", 1),
             ("log", 1), ("log2", 1), ("log10", 1), ("pow", 2), ("floor", 1), ("ceil", 1), ("round", 1),
             ("trunc", 1), ("fma", 3), ("copysign", 2), ("hypot", 2), ("fmod", 2), ("erf", 1), ("rsqrt", 1)]
-        let (s, _) = ck.float_functions.put(name)
-        s.num = arity
+        ck.float_functions.set(name, arity)
     for name in FastMath
-        let (s, _) = ck.float_functions.put(name)
-        s.num = 1
+        ck.float_functions.set(name, 1)
 
 fn is_builtin_function(name: str) -> bool
     return ck.builtin_functions.has(name)
 
 fn float_arity(name: str) -> int
-    let s = ck.float_functions.find(name)
-    return s == null ? 0 : s.num as int
+    return ck.float_functions.get_or(name, 0)
 
 fn named_type(name: str) -> *NamedTy
-    return ck.types.get(name) as *NamedTy
+    return ck.types.get_or(name, null)
 
 fn check_program()
     # 1. Every type name, so declarations may refer to each other in any order.
@@ -187,9 +178,9 @@ fn check_program()
             if taken or prim_by_name.has(decl.name)
                 var at = Pos()
                 if generic and taken
-                    at = (ck.struct_templates.get(key) as *StructTemplate).decl.pos
+                    at = ck.struct_templates.get(key).decl.pos
                 elif taken
-                    let first = ck.types.get(key) as *NamedTy
+                    let first = ck.types.get(key)
                     if first.decl != null: at = first.decl.pos
                 fail(decl.pos, twice_message(cat3("type '", decl.name, "' is declared twice"), at))
             # A generic struct is a template: each list of type arguments makes a type of its own.
@@ -241,18 +232,11 @@ fn check_program()
     # 3. Type bodies, by kind. Enums come first because array lengths and packed field widths
     # depend on their members and bases; distinct types precede packed types for the same reason.
     for kind in [KEnum, KDistinct, KPacked, KStruct]
-        let n = ck.types.entries.len
-        for i in 0..n
-            let s = &ck.types.entries[i]
-            if not s.live(): continue
-            let t = s.ptr as *NamedTy
+        for (_, t) in ck.types.items()
             if t.kind == kind
                 resolve_type_body(t)
     # Type attributes may name any type, so they are read once every base type is known.
-    for i in 0..ck.types.entries.len
-        let s = &ck.types.entries[i]
-        if not s.live(): continue
-        let t = s.ptr as *NamedTy
+    for (_, t) in ck.types.items()
         if t.kind == KDistinct and t.decl != null and t.decl.kind == DDistinct
             resolve_distinct_attrs(t as *DistinctTy)
 
@@ -291,7 +275,7 @@ fn check_program()
                         continue
                     if ed.tparams.len > 0
                         fail(ed.pos, "only extend seq[T] and extend []T name a type parameter")
-                    let extended = find_named(&ck.types, ed.name, ed.pos.file) as *NamedTy
+                    let extended = find_named(&ck.types, ed.name, ed.pos.file)
                     if extended == null and find_named(&ck.struct_templates, ed.name, ed.pos.file) != null
                         fail(ed.pos, cat(["'", ed.name, "' is generic: its methods go in its declaration"]))
                     if extended == null or extended.decl == null
@@ -360,11 +344,9 @@ fn check_program()
         if g.ty.kind == KFn
             require_keepable(g.decl.init)
 
-    let n = ck.types.entries.len
-    for i in 0..n
-        let s = &ck.types.entries[i]
-        if not s.live() or (s.ptr as *Ty).kind != KStruct: continue
-        let st = s.ptr as *StructTy
+    for (_, t) in ck.types.items()
+        if t.kind != KStruct: continue
+        let st = t as *StructTy
         for f in st.fields
             if f.default != null
                 check_field_default(f, f.default)

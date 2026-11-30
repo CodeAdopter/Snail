@@ -2,7 +2,7 @@
 
 use base/mem
 use base/text
-use base/map
+use base/maps
 use base/error
 use syntax/tokens
 use check/types
@@ -298,11 +298,12 @@ fn check_stmt(stmt: *Stmt, scope: *Scope)
             let subject = m.subject.ty
             if not is_integer_like(subject) and subject != ty_str
                 fail(m.subject.pos, "match needs an integer, enum or str value")
-            var seen: Map
+            var seen: Set[i64]
+            var texts: Set[str]
             var ranges: [..]LabelRange
             for arm in m.arms
                 for label in arm.labels
-                    if subject == ty_str: check_text_label(label, scope, &seen)
+                    if subject == ty_str: check_text_label(label, scope, &texts)
                     else: check_match_label(label, scope, subject, &seen, &ranges)
                 check_block(arm.body, new_scope(scope, null))
             # Without an else, a match on an enum is exhaustive when its labels cover every member.
@@ -311,11 +312,12 @@ fn check_stmt(stmt: *Stmt, scope: *Scope)
             elif subject.kind == KEnum
                 var all = true
                 for e in (subject as *EnumTy).members
-                    if not seen.has_id(e.value as u64)
+                    if not seen.has(e.value)
                         all = false
                         break
                 m.exhaustive = all
-            free_map(&seen)
+            seen.free()
+            texts.free()
             ranges.free()
 
 # A range among a match's labels: lo to hi, hi excluded.
@@ -331,7 +333,7 @@ fn label_before(a: i64, b: i64, signed: bool) -> bool
 # Checks one label of a match on subject: a constant, or a range lo..hi of constants, which like
 # every range excludes hi. Each label covers values that no earlier one covers; seen holds the
 # single values so far and ranges the ranges. A range is for integers: an enum's cases are named.
-fn check_match_label(label: *Expr, scope: *Scope, subject: *Ty, seen: *Map, ranges: *[..]LabelRange)
+fn check_match_label(label: *Expr, scope: *Scope, subject: *Ty, seen: *Set[i64], ranges: *[..]LabelRange)
     let signed = repr(subject).is_signed()
     if label.kind != ERange
         check_expr(label, scope, subject)
@@ -340,7 +342,7 @@ fn check_match_label(label: *Expr, scope: *Scope, subject: *Ty, seen: *Map, rang
         for r in ranges
             if not label_before(v, r.lo, signed) and label_before(v, r.hi, signed)
                 fail(label.pos, "this case is already covered by a range")
-        if not seen.add_id(v as u64): fail(label.pos, "this case is already covered")
+        if not seen.add(v): fail(label.pos, "this case is already covered")
         return
     let range = label as *RangeExpr
     if subject.kind == KEnum
@@ -356,16 +358,11 @@ fn check_match_label(label: *Expr, scope: *Scope, subject: *Ty, seen: *Map, rang
     for r in ranges
         if label_before(lo, r.hi, signed) and label_before(r.lo, hi, signed)
             fail(label.pos, "this range overlaps a range before it")
-    for s in seen.entries
-        if s.live() and not label_before(s.id as i64, lo, signed) and label_before(s.id as i64, hi, signed)
+    for v in seen.items()
+        if not label_before(v, lo, signed) and label_before(v, hi, signed)
             fail(label.pos, "this range covers a case already covered")
     ranges.push(LabelRange(lo, hi))
     range.ty = subject
-
-fn free_map(m: *Map)
-    if m.buckets != null
-        free(m.buckets)
-    m.entries.free()
 
 fn two(a: *Expr, b: *Expr) -> []*Expr
     let p = take(16) as **Expr
@@ -587,7 +584,7 @@ fn enum_members_array(et: *EnumTy, pos: Pos) -> *Expr
 
 # A label of a match on a str: a text known at compile time, a string literal or a string constant,
 # each text once. The arms are tested in turn by comparing the subject with each label.
-fn check_text_label(label: *Expr, scope: *Scope, seen: *Map)
+fn check_text_label(label: *Expr, scope: *Scope, seen: *Set[str])
     if label.kind == ERange: fail(label.pos, "a match on a str names each text; ranges are for integers")
     check_expr(label, scope, ty_str)
     var text = null_text()
@@ -599,5 +596,4 @@ fn check_text_label(label: *Expr, scope: *Scope, seen: *Map)
         text = (c.decl.value as *StrLit).parts.len == 0 ? "" : (c.decl.value as *StrLit).parts[0].text
     if is_null(text)
         fail(label.pos, "a label of a match on a str is a text known at compile time: a string literal or a string constant")
-    let (_, fresh) = seen.put(text)
-    if not fresh: fail(label.pos, "this case is already covered")
+    if not seen.add(text): fail(label.pos, "this case is already covered")

@@ -2,7 +2,7 @@
 
 use base/mem
 use base/text
-use base/map
+use base/maps
 use base/sort
 use base/sys
 use base/paths
@@ -27,15 +27,11 @@ fn write_macros(sb: *Text)
     if not ok: bind_fail(cat2("clang could not read the header:\n", defines))
 
     # Names already written as declarations or enum members are not repeated as constants.
-    var taken: Map
-    for k in 0..bd.written.entries.len
-        let s = &bd.written.entries[k]
-        if s.live()
-            taken.add(s.key)
-    for k in 0..bd.enums.entries.len
-        let s = &bd.enums.entries[k]
-        if not s.live(): continue
-        for m in (s.ptr as *BindEnum).members
+    var taken: Set[str]
+    for name in bd.written.items()
+        taken.add(name)
+    for (_, e) in bd.enums.items()
+        for m in e.members
             taken.add(m.name)
 
     var strings: [..]str
@@ -74,7 +70,7 @@ fn write_macros(sb: *Text)
 
     # Compile and run the constant reader. When it does not compile, the candidates whose lines
     # failed are dropped and it is tried again, at most 50 times.
-    var values: Map     # name -> *BindValue
+    var values: Map[str, *BindValue]
     let eval = combine(bd.dir, "eval.c")
     let exe = combine(bd.dir, "eval.exe")
     var attempt = 0
@@ -131,7 +127,7 @@ fn write_macros(sb: *Text)
 
         # Every "eval.c:<line>:<column>:" in the errors marks its candidate as bad. An error inside
         # a macro is reported in its header, with a note naming the eval.c line it came from.
-        var bad: Map
+        var bad: Set[i64]
         var any_bad = false
         var p: i64 = 0
         loop
@@ -150,39 +146,32 @@ fn write_macros(sb: *Text)
             if r == col_start or r >= errors.len or errors[r] != ':': continue
             let index = parse_long(errors[digits_start..q]).1 - first_line
             if index >= 0 and index < candidates.len
-                bad.add_id(index as u64)
+                bad.add(index)
                 any_bad = true
         if not any_bad: bind_fail(cat2("the constant reader did not compile:\n", errors))
         var kept: [..]str
         for i, name in candidates
-            if not bad.has_id(i as u64)
+            if not bad.has(i)
                 kept.push(name)
         candidates = kept
 
     # A flag constant takes the typedef its name starts with, so SDL_INIT_VIDEO is an SDL_InitFlags.
     # Written integer typedefs are keyed by flag_key of their name without a "Flags" suffix;
     # typedefs ending in "ID" are left out, and the first typedef with a given key wins.
-    var integer_typedefs: Map   # key -> typedef name, in text
-    for k in 0..bd.typedefs.entries.len
-        let s = &bd.typedefs.entries[k]
-        if not s.live(): continue
-        let name = s.key
-        let t = s.ptr as *BindTypedef
+    var integer_typedefs: Map[str, str]  # key -> typedef name
+    for (name, t) in bd.typedefs.items()
         let mapped = map_type(t.desugared)
         if not bd.written.has(name) or not is_integer_name(mapped) or ends_with(name, "ID")
             continue
         let key = flag_key(ends_with(name, "Flags") ? name[0..name.len - 5] : name)
         if integer_typedefs.has(key): continue
-        let (slot, _) = integer_typedefs.put(key)
-        slot.text = name
+        integer_typedefs.set(key, name)
 
     # Values are visited by name, so the skipped list and the checks have a fixed order.
     var lines: [..]SortItem
     var names: [..]SortItem
-    for k in 0..values.entries.len
-        let s = &values.entries[k]
-        if s.live()
-            names.push(SortItem(key: s.key, ptr: s.ptr))
+    for (name, v) in values.items()
+        names.push(SortItem(key: name, ptr: v))
     sort_items(&names)
     for item in names
         let name = item.key
@@ -202,8 +191,8 @@ fn write_macros(sb: *Text)
         while s >= 2
             let found = integer_typedefs.find(flag_key(join_texts("_", segments.ptr[0..s])))
             if found != null
-                let underlying = map_type((bd.typedefs.get(found.text) as *BindTypedef).desugared)
-                if v.kind != 1 and fits_integer(v, signed, underlying): type = found.text
+                let underlying = map_type(bd.typedefs.get(*found).desugared)
+                if v.kind != 1 and fits_integer(v, signed, underlying): type = *found
                 break
             s -= 1
         # Unsigned values of 0x10000 and above are written in hex.

@@ -4,7 +4,7 @@
 
 use base/mem
 use base/text
-use base/map
+use base/maps
 use base/sort
 use base/sys
 use base/paths
@@ -13,37 +13,34 @@ use gpu/key_memo
 
 # A shader file's text, read once per compile.
 fn shader_text(path: str) -> str
-    let (s, added) = shader_texts.put(path)
-    if added
-        s.key = keep(path)
-        let (data, _) = read_file(path)
-        s.text = data as str
-    return s.text
+    let known = shader_texts.find(path)
+    if known != null: return *known
+    let (data, _) = read_file(path)
+    shader_texts.set(keep(path), data as str)
+    return data as str
 
 # The full path an #include name resolves to, or null. The name is looked for beside the file
 # that includes it, then, when its first path segment names a mounted library, inside that
 # library, so a program's shader can include "mylib/shaders/x.hlsli". DXC finds library includes
 # through the -I folders from include_folders, which resolve them the same way only when the
 # library's folder has the library's name.
-fn resolve_include(file: str, name: str, libraries: *Map) -> str
+fn resolve_include(file: str, name: str, libraries: *Map[str, str]) -> str
     let beside = full_path(combine(directory_name(file), name))
     if file_exists(beside): return beside
     let slash = index_of(name, '/')
     if slash > 0
         let lib = libraries.find(name[0..slash])
         if lib != null
-            let in_library = full_path(combine(lib.text, name[slash + 1..name.len]))
+            let in_library = full_path(combine(*lib, name[slash + 1..name.len]))
             if file_exists(in_library): return in_library
     return null_text()
 
 # DXC's -I folders: the folder that contains each library, once each, sorted ignoring case so the
 # order does not depend on the order libraries were mounted in.
-fn include_folders(libraries: *Map) -> [..]str
+fn include_folders(libraries: *Map[str, str]) -> [..]str
     var folders: [..]str
-    for i in 0..libraries.entries.len
-        let s = &libraries.entries[i]
-        if not s.live(): continue
-        add_once(&folders, directory_name(trim_end_seps(s.text)))
+    for (_, root) in libraries.items()
+        add_once(&folders, directory_name(trim_end_seps(root)))
     sort_ignore_case(&folders)
     return folders
 
@@ -80,13 +77,13 @@ fn include_names(text: str) -> [..]str
         p += 1
     return names
 
-var include_lists: Map      # file as spelled (case-sensitive) -> *[..]str, its #include names
-var include_paths: Map      # "file|name" (case-sensitive) -> resolved path in text; num 1 when none
+var include_lists: Map[str, *[..]str]  # file as spelled (case-sensitive) -> its #include names
+var include_paths: Map[str, str]    # "file|name" (case-sensitive) -> resolved path, null when none
 
 # A file's #include names, cached per compile. While the file's stamp is unchanged the memo
 # supplies them, so the file is not read.
 fn includes_of(file: str) -> *[..]str
-    let known = include_lists.get(file) as *[..]str
+    let known = include_lists.get_or(file, null)
     if known != null: return known
     let list = take(sizeof([..]str)) as *[..]str
     let stamp = file_stamp_text(file)
@@ -104,23 +101,21 @@ fn includes_of(file: str) -> *[..]str
     return list
 
 # resolve_include, cached per compile, failures included.
-fn resolve_include_once(file: str, name: str, libraries: *Map) -> str
+fn resolve_include_once(file: str, name: str, libraries: *Map[str, str]) -> str
     let key = cat3(file, "|", name)
     let known = include_paths.find(key)
-    if known != null: return known.num == 1 ? null_text() : known.text
+    if known != null: return *known
     let path = resolve_include(file, name, libraries)
-    let (s, _) = include_paths.put(key)
-    s.text = path
-    s.num = is_null(path) ? 1 : 0
+    include_paths.set(key, path)
     return path
 
 # Every file the shader includes, directly or transitively and from any folder, in breadth-first
 # order without duplicates, so a change to any of them compiles the shader again. A name that does
 # not resolve is skipped and left for DXC to report.
-fn shader_includes(path: str, libraries: *Map) -> [..]str
+fn shader_includes(path: str, libraries: *Map[str, str]) -> [..]str
     var found: [..]str
-    var seen: Map
-    seen.fold = paths_ignore_case()
+    var seen: Set[str]
+    seen.map.ignore_case = paths_ignore_case()
     let first = full_path(path)
     seen.add(first)
     var queue: [..]str
@@ -135,5 +130,5 @@ fn shader_includes(path: str, libraries: *Map) -> [..]str
             found.push(next)
             queue.push(next)
     queue.free()
-    free_map(&seen)
+    seen.free()
     return found

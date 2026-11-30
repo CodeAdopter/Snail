@@ -11,7 +11,7 @@
 
 use base/mem
 use base/text
-use base/map
+use base/maps
 use base/sys
 use base/paths
 
@@ -31,8 +31,8 @@ struct ReadAhead
     next: i64           # where readers look for a guess to take
     urgent: [..]i64     # slots wanted soon, the soonest last
     stop: bool
-    index: Map          # path (ignoring case on Windows) -> its slot (loader thread only)
-    folders: Map        # folders whose files were queued, compared as paths (loader thread only)
+    index: Map[str, i64]    # path (ignoring case on Windows) -> its slot (loader thread only)
+    folders: Set[str]       # folders whose files were queued, compared as paths (loader thread only)
     readers: [..]u64
 
 var ahead: ReadAhead
@@ -41,8 +41,8 @@ fn ahead_start()
     # A load that failed inside try_call leaves its readers running, so they are stopped first.
     ahead_stop()
     ahead.slots = take(AheadSlots * sizeof(Ahead)) as *Ahead
-    ahead.index.fold = paths_ignore_case()
-    ahead.folders.fold = paths_ignore_case()
+    ahead.index.ignore_case = paths_ignore_case()
+    ahead.folders.map.ignore_case = paths_ignore_case()
     let n = clamp(cpu_count() - 1, 1, 4)
     for t in 0..n
         ahead.readers.push(spawn(ahead_reader, &ahead))
@@ -127,27 +127,27 @@ fn ahead_queue(paths: []str)
 # The slot that reads path, made when there is none yet; -1 when the slots ran out.
 fn ahead_slot(path: str) -> i64
     let (s, fresh) = ahead.index.put(path)
-    if not fresh: return s.num
+    if not fresh: return *s
     if ahead.count >= AheadSlots
-        s.num = -1
+        *s = -1
         return -1
     # The file's stamp is taken before any reader can read it, as read_file takes it before reading.
     watch_file(path)
     lock(&ahead.lock)
-    s.num = ahead.count
+    *s = ahead.count
     ahead.slots[ahead.count].path = path
     ahead.count += 1
     ahead.work += 1
     unlock(&ahead.lock)
     wake_all(&ahead.work)
-    return s.num
+    return *s
 
 # read_file, using what a reader read when one did. A slot no reader has taken yet is claimed and
 # read here; one being read is waited for.
 fn ahead_read(path: str) -> ([]u8, bool)
     let found = ahead.slots == null ? null : ahead.index.find(path)
-    if found == null or found.num < 0: return read_file(path)
-    let s = &ahead.slots[found.num]
+    if found == null or *found < 0: return read_file(path)
+    let s = &ahead.slots[*found]
     lock(&ahead.lock)
     if s.state == 0
         s.state = 1
