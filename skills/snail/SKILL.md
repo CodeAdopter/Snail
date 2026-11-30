@@ -167,7 +167,6 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   `es.retain(|e| e.hp > 0)` or `es.swap_remove(i)` walking from the end.
 - **No redeclaring in a block.** `let x = 1` then `let x = 2` is an error. `let` cannot be
   assigned; use `var`.
-- **No looping over an enum.** `for i in 0..Dir.count` then `let d = i as Dir`.
 - **A function value kept in a field, list, global or `var` captures nothing.** Store a
   function's name or a lambda that uses only its parameters. A `let` or a parameter may capture.
 - **Spaces only.** A tab in indentation is an error.
@@ -200,12 +199,13 @@ Each of these is a compile error or a wrong value that costs a build cycle.
 - **Enums.** `enum Dir: u8`, members numbered from 0 or given (`East = 4`), written bare where the
   type is clear. `Dir.count`. Printing gives the member's name.
 - **Control.** `if`/`elif`/`else`, `while`, `loop` (forever), `break`, `continue`, `return`.
-  `for i in 0..n`, `for i, x in xs`, `for (k, v) in pairs`, `for bit in mask`, `for c in text`
-  (bytes), `for piece in text.split(',')` or `text.split()` (whitespace), each with `reverse`,
-  `step k` or `where cond`. `match` on integers and enums, with `a, b:` and ranges `'a'..'z' + 1:`
-  (ranges exclude their end) and `else:`. As a statement its arms are statements or indented
-  blocks (`North: y -= 1`) and may leave members out; as an expression it must name every member
-  of the enum or have an `else`. One statement may follow a colon: `if done: break`.
+  `for i in 0..n`, `for i, x in xs`, `for (k, v) in pairs`, `for d in Dir` (an enum's members),
+  `for bit in mask`, `for c in text` (bytes), `for piece in text.split(',')` or `text.split()`
+  (whitespace), each with `reverse`, `step k` or `where cond`. `match` on integers and enums, with
+  `a, b:` and ranges `'a'..'z' + 1:` (ranges exclude their end) and `else:`. As a statement its
+  arms are statements or indented blocks (`North: y -= 1`) and may leave members out; as an
+  expression it must name every member of the enum or have an `else`. One statement may follow a
+  colon: `if done: break`.
 - **Clean-up.** `defer stmt` runs when the block is left however it is left. `with r = open(x)`
   calls `r.end()` at the end of its block. `init` blocks run once at startup, to fill tables.
 - **Functions.** Defaults (`fn noise(q: f32 = 1.0)`), named arguments (`noise(q: 0.5)`), `ref`

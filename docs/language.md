@@ -126,7 +126,7 @@ enum Axis: u8
 Members are numbered from 0 unless given values (`Capture = 4`). A member may be written without
 its enum's name wherever the type is clear from context (`axis == Vertical`, `match` arms,
 arguments), and anywhere its name is unique among all enums. Printing an enum prints its member's
-name. `E.count` is the number of members.
+name. `E.count` is the number of members, and `for m in E` loops over them.
 
 ### Structs and unions
 
@@ -387,6 +387,8 @@ then passed in parameter order.
 ### Loops
 
 - `for i in 0..n` iterates a range.
+- `for d in Dir` iterates the members of the enum `Dir` in declaration order, whatever their
+  values, as an array of them would be iterated.
 - `for bit in mask` iterates the set bits of an unsigned integer, lowest first, as `int` (or the
   position type of a `@bits` set).
 - `for x in array`, `for i, x in array` iterate arrays, slices and lists, with an optional index.
