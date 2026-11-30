@@ -257,6 +257,7 @@ anyway. In a release build, reaching it is undefined behavior.
 | `sleep_ms(n)` | | Sleeps for at least `n` milliseconds. |
 | `cpu_count()` | `int` | The number of logical processors. |
 | `pin(mask)`, `pin(cpus)` | | Restricts the process to some CPUs and raises its priority, so a benchmark is not moved between cores: a mask with a bit per CPU for the first 64, or a list, slice or array of CPU numbers. |
+| `hot_point()` | | Where a hot build (`snailc run --hot`) puts in the changes made to its code while it runs; nothing in any other build. A frame loop calls it once a frame, as lib/game's `Window.frame` and lib/engine's `App.frame` do. |
 
 ## Build information
 

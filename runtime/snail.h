@@ -769,6 +769,11 @@ static void sn_lock(i32 *lock)
 
 static void sn_unlock(i32 *lock) { __atomic_store_n(lock, 0, __ATOMIC_RELEASE); }
 
+#ifdef SN_HOT
+// hot_point(): where a hot build loads the patches that have arrived (runtime/snail_hot.c).
+void sn_hot_point(void);
+#endif
+
 // Called first in main. stdout gets a 64 KB, fully buffered stream (see sn_print); the buffer is
 // static because it must outlive every use of stdout.
 static void sn_start(int argc, char **argv)

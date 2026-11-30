@@ -21,8 +21,17 @@ typedef struct sn_temp_block { struct sn_temp_block *prev; i64 cap; } sn_temp_bl
 // A scratch position: the block in use (null for the thread's array) and the bytes used in it.
 typedef struct { sn_temp_block *block; i64 used; } sn_temp_mark;
 
+#ifdef SN_HOT
+// A hot build's patches cannot hold thread-local storage of their own, so every file reaches the
+// one copy in its runtime (runtime/snail_hot.c), whose sizes match these.
+void *sn_temp_first_ptr(void);
+void *sn_temp_at_ptr(void);
+#define sn_temp_first ((u8 *)sn_temp_first_ptr())
+#define sn_temp_at (*(sn_temp_mark *)sn_temp_at_ptr())
+#else
 static _Thread_local u8 sn_temp_first[SN_TEMP_FIRST];
 static _Thread_local sn_temp_mark sn_temp_at;
+#endif
 
 static inline sn_temp_mark sn_temp_get(void) { return sn_temp_at; }
 

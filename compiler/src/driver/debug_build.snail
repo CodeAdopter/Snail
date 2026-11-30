@@ -42,12 +42,24 @@ fn debug_flags(o: *Options) -> [..]str
     flags.push("-Wno-pch-date-time")
     flags.push("-O0")
     flags.push(cat2("-march=", o.march))
+    if o.hot
+        for f in hot_flags()
+            flags.push(f)
     if o.debug_info
         flags.push("-g")
         # A PDB on Windows; DWARF, clang's default, on Linux.
         if on_windows()
             flags.push("-gcodeview")
     add_include_flags(o, &flags)
+    return flags
+
+# What a hot build adds to the compile and the link (runtime/snail_hot.c): 14 bytes of nops before
+# each function and a 2-byte nop at its start, for the jump a patch writes there; the C runtime in a
+# DLL, so a patch and the program share one heap and one set of files; and SN_HOT for the runtime.
+fn hot_flags() -> [..]str
+    var flags: [..]str
+    for f in ["-fpatchable-function-entry=16,14", "-fms-runtime-lib=dll", "-DSN_HOT"]
+        flags.push(f)
     return flags
 
 fn arg_list(list: *[..]str) -> []str
@@ -105,7 +117,10 @@ fn build_split(exe: str, dir: str, o: *Options) -> bool
         let f = split_files[k]
         let base = combine(dir, file_name_without_extension(f.name))
         let obj = cat2(base, ".obj")
-        let key = sha_of(["obj", pch_identity, f.name, f.text])
+        # A hot build's runtime (sn_hot.c) is C of its own, which the shared header is not for.
+        let shares_header = f.name != HotRuntimeFile
+        let key = shares_header ? sha_of(["obj", pch_identity, f.name, f.text]) : sha_of(["obj", identity, flag_text,
+            f.name, f.text])
         objects.push(obj)
         keys.push(key)
         note_stamp(cat2(base, ".key"), key)
@@ -115,7 +130,10 @@ fn build_split(exe: str, dir: str, o: *Options) -> bool
         var args: [..]str
         for x in flags
             args.push(x)
-        for a in ["-include-pch", pch, "-c", c_file, "-o", obj, "-MD", "-MF", cat2(base, ".d"), "-MT", "sn"]
+        if shares_header
+            args.push("-include-pch")
+            args.push(pch)
+        for a in ["-c", c_file, "-o", obj, "-MD", "-MF", cat2(base, ".d"), "-MT", "sn"]
             args.push(a)
         commands.push(command_line(clang, arg_list(&args)))
         compiled.push(k)
@@ -140,6 +158,11 @@ fn build_split(exe: str, dir: str, o: *Options) -> bool
     var link = link_flags(o)
     if o.debug_info
         link.push("-g")
+    # A hot build links the DLL C runtime its objects ask for and writes the map of its names
+    # beside the executable, where the runtime looks for them.
+    if o.hot
+        link.push("-fms-runtime-lib=dll")
+        link.push(cat2("-Wl,/map:", change_extension(exe, ".map")))
     # run's and build's executables can come from the same folder, so each has a link stamp of
     # its own.
     let link_stamp = combine(dir, cat3("link-", split_hash(exe), ".key"))
