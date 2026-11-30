@@ -74,7 +74,9 @@ a float's exponent, without changing its value: `1_000_000`, `0xFFFF_0000`, `0b1
 
 An integer constant written without a type becomes `int` when it fits, else `i64` (`u64` above
 that range), so `let big = 0x123456789A` keeps every bit. A float constant on its own becomes
-`f64`; next to a float of another type it takes that type (see [Operators](#operators)).
+`f64`; next to a float of another type it takes that type (see [Operators](#operators)). A constant
+declared `f32` holds its value rounded to `f32`, so it is the same value at every use, and folding
+an `f32` expression at compile time gives what the program computes at run time.
 
 A struct built entirely from constants is itself a constant: `const Up = Vec3(0.0, 1.0, 0.0)`. It
 becomes a C `static const`, and its fields may be other constants, struct constants, text, arrays

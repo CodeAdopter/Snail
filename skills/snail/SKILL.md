@@ -143,8 +143,6 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   and gives 198. Write `b as int + 1980`. In the same way `x * 2.0` with `x: f32` stays `f32`.
 - **Division follows C.** `7 / 2` is 3 and `-7 % 3` is -1. `7 / 2.0` is 3.5.
 - **Floats print with 3 decimals.** `{x}` of 3.5 prints `3.500`; write `{x:.1}`, `{x:8.2}`.
-- **A typed `f32` constant widens with its rounding.** `const Big: f32 = 1.0e30` used as an
-  `f64` is 1.0000000150e30. Leave constants that f64 code compares with untyped.
 - **`{` starts interpolation in every string.** A literal brace is `\{` or `{{`. A string inside
   the braces is written plainly: `print("{label("x")}")`.
 - **Interpolated text lasts until the end of its block.** `"n{n}"` passes to any `str` or `cstr`
