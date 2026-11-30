@@ -6,34 +6,38 @@
 #     hp.get("slime")                 # 3; a missing key panics, naming the line that asked
 #     hp.get_or("bat", 0)             # 0
 #     let found = hp.find("slime")    # a pointer to the value, or null
+#     let (n, added) = hp.put("bat")  # a pointer to the value, a zeroed one added when missing
 #     for (name, n) in hp.items()     # in the order the keys were added
 #
 # A key may be an integer, an enum, a bool, a pointer, a str or a struct of these, which is hashed
 # and compared field by field. Iteration follows insertion order and never the hashes, so a program
 # that prints or builds from a map does the same on every run. A str key is kept as it is, not
-# copied, so its text must outlive the map. A zeroed map or set is empty and ready; free releases
-# its memory.
+# copied, so its text must outlive the map. With ignore_case set, str keys compare equal ignoring
+# ASCII case, as paths do on Windows. A zeroed map or set is empty and ready; free releases its
+# memory.
 #
-# The untyped Map of base/map, which predates generics, is Map without type arguments; the compiler
-# still uses it.
+# The untyped Map of base/map, which predates generics, is Map without type arguments.
 
 use base/mem
+use base/text
 use base/map
 
 struct Map[K, V]
     keys: [..]K
     values: [..]V
     live: [..]bool      # whether entry i still holds its key; a removed one waits for a rebuild
-    # Open addressing over the entries: entry number + 1, or 0 for a free slot. Its length is 0 or
-    # a power of two, at least twice the entries, so a probe meets a free slot soon.
-    slots: [..]i32
+    # Open addressing over the entries. A slot is 0 when free, Gone where a removed entry was, or
+    # the entry's number + 1 under a tag from its key's hash, so a probe that meets another key
+    # rarely reads that key. Its length is 0 or a power of two, at least twice the entries.
+    slots: [..]u64
     count: int          # the keys in the map
+    ignore_case: bool   # str keys compare equal ignoring ASCII case
 
     fn len() -> int
         return count
 
     # A pointer to key's value, or null when the map does not have the key. It stays valid until
-    # the next set or remove.
+    # the next set, put or remove.
     fn find(key: K) -> *V
         let e = entry_of(key)
         return e < 0 ? null : &values[e]
@@ -51,26 +55,32 @@ struct Map[K, V]
         let e = entry_of(key)
         return e < 0 ? fallback : values[e]
 
+    # A pointer to key's value, and whether the key was added just now, with a zeroed value,
+    # because the map did not have it. The pointer stays valid until the next set, put or remove.
+    fn put(key: K) -> (*V, bool)
+        let h = key_hash(key, ignore_case)
+        let i = slot_of(key, h)
+        if i >= 0: return &values[entry_at(i)], false
+        var zeroed: V
+        return &values[append(key, zeroed, h)], true
+
     # Sets key's value, adding the key after the others when the map does not have it.
     fn set(key: K, value: V)
-        let e = entry_of(key)
-        if e >= 0
-            values[e] = value
+        let h = key_hash(key, ignore_case)
+        let i = slot_of(key, h)
+        if i >= 0
+            values[entry_at(i)] = value
             return
-        if (keys.len + 1) * 2 > slots.len: rebuild(keys.len + 1)
-        keys.push(key)
-        values.push(value)
-        live.push(true)
-        count += 1
-        place(keys.len - 1)
+        append(key, value, h)
 
     # Removes key; false when the map did not have it. The others keep their order.
     fn remove(key: K) -> bool
-        let e = entry_of(key)
-        if e < 0: return false
-        live[e] = false
+        let i = slot_of(key, key_hash(key, ignore_case))
+        if i < 0: return false
+        live[entry_at(i)] = false
+        slots[i] = Gone
         count -= 1
-        # Removed entries keep their slots, so lookups pass over them, until a rebuild drops them.
+        # Removed entries keep their places until a rebuild drops them.
         if keys.len - count > count + 8: rebuild(count)
         return true
 
@@ -95,22 +105,41 @@ struct Map[K, V]
             if live[i]: yield (keys[i], values[i])
 
     fn entry_of(key: K) -> i64
+        let i = slot_of(key, key_hash(key, ignore_case))
+        return i < 0 ? -1 : entry_at(i)
+
+    # The slot of key, whose hash is h, or -1 when the map does not have the key.
+    fn slot_of(key: K, h: u64) -> i64
         if slots.len == 0: return -1
         let mask = slots.len - 1
-        var i = key_hash(key) as i64 & mask
+        let tag = tag_of(h)
+        var i = h as i64 & mask
         loop
             let s = slots[i]
             if s == 0: return -1
-            let e = (s - 1) as i64
-            if live[e] and keys[e] == key: return e
+            if s & TagBits == tag and same_key(keys[(s & EntryBits) as i64 - 1], key, ignore_case)
+                return i
             i = (i + 1) & mask
 
-    fn place(e: i64)
+    fn entry_at(slot: i64) -> i64
+        return (slots[slot] & EntryBits) as i64 - 1
+
+    # Adds key, whose hash is h, after the others, and returns its entry.
+    fn append(key: K, value: V, h: u64) -> i64
+        if (keys.len + 1) * 2 > slots.len: rebuild(keys.len + 1)
+        keys.push(key)
+        values.push(value)
+        live.push(true)
+        count += 1
+        place(keys.len - 1, h)
+        return keys.len - 1
+
+    fn place(e: i64, h: u64)
         let mask = slots.len - 1
-        var i = key_hash(keys[e]) as i64 & mask
+        var i = h as i64 & mask
         while slots[i] != 0
             i = (i + 1) & mask
-        slots[i] = (e + 1) as i32
+        slots[i] = tag_of(h) | (e + 1) as u64
 
     # Drops the removed entries, keeping the others' order, and sizes the slots for wanted keys.
     fn rebuild(wanted: i64)
@@ -131,10 +160,10 @@ struct Map[K, V]
         for i in 0..size
             slots[i] = 0
         for e in 0..kept
-            place(e)
+            place(e, key_hash(keys[e], ignore_case))
 
 struct Set[T]
-    map: Map[T, bool]
+    map: Map[T, bool]   # set map.ignore_case for str items that compare ignoring ASCII case
 
     fn len() -> int
         return map.count
@@ -144,9 +173,8 @@ struct Set[T]
 
     # Adds item after the others; false when the set had it already.
     fn add(item: T) -> bool
-        if map.has(item): return false
-        map.set(item, true)
-        return true
+        let (_, added) = map.put(item)
+        return added
 
     fn remove(item: T) -> bool
         return map.remove(item)
@@ -159,16 +187,33 @@ struct Set[T]
 
     # The items, in the order they were added.
     fn items() -> seq[T]
-        for (item, present) in map.items()
-            yield item
+        for i in 0..map.keys.len
+            if map.live[i]: yield map.keys[i]
+
+private const TagBits: u64 = 0xFFFFFFFF00000000
+private const EntryBits: u64 = 0xFFFFFFFF
+private const Gone: u64 = 1     # a removed entry's slot: no tag matches it, as every tag's top bit is set
+
+# The tag a slot keeps from a key's hash: its high half, whose top bit is set so no tag is Gone.
+private fn tag_of(h: u64) -> u64
+    return h & TagBits | 0x8000000000000000
 
 # A key's hash: text by its bytes, a struct by its fields, anything else by the bytes of its value.
-private fn key_hash[K](key: K) -> u64
-    if K is str: return hash_text(key)
+private fn key_hash[K](key: K, ignore_case: bool) -> u64
+    if K is str: return ignore_case ? hash_folded(key) : hash_text(key)
     if K is struct
         var h: u64 = 0x9E3779B97F4A7C15
         for f in fields(K)
-            h = mix(h ^ key_hash(key.(f)))
+            h = mix(h ^ key_hash(key.(f), false))
         return h
-    var copy = key
-    return hash_bytes(&copy as *u8, sizeof(K))
+    var bits = key
+    if sizeof(K) <= 8
+        var word: u64 = 0
+        copy(&word as *u8, &bits as *u8, sizeof(K))
+        return mix(word)
+    return hash_bytes(&bits as *u8, sizeof(K))
+
+private fn same_key[K](a: K, b: K, ignore_case: bool) -> bool
+    if K is str
+        if ignore_case: return equals_ignore_case(a, b)
+    return a == b
