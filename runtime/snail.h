@@ -215,6 +215,15 @@ static i64 sn_check_failed(i64 index, i64 length)
 
 static bool sn_str_eq(str a, str b) { return a.len == b.len && memcmp(a.ptr, b.ptr, (size_t)a.len) == 0; }
 
+// The byte order of two str, as memcmp gives it: below 0 when a comes first, a str that begins
+// the other first.
+static int sn_str_cmp(str a, str b)
+{
+    size_t n = (size_t)(a.len < b.len ? a.len : b.len);
+    int c = n ? memcmp(a.ptr, b.ptr, n) : 0;
+    return c != 0 ? c : a.len < b.len ? -1 : a.len > b.len;
+}
+
 // Bytes lo to hi, exclusive; not bounds-checked.
 SN_INLINE str sn_str_slice(str s, i64 lo, i64 hi) { return (str){ s.ptr + lo, hi - lo }; }
 
