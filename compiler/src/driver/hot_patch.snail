@@ -1,6 +1,7 @@
 # A hot session's patch (driver/hot_session.snail). The program is compiled again, and the functions
 # whose C differs from what the running program has go into one object file for its runtime to
-# load (runtime/snail_hot.c).
+# load (runtime/snail_hot.c), with the declarations and data the running program lacks
+# (driver/hot_decls.snail).
 #
 # snailc build main.snail --hot --hot-patch <session>/patch-<n> writes patch-<n>.c, .obj and .txt
 # and exits with one of the codes below. The .txt holds a line a function patched, "fn", its name
@@ -21,6 +22,7 @@ use driver/program
 use driver/builder
 use driver/debug_build
 use driver/hot_index
+use driver/hot_decls
 
 const PatchReady = 0        # the object file is ready
 const PatchErrors = 1       # the program has errors, reported as a build reports them
@@ -34,17 +36,41 @@ fn hot_patch_command(entry: str, options: *Options, base: str) -> int
     let info = cat2(base, ".txt")
     delete_file(info)
     compile_program(entry, true, "split", options)
-
-    # The types, declarations and data must be the running program's: a patch holds functions alone.
-    let (old_header, has_header) = read_file(combine(dir, "sn_common.h"))
-    if not has_header or old_header as str != split_files[0].text
-        return restart(info, header_change(has_header ? old_header as str : "", split_files[0].text))
-    let (old_data, has_data) = read_file(combine(dir, "sn_data.c"))
-    if not has_data or old_data as str != split_files[1].text
-        return restart(info, "a global, a constant, an embedded file or main's start changed")
-
     let index_path = combine(session, "index.txt")
     var index = read_hot_index(index_path)
+    var names = c_names()
+    var notes: Text
+
+    # The types and declarations may grow, but what the running code was made for stays.
+    let (old_header, has_header) = read_file(combine(dir, "sn_common.h"))
+    let (old_data, has_data) = read_file(combine(dir, "sn_data.c"))
+    if not has_header or not has_data
+        return restart(info, "the build's C is gone")
+    var header: DeclChange
+    if old_header as str != split_files[0].text
+        header = compare_decls(old_header as str, split_files[0].text, "h:", true, &index)
+        if header.changed.len > 0
+            return restart(info, change_reason(header.changed[0], &names))
+    # Of the data, new globals and functions come in, and a global whose starting value changed
+    # keeps its value.
+    var data: DeclChange
+    var data_code: [..]CDecl
+    if old_data as str != split_files[1].text
+        data = compare_decls(old_data as str, split_files[1].text, "d:", false, &index)
+        for d in data.added
+            data_code.push(d)
+        for d in data.changed
+            if d.key == "sn_init"
+                return restart(info, "a global that starts at a computed value changed or was added, and that value is computed as the program starts")
+            if d.is_fn
+                if not starts_with(d.key, "snl_"): return restart(info, change_reason(d, &names))
+                data_code.push(d)
+            elif starts_with(d.text, "const ")
+                return restart(info, change_reason(d, &names))
+            else
+                notes.add(cat3("note\t", snail_name_of(d.key, &names),
+                    " keeps its value; its new starting value applies at the next start\n"))
+
     var changed: [..]SortItem
     for inst in em.instance_list
         let text = instance_c(inst)
@@ -55,13 +81,26 @@ fn hot_patch_command(entry: str, options: *Options, base: str) -> int
         if f.decl != null: at = f.decl.pos
         elif f.init != null: at = f.init.pos
         changed.push(SortItem(key: file_name(at.file), a: at.line, b: at.col, key2: inst.cname, ptr: inst))
-    if changed.len == 0
-        write_text(info, "")
+    var data_fns = 0
+    for d in data_code
+        if d.is_fn: data_fns += 1
+    if changed.len == 0 and data_fns == 0
+        # A global's new starting value is noted once.
+        for d in data.changed
+            record(&index, "d:", d)
+        save_hot_index(index_path, &index)
+        write_text(info, notes.view())
         return PatchNothing
     sort_items(&changed)
 
     var c: Text
-    c.add("// snailc hot patch: the functions whose code changed\n\n")
+    c.add("// snailc hot patch: the declarations and data it adds, and the functions whose code changed\n\n")
+    for d in header.fresh
+        c.add(d.text)
+        c.ch('\n')
+    for d in data_code
+        c.add(d.text)
+        c.ch('\n')
     for item in changed
         c.add(instance_c(item.ptr as *Instance))
     let c_file = cat2(base, ".c")
@@ -79,47 +118,41 @@ fn hot_patch_command(entry: str, options: *Options, base: str) -> int
         let (s, _) = index.put(inst.cname)
         s.text = c_hash(instance_c(inst))
         t.add(cat(["fn\t", inst.fn_sym.display(), "\t", file_name_of(item.key), ":", int_text(item.a), "\n"]))
-        # main is running, and a running function finishes as it started.
-        if inst.fn_sym.name == "main" and inst.fn_sym.owner == null
+        # A main that does not go on at a loop finishes as it started.
+        if inst.fn_sym.name == "main" and inst.fn_sym.owner == null and not em.hot_main_resumes
             t.add("note\tmain is running, so its own code changes at the next start\n")
+    for d in header.added
+        record(&index, "h:", d)
+    for d in data.added
+        record(&index, "d:", d)
+    for d in data.changed
+        record(&index, "d:", d)
+    main_notes(&index, &t)
+    t.add(notes.view())
     save_hot_index(index_path, &index)
     write_text(info, t.view())
     t.free_all()
+    notes.free_all()
     return PatchReady
+
+fn record(index: *Map, prefix: str, d: CDecl)
+    let (s, _) = index.put(cat2(prefix, d.key))
+    s.text = c_hash(d.text)
+
+# What of main's changes waits for the next start: the declaration of a var, which keeps its value,
+# and the code before main's loop, which ran already (emit/hot_main.snail).
+fn main_notes(index: *Map, t: *Text)
+    if not em.hot_main_resumes: return
+    for v in em.hot_vars
+        let (s, fresh) = index.put(cat2("var:", v.storage))
+        if not fresh and s.text != v.declared
+            t.add(cat3("note\t", v.name, " keeps its value; its new declaration applies at the next start\n"))
+        s.text = v.declared
+    let (s, fresh) = index.put("setup:main")
+    if not fresh and s.text != em.hot_setup
+        t.add("note\tthe code before main's loop ran already, so a change to it applies at the next start\n")
+    s.text = em.hot_setup
 
 fn restart(info: str, reason: str) -> int
     write_text(info, cat3("restart\t", reason, "\n"))
     return PatchRestart
-
-# Why a changed header needs a new build, from the first line that differs: a type's fields, a
-# function's parameters or result, or a function added or taken away.
-fn header_change(before: str, after: str) -> str
-    var i: i64 = 0
-    while i < before.len and i < after.len and before[i] == after[i]
-        i += 1
-    var start = i
-    while start > 0 and after[start - 1] != '\n'
-        start -= 1
-    var end = i
-    while end < after.len and after[end] != '\n'
-        end += 1
-    let line = trim(after[start..min(end, after.len)])
-    # A field's line sits inside its struct's braces: the struct is named on the line before the
-    # opening brace.
-    var k = start
-    while k > 0
-        var line_start = k - 1
-        while line_start > 0 and after[line_start - 1] != '\n'
-            line_start -= 1
-        let above = trim(after[line_start..k - 1])
-        if starts_with(above, "struct ") and not ends_with(above, ";")
-            return cat3("the fields of ", above[7..above.len], " changed")
-        if above == "};" or above.len == 0 or ends_with(above, ");"): break
-        k = line_start
-    let paren = index_of(line, '(')
-    if paren > 0 and ends_with(line, ");")
-        var name_start = paren
-        while name_start > 0 and line[name_start - 1] != ' ' and line[name_start - 1] != '*'
-            name_start -= 1
-        return cat3("the declaration of ", line[name_start..paren], " changed, or a function was added or taken away")
-    return "the program's types or declarations changed"

@@ -772,6 +772,10 @@ static void sn_unlock(i32 *lock) { __atomic_store_n(lock, 0, __ATOMIC_RELEASE); 
 #ifdef SN_HOT
 // hot_point(): where a hot build loads the patches that have arrived (runtime/snail_hot.c).
 void sn_hot_point(void);
+// Counts the patches that replaced main; the loop of main's top level that main returned from to
+// be called again as its new copy, or 0 (emit/hot_main.snail).
+extern int sn_hot_main_gen;
+extern int sn_hot_main_loop;
 #endif
 
 // Called first in main. stdout gets a 64 KB, fully buffered stream (see sn_print); the buffer is

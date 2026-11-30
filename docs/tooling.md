@@ -162,27 +162,35 @@ These override `snail.toml`.
 
 `snailc run --hot` starts the program and keeps it running while you change its code. Each time a
 file it was built from is saved, the session compiles the program again in the background. The
-functions whose code changed go into the running program at its next frame, and nothing else
-changes: its window, its state and where you were in it all stay.
+functions whose code changed go into the running program at its next frame, with the new
+functions, types and globals they use. Nothing else changes: its window, its state and where you
+were in it all stay.
 
 ```
         Hot  mygame: save a change to its code and the running program takes it
-    Patched  draw_meadow (main.snail:241)                       77 ms
-main.snail:242:21: error: expected f32, found str
+    Patched  main (main.snail:6)                                92 ms
+    Patched  twice (main.snail:6), main (main.snail:9)          92 ms
+main.snail:23:9: error: operator '+' cannot combine int and str
       Error  the program goes on with its last good code
- Restarting  the fields of Popup changed
-      Built  mygame                                            468 ms
+       Note  speed keeps its value; its new declaration applies at the next start
+ Restarting  the fields of Shot changed
+      Built  mygame                                            453 ms
 ```
 
 - **Where changes come in.** A program takes changes where it calls `hot_point()`. lib/game's
   `Window.frame` and lib/engine's `App.frame` call it once a frame, so a game written with either
   needs nothing more.
+- **`main` too.** A game whose loop is in `main`, as `snailc init --game` writes it, takes a change
+  to `main` at once and goes on at the same loop. Its variables keep their values, and a new one
+  starts at its declaration. A `let` whose value is written differently is made again, while a
+  `var` keeps its value; the session says so.
 - **Errors.** A change that does not compile is reported, and the program goes on running its last
   good code.
-- **Restarts.** A change a patch cannot carry, such as a struct's fields, a function's parameters,
-  a global or a new function, builds the program again and starts it over.
-- **Code that runs once.** Code that already ran, such as setup before a game's loop or `main`
-  itself, keeps running as it started; the session says so.
+- **Restarts.** A change the running program's data or code was made for, such as a struct's
+  fields or a function's parameters, builds the program again and starts it over, and the session
+  says why.
+- **Code that runs once.** Code that already ran, such as setup before a game's loop or a global's
+  starting value, is not run again; the session says so.
 
 How it works, and what comes next, is in [hot.md](hot.md).
 

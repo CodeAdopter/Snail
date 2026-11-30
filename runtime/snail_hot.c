@@ -18,7 +18,16 @@
 //     thread still inside it, or a pointer kept to it, goes on working, and its next call goes to
 //     the new copy.
 //
+//   - A global the object defines that the program or an earlier patch already has is that one:
+//     the first definition of a global is the one every patch uses, with the value it holds.
+//   - main runs for as long as the program does, so a patch that replaces it counts in
+//     sn_hot_main_gen. main's loops see the count change and return, and the C main calls main
+//     again, which is then the new copy and goes on at the same loop (emit/hot_main.snail).
+//
 // The outcome of each patch is appended to the folder's applied.txt, which the session reads.
+
+int sn_hot_main_gen;
+int sn_hot_main_loop;
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -383,8 +392,15 @@ static int sn_hot_load(const char *path, sn_hot_result *result, char *error, siz
         uint8_t storage = s[16];
         if (section > 0)
         {
-            if (place[section - 1] != (size_t)-1)
-                address[i] = (uint64_t)(uintptr_t)(base + place[section - 1] + sn_hot_u32(s + 8));
+            if (place[section - 1] == (size_t)-1) continue;
+            // a global the program or an earlier patch defines already is that one
+            if (storage == 2 && !(sn_hot_u32(sections + (section - 1) * 40 + 36) & 0x20))
+            {
+                const char *name = sn_hot_symbol_name(s, strings, short_name);
+                void *at = sn_hot_find(name, strlen(name));
+                if (at) { address[i] = (uint64_t)(uintptr_t)at; continue; }
+            }
+            address[i] = (uint64_t)(uintptr_t)(base + place[section - 1] + sn_hot_u32(s + 8));
             continue;
         }
         if (section == -1) { address[i] = sn_hot_u32(s + 8); continue; }
@@ -511,13 +527,16 @@ static int sn_hot_load(const char *path, sn_hot_result *result, char *error, siz
     sn_hot_send *sends = (sn_hot_send *)malloc(((size_t)sn_hot_copy_count + symbol_count + 1) * sizeof(sn_hot_send));
     size_t send_count = 0;
     size_t copies_before = sn_hot_copy_count;
+    int replaces_main = 0;
     for (uint32_t i = 0; i < symbol_count; i += 1 + symbols[i * 18 + 17])
     {
         const unsigned char *s = symbols + (size_t)i * 18;
         int16_t section = (int16_t)sn_hot_u16(s + 12);
         if (section <= 0 || !address[i] || sn_hot_u16(s + 14) != 0x20 || (s[16] != 2 && s[16] != 3)) continue;
         const char *name = sn_hot_symbol_name(s, strings, short_name);
-        if (!sn_hot_starts(name, "snl_")) continue;
+        int is_main = strcmp(name, "sn_user_main") == 0;
+        if (!sn_hot_starts(name, "snl_") && !is_main) continue;
+        if (is_main) replaces_main = 1;
         if (name == short_name) name = _strdup(name);
         unsigned char *fresh = (unsigned char *)(uintptr_t)address[i];
         int known = 0;
@@ -558,6 +577,7 @@ static int sn_hot_load(const char *path, sn_hot_result *result, char *error, siz
     sn_hot_resume(&threads);
     FlushInstructionCache(GetCurrentProcess(), 0, 0);
     free(sends);
+    if (replaces_main) sn_hot_main_gen++;
     // What it defines that was not there before is there for the patches after it.
     for (uint32_t i = 0; i < symbol_count; i += 1 + symbols[i * 18 + 17])
     {

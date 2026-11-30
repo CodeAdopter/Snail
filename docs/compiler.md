@@ -97,19 +97,37 @@ compiles the C files at `-O0` in parallel, and links with lld. Bounds checks rep
 line through `#line` directives.
 
 A hot build (`--hot`, Windows) is a debug build whose functions can be replaced while it runs. It
-has a folder of its own, and three differences:
+has a folder of its own, and these differences:
 - It compiles with `-fpatchable-function-entry=16,14`, so every function starts with a 2-byte nop
   that 14 bytes of nops precede.
 - It uses the C runtime in a DLL (`-fms-runtime-lib=dll`), so a patch and the program share one
   heap.
 - It links with a map of every name (`<exe>.map`) and adds `runtime/snail_hot.c` as `sn_hot.c`, a
   C file compiled without the shared header.
+- Its header holds every part of the runtime, the list, sort, SIMD and interpolated text helpers
+  included, so a change that uses one for the first time adds only declarations.
+- `main` is written to go on after a change (`emit/hot_main.snail`). Its top-level locals live in
+  storage outside its frame, named after each local and its type, and a `let`'s also after the C
+  of its declaration. Each declaration runs only while its storage is unset, and code before a
+  loop runs only from the beginning. Each loop at `main`'s top level returns at its head when a
+  patch has replaced `main` (`sn_hot_main_gen`), and the C main then calls `main` again. A `let`
+  holding a lambda that captures variables stays on the stack and is made again, since the
+  lambda's environment is on the stack where it is written.
 
 At each `hot_point()`, the runtime loads the object files a session lists, as described in
 `runtime/snail_hot.c`. Each object is placed near the program's image, and its names are resolved
 from the map and the loaded DLLs. Every older copy of each function it redefines then gets a jump
-to the new one, with the program's other threads suspended. Interpolated text lives in the
-runtime's one thread-local arena, as a loaded object cannot add thread-local storage.
+to the new one, with the program's other threads suspended. A global it defines that the program
+or an earlier patch has already is bound to that one, so the first definition keeps its value.
+Interpolated text lives in the runtime's one thread-local arena, as a loaded object cannot add
+thread-local storage.
+
+A session's patch (`driver/hot_patch.snail`) compiles the whole program and compares it with what
+the program runs. Each function's C is compared with the session's index of hashes. The header
+and `sn_data.c` are read as lists of top-level C declarations, each named by what it declares
+(`driver/hot_decls.snail`). A declaration the program lacks goes into the patch, one that is gone
+is ignored, and one that changed needs a restart, except a global's starting value, which the
+global keeps.
 
 ## Caching
 

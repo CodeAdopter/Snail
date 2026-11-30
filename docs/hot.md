@@ -19,11 +19,24 @@ changes, as [tooling.md](tooling.md) shows from the outside. The parts:
 - **The session** (`driver/hot_session.snail`) watches every file the build read. On a save it
   compiles the program again in a fresh `snailc` (`driver/hot_patch.snail`) and compares each
   function's C with what the program runs (`driver/hot_index.snail`). The functions that changed
-  become one object file, which the program loads at its next hot point. A change to the program's
-  types, declarations or data instead builds the program again and starts it over.
+  become one object file, which the program loads at its next hot point. The new declarations and
+  data they need go in with them: new functions, types, globals and strings, and the library
+  functions used for the first time (`driver/hot_decls.snail`). A change to what the running
+  program already has, such as a struct's fields or a function's parameters, builds the program
+  again and starts it over.
+- **`main` goes on where it was** (`emit/hot_main.snail`). A lib/game program is `main`: its
+  locals, then `while win.frame()`. In a hot build those locals live outside `main`'s stack frame,
+  and when a patch replaces `main` its loop returns at its head and the new `main` is entered at
+  the same loop. The locals it finds keep their values, and new ones run their declarations. Code
+  before the loop does not run again, and neither does a `var`'s changed declaration, so its value
+  stays. A `let` written differently is a new local and runs again. The session notes what waits
+  for a restart.
 
-On the survivors example, a saved change to one function is running in the game 77 to 139 ms
-later. That time is mostly the second `snailc` and clang starting, plus waiting for the next frame.
+That makes the loop work from an empty window: "make a square", then "make it shoot on click".
+Each change, such as a new struct and a list of shots in `main`, a new function, or a first call
+to `win.circle`, is running in the window about 90 ms after the save, and the window never closes.
+On the survivors example, a saved change to one function takes 77 to 139 ms. That time is mostly
+the second `snailc` and clang starting, plus waiting for the next frame.
 
 ## How it works
 
@@ -46,6 +59,11 @@ later. That time is mostly the second `snailc` and clang starting, plus waiting 
   Toolhelp snapshot lists the whole machine's 11k threads and took 67 ms.
 - **Nothing is unloaded.** A thread still inside an old function finishes it safely, and its next
   call goes to the new copy.
+- **Globals stay where they are.** A global a patch defines that the program or an earlier patch
+  has already is bound to that one, so a value is never split between two copies.
+- **What changed, by name.** The header and data file are compared one top-level C declaration at
+  a time, each named by what it declares: a struct's fields, a function's parameters and a
+  global's type are recognized as changes, and anything new as an addition.
 
 Measured on Slime Slash (431k lines, 3,019 files):
 - One function compiles against the build's 22 MB precompiled header in 38 ms.
@@ -67,39 +85,32 @@ while a frame in flight still uses them. Here:
 
 What cannot be guaranteed is meaning: new code meeting state the old code made. Code that already
 ran, such as setup, does not run again, so a patch to it shows only after a restart. The session
-will say so.
+says so.
 
 ## Next
 
-1. **`main` takes changes too.** lib/game programs, such as `snailc init --game` and the survivors
-   example, put the game in `main`: locals, then `while win.frame()`. `main` never returns, so
-   replacing it would change nothing. In a hot build `main`'s top-level locals live in fixed
-   storage, and when `main` changes the program enters the new `main` at the same frame loop: old
-   locals keep their values, and new ones run their declarations once. New functions, globals,
-   types, constants and strings patch in as well. This completes the loop of an empty window, then
-   "make a square", then "make it shoot".
-2. **Commands for an AI.** `snailc hot wait` blocks until the last edit is in and gives "patched
+1. **Commands for an AI.** `snailc hot wait` blocks until the last edit is in and gives "patched
    `Game.frame` in 84 ms" or the errors with their lines. `snailc hot do "wait 1" "shot name"` drives
    the engine's remote (lib/engine/platform/remote) and gives its replies and screenshot paths. A
    starter for "open a hot window of an empty scene" comes with them.
-3. **Fields added to structs without a restart.** Values of a changed struct in `main`'s locals,
+2. **Fields added to structs without a restart.** Values of a changed struct in `main`'s locals,
    globals and lists are moved to the new layout field by field. Anything it cannot account for
    for certain means a restart instead of a guess.
-4. **Large programs at the speed of small ones.** A compile server stays running with the program
+3. **Large programs at the speed of small ones.** A compile server stays running with the program
    checked. On a change it parses the changed files again, and when only function bodies changed
    it checks and emits just those. It records which functions folded which constant, one-line
    function, inline expansion or field default, so a tweak reaches exactly its users. After each
    fast patch a fresh full compile runs behind it. That compile patches anything the fast path
    missed, a second later, and becomes the next server. The estimate is about 90 ms from save to
    screen at any size.
-5. **Checkpoints.** A key or a command saves the whole state of the running game, and restoring it
+4. **Checkpoints.** A key or a command saves the whole state of the running game, and restoring it
    later runs the newest code: the same moment, new code. In a hot build, memory from `sn_alloc`
    comes from one reserved range, globals live in one section, and `main`'s locals are fixed, so a
    checkpoint is a copy of those and every pointer stays valid. In loop mode, after each patch the
    checkpoint comes back and the engine replays the input recorded since it.
-6. **A crash shield.** A panic in patched code pauses the game instead of ending the session. Fix
+5. **A crash shield.** A panic in patched code pauses the game instead of ending the session. Fix
    the code, and it goes on.
-7. **Linux**, with ELF objects, `mprotect` and inotify.
+6. **Linux**, with ELF objects, `mprotect` and inotify.
 
 ## Later
 
