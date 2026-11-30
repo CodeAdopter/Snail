@@ -134,12 +134,14 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   inside that type's methods, so avoid it there too.
 - **`self` in an enum's or distinct type's methods is the value**: `self == North`. In a struct's
   methods, fields and methods need no `self.`: `weight`, `len2()`, and `len2` read like a field.
-- **`int` is 32 bits** (`i32`). `len` is an `i64`. Integers convert implicitly and silently
-  truncate, so `var n: int = 3000000000` holds `-1294967296`. Use `i64` or `u64` for big values
-  and hashes. Signed overflow is undefined behavior, as in C: hash in `u64`, or use
+- **`int` is 32 bits** (`i32`). `len` is an `i64`. Integer variables convert implicitly and
+  truncate silently, as in C, so `var n: int = xs.len` keeps the low 32 bits. Use `i64` or `u64`
+  for big values and hashes. Signed overflow is undefined behavior: hash in `u64`, or use
   `wrapping_add`.
-- **An untyped constant takes its partner's type.** With `b: u8`, `1980 + b` is `u8` arithmetic
-  and gives 198. Write `b as int + 1980`. In the same way `x * 2.0` with `x: f32` stays `f32`.
+- **A constant takes its partner's type, and must fit it.** With `b: u8`, `1980 + b` is an error,
+  as 1980 would be a `u8`: write `b as int + 1980`. `var n: int = 3000000000` is an error too.
+  Hex, binary and `~` constants may use every bit (`let m: i32 = 0xFFFFFFFF`, `x & ~7`), and
+  `3000000000 as int` keeps the low bits on purpose. A float constant next to an `f32` stays `f32`.
 - **Division follows C.** `7 / 2` is 3 and `-7 % 3` is -1. `7 / 2.0` is 3.5.
 - **Floats print with 3 decimals.** `{x}` of 3.5 prints `3.500`; write `{x:.1}`, `{x:8.2}`.
 - **`{` starts interpolation in every string.** A literal brace is `\{` or `{{`. A string inside

@@ -151,6 +151,46 @@ fn require_assignable(e: *Expr, to: *Ty)
 fn require_argument(e: *Expr, to: *Ty)
     if not assignable(e.ty, to, e)
         fail(e.pos, cat(["expected ", ty_name(to), ", found ", ty_name(e.ty)]))
+    require_fits(e, to, false)
+
+# An integer constant must fit the integer type it takes, as the C would otherwise keep only its
+# low bits: 3000000000 as an int is -1294967296, and 1980 next to a u8 is 188. A constant written
+# as a pattern of bits, with a hex or binary literal or ~, may use every bit of the type's width,
+# so 0xFFFFFFFF is an i32 and ~7 a u32. 64-bit types take every constant. partner says the type is
+# the other operand's, as in 1980 + b.
+fn require_fits(e: *Expr, to: *Ty, partner: bool)
+    if e.ty != ty_untyped_int or not (is_prim_int(to) or distinct_over_int(to)) or not is_comptime(e): return
+    let r = repr(to)
+    let bits = r.bits()
+    if bits >= 64: return
+    let v = eval(e, null, 0)
+    if v.ty == null: return
+    let one: i64 = 1
+    var lo: i64 = r.is_signed() ? 0 - (one << (bits - 1)) : 0
+    var hi: i64 = r.is_signed() ? (one << (bits - 1)) - 1 : (one << bits) - 1
+    if is_bit_pattern(e)
+        lo = 0 - (one << (bits - 1))
+        hi = (one << bits) - 1
+    if v.bits >= lo and v.bits <= hi: return
+    let range = cat(["from ", int_text(lo), " to ", int_text(hi)])
+    if partner
+        fail(e.pos, cat([int_text(v.bits), " does not fit in ", ty_name(to), ", the other side's type, which it would take; convert that side first, as in x as int, or write a value ", range]))
+    fail(e.pos, cat([int_text(v.bits), " does not fit in ", ty_name(to), ", which holds values ", range, "; use a wider type, or write ", int_text(v.bits), " as ", ty_name(to), " to keep its low bits"]))
+
+# Whether an integer constant is written as a pattern of bits: a hex or binary literal, ~, a bit
+# operation on one, or a constant declared so.
+fn is_bit_pattern(e: *Expr) -> bool
+    match e.kind
+        EInt: return (e as *IntLit).is_pattern
+        EUnary: return (e as *UnaryExpr).op == Tilde or is_bit_pattern((e as *UnaryExpr).operand)
+        EBinary
+            let b = e as *BinaryExpr
+            if b.op == Amp or b.op == Pipe or b.op == Caret or b.op == Shl: return true
+            return is_bit_pattern(b.left) or is_bit_pattern(b.right)
+        EName
+            let c = const_sym_of(e)
+            return c != null and c.decl != null and c.decl.value != null and is_bit_pattern(c.decl.value)
+    return false
 
 # C's integer promotion: anything narrower than 32 bits becomes int. An integer constant stays
 # untyped.
@@ -241,6 +281,10 @@ fn binary_result(op: Tok, left: *Expr, right: *Expr, pos: Pos) -> *Ty
         # own.
         if a == ty_untyped_int: return ty_u64
         return bit_index_of(a) != null ? a : promote(a)
+
+    # An integer constant takes the other side's type, so it must fit it.
+    if a == ty_untyped_int: require_fits(left, b, true)
+    if b == ty_untyped_int: require_fits(right, a, true)
 
     # A set of bits combined with any integer stays a set, unless the other side is a different
     # set; two different sets give a plain integer.

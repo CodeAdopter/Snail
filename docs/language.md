@@ -94,6 +94,12 @@ Integers convert implicitly among themselves, truncating as in C. Converting to 
 packed type requires `as`. A byte slice and a `str` have the same representation (pointer and
 length), so `buf[0..n] as str` reads bytes as text and `name as []u8` gives the bytes of a text.
 
+An integer constant must fit the integer type it takes, or it would change value silently:
+`var n: int = 3000000000` is an error, and so is `1980 + b` with `b: u8`, as a constant takes the
+type of the other operand. A constant written as a pattern of bits, with a hex or binary literal
+or `~`, may use every bit of the type's width: `let m: i32 = 0xFFFFFFFF`, `x & ~7`.
+`3000000000 as int` keeps the low bits on purpose. Types of 64 bits take every constant.
+
 `f16` (IEEE half precision) and `bf16` (bfloat16, the upper 16 bits of an f32) are 16-bit
 floating-point types for storage and for GPU code. Arithmetic on them is done in f32: each
 operation converts its operands, computes in f32 (in f64 when an operand is `f64`) and rounds the
