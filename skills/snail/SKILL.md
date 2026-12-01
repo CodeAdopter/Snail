@@ -19,6 +19,7 @@ games run `snailc guide game`, and for changing a running game `snailc guide hot
 | `snailc run -- a b` | Passes `a b` to the program (`arg(1)`, `arg(2)`) |
 | `snailc build -c release` | Optimized executable, in `build/` |
 | `snailc test`, `snailc test combo` | Runs the `test` blocks, each in its own process; a word runs only titles with it |
+| `snailc fuzz`, `snailc fuzz json --seconds 60` | Runs a `fuzz` block under libFuzzer until a crash, which it saves for `snailc test` |
 | `snailc run --check address,undefined` | Stops at a use after free, a read past an `alloc` block or a signed overflow, naming the Snail line. Tests have it on by default |
 | `snailc check file.snail`, `snailc run file.snail` | A lone file, with no `snail.toml` |
 | `snailc run file.snail --lib base` | A lone file, with the `base` library mounted |
@@ -226,6 +227,9 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   one shows its title, line, output and how it ended. `assert(a == b)` (or `!=`, `<` and the
   rest) shows both values when it fails, `assertion failed: 4 == 5`, so one comparison per assert
   says the most. A library's tests run with its folder as the target: `snailc test lib/base`.
+  `fuzz "what it reads"` is a test given `data: []u8` that must survive any bytes: `snailc fuzz`
+  runs it under libFuzzer until it crashes, saving the input in `fuzz/<file>-<title>/`, which
+  `snailc test` replays. Give every parser one.
 - **Where a call came from.** `caller()` is `"file:line:col"` of where it is written; as a default,
   `fn get(key: str, at: str = caller())`, it is where each call is, so a panic can name the
   caller's line: `panic("no key {key} at {at}")`.

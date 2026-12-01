@@ -1,0 +1,101 @@
+# snailc fuzz: builds one fuzz block with libFuzzer, AddressSanitizer and UndefinedBehaviorSanitizer
+# (emit/tests.snail, fuzz_main_text) and runs it until it finds a crash, the given seconds pass or
+# it is stopped. libFuzzer keeps the inputs that reach new code in the block's corpus folder
+# (fuzz_corpus in driver/test_command.snail) and saves a crashing input there as crash-<hash>, so
+# snailc test, which replays the corpus, fails on it until the crash is fixed.
+#
+#     fuzz "json reads any text"
+#         var r = JsonReader(text: str(data))
+#         let _ = r.read[Player]()
+
+use base/mem
+use base/text
+use base/sys
+use base/paths
+use base/process
+use syntax/ast_decls
+use check/symbols
+use check/checker
+use emit/emitter
+use driver/options
+use driver/program
+use driver/builder
+use driver/debug_build
+use driver/status
+use driver/test_command
+
+# Builds and runs the fuzz block whose title holds filter (any one when filter is null). seconds
+# above 0 stops it after that long. Returns libFuzzer's exit code: 0 when no crash was found.
+fn fuzz_command(entry: str, root: str, filter: str, seconds: int, options: *Options, clock: f64) -> int
+    options.testing = true
+    options.test_root = root
+    options.debug = false
+    options.split = false
+    options.fuzz_filter = is_null(filter) ? "" : filter
+    options.checks = "fuzzer,address,undefined"
+    let name = is_null(root) ? build_name(entry, options) : file_name_of(root)
+    let dir = build_folder(entry, "fuzz")
+    let exe = combine(dir, exe_name(cat2(name, "-fuzz")))
+    options.build_dir = dir
+    let c = compile_program(entry, false, change_extension(exe, ".c"), options)
+    status("Checking", cat4(name, ": ", int_text(ck.files.len), " files"), now_ms() - clock)
+    var found: [..]*InitDecl
+    var all = 0
+    for t in em.tests
+        if not t.init.is_fuzz: continue
+        all += 1
+        if contains_ignore_case(t.init.title, options.fuzz_filter): found.push(t.init)
+    if found.len == 0
+        if all == 0: write_stderr(cat3("snailc fuzz: ", name, " has no fuzz block; write one as fuzz \"title\", whose body is given data: []u8\n"))
+        else: write_stderr(cat(["snailc fuzz: no fuzz block of ", name, " has '", filter, "' in its title\n"]))
+        return 2
+    if found.len > 1
+        var t: Text
+        t.add("snailc fuzz: more than one fuzz block matches; name one by a part of its title:\n")
+        for d in found
+            t.add(cat3("    ", d.title, "\n"))
+        write_stderr(t.view())
+        t.free_all()
+        return 2
+    let block = found[0]
+    if not build_c(c, exe, options): return 1
+    let corpus = fuzz_corpus(block)
+    make_dirs(corpus)
+    var args: [..]str
+    args.push(corpus)
+    args.push(cat2("-artifact_prefix=", cat2(corpus, sep_text())))
+    if seconds > 0: args.push(cat2("-max_total_time=", int_text(seconds)))
+    status("Fuzzing", cat4(block.title, " (", shown_path(corpus), "); stop it with Ctrl+C"), -1.0)
+    # File times are 100 ns ticks since 0001-01-01; the newest of the corpus's files now.
+    var started: i64 = 0
+    let (before, listed) = list_dir(corpus)
+    for e in before
+        started = max(started, e.ticks + 1)
+    let code = run_program(exe, args.ptr[0..args.len])
+    if code != 0
+        let found = newest_artifact(corpus, started)
+        let name = file_name_of(found)
+        if starts_with(name, "crash-")
+            status("Crashed", cat3("the input is saved as ", shown_path(found), "; snailc test replays it"), -1.0)
+        elif starts_with(name, "oom-")
+            status("Out of memory", cat3("the input that went past libFuzzer's 2 GB is saved as ", shown_path(found),
+                "; memory a run keeps adds up over every run"), -1.0)
+        elif starts_with(name, "timeout-")
+            status("Too slow", cat3("the input that took more than libFuzzer's 20 minutes is saved as ", shown_path(found), ""), -1.0)
+        elif starts_with(name, "leak-")
+            status("Leaked", cat3("the input is saved as ", shown_path(found), ""), -1.0)
+    return code
+
+# The file libFuzzer wrote last in the corpus for this run (crash-, oom-, timeout- or leak- and a
+# hash), written at or after the ticks since, or "".
+fn newest_artifact(corpus: str, since: i64) -> str
+    let (entries, listed) = list_dir(corpus)
+    var best = ""
+    var ticks: i64 = 0
+    for e in entries
+        let artifact = (starts_with(e.name, "crash-") or starts_with(e.name, "oom-") or starts_with(e.name, "timeout-") or
+            starts_with(e.name, "leak-"))
+        if artifact and e.ticks >= since and (best.len == 0 or e.ticks > ticks)
+            best = combine(corpus, e.name)
+            ticks = e.ticks
+    return best

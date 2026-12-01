@@ -1,7 +1,9 @@
 # snailc test: builds the program's test blocks into one executable (emit/tests.snail) and runs
 # each test in a process of its own, as many at once as there are cores. A test passes when its
 # process exits with code 0. A failed assert, a panic or a crash ends only that test's process, and
-# the report shows what the test printed and how it ended. Passing tests print nothing.
+# the report shows what the test printed and how it ended. Passing tests print nothing. A fuzz
+# block runs on the empty input and on every file of its corpus (fuzz_corpus), so an input that
+# snailc fuzz once found crashing stays fixed.
 
 use base/mem
 use base/text
@@ -58,24 +60,67 @@ fn test_command(entry: str, root: str, filter: str, release: bool, options: *Opt
         status("Tested", cat(["no test of ", int_text(em.tests.len), " in ", name, " has '", filter, "' in its title"]), -1.0)
         return 1
     var commands: [..]str
+    var owners: [..]i64     # the test each command runs
     for i in chosen
         commands.push(command_line(exe, [int_text(i)]))
+        owners.push(i)
+        if em.tests[i].init.is_fuzz
+            add_corpus_runs(exe, i, fuzz_corpus(em.tests[i].init), &commands, &owners)
     let started = now_ms()
     status("Testing", cat3(name, ": ", count_text(chosen.len, "test")), -1.0)
     let results = run_all(commands.ptr[0..commands.len])
 
     var failed = 0
     var names = snail_names()
-    for k, i in chosen
+    var failed_tests: Set[i64]
+    for k, i in owners
         let r = &results[k]
         if r.code == 0: continue
-        failed += 1
+        if failed_tests.add(i): failed += 1
         report_failure(em.tests[i].init, r, &names)
     var summary = cat2(count_text(chosen.len - failed, "passed"), failed > 0 ? cat2(", ", count_text(failed, "failed")) : "")
     if chosen.len < em.tests.len
         summary = cat([summary, ", ", int_text(em.tests.len - chosen.len), " left out by '", filter, "'"])
     status(failed > 0 ? "Failed" : "Tested", cat3(name, ": ", summary), now_ms() - started)
     return failed > 0 ? 1 : 0
+
+# Adds the runs of fuzz block i over the files of its corpus, up to 64 files a process.
+fn add_corpus_runs(exe: str, i: i64, corpus: str, commands: *[..]str, owners: *[..]i64)
+    let (entries, listed) = list_dir(corpus)
+    if not listed: return
+    var args: [..]str
+    for e in entries
+        if e.is_dir: continue
+        if args.len == 0
+            args.push(int_text(i))
+            args.push("--inputs")
+        args.push(combine(corpus, e.name))
+        if args.len == 66
+            commands.push(command_line(exe, args.ptr[0..args.len]))
+            owners.push(i)
+            args.clear()
+    if args.len > 0
+        commands.push(command_line(exe, args.ptr[0..args.len]))
+        owners.push(i)
+    args.free()
+
+# The folder of a fuzz block's inputs: fuzz/<file>-<title> beside the file that holds it, the
+# title in lowercase letters and digits with - for anything else, as fuzz/json-reads-any-text.
+fn fuzz_corpus(d: *InitDecl) -> str
+    let path = d.file.path
+    var t: Text
+    t.add(file_name_without_extension(path))
+    t.ch('-')
+    for c in d.title
+        if is_ascii_letter(c) or is_digit(c)
+            t.ch(lower_ascii(c))
+        elif t.view()[t.len - 1] != '-'
+            t.ch('-')
+    var slug = t.done()
+    t.free_all()
+    while slug.len > 0 and slug[slug.len - 1] == '-'
+        slug = slug[0..slug.len - 1]
+    return combine(combine(directory_name(path), "fuzz"), slug)
 
 # "3 passed", "1 test": a count and its word, with a plural s for a noun.
 fn count_text(n: i64, word: str) -> str
@@ -93,19 +138,33 @@ fn report_failure(d: *InitDecl, r: *RunResult, names: *Map[str, str])
     # Panics name files by full path; below the current folder, the relative path is enough.
     let here = cat2(current_dir(), sep_text())
     add_indented(&t, replace_text(r.out, here, ""))
-    let (headline, frames) = crash_report_of(r.err)
+    let err = d.is_fuzz ? last_input_only(r.err) : r.err
+    let (headline, frames) = crash_report_of(err)
     var places: [..]str
     if headline.len > 0
         var crash_frames = frames
         places = crash_places(&crash_frames, names)
-    add_indented(&t, replace_text(places.len > 0 ? with_places(r.err, &places) : r.err, here, ""))
+    add_indented(&t, replace_text(places.len > 0 ? with_places(err, &places) : err, here, ""))
     # A panic, a crash report and a sanitizer's report (--check) say themselves how the test ended.
-    let said = (contains_text(r.err, "panic:") or headline.len > 0 or contains_text(r.err, "Sanitizer") or
-        contains_text(r.err, "runtime error:"))
+    let said = (contains_text(err, "panic:") or headline.len > 0 or contains_text(err, "Sanitizer") or
+        contains_text(err, "runtime error:"))
     if not said
         t.add(cat3("           ", ended_text(r.code), "\n"))
     write_stderr(t.view())
     t.free_all()
+
+# A fuzz block's standard error with only the last of the input lines its run wrote before each
+# input, which names the input it failed on.
+fn last_input_only(text: str) -> str
+    var last: i64 = -1
+    for i, line in split_char(text, 10)
+        if starts_with(line, "input "): last = i
+    var t: Text
+    for i, line in split_char(text, 10)
+        if starts_with(line, "input ") and i != last: continue
+        if t.len > 0: t.ch(10)
+        t.add(line)
+    return t.done()
 
 # A program's standard error with the frame lines of its crash report replaced by their Snail
 # places, under the report's headline.

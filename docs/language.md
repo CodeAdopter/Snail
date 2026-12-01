@@ -544,6 +544,19 @@ out of the program, so they cost a normal build nothing. A test sees every decla
 program, its file's `private` ones included. Its title is plain text, used once per file. `test`
 is not a keyword: a function or variable may still be called `test`.
 
+A `fuzz` block is a test whose body is given bytes, `data: []u8`, and must not crash, panic or
+fail an assert on any of them. `snailc fuzz` feeds it inputs that libFuzzer makes up, and
+`snailc test` runs it on the inputs saved in its corpus folder (see
+[tooling.md](tooling.md#fuzzing)):
+
+```snail
+fuzz "json reads any text"
+    var json = JsonReader(text: str(data))
+    defer json.free()
+    var p = json.read[Player]() or return
+    free_json(&p)
+```
+
 ## Functions
 
 - Parameters may have defaults: `fn noise(duration: f32, q: f32 = 1.0, gain: f32 = 0.5)`. Calls

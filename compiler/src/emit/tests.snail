@@ -7,6 +7,8 @@ use base/mem
 use base/text
 use base/paths
 use check/symbols
+use check/builtin_types
+use check/type_interning
 use syntax/ast_decls
 use check/checker
 use check/unused
@@ -28,24 +30,84 @@ fn select_tests(entry: str, root: str)
             em.tests.push(t)
 
 # The test program's main. Given numbers, it runs those tests in order; given none, it runs every
-# test, which suits a debugger. A failed test panics and ends the process with a nonzero code.
+# test, which suits a debugger. A failed test panics and ends the process with a nonzero code. A
+# fuzz block runs on the empty input, or, given a number, --inputs and files, on each file's bytes
+# in turn (driver/test_command.snail replays its corpus that way).
 fn test_main_text() -> str
     let count = em.test_instances.len
     var t: Text
     t.add("\n// ---- tests: snailc test runs each in a process of its own, by its number ----\n\n")
+    # A fuzz block's parameter, a []u8, makes the C define the slice type the input needs.
+    var fuzzing = false
+    for test in em.tests
+        if test.init.is_fuzz: fuzzing = true
+    if fuzzing: t.add(fuzz_input_text())
+    for i, inst in em.test_instances
+        if em.tests[i].init.is_fuzz
+            t.add(cat5("static void sn_fuzz_run_", int_text(i), "(void) {{ ", inst.cname, "(sn_fuzz_input); }\n"))
     t.add(cat3("static void (*const sn_tests[", int_text(max(count, 1)), "])(void) = {{\n"))
-    for inst in em.test_instances
-        t.add(cat3("    ", inst.cname, ",\n"))
+    for i, inst in em.test_instances
+        if em.tests[i].init.is_fuzz: t.add(cat3("    sn_fuzz_run_", int_text(i), ",\n"))
+        else: t.add(cat3("    ", inst.cname, ",\n"))
     if count == 0
         t.add("    0,\n")
     t.add("};\n\n")
     t.add("int main(int argc, char **argv)\n{{\n    sn_start(argc, argv);\n    sn_init();\n")
     t.add(cat3("    int count = ", int_text(count), ";\n"))
+    if fuzzing
+        t.add("    if (argc >= 3 && strcmp(argv[2], \"--inputs\") == 0)\n    {{\n")
+        t.add("        int i = atoi(argv[1]);\n        if (i < 0 || i >= count) return 2;\n")
+        t.add("        for (int a = 3; a < argc; a++)\n        {{\n")
+        t.add("            fprintf(stderr, \"input %s\\n\", argv[a]);\n")
+        t.add("            if (!sn_fuzz_read(argv[a])) return 2;\n")
+        t.add("            sn_tests[i]();\n            free(sn_fuzz_input.ptr);\n            sn_fuzz_input.ptr = 0;\n")
+        t.add("            sn_fuzz_input.len = 0;\n        }\n        sn_flush();\n        return 0;\n    }\n")
     t.add("    if (argc < 2)\n        for (int i = 0; i < count; i++) sn_tests[i]();\n")
     t.add("    for (int a = 1; a < argc; a++)\n    {{\n        int i = atoi(argv[a]);\n")
     t.add("        if (i < 0 || i >= count)\n        {{\n")
     t.add("            fprintf(stderr, \"no test numbered %s\\n\", argv[a]);\n            return 2;\n        }\n")
     t.add("        sn_tests[i]();\n    }\n    sn_flush();\n    return 0;\n}\n")
+    let r = t.done()
+    t.free_all()
+    return r
+
+# The input a fuzz block runs on in the test program, and the function that reads a corpus file
+# into it, whole.
+fn fuzz_input_text() -> str
+    let slice = slice_of(ty_u8)
+    need_type(slice)
+    var t: Text
+    t.add(cat3("static ", c_type(slice), " sn_fuzz_input;\n\n"))
+    t.add("static int sn_fuzz_read(const char *path)\n{{\n    FILE *f = fopen(path, \"rb\");\n")
+    t.add("    if (!f)\n    {{\n        fprintf(stderr, \"cannot read %s\\n\", path);\n        return 0;\n    }\n")
+    t.add("    fseek(f, 0, SEEK_END);\n    long n = ftell(f);\n    fseek(f, 0, SEEK_SET);\n")
+    t.add("    sn_fuzz_input.ptr = (u8 *)malloc((size_t)n + 1);\n")
+    t.add("    sn_fuzz_input.len = (i64)fread(sn_fuzz_input.ptr, 1, (size_t)n, f);\n")
+    t.add("    fclose(f);\n    return 1;\n}\n\n")
+    let r = t.done()
+    t.free_all()
+    return r
+
+# The program snailc fuzz builds: libFuzzer's entry points around the one fuzz block whose title
+# holds em.fuzz_filter, in place of main. libFuzzer gives each input; the block's body takes it as
+# data, and a panic, a failed assert or a sanitizer's report is a crash libFuzzer saves.
+fn fuzz_main_text() -> str
+    var chosen = -1
+    for i, t in em.tests
+        if t.init.is_fuzz and contains_ignore_case(t.init.title, em.fuzz_filter)
+            chosen = i
+            break
+    let slice = slice_of(ty_u8)
+    need_type(slice)
+    var t: Text
+    t.add("\n// ---- the fuzz target snailc fuzz builds, which libFuzzer calls with each input ----\n\n")
+    t.add("#include <stdint.h>\n\n")
+    t.add("int LLVMFuzzerInitialize(int *argc, char ***argv)\n{{\n    sn_start(*argc, *argv);\n    sn_init();\n    return 0;\n}\n\n")
+    t.add("int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)\n{{\n")
+    if chosen >= 0
+        t.add(cat3("    ", c_type(slice), " input = {{ (u8 *)data, (i64)size };\n"))
+        t.add(cat3("    ", em.test_instances[chosen].cname, "(input);\n"))
+    t.add("    return 0;\n}\n")
     let r = t.done()
     t.free_all()
     return r

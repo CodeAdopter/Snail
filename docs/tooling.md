@@ -16,6 +16,7 @@ project files, libraries and build configurations.
 | `snailc serve [options] [target] [args...]` | Release build, then run `<exe> serve [args...]` from the executable's folder. |
 | `snailc check [target]` | Check the program, including clang's view of the generated C, without building. |
 | `snailc test [options] [target] [title]` | Build the program's `test` blocks and run each in a process of its own (see [Tests](#tests)). |
+| `snailc fuzz [target] [title] [--seconds n]` | Run a `fuzz` block under libFuzzer with the address and undefined checks until it crashes (see [Fuzzing](#fuzzing)). |
 | `snailc crash <report>` | Show a saved crash report's stack at its Snail lines (see [Crash reports](#crash-reports)). |
 | `snailc hot wait \| reset \| resume \| save \| restore \| loop \| status [target]` | Talk to a running `snailc run --hot` session: wait for the last save and see what came of it, start the program over in its window, let it go on after a crash, or save its state and put it back (see [Changing a running program](#changing-a-running-program)). |
 | `snailc emit [target] [-o out.c]` | Write the generated C. |
@@ -302,6 +303,32 @@ The command exits 0 when every test passed and 1 otherwise.
 - A test program's executable can also be run directly, under a debugger: with test numbers as its
   arguments it runs those tests, and with none it runs every test in order. It is kept in the
   program's build folder (see [Build configurations](#build-configurations)).
+
+## Fuzzing
+
+A `fuzz "title"` block is given bytes as `data: []u8` and must survive any of them. `snailc fuzz`
+builds the one block whose title holds the title given (any, when the target has one) with
+libFuzzer and `--check address,undefined`, and runs it on inputs libFuzzer makes up and changes,
+keeping those that reach new code, until an input crashes it, `--seconds n` pass or Ctrl+C:
+
+```
+    Fuzzing  json reads any text (lib\base\tests\fuzz\json-json-reads-any-text); stop it with Ctrl+C
+...
+panic: base/tests/json.snail:181:47: written JSON did not read back: expected a number
+    Crashed  the input is saved as lib\base\tests\fuzz\json-json-reads-any-text\crash-71ead2bf...; snailc test replays it
+```
+
+- A crash is a crash, a `panic`, a failed `assert` or a memory or undefined-behavior bug the checks
+  find. libFuzzer saves the input as `crash-<hash>` in the block's corpus folder, beside the inputs
+  it keeps: `fuzz/<file>-<title>` next to the file, the title in lowercase with `-` for anything
+  but letters and digits.
+- `snailc test` runs every fuzz block on the empty input and on each file of its corpus, so a crash
+  once found fails the tests until it is fixed, and stays fixed. Keep `crash-` files as the
+  regression tests they are; the rest of a corpus is made again by fuzzing. Inputs of your own,
+  such as a real request or save file, go in the folder too and seed the fuzzing.
+- A good block checks what must hold for any input, not only that nothing crashes: what a reader
+  reads, its writer writes as text that reads back.
+- Works on Windows and Linux with the clang snailc uses, which ships libFuzzer.
 
 ## Crash reports
 
