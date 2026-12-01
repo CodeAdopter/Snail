@@ -55,7 +55,7 @@ fn check_command(entry: str, options: *Options) -> bool
     var job = CompileJob(entry: entry, debug: options.debug, line_file: c_file, options: options)
     if not try_call(compile_job, &job)
         delete_tree(dir)
-        fail(error_pos, error_message)
+        fail_again()
     write_text(c_file, job.c)
     var tool = ToolJob(name: "clang", explicit: options.cc)
     if not try_call(tool_job, &tool)
@@ -76,6 +76,48 @@ fn check_command(entry: str, options: *Options) -> bool
     write_stdout("ok\n")
     delete_tree(dir)
     return true
+
+# snailc check --fix: while the program's first error carries a fix (base/error's Fix), applies it
+# to its file, says so, and checks again, up to 100 fixes; then checks the result as check does.
+fn check_fix_command(entry: str, options: *Options) -> bool
+    var fixed = 0
+    loop
+        var job = CompileJob(entry: entry, debug: options.debug, line_file: null_text(), options: options)
+        if try_call(compile_job, &job): break
+        if error_fix.pos.file == 0 or fixed >= 100
+            report_error()
+            if fixed > 0: write_stderr(cat3("snailc: ", int_text(fixed), fixed == 1 ? " fix made\n" : " fixes made\n"))
+            return false
+        let fix = error_fix
+        let what = fix_text(fix)
+        if not apply_fix(fix)
+            report_error()
+            return false
+        status("Fixed", cat3(shown_path(file_name(fix.pos.file)), ": ", what), -1.0)
+        fixed += 1
+        reset_compile_state()
+    reset_compile_state()
+    return check_command(entry, options)
+
+# Writes fix into its file: its length bytes at its line and column replaced with its text. False
+# when the file has changed so that they are not there.
+fn apply_fix(fix: Fix) -> bool
+    let path = file_name(fix.pos.file)
+    let data = read_file(path) or return false
+    var line = 1
+    var i: i64 = 0
+    while i < data.len and line < fix.pos.line
+        if data[i] == '\n': line += 1
+        i += 1
+    let at = i + fix.pos.col - 1
+    if line != fix.pos.line or at < 0 or at + fix.length > data.len: return false
+    var out: [..]u8
+    out += str(data[0..at])
+    out += fix.text
+    out += str(data[at + fix.length..data.len])
+    let ok = write_file(path, out)
+    out.free()
+    return ok
 
 fn print_unused_warnings()
     for f in unreferenced_functions()

@@ -15,6 +15,7 @@ games run `snailc guide game`, and for changing a running game `snailc guide hot
 | Command | Does |
 |---|---|
 | `snailc check` | Errors only, fastest: run it after every edit |
+| `snailc check --fix` | Applies the fixes errors carry (`var` for `let`, `ref`, `let _ = `, a misspelled name) until it checks |
 | `snailc run` | Debug build, then run. Bounds checks stop with the Snail file and line |
 | `snailc run -- a b` | Passes `a b` to the program (`arg(1)`, `arg(2)`) |
 | `snailc build -c release` | Optimized executable, in `build/` |

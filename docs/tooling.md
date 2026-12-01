@@ -14,7 +14,7 @@ project files, libraries and build configurations.
 | `snailc build [options] [target]` | Build an executable. A debug build unless `-c release`. |
 | `snailc run [options] [target] [args...]` | Build, then run the program with `args`. |
 | `snailc serve [options] [target] [args...]` | Release build, then run `<exe> serve [args...]` from the executable's folder. |
-| `snailc check [target]` | Check the program, including clang's view of the generated C, without building. |
+| `snailc check [target] [--fix]` | Check the program, including clang's view of the generated C, without building. `--fix` applies the fixes errors carry (see [Diagnostics and reports](#diagnostics-and-reports)). |
 | `snailc test [options] [target] [title]` | Build the program's `test` blocks and run each in a process of its own (see [Tests](#tests)). |
 | `snailc fuzz [target] [title] [--seconds n]` | Run a `fuzz` block under libFuzzer with the address and undefined checks until it crashes (see [Fuzzing](#fuzzing)). |
 | `snailc crash <report>` | Show a saved crash report's stack at its Snail lines (see [Crash reports](#crash-reports)). |
@@ -381,11 +381,20 @@ A compile error is one line in the form editors and terminals link to the source
 it is on, with carets under the name or number at the column:
 
 ```
-C:\chess\src\fen.snail:16:23: error: unknown name 'postition_str'
+C:\chess\src\fen.snail:16:23: error: unknown name 'postition_str'; did you mean 'position_str'?
     |
  16 |     let index_start = postition_str.len
     |                       ^^^^^^^^^^^^^
+   = fix: write 'position_str' for 'postition_str' at 16:23 (snailc check --fix)
 ```
+
+An error that says exactly what to write carries that edit as its fix, shown after its line: `var`
+for the `let` of a local that is changed, `ref` before a loop's item that is changed or an
+argument passed by reference, `let _ = ` before a call whose `T?` is dropped, the name meant for a
+misspelled one (a local, function, global, constant or type within one edit, two for names longer
+than five letters), and a use path without its quotes. `snailc check --fix` applies the first
+error's fix, says so (`Fixed  main.snail: write 'var' for 'let' at 12:5`) and checks again, until
+the program checks or an error has no fix; the editor offers each as a quick fix.
 
 Errors inside function bodies are reported together, one per function that fails, followed by
 their count (`3 errors`); an error in lexing, parsing or a declaration stops the compile at that
