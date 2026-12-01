@@ -1,0 +1,284 @@
+# A TCP server on lib/net's completion port, for protocols other than HTTP (lib/web serves HTTP):
+# worker threads, one per core, take whatever finished next, so a connection costs a slot and its
+# buffers, never a thread. The handler is given what a connection has received and not used yet;
+# it answers with send, says how many bytes it used, and may close the connection after its answer.
+#
+#     fn echo(c: *TcpConn, data: []u8) -> i64
+#         c.send(str(data))
+#         return data.len
+#
+#     var server = TcpServer(port: 9000, handler: echo)
+#     if not server.start(): panic(str(server.error))
+#
+# A handler that needs more bytes than came returns 0 and is called again when more arrive; a
+# connection whose unused bytes reach max_input is closed. One that sends nothing and receives
+# nothing for idle_ms is closed too.
+
+use base/text
+use base/time
+use net/os
+
+const TcpOpAccept = 1
+const TcpOpConn = 2
+const TcpStopKey: u64 = 1
+const TcpAccepts = 32
+const TcpBufferStart = 4096
+
+# A connection a TcpServer serves.
+struct TcpConn
+    server: *TcpServer
+    index: int
+    guard: int
+    socket: u64
+    io: *void
+    closing: bool
+    close_after: bool
+    sending: bool
+    deadline: i64
+    input: [..]u8
+    in_len: i64
+    out: [..]u8
+    out_sent: i64
+    remote: [64]u8
+    remote_len: int
+    # The program's own state for this connection, which opened may set and closed free.
+    data: *void
+
+    # Adds bytes to the answer, sent once the handler returns.
+    fn send(bytes: str)
+        out += bytes
+
+    # Closes the connection once the answer is sent.
+    fn close()
+        close_after = true
+
+    # The address of the other end, as text.
+    fn remote_address() -> str
+        return str(remote[0..remote_len])
+
+    fn post_recv()
+        if in_len == input.len
+            if input.len >= server.max_input
+                finish()
+                return
+            input.resize(min(max(input.len * 2, TcpBufferStart), server.max_input))
+        lock(&guard)
+        let ok = not closing and sn_net_recv(socket, &input[in_len], input.len - in_len, io) != 0
+        unlock(&guard)
+        if not ok: finish()
+
+    fn post_send()
+        lock(&guard)
+        let ok = not closing and sn_net_send(socket, &out[out_sent], out.len - out_sent, io) != 0
+        unlock(&guard)
+        if not ok: finish()
+
+    fn set_deadline()
+        atomic_store(&deadline, now_ms() as i64 + server.idle_ms)
+
+    fn done(ok: bool, bytes: i64)
+        if not ok or closing or bytes == 0
+            finish()
+            return
+        if sending
+            out_sent += bytes
+            if out_sent < out.len
+                post_send()
+                return
+            sending = false
+            out.clear()
+            out_sent = 0
+            if close_after
+                finish()
+                return
+            set_deadline()
+            post_recv()
+            return
+        in_len += bytes
+        set_deadline()
+        answer()
+
+    # Gives the handler what came in, as often as it uses some, then sends its answer or reads on.
+    fn answer()
+        let handler = server.handler
+        loop
+            if in_len == 0: break
+            let used = handler(self, input[0..in_len])
+            if used <= 0 or close_after: break
+            let n = min(used, in_len)
+            copy(&input[0], &input[n], in_len - n)
+            in_len -= n
+        if out.len > 0
+            sending = true
+            post_send()
+        elif close_after
+            finish()
+        else
+            post_recv()
+
+    # Closes the socket and gives the slot back. Called when nothing is pending on it.
+    fn finish()
+        lock(&guard)
+        closing = true
+        let s = socket
+        socket = NetNoSocket
+        atomic_store(&deadline, 0)
+        unlock(&guard)
+        sn_net_close(s)
+        let closed = server.closed
+        if closed != null: closed(self)
+        data = null
+        in_len = 0
+        out.clear()
+        out_sent = 0
+        sending = false
+        close_after = false
+        if input.len > 65536: input.free()
+        server.give_slot(index)
+
+struct TcpServer
+    address: str = "127.0.0.1"
+    port: int = 9000
+    threads: int
+    max_connections: int = 10000
+    max_input: i64 = 1048576
+    idle_ms: i64 = 120000
+    handler: fn(*TcpConn, []u8) -> i64
+    # Called for each new connection before it is read, and as each closes.
+    opened: fn(*TcpConn)
+    closed: fn(*TcpConn)
+    app: *void              # the program's own, for handlers to reach through c.server.app
+    listener: u64
+    port_handle: *void
+    slots: *TcpConn
+    free_list: *int
+    free_count: int
+    free_lock: int
+    accepts: [..]*void
+    workers: [..]u64
+    timer: u64
+    stopping: int
+    error: [..]u8
+
+    # Starts listening and serving. False, with error set, when the address cannot be had.
+    fn start() -> bool
+        error.clear()
+        if sn_net_start() == 0
+            error += "the system's sockets did not start"
+            return false
+        listener = sn_net_listen(address.ptr, address.len as int, port, 512)
+        if listener == NetNoSocket
+            error += "cannot listen on {address}:{port} (error {sn_net_last_error()})"
+            return false
+        port_handle = sn_net_port_new()
+        sn_net_port_add(port_handle, listener, 0)
+        slots = alloc[TcpConn](max_connections)
+        free_list = alloc[int](max_connections)
+        for i in 0..max_connections
+            let c = &slots[i]
+            c.server = self
+            c.index = i
+            c.socket = NetNoSocket
+            c.io = sn_net_io_new(c, TcpOpConn)
+            free_list[i] = max_connections - 1 - i
+        free_count = max_connections
+        for i in 0..TcpAccepts
+            let io = sn_net_io_new(self, TcpOpAccept)
+            accepts.push(io)
+            sn_net_accept(port_handle, listener, io)
+        let n = threads > 0 ? threads : cpu_count()
+        for i in 0..n: workers.push(spawn(tcp_worker, self))
+        timer = spawn(tcp_timer, self)
+        return true
+
+    # The port listened on, which the system chose when port was 0.
+    fn bound_port() -> int
+        return sn_net_local_port(listener)
+
+    # Stops accepting, closes every connection and waits for the threads.
+    fn stop()
+        atomic_store(&stopping, 1)
+        if listener != NetNoSocket
+            sn_net_close(listener)
+            listener = NetNoSocket
+        for i in 0..max_connections
+            let c = &slots[i]
+            lock(&c.guard)
+            if c.socket != NetNoSocket and not c.closing
+                c.closing = true
+                sn_net_stop(c.socket)
+            unlock(&c.guard)
+        join(timer)
+        for i in 0..workers.len: sn_net_wake(port_handle, TcpStopKey)
+        for w in workers: join(w)
+        workers.clear()
+
+    fn take_slot() -> int
+        lock(&free_lock)
+        var slot = -1
+        if free_count > 0
+            free_count -= 1
+            slot = free_list[free_count]
+        unlock(&free_lock)
+        return slot
+
+    fn give_slot(slot: int)
+        lock(&free_lock)
+        free_list[free_count] = slot
+        free_count += 1
+        unlock(&free_lock)
+
+    fn accepted(io: *void, ok: bool)
+        let s = sn_net_io_accepted(io)
+        if ok and atomic_load(&stopping) == 0 and sn_net_accepted(listener, s) != 0
+            let slot = take_slot()
+            if slot < 0
+                sn_net_abort(s)
+            else
+                let c = &slots[slot]
+                c.socket = s
+                c.closing = false
+                c.in_len = 0
+                var loop_back = 0
+                c.remote_len = sn_net_peer(s, &c.remote[0], 64, &loop_back)
+                if c.input.len == 0: c.input.resize(TcpBufferStart)
+                if sn_net_port_add(port_handle, s, 2) == 0
+                    c.finish()
+                else
+                    let opened = self.opened
+                    if opened != null: opened(c)
+                    c.set_deadline()
+                    c.post_recv()
+        else
+            sn_net_close(s)
+        if atomic_load(&stopping) == 0: sn_net_accept(port_handle, listener, io)
+
+fn tcp_worker(s: *TcpServer)
+    loop
+        var key: u64 = 0
+        var bytes: i64 = 0
+        var io: *void = null
+        let r = sn_net_wait(s.port_handle, -1, &key, &bytes, &io)
+        if not io
+            if key == TcpStopKey: return
+            continue
+        if sn_net_io_op(io) == TcpOpAccept
+            s.accepted(io, r == 1)
+        else
+            let c = sn_net_io_owner(io) as *TcpConn
+            c.done(r == 1, bytes)
+
+# Every quarter second: closes connections idle past idle_ms.
+fn tcp_timer(s: *TcpServer)
+    while atomic_load(&s.stopping) == 0
+        sleep_ms(250)
+        let clock = now_ms() as i64
+        for i in 0..s.max_connections
+            let c = &s.slots[i]
+            let d = atomic_load(&c.deadline)
+            if d == 0 or clock < d: continue
+            lock(&c.guard)
+            if c.socket != NetNoSocket and not c.closing and atomic_load(&c.deadline) != 0 and clock >= atomic_load(&c.deadline)
+                c.closing = true
+                sn_net_stop(c.socket)
+            unlock(&c.guard)
