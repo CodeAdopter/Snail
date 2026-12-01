@@ -1,0 +1,236 @@
+# Files served from memory, usually embedded in the program, as ASP.NET's static files serve them,
+# and the same rules for a body streamed from files on disk.
+
+use web/http
+use base/time
+
+# A file served from memory, usually bytes embedded in the program.
+struct WebFile
+    path: str
+    bytes: []u8
+    content_type: str
+    cache_control: str
+    etag: [..]u8
+
+# Files served as ASP.NET's static files serve them: ETag, Last-Modified and Accept-Ranges on every
+# answer; 304 for If-None-Match, or failing that If-Modified-Since; 412 for a failed If-Match or
+# If-Unmodified-Since; one byte range as 206, a range past the end as 416, several ranges as the
+# whole file. Paths compare ignoring case, as Windows' file names do. Since every file is in
+# memory, no request can reach anything else on the disk.
+struct WebFiles
+    files: [..]WebFile
+    modified_us: i64
+    modified: [..]u8
+
+    fn add(path: str, bytes: []u8, content_type: str, cache_control: str)
+        if modified.len == 0
+            modified_us = now().unix() * 1000000
+            modified += Time(us: modified_us).http_date()
+        var f = WebFile(path: path, bytes: bytes, content_type: content_type, cache_control: cache_control)
+        var h: u64 = 0xCBF29CE484222325
+        for i in 0..bytes.len: h = (h ^ bytes[i]) * 0x100000001B3
+        f.etag.push('"')
+        web_add_hex(&f.etag, h, 16)
+        f.etag.push('"')
+        files.push(f)
+
+    fn find(path: str) -> *WebFile
+        for i in 0..files.len
+            if web_same(files[i].path, path): return &files[i]
+        return null
+
+    # Answers a GET or HEAD for file.
+    fn serve(req: *WebRequest, res: *WebResponse, file: *WebFile)
+        let etag = web_text(&file.etag)
+        res.header("Accept-Ranges", "bytes")
+        res.header("ETag", etag)
+        res.header("Last-Modified", web_text(&modified))
+        if file.cache_control.len > 0: res.header("Cache-Control", file.cache_control)
+        var joined: [..]u8
+        defer joined.free()
+        let if_match = req.header_joined("If-Match", &joined)
+        if if_match.len > 0 and not web_etag_listed(if_match, etag)
+            res.status = 412
+            return
+        let since = req.header("If-Unmodified-Since")
+        if if_match.len == 0 and since.len > 0 and modified_us > (web_http_time(since) ?? modified_us)
+            res.status = 412
+            return
+        let none_match = req.header_joined("If-None-Match", &joined)
+        if none_match.len > 0
+            if web_etag_listed(none_match, etag)
+                res.status = 304
+                return
+        else
+            let modified_since = req.header("If-Modified-Since")
+            if modified_since.len > 0 and web_http_time(modified_since) != null and modified_us <= (web_http_time(modified_since) ?? 0)
+                res.status = 304
+                return
+        let length = file.bytes.len
+        let range = req.header("Range")
+        let if_range = req.header("If-Range")
+        if range.len > 0 and req.method == "GET" and (if_range.len == 0 or if_range == etag)
+            var first: i64 = 0
+            var last: i64 = 0
+            let r = web_parse_range(range, length, ref first, ref last)
+            if r == 1
+                res.status = 206
+                res.content_type = file.content_type
+                var text: [..]u8
+                defer text.free()
+                web_add(&text, "bytes ")
+                web_add_int(&text, first)
+                text.push('-')
+                web_add_int(&text, last)
+                text.push('/')
+                web_add_int(&text, length)
+                res.header("Content-Range", web_text(&text))
+                web_add(&res.body, str(file.bytes[first..last + 1]))
+                return
+            if r == 2
+                res.status = 416
+                var text: [..]u8
+                defer text.free()
+                web_add(&text, "bytes */")
+                web_add_int(&text, length)
+                res.header("Content-Range", web_text(&text))
+                return
+        res.content_type = file.content_type
+        web_add(&res.body, str(file.bytes))
+
+# Answers a GET or HEAD whose body is res.parts, the whole of what etag names, as WebFiles.serve
+# answers for a file: Accept-Ranges and ETag; 412 for a failed If-Match, 304 for If-None-Match; one
+# byte range as 206 (when If-Range is absent or names etag), a range past the end as 416, several
+# ranges as the whole body.
+fn web_serve_parts(req: *WebRequest, res: *WebResponse, etag: str, content_type: str)
+    res.header("Accept-Ranges", "bytes")
+    res.header("ETag", etag)
+    var joined: [..]u8
+    defer joined.free()
+    let if_match = req.header_joined("If-Match", &joined)
+    if if_match.len > 0 and not web_etag_listed(if_match, etag)
+        res.status = 412
+        res.parts.clear()
+        return
+    let none_match = req.header_joined("If-None-Match", &joined)
+    if none_match.len > 0 and web_etag_listed(none_match, etag)
+        res.status = 304
+        res.parts.clear()
+        return
+    res.content_type = content_type
+    let range = req.header("Range")
+    let if_range = req.header("If-Range")
+    if range.len == 0 or req.method != "GET" or if_range.len > 0 and if_range != etag: return
+    let length = res.parts_len()
+    var first: i64 = 0
+    var last: i64 = 0
+    let r = web_parse_range(range, length, ref first, ref last)
+    if r == 0: return
+    var text: [..]u8
+    defer text.free()
+    web_add(&text, "bytes ")
+    if r == 1
+        res.status = 206
+        res.keep_parts(first, last + 1 - first)
+        web_add_int(&text, first)
+        text.push('-')
+        web_add_int(&text, last)
+    else
+        res.status = 416
+        res.content_type = ""
+        res.parts.clear()
+        text.push('*')
+    text.push('/')
+    web_add_int(&text, length)
+    res.header("Content-Range", web_text(&text))
+
+# Whether a list of entity tags (or *) holds etag, compared weakly.
+fn web_etag_listed(list: str, etag: str) -> bool
+    var i: i64 = 0
+    while i <= list.len
+        var end = i
+        while end < list.len and list[end] != ',': end += 1
+        var tag = web_trim(list[i..end])
+        i = end + 1
+        if tag == "*": return true
+        if tag.len > 2 and tag[0..2] == "W/": tag = tag[2..tag.len]
+        if tag == etag: return true
+    return false
+
+# One "bytes=" range against a length: 1 with first and last set, 2 when nothing of it is in the
+# file, 0 when the header is not one range to honour.
+fn web_parse_range(header: str, length: i64, ref first: i64, ref last: i64) -> int
+    if not web_starts(header, "bytes="): return 0
+    let spec = web_trim(header[6..header.len])
+    for i in 0..spec.len
+        if spec[i] == ',': return 0
+    var dash: i64 = 0
+    while dash < spec.len and spec[dash] != '-': dash += 1
+    if dash == spec.len: return 0
+    let a = web_trim(spec[0..dash])
+    let b = web_trim(spec[dash + 1..spec.len])
+    var x: i64 = -1
+    var y: i64 = -1
+    if a.len > 0 and not web_digits(a, ref x): return 0
+    if b.len > 0 and not web_digits(b, ref y): return 0
+    if x < 0 and y < 0: return 0
+    if x < 0
+        if y == 0: return 2
+        first = max(length - y, 0)
+        last = length - 1
+    else
+        if y >= 0 and y < x: return 0
+        if x >= length: return 2
+        first = x
+        last = y < 0 or y >= length ? length - 1 : y
+    if length == 0: return 2
+    return 1
+
+fn web_digits(s: str, ref value: i64) -> bool
+    if s.len == 0 or s.len > 18: return false
+    var v: i64 = 0
+    for i in 0..s.len
+        if s[i] < '0' or s[i] > '9': return false
+        v = v * 10 + (s[i] - '0')
+    value = v
+    return true
+
+# An HTTP date, "Wed, 04 Nov 2026 06:15:40 GMT", as Unix microseconds; none for other text.
+fn web_http_time(text: str) -> i64?
+    let t = parse_http_date(web_trim(text)) or return null
+    return t.us
+
+# The Content-Type for a file's name, from its extension as ASP.NET's static files map the common
+# ones; application/octet-stream for others.
+fn web_content_type(name: str) -> str
+    var dot = name.len - 1
+    while dot >= 0 and name[dot] != '.' and name[dot] != '/': dot -= 1
+    if dot < 0 or name[dot] != '.': return "application/octet-stream"
+    let e = name[dot + 1..name.len]
+    if web_same(e, "html") or web_same(e, "htm"): return "text/html; charset=utf-8"
+    if web_same(e, "css"): return "text/css; charset=utf-8"
+    if web_same(e, "js") or web_same(e, "mjs"): return "text/javascript; charset=utf-8"
+    if web_same(e, "json") or web_same(e, "map"): return "application/json; charset=utf-8"
+    if web_same(e, "txt") or web_same(e, "md"): return "text/plain; charset=utf-8"
+    if web_same(e, "csv"): return "text/csv; charset=utf-8"
+    if web_same(e, "xml"): return "application/xml; charset=utf-8"
+    if web_same(e, "svg"): return "image/svg+xml"
+    if web_same(e, "png"): return "image/png"
+    if web_same(e, "jpg") or web_same(e, "jpeg"): return "image/jpeg"
+    if web_same(e, "gif"): return "image/gif"
+    if web_same(e, "webp"): return "image/webp"
+    if web_same(e, "avif"): return "image/avif"
+    if web_same(e, "ico"): return "image/x-icon"
+    if web_same(e, "woff2"): return "font/woff2"
+    if web_same(e, "woff"): return "font/woff"
+    if web_same(e, "ttf"): return "font/ttf"
+    if web_same(e, "otf"): return "font/otf"
+    if web_same(e, "wasm"): return "application/wasm"
+    if web_same(e, "pdf"): return "application/pdf"
+    if web_same(e, "zip"): return "application/zip"
+    if web_same(e, "mp4"): return "video/mp4"
+    if web_same(e, "webm"): return "video/webm"
+    if web_same(e, "mp3"): return "audio/mpeg"
+    if web_same(e, "wav"): return "audio/wav"
+    if web_same(e, "ogg"): return "audio/ogg"
+    return "application/octet-stream"

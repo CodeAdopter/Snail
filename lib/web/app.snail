@@ -1,0 +1,362 @@
+# A web app as ASP.NET's minimal APIs write one: routes to handlers, files carried in the program,
+# background tasks, and the settings, logging and clean stop of lib/app's host. Handlers take a
+# Ctx[S]: the request, the answer, and the app's services S, which setup fills in once.
+#
+#     struct Shop
+#         items: [..]Item
+#
+#     fn setup(s: *Shop, cfg: *Config) -> bool
+#         return true
+#
+#     fn list_items(c: *Ctx[Shop])
+#         c.json(c.app.items)
+#
+#     fn add_item(c: *Ctx[Shop])
+#         let item = c.body[Item]() or return       # a 400 saying what was wrong is already sent
+#         c.app.items.push(item)
+#         c.status(201)
+#
+#     fn main()
+#         var app = web_app[Shop](setup)
+#         app.get("/items", list_items)
+#         app.post("/items", add_item)
+#         app.files("/", embed_dir("public"))
+#         app.run()
+#
+# Routes match ignoring case and one trailing slash. :name takes one segment of the path, as in
+# "/items/:id", and *name the rest of it, as in "/files/*path". A path that matches with another method is answered 405 with an Allow
+# header, HEAD runs a GET route, and a GET no route takes is looked for in the files.
+#
+# Handlers run on the server's worker threads, several at once: services they change need a
+# lock or atomics. The settings are those of app/config: port (8080), address (127.0.0.1),
+# threads, max-connections, max-body, shutdown-ms (5000), log, log-file, log-json, supervise.
+
+use base/json
+use base/log
+use app/config
+use app/host
+use web/server
+use web/files
+
+# The most :name and *name parts a route may have.
+const WebMaxParams = 8
+
+const WebJsonType = "application/json; charset=utf-8"
+const WebTextType = "text/plain; charset=utf-8"
+const WebHtmlType = "text/html; charset=utf-8"
+
+# Headers sent with every answer, the server's own errors included, unless the app changes
+# headers: a content security policy allowing only the app's own scripts, styles, pictures and
+# fonts, no framing, no MIME sniffing, no referrer, and no camera, microphone or location.
+const WebSecurityHeaders = "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nPermissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()\r\nCross-Origin-Opener-Policy: same-origin"
+
+struct WebParam
+    name: str
+    value: str
+
+struct WebRoute[S]
+    method: str
+    parts: [..]str      # the pattern's segments; :name and *name take the path's
+    handler: fn(*Ctx[S])
+
+# What a handler is given: the request, the answer it fills in, and the app's services. A
+# connection's requests reuse one Ctx, so a warm server allocates nothing for them.
+struct Ctx[S]
+    req: *WebRequest
+    res: *WebResponse
+    app: *S
+    params: [WebMaxParams]WebParam
+    param_count: int
+    reader: JsonReader
+    # Text made while answering, such as decoded query values: it lasts until the answer is sent.
+    held: [..]u8
+    spilled: [..][..]u8
+    work: [..]u8
+
+    fn begin(request: *WebRequest, response: *WebResponse, services: *S)
+        req = request
+        res = response
+        app = services
+        param_count = 0
+        held.clear()
+        for i in 0..spilled.len
+            spilled[i].free()
+        spilled.clear()
+        reader.free()
+
+    # The value of the route's :name, or "".
+    fn param(name: str) -> str
+        for i in 0..param_count
+            if params[i].name == name: return params[i].value
+        return ""
+
+    # The route's :name as a whole number, or none after answering 400.
+    fn param_int(name: str) -> i64?
+        let text = param(name)
+        let n = json_whole(text, -9223372036854775807 - 1, 9223372036854775807)
+        if n == null: error(400, "'{name}' must be a whole number")
+        return n
+
+    # The decoded value of the query's name, joined by commas when it repeats, or none when the
+    # query has no such name.
+    fn query(name: str) -> str?
+        if not req.query_value(name, &work): return null
+        return hold(web_text(&work))
+
+    # The first request header of that name, or "".
+    fn header(name: str) -> str
+        return req.header(name)
+
+    # The request's body read as JSON into a T, or none after answering 400 with what was wrong.
+    fn body[T]() -> T?
+        reader.text = req.body
+        let x = reader.read[T]()
+        if x == null
+            work.clear()
+            work += "the body is not the JSON wanted: "
+            work += reader.error
+            work += " at byte "
+            work += "{reader.error_at}"
+            error(400, web_text(&work))
+        return x
+
+    # Answers x as JSON.
+    fn json[T](x: T)
+        res.content_type = WebJsonType
+        res.body.clear()
+        write_json(&res.body, x)
+
+    fn text(s: str)
+        res.content_type = WebTextType
+        res.body.clear()
+        res.body += s
+
+    fn html(s: str)
+        res.content_type = WebHtmlType
+        res.body.clear()
+        res.body += s
+
+    fn status(code: int)
+        res.status = code
+
+    # Answers code with {"error": message}.
+    fn error(code: int, message: str)
+        res.status = code
+        res.content_type = WebJsonType
+        res.body.clear()
+        res.body += "{{\"error\":"
+        write_json_string(&res.body, message)
+        res.body.push('}')
+
+    # Sends the client to url: 302, or 301 when permanent.
+    fn redirect(url: str, permanent: bool = false)
+        res.status = permanent ? 301 : 302
+        res.header("Location", url)
+
+    # Adds a header to the answer.
+    fn set_header(name: str, value: str)
+        res.header(name, value)
+
+    # A copy of s that lasts until the answer is sent.
+    fn hold(s: str) -> str
+        if held.len + s.len > held.cap
+            if held.len > 0
+                spilled.push(held)
+                var fresh: [..]u8
+                held = fresh
+            held.reserve(max(s.len * 2, 4096))
+        let at = held.len
+        held += s
+        return str(held[at..held.len])
+
+    # Whether path fits the route's parts, which then fill params.
+    fn fits(parts: []str, path: str) -> bool
+        param_count = 0
+        var at: i64 = 0
+        for part in parts
+            if at < path.len and path[at] == '/': at += 1
+            if part[0] == '*'
+                return take_param(part[1..part.len], path[at..path.len])
+            if at >= path.len: return false
+            var end = at
+            while end < path.len and path[end] != '/': end += 1
+            let segment = path[at..end]
+            if part[0] == ':'
+                if segment.len == 0 or not take_param(part[1..part.len], segment): return false
+            elif not web_same(segment, part)
+                return false
+            at = end
+        return at == path.len or at == path.len - 1 and path[at] == '/'
+
+    fn take_param(name: str, value: str) -> bool
+        if param_count == WebMaxParams: return false
+        params[param_count] = WebParam(name: name, value: value)
+        param_count += 1
+        return true
+
+# An HTTP app: its services, routes, files and tasks, on lib/web's server and lib/app's host.
+struct WebApp[S]
+    services: S
+    host: Host
+    server: WebServer
+    setup: fn(*S, *Config) -> bool
+    routes: [..]WebRoute[S]
+    pages: WebFiles
+    tasks: [..]HostTask[S]
+    contexts: **Ctx[S]
+    # Sent with every answer: change it before run to loosen or add to the defaults.
+    headers: str = WebSecurityHeaders
+    # The Cache-Control of the files added after it is set: no-cache revalidates with the ETag.
+    cache_control: str = "no-cache"
+
+    fn get(pattern: str, handler: fn(*Ctx[S]))
+        route("GET", pattern, handler)
+
+    fn post(pattern: str, handler: fn(*Ctx[S]))
+        route("POST", pattern, handler)
+
+    fn put(pattern: str, handler: fn(*Ctx[S]))
+        route("PUT", pattern, handler)
+
+    fn delete(pattern: str, handler: fn(*Ctx[S]))
+        route("DELETE", pattern, handler)
+
+    fn patch(pattern: str, handler: fn(*Ctx[S]))
+        route("PATCH", pattern, handler)
+
+    fn route(method: str, pattern: str, handler: fn(*Ctx[S]))
+        var r = WebRoute[S](method: method, handler: handler)
+        var start: i64 = 0
+        for i in 0..pattern.len + 1
+            if i == pattern.len or pattern[i] == '/'
+                if i > start: r.parts.push(pattern[start..i])
+                start = i + 1
+        routes.push(r)
+
+    # Serves files under prefix: embed_dir("public") gives them. A path ending in / serves its
+    # index.html, and a path without an extension its .html file.
+    fn files(prefix: str, list: []EmbeddedFile)
+        for f in list
+            var path: [..]u8
+            path += prefix
+            if path.len == 0 or path[path.len - 1] != '/': path.push('/')
+            path += f.path
+            pages.add(str(path), f.data, web_content_type(f.path), cache_control)
+
+    # Runs task every ms milliseconds, on a thread of its own.
+    fn every(ms: i64, task: fn(*S))
+        tasks.push(HostTask[S](task: task, ms: ms))
+
+    # Runs task once, on a thread of its own; it returns when stopping() is true.
+    fn background(task: fn(*S))
+        tasks.push(HostTask[S](task: task, ms: 0))
+
+    # Sets up the services, then serves until the program is stopped, and stops the tasks. Exits
+    # with 1 when the settings, the setup or the address fail.
+    fn run()
+        var args = program_args()
+        if not host.start(args): exit(1)
+        let cfg = &host.config
+        server.address = cfg.text("address", "127.0.0.1")
+        server.port = cfg.int("port", 8080) as int
+        server.threads = cfg.int("threads", 0) as int
+        server.max_connections = cfg.int("max-connections", 10000) as int
+        server.max_body = cfg.int("max-body", 1048576)
+        if not start(): exit(1)
+        log_info("listening on http://{server.address}:{server.bound_port()}")
+        host.wait()
+        log_info("stopping")
+        stop(cfg.int("shutdown-ms", 5000))
+
+    # Sets up the services, then serves on server.address and server.port and starts the tasks:
+    # what run does once the settings are read, for a test or a program that hosts itself. False
+    # after logging why when the setup or the address fail.
+    fn start() -> bool
+        let make = setup
+        if not make(&services, &host.config)
+            log_error("the setup failed")
+            return false
+        server.base_headers = headers
+        server.handler = web_app_handle[S]
+        server.app = self
+        contexts = alloc[*Ctx[S]](server.max_connections)
+        if not server.start()
+            log_error(str(server.error))
+            return false
+        host.start_tasks(&services, tasks)
+        return true
+
+    # Stops serving, giving the requests in flight up to ms milliseconds, and waits for the tasks.
+    fn stop(ms: i64 = 5000)
+        request_stop()
+        server.drain(ms)
+        host.join_tasks()
+
+    # The Ctx of a connection's slot, made on its first request.
+    fn context(slot: int) -> *Ctx[S]
+        var c = contexts[slot]
+        if c == null
+            c = alloc[Ctx[S]](1)
+            contexts[slot] = c
+        return c
+
+    # Answers a GET for a file, or gives false when there is none at the path.
+    fn serve_file(c: *Ctx[S]) -> bool
+        let path = c.req.path
+        var file = pages.find(path)
+        if file == null and path.len > 0
+            c.work.clear()
+            c.work += path
+            if path[path.len - 1] == '/'
+                c.work += "index.html"
+            elif not has_extension(path)
+                c.work += ".html"
+            file = pages.find(web_text(&c.work))
+        if file == null: return false
+        pages.serve(c.req, c.res, file)
+        return true
+
+# A web app whose services setup fills in when run starts, after the settings are read.
+fn web_app[S](setup: fn(*S, *Config) -> bool) -> WebApp[S]
+    return WebApp[S](setup: setup)
+
+# The server's handler for a WebApp[S]: finds the route and runs it.
+fn web_app_handle[S](req: *WebRequest, res: *WebResponse)
+    let app = req.app as *WebApp[S]
+    let c = app.context(req.slot)
+    c.begin(req, res, &app.services)
+    web_app_answer(app, c)
+    log_debug("{req.method} {req.path} {res.status}")
+
+fn web_app_answer[S](app: *WebApp[S], c: *Ctx[S])
+    let method = c.req.method == "HEAD" ? "GET" : c.req.method
+    var other = false
+    for i in 0..app.routes.len
+        let r = &app.routes[i]
+        if not c.fits(r.parts, c.req.path): continue
+        if r.method == method
+            let handler = r.handler
+            handler(c)
+            return
+        other = true
+    if other
+        c.work.clear()
+        for i in 0..app.routes.len
+            let r = &app.routes[i]
+            if not c.fits(r.parts, c.req.path): continue
+            if c.work.len > 0: c.work += ", "
+            c.work += r.method
+            if r.method == "GET": c.work += ", HEAD"
+        c.res.status = 405
+        c.res.header("Allow", web_text(&c.work))
+        return
+    if method == "GET" and app.serve_file(c): return
+    c.res.status = 404
+
+# Whether the last segment of path has a dot.
+fn has_extension(path: str) -> bool
+    var i = path.len - 1
+    while i >= 0 and path[i] != '/'
+        if path[i] == '.': return true
+        i -= 1
+    return false

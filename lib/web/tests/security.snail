@@ -1,0 +1,207 @@
+# lib/web's server held to the rules its README states, over real sockets: requests a lenient
+# parser would let through are refused, limits answer with their statuses, and the protocol's
+# harder parts (100-continue, pipelining, lingering close) work. Each test starts a server on a
+# port the system picks and talks to it as a client would.
+
+use web/web
+use net/client
+
+const TestHeaders = "Content-Security-Policy: default-src 'self'\r\nX-Content-Type-Options: nosniff"
+
+private fn handle(req: *WebRequest, res: *WebResponse)
+    if req.too_large
+        res.status = 413
+        return
+    if req.path == "/health"
+        res.content_type = "text/plain"
+        web_add(&res.body, "ok")
+        return
+    if req.path == "/echo" and req.method == "POST"
+        res.content_type = "text/plain"
+        web_add(&res.body, req.body)
+        return
+    if req.path == "/path"
+        res.content_type = "text/plain"
+        web_add(&res.body, req.path)
+        return
+    if req.method != "GET" and req.method != "HEAD" and req.method != "POST"
+        res.status = 405
+        return
+    res.status = 404
+
+private fn test_server() -> WebServer
+    var s = WebServer(port: 0, threads: 2, handler: handle, base_headers: TestHeaders)
+    if not s.start(): panic("the test server did not start: {str(s.error)}")
+    return s
+
+# Sends data and gathers what comes back until the server closes or wait_ms pass in silence.
+private fn exchange(server: *WebServer, data: str, wait_ms: int) -> [..]u8
+    var reply: [..]u8
+    var c = net_connect("127.0.0.1", server.bound_port()) or panic("no connection")
+    c.timeout(wait_ms)
+    c.send(data)
+    c.read_all(&reply)
+    c.close()
+    return reply
+
+# The statuses of the answers in a reply, in order: each status line, wherever the body before it
+# ends.
+private fn statuses(reply: str) -> [..]int
+    var found: [..]int
+    var at: i64 = 0
+    while at + 12 <= reply.len
+        if reply[at..at + 9] == "HTTP/1.1 " and is_digit(reply[at + 9])
+            found.push(parse_int(reply[at + 9..at + 12]) as int)
+        at += 1
+    return found
+
+# Whether the reply is one answer with one of the statuses allowed.
+private fn refused(server: *WebServer, data: str, allowed: []int) -> bool
+    var reply = exchange(server, data, 3000)
+    let st = statuses(str(reply))
+    var ok = st.len == 1
+    if ok
+        ok = false
+        for a in allowed
+            if st[0] == a: ok = true
+    if not ok: print("statuses {st.len}: {str(reply)}")
+    reply.free()
+    return ok
+
+test "smuggling attempts are refused, and the smuggled request never answered"
+    var s = test_server()
+    defer s.stop()
+    assert(refused(&s, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /health HTTP/1.1\r\nHost: x\r\n\r\n", [400]))
+    assert(refused(&s, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 50\r\n\r\n12345", [400]))
+    assert(refused(&s, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n", [400]))
+    assert(refused(&s, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding : chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n", [400]))
+    assert(refused(&s, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n{{}\r\n0\r\n\r\n", [400]))
+
+test "malformed heads are refused"
+    var s = test_server()
+    defer s.stop()
+    assert(refused(&s, "GET /health HTTP/1.1\nHost: x\n\n", [400]))
+    assert(refused(&s, "GET /health HTTP/1.1\r\nHost: x\r\nX-A: 1\r\n  2\r\n\r\n", [400]))
+    var nul: [..]u8
+    nul += "GET /health HTTP/1.1\r\nHost: x\r\nX-A: a"
+    nul.push(0)
+    nul += "b\r\n\r\n"
+    assert(refused(&s, str(nul), [400]))
+    nul.free()
+    assert(refused(&s, "GET /health HTTP/1.1\r\n\r\n", [400]))
+    assert(refused(&s, "GET /health HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", [400]))
+    assert(refused(&s, "GET /health HTTP/1.7\r\nHost: x\r\n\r\n", [505]))
+    assert(refused(&s, "POST /echo HTTP/1.1\r\nHost: x\r\n\r\n", [411]))
+
+test "limits answer with their statuses"
+    var s = test_server()
+    defer s.stop()
+    var long: [..]u8
+    long += "GET /health?q="
+    for i in 0..9000
+        long.push('a')
+    long += " HTTP/1.1\r\nHost: x\r\n\r\n"
+    assert(refused(&s, str(long), [414]))
+    long.clear()
+    long += "GET /health HTTP/1.1\r\nHost: x\r\nX-A: "
+    for i in 0..40000
+        long.push('b')
+    long += "\r\n\r\n"
+    assert(refused(&s, str(long), [431]))
+    long.clear()
+    long += "GET /health HTTP/1.1\r\nHost: x\r\n"
+    for i in 0..101
+        long += "X-{i}: 1\r\n"
+    long += "\r\n"
+    assert(refused(&s, str(long), [431]))
+    long.clear()
+    long += "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5000000\r\n\r\n"
+    for i in 0..100000
+        long.push('x')
+    assert(refused(&s, str(long), [413]))
+    long.free()
+
+test "paths lose their dot segments before the handler sees them"
+    var s = test_server()
+    defer s.stop()
+    for (sent, seen) in [("/a/../path", "/path"), ("/x/./../path", "/path"), ("/../../path", "/path"), ("/%2e%2e/path", "/path")]
+        var reply = exchange(&s, "GET {sent} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 3000)
+        let text = str(reply)
+        assert(ends_with(text, "\r\n\r\n{seen}"))
+        reply.free()
+
+test "answers carry the base headers, protocol errors too, and no software banner"
+    var s = test_server()
+    defer s.stop()
+    var reply = exchange(&s, "GET /health HTTP/1.1\r\n\r\n", 3000)
+    let text = str(reply)
+    assert(contains_text(text, "Content-Security-Policy: default-src 'self'"))
+    assert(not contains_text(text, "Server:") and not contains_text(text, "X-Powered-By"))
+    reply.free()
+
+test "Expect: 100-continue gets 100, then the answer"
+    var s = test_server()
+    defer s.stop()
+    var c = net_connect("127.0.0.1", s.bound_port()) or panic("no connection")
+    c.timeout(3000)
+    c.send("POST /echo HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 5\r\nConnection: close\r\n\r\n")
+    var first: [256]u8
+    let n = c.recv(first)
+    assert(n > 0 and starts_with(str(first[0..n]), "HTTP/1.1 100 Continue"))
+    c.send("hello")
+    var reply: [..]u8
+    c.read_all(&reply)
+    assert(contains_text(str(reply), "200 OK") and ends_with(str(reply), "hello"))
+    reply.free()
+    c.close()
+
+test "100 pipelined requests are answered, in order"
+    var s = test_server()
+    defer s.stop()
+    var requests: [..]u8
+    for i in 0..99
+        requests += "GET /health HTTP/1.1\r\nHost: x\r\n\r\n"
+    requests += "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    var reply = exchange(&s, str(requests), 5000)
+    let st = statuses(str(reply))
+    assert(st.len == 100)
+    for x in st
+        assert(x == 200)
+    reply.free()
+    requests.free()
+
+test "many idle connections do not keep anyone else waiting"
+    var s = test_server()
+    defer s.stop()
+    var idle: [..]NetStream
+    for i in 0..300
+        let c = net_connect("127.0.0.1", s.bound_port()) or break
+        idle.push(c)
+    let start = now_ms()
+    var reply = exchange(&s, "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 3000)
+    assert(starts_with(str(reply), "HTTP/1.1 200") and now_ms() - start < 2000.0)
+    reply.free()
+    for i in 0..idle.len
+        idle[i].close()
+    idle.free()
+
+fuzz "the request head reads any bytes"
+    var req: WebRequest
+    var p: WebParse
+    let text = str(data)
+    var end: i64 = 0
+    while end + 3 < text.len and text[end..end + 4] != "\r\n\r\n"
+        end += 1
+    p.head_end = min(end + 4, text.len)
+    let status = web_parse_head(text, &req, &p, 8192, 1048576)
+    assert(status == 0 or status == 400 or status == 411 or status == 414 or status == 431 or status == 505)
+    req.path_buffer.free()
+
+fuzz "chunked bodies undo any bytes"
+    var buffer: [..]u8
+    buffer += str(data)
+    var p: WebParse
+    let r = web_unchunk(&buffer, 0, buffer.len, &p, 65536)
+    assert(r == WebParseMore or r == WebParseDone or r == WebParseBad)
+    if r == WebParseDone and p.body_len >= 0: assert(p.body_len <= buffer.len)
+    buffer.free()

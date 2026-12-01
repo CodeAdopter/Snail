@@ -321,6 +321,66 @@ fn main()
 the: 3, words: 5
 ```
 
+## Web apps and services
+
+`libs = ["web"]` mounts `lib/web` with `lib/app` and `lib/net` (`snailc init --web` writes it all).
+A `WebApp[S]` routes requests to handlers given a `*Ctx[S]`; `S` holds the app's services, which
+`setup` fills in once, after the settings are read from flags, `NAME_KEY` environment variables
+and `app.toml`. `snailc api web app` lists the rest; `docs/web.md` explains it.
+
+```snail
+use web
+
+struct Item
+    name: str
+    price: f64
+
+struct Shop
+    items: [..]Item
+    lock: int
+
+fn setup(s: *Shop, cfg: *Config) -> bool
+    s.items.push(Item(name: "tea", price: cfg.int("tea-price", 3) as f64))
+    return true
+
+fn list_items(c: *Ctx[Shop])
+    lock(&c.app.lock)
+    defer unlock(&c.app.lock)
+    c.json(c.app.items)
+
+fn add_item(c: *Ctx[Shop])
+    let item = c.body[Item]() or return         # bad JSON was already answered 400
+    lock(&c.app.lock)
+    defer unlock(&c.app.lock)
+    c.app.items.push(Item(name: own_text(item.name), price: item.price))
+    c.status(201)
+
+fn get_item(c: *Ctx[Shop])
+    let i = c.param_int("id") or return         # not a number: answered 400
+    lock(&c.app.lock)
+    defer unlock(&c.app.lock)
+    if i < 0 or i >= c.app.items.len
+        c.error(404, "no item {i}")             # {"error":"no item 7"}
+        return
+    c.json(c.app.items[i])
+
+fn main()
+    var app = web_app[Shop](setup)
+    app.get("/items", list_items)
+    app.get("/items/:id", get_item)
+    app.post("/items", add_item)
+    app.run()                                   # port 8080; --port 9000, Ctrl+C stops it
+```
+
+- Route parameters are `:id` (one segment) and `*rest`, never `{id}`, which a string interpolates.
+- Handlers run on several threads at once: what they change in `c.app` needs a lock or atomics.
+- Text from the request (`c.body` strings, `c.param`, `c.query`) lasts until the handler returns;
+  copy what the services keep with `own_text`, not `keep`, whose arena is not thread-safe.
+- `c.query("q")` is a `str?`; `c.text(s)`, `c.html(s)`, `c.error(code, msg)`, `c.redirect(url)`.
+- `app.files("/", embed_dir("public"))` serves a folder carried inside the program.
+- `app.every(ms, task)` and `app.background(task)` run a `fn(*S)` on threads of their own.
+- `service_app[S](setup)` is the same host without HTTP; `TcpServer` (`use net`) serves TCP.
+
 ## Reading errors
 
 An error names the Snail file, line and column, shows the line, and usually says what to write

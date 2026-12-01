@@ -1,0 +1,547 @@
+# An HTTP/1.1 server on lib/net's completion port: one worker thread per core takes whatever
+# finished next, so a connection costs a slot and its buffers, never a thread. Each connection is a
+# state machine: reading a head, then a body, answering through the handler, sending, and lingering
+# after an answer to a request it would not read. A timer thread stops connections past Kestrel's
+# deadlines and keeps the Date header's text current.
+
+use net/os
+use base/time
+use web/http
+
+const WebOpAccept = 1
+const WebOpConn = 2
+const WebStopKey: u64 = 1
+const WebAccepts = 32
+const WebInfinite = -1
+const WebBufferStart = 16384
+const WebPipelined = 16
+# A streamed body is read from its files and sent this much at a time.
+const WebChunk: i64 = 262144
+
+const WebFree = 0
+const WebIdle = 1
+const WebHead = 2
+const WebBody = 3
+const WebSending = 4
+const WebLinger = 5
+
+# After answering a request it will not read, a connection keeps reading and dropping what the
+# client still sends, for at most this long and this much, before it closes. Closing with unread
+# data would reset the connection, and a reset can destroy the answer before the client reads it.
+const WebLingerMs = 5000
+const WebLingerMost: i64 = 16777216
+
+# A connection, in a slot of the server's table. Slots are never freed while the server runs, so the
+# timer thread can always look at one; guard keeps it from stopping a socket a worker is changing.
+struct WebConn
+    server: *WebServer
+    index: int
+    guard: int
+    socket: u64
+    io: *void
+    phase: int
+    closing: bool
+    deadline: i64
+    inbuf: [..]u8
+    in_len: i64
+    scan: i64
+    out: [..]u8
+    out_sent: i64
+    close_after: bool
+    sending_continue: bool
+    continued: bool
+    pipelined: int
+    parse: WebParse
+    req: WebRequest
+    res: WebResponse
+    remote: [64]u8
+    remote_len: int
+    loopback: bool
+    lingered: i64
+    # Sending res.parts after the head: which part, and how much of it is read.
+    streaming: bool
+    part: i64
+    part_done: i64
+
+    # ---- Posting work, which only happens while the socket is still open ----
+
+    fn post_recv()
+        if in_len == inbuf.len
+            let room = server.max_head + server.max_body + 65536
+            if inbuf.len >= room
+                send_error(400)
+                return
+            inbuf.resize(min(inbuf.len * 2, room))
+        lock(&guard)
+        let ok = not closing and sn_net_recv(socket, &inbuf[in_len], inbuf.len - in_len, io) != 0
+        unlock(&guard)
+        if not ok: finish()
+
+    fn post_send()
+        lock(&guard)
+        let ok = not closing and sn_net_send(socket, &out[out_sent], out.len - out_sent, io) != 0
+        unlock(&guard)
+        if not ok: finish()
+
+    fn set_deadline(ms: i64)
+        atomic_store(&deadline, web_clock() + ms)
+
+    # ---- Completions ----
+
+    fn done(ok: bool, bytes: i64)
+        if not ok or closing
+            finish()
+            return
+        if phase == WebLinger
+            lingered += bytes
+            if bytes == 0 or lingered > WebLingerMost
+                finish()
+                return
+            in_len = 0
+            post_recv()
+            return
+        if phase == WebSending
+            out_sent += bytes
+            if out_sent < out.len
+                set_deadline(server.send_ms)
+                post_send()
+                return
+            out.clear()
+            out_sent = 0
+            if streaming
+                let more = fill()
+                if more < 0
+                    finish()
+                    return
+                if more > 0
+                    set_deadline(server.send_ms)
+                    post_send()
+                    return
+            if sending_continue
+                sending_continue = false
+                continued = true
+                phase = WebBody
+                set_deadline(server.body_ms)
+                post_recv()
+                return
+            if close_after
+                linger()
+                return
+            if inbuf.len > 65536 and in_len <= WebBufferStart
+                inbuf.free()
+                inbuf.resize(WebBufferStart)
+            phase = WebIdle
+            pipelined = 0
+            set_deadline(server.keep_alive_ms)
+            if in_len > 0: process()
+            else: post_recv()
+            return
+        if bytes == 0
+            finish()
+            return
+        in_len += bytes
+        process()
+
+    # Handles every whole request in the buffer, then sends their answers or reads more.
+    fn process()
+        loop
+            if phase == WebIdle or phase == WebHead
+                if in_len > 0 and phase == WebIdle
+                    phase = WebHead
+                    set_deadline(server.head_ms)
+                let text = str(inbuf[0..in_len])
+                var at = max(scan - 3, 0)
+                var found: i64 = -1
+                var bare = false
+                while at < in_len
+                    if text[at] == '\n' and (at == 0 or text[at - 1] != '\r')
+                        bare = true
+                        break
+                    if at + 3 < in_len and text[at] == '\r' and text[at + 1] == '\n' and text[at + 2] == '\r' and text[at + 3] == '\n'
+                        found = at
+                        break
+                    at += 1
+                if bare
+                    send_error(400)
+                    return
+                if found < 0
+                    scan = in_len
+                    var line_end: i64 = 0
+                    while line_end < in_len and text[line_end] != '\n': line_end += 1
+                    if line_end == in_len and in_len > server.max_line + 1
+                        send_error(414)
+                        return
+                    if in_len > server.max_head
+                        send_error(line_end > server.max_line + 1 ? 414 : 431)
+                        return
+                    if in_len == 0: phase = WebIdle
+                    break
+                scan = 0
+                parse = WebParse(head_end: found + 4)
+                if found + 4 > server.max_head + 4
+                    send_error(431)
+                    return
+                req.header_count = 0
+                let status = web_parse_head(text, &req, &parse, server.max_line, server.max_body)
+                if status != 0
+                    send_error(status)
+                    return
+                continued = false
+                phase = WebBody
+                if not parse.chunked and parse.body_len > 0 and not req.too_large
+                    set_deadline(server.body_ms)
+            if phase == WebBody
+                var request_end: i64 = 0
+                if req.too_large
+                    request_end = in_len
+                    req.body = ""
+                elif parse.chunked
+                    let r = web_unchunk(&inbuf, parse.head_end, in_len - parse.head_end, &parse, server.max_body)
+                    if r == WebParseBad
+                        send_error(400)
+                        return
+                    if r == WebParseMore
+                        if wait_for_body(): return
+                        continue
+                    if parse.body_len < 0
+                        req.too_large = true
+                        req.body = ""
+                        request_end = in_len
+                    else
+                        req.body = str(inbuf[parse.head_end..parse.head_end + parse.body_len])
+                        request_end = parse.chunks_end
+                else
+                    if in_len < parse.head_end + parse.body_len
+                        if wait_for_body(): return
+                        continue
+                    req.body = str(inbuf[parse.head_end..parse.head_end + parse.body_len])
+                    request_end = parse.head_end + parse.body_len
+                answer()
+                # The request's bytes go; whatever came after it is the next request.
+                let rest = in_len - request_end
+                if close_after or rest <= 0
+                    in_len = 0
+                else
+                    web_move(&inbuf[0], &inbuf[request_end], rest as u64)
+                    in_len = rest
+                phase = WebIdle
+                pipelined += 1
+                # A streamed answer goes out before the next is written after it.
+                if close_after or in_len == 0 or pipelined >= WebPipelined or streaming: break
+                continue
+            break
+        if out.len > 0
+            phase = WebSending
+            set_deadline(server.send_ms)
+            post_send()
+        else
+            post_recv()
+
+    # More of the body is needed: asks for it with 100 Continue when the client waits for that.
+    # True when work was posted.
+    fn wait_for_body() -> bool
+        if parse.expect_continue and not continued and out.len == 0
+            sending_continue = true
+            phase = WebSending
+            web_add(&out, "HTTP/1.1 100 Continue\r\n\r\n")
+            set_deadline(server.send_ms)
+            post_send()
+            return true
+        if in_len == inbuf.len and inbuf.len >= server.max_head + server.max_body + 65536
+            send_error(413)
+            return true
+        set_deadline(server.body_ms)
+        post_recv()
+        return true
+
+    fn answer()
+        req.remote = str(remote[0..remote_len])
+        req.loopback = loopback
+        req.app = server.app
+        req.slot = index
+        res.reset()
+        let handler = server.handler
+        handler(&req, &res)
+        if req.method == "HEAD": res.no_body = true
+        close_after = parse.close or res.close or req.too_large or atomic_load(&server.draining) != 0
+        web_write_response(&out, &res, server.date(), server.base_headers, close_after)
+        streaming = res.streams()
+        part = 0
+        part_done = 0
+        atomic_add(&server.requests, 1)
+
+    # Reads the next piece of a streamed body into out: 1 when it did, 0 when the body is all sent,
+    # -1 when a file could not be read (the connection then closes, short of its Content-Length).
+    fn fill() -> int
+        while part < res.parts.len
+            let p = &res.parts[part]
+            if part_done == p.len
+                part += 1
+                part_done = 0
+                continue
+            let n = min(p.len - part_done, WebChunk)
+            out.resize(n)
+            if sn_net_read_at(p.file, p.at + part_done, &out[0], n) != n: return -1
+            part_done += n
+            return 1
+        streaming = false
+        out.free()
+        return 0
+
+    # Answers a request the server could not read, then closes.
+    fn send_error(status: int)
+        res.reset()
+        res.status = status
+        close_after = true
+        streaming = false
+        web_write_response(&out, &res, server.date(), server.base_headers, true)
+        in_len = 0
+        phase = WebSending
+        set_deadline(server.send_ms)
+        post_send()
+
+    # Ends the sending side once the answer is out, then drops what the client still sends until it
+    # hangs up, or for WebLingerMs or WebLingerMost bytes at most, then closes.
+    fn linger()
+        lock(&guard)
+        let ok = not closing
+        if ok: sn_net_shutdown_send(socket)
+        unlock(&guard)
+        if not ok
+            finish()
+            return
+        phase = WebLinger
+        lingered = 0
+        in_len = 0
+        set_deadline(WebLingerMs)
+        post_recv()
+
+    # Closes the socket and gives the slot back. Called when nothing is pending on it.
+    fn finish()
+        lock(&guard)
+        closing = true
+        let s = socket
+        socket = NetNoSocket
+        atomic_store(&deadline, 0)
+        unlock(&guard)
+        sn_net_close(s)
+        phase = WebFree
+        if streaming: out.free()
+        streaming = false
+        in_len = 0
+        out.clear()
+        out_sent = 0
+        if inbuf.len > 65536: inbuf.free()
+        server.give_slot(index)
+
+# An HTTP/1.1 server on an I/O completion port: one worker thread per core takes whatever finished
+# next, so a connection costs a slot and its buffers, never a thread. Requests are answered by
+# handler on the worker that read them.
+struct WebServer
+    address: str = "127.0.0.1"
+    port: int = 8090
+    threads: int
+    max_connections: int = 10000
+    max_body: i64 = 1048576
+    max_line: int = 8192
+    max_head: int = 32768
+    keep_alive_ms: i64 = 130000
+    head_ms: i64 = 30000
+    body_ms: i64 = 30000
+    send_ms: i64 = 60000
+    handler: fn(*WebRequest, *WebResponse)
+    app: *void
+    # Header lines put on every response, the server's own error answers included.
+    base_headers: str
+    listener: u64
+    port_handle: *void
+    slots: *WebConn
+    free_list: *int
+    free_count: int
+    free_lock: int
+    accepts: [..]*void
+    workers: [..]u64
+    timer: u64
+    stopping: int
+    draining: int       # set by drain: no more connections, and each closes after its answer
+    dates: [2][32]u8
+    date_index: int
+    requests: i64
+    error: [..]u8
+
+    # Starts listening and serving. False, with error set, when the address cannot be had.
+    fn start() -> bool
+        error.clear()
+        if sn_net_start() == 0
+            web_add(&error, "the system's sockets did not start")
+            return false
+        listener = sn_net_listen(address.ptr, address.len as int, port, 512)
+        if listener == NetNoSocket
+            web_add(&error, "cannot listen on ")
+            web_add(&error, address)
+            error.push(':')
+            web_add_int(&error, port)
+            web_add(&error, " (error ")
+            web_add_int(&error, sn_net_last_error())
+            error.push(')')
+            return false
+        port_handle = sn_net_port_new()
+        sn_net_port_add(port_handle, listener, 0)
+        slots = alloc[WebConn](max_connections)
+        free_list = alloc[int](max_connections)
+        for i in 0..max_connections
+            let c = &slots[i]
+            c.server = self
+            c.index = i
+            c.socket = NetNoSocket
+            c.io = sn_net_io_new(c, WebOpConn)
+            free_list[i] = max_connections - 1 - i
+        free_count = max_connections
+        refresh_date()
+        for i in 0..WebAccepts
+            let io = sn_net_io_new(self, WebOpAccept)
+            accepts.push(io)
+            sn_net_accept(port_handle, listener, io)
+        let n = threads > 0 ? threads : cpu_count()
+        for i in 0..n: workers.push(spawn(web_worker, self))
+        timer = spawn(web_timer, self)
+        return true
+
+    # Stops gracefully, as Kestrel does: stops accepting, closes connections waiting for a request,
+    # and gives those reading or answering one up to ms milliseconds to finish, then stops.
+    fn drain(ms: i64)
+        atomic_store(&draining, 1)
+        if listener != NetNoSocket
+            sn_net_close(listener)
+            listener = NetNoSocket
+        let end = web_clock() + ms
+        loop
+            var busy = 0
+            for i in 0..max_connections
+                let c = &slots[i]
+                lock(&c.guard)
+                if c.socket != NetNoSocket and not c.closing
+                    if atomic_load(&c.phase) == WebIdle
+                        c.closing = true
+                        sn_net_stop(c.socket)
+                    else
+                        busy += 1
+                unlock(&c.guard)
+            if busy == 0 or web_clock() >= end: break
+            sleep_ms(10)
+        stop()
+
+    # Stops accepting, closes every connection and waits for the threads.
+    fn stop()
+        atomic_store(&stopping, 1)
+        if listener != NetNoSocket
+            sn_net_close(listener)
+            listener = NetNoSocket
+        for i in 0..max_connections
+            let c = &slots[i]
+            lock(&c.guard)
+            if c.socket != NetNoSocket and not c.closing
+                c.closing = true
+                sn_net_stop(c.socket)
+            unlock(&c.guard)
+        join(timer)
+        for i in 0..workers.len: sn_net_wake(port_handle, WebStopKey)
+        for w in workers: join(w)
+        workers.clear()
+
+    fn take_slot() -> int
+        lock(&free_lock)
+        var slot = -1
+        if free_count > 0
+            free_count -= 1
+            slot = free_list[free_count]
+        unlock(&free_lock)
+        return slot
+
+    fn give_slot(slot: int)
+        lock(&free_lock)
+        free_list[free_count] = slot
+        free_count += 1
+        unlock(&free_lock)
+
+    fn accepted(io: *void, ok: bool)
+        let s = sn_net_io_accepted(io)
+        let open = atomic_load(&stopping) == 0 and atomic_load(&draining) == 0
+        if ok and open and sn_net_accepted(listener, s) != 0
+            let slot = take_slot()
+            if slot < 0
+                sn_net_abort(s)
+            else
+                let c = &slots[slot]
+                c.socket = s
+                c.closing = false
+                c.phase = WebIdle
+                c.in_len = 0
+                c.scan = 0
+                c.close_after = false
+                c.pipelined = 0
+                var loop_back = 0
+                c.remote_len = sn_net_peer(s, &c.remote[0], 64, &loop_back)
+                c.loopback = loop_back != 0
+                if c.inbuf.len == 0: c.inbuf.resize(WebBufferStart)
+                if sn_net_port_add(port_handle, s, 2) == 0
+                    c.finish()
+                else
+                    c.set_deadline(keep_alive_ms)
+                    c.post_recv()
+        else
+            sn_net_close(s)
+        if atomic_load(&stopping) == 0 and atomic_load(&draining) == 0: sn_net_accept(port_handle, listener, io)
+
+    # The Date header's text for this second.
+    fn date() -> str
+        let i = atomic_load(&date_index) & 1
+        return str(dates[i][0..29])
+
+    fn refresh_date()
+        let text = now().http_date()
+        let next = (atomic_load(&date_index) + 1) & 1
+        copy(&dates[next][0], text.ptr, min(text.len, 32))
+        atomic_store(&date_index, next)
+
+    # The port the server listens on: port, or the one the system chose for port 0.
+    fn bound_port() -> int
+        return sn_net_local_port(listener)
+
+fn web_clock() -> i64
+    return now_ms() as i64
+
+fn web_worker(s: *WebServer)
+    loop
+        var key: u64 = 0
+        var bytes: i64 = 0
+        var io: *void = null
+        let r = sn_net_wait(s.port_handle, WebInfinite, &key, &bytes, &io)
+        if not io
+            if key == WebStopKey: return
+            continue
+        if sn_net_io_op(io) == WebOpAccept
+            s.accepted(io, r == 1)
+        else
+            let c = sn_net_io_owner(io) as *WebConn
+            c.done(r == 1, bytes)
+
+# Every quarter second: stops connections past their deadline, and keeps the Date text current.
+fn web_timer(s: *WebServer)
+    var last_second: i64 = 0
+    while atomic_load(&s.stopping) == 0
+        sleep_ms(250)
+        let second = now().unix()
+        let clock = web_clock()
+        if second != last_second
+            s.refresh_date()
+            last_second = second
+        for i in 0..s.max_connections
+            let c = &s.slots[i]
+            let d = atomic_load(&c.deadline)
+            if d == 0 or clock < d: continue
+            lock(&c.guard)
+            if c.socket != NetNoSocket and not c.closing and atomic_load(&c.deadline) != 0 and clock >= atomic_load(&c.deadline)
+                c.closing = true
+                sn_net_stop(c.socket)
+            unlock(&c.guard)

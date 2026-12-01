@@ -1,0 +1,61 @@
+
+const WebLimitProbe = 16
+const WebLimitKey = 72
+
+struct WebLimitEntry
+    hash: u64
+    start: i64
+    count: int
+    key_len: int
+    key: [WebLimitKey]u8
+
+# A fixed-window rate limiter by partition: each key gets limit requests per window, the window
+# starting at its first request. Unlike a dictionary that grows with every key it sees, its table
+# has a fixed size: a key that finds no room takes the slot of the stalest window nearby, so a flood
+# of made-up keys costs memory once and never denies anyone else.
+struct WebLimiter
+    limit: int
+    window_ms: i64
+    size: int = 262144
+    slots: *WebLimitEntry
+    guard: int
+
+    # Counts a request against key. False when the key is over its limit for this window.
+    fn take(key: str) -> bool
+        lock(&guard)
+        if not slots: slots = alloc[WebLimitEntry](size)
+        let now = now_ms() as i64
+        let k = key.len > WebLimitKey ? key[0..WebLimitKey] : key
+        let h = web_limit_hash(key)
+        var at = (h % size as u64) as int
+        var pick = -1
+        var stalest: i64 = 0x7FFFFFFFFFFFFFFF
+        for i in 0..WebLimitProbe
+            let s = &slots[(at + i) % size]
+            if s.key_len > 0 and s.hash == h and str(s.key[0..s.key_len]) == k
+                pick = (at + i) % size
+                break
+            let start = s.key_len == 0 or now - s.start >= window_ms ? -1 : s.start
+            if start < stalest
+                stalest = start
+                pick = (at + i) % size
+        let s = &slots[pick]
+        if s.key_len == 0 or s.hash != h or str(s.key[0..s.key_len]) != k or now - s.start >= window_ms
+            s.hash = h
+            s.start = now
+            s.count = 0
+            s.key_len = k.len as int
+            copy(&s.key[0], k.ptr, k.len)
+        let ok = s.count < limit
+        if ok: s.count += 1
+        unlock(&guard)
+        return ok
+
+    # What ASP.NET's fixed-window limiter puts in Retry-After: the whole window, in seconds.
+    fn retry_after() -> i64
+        return (window_ms + 999) / 1000
+
+fn web_limit_hash(key: str) -> u64
+    var h: u64 = 0xCBF29CE484222325
+    for i in 0..key.len: h = (h ^ key[i]) * 0x100000001B3
+    return h ^ h >> 29
