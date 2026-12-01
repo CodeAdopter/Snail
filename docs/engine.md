@@ -143,7 +143,12 @@ game reaches the same moments under the new code.
   no alpha in the target and light keeps about two decimal digits, enough for a finish that dithers.
 - `renderer.bloom_levels`, `bloom_threshold` and `bloom_spread` make a bloom chain: the light past
   the threshold halved in size level by level, then read back up through a tent, each wider blur
-  `bloom_spread` times the last (`render/bloom`). `bloom_weight` is what its weights sum to.
+  `bloom_spread` times the last (`render/bloom`). `bloom_weight` is what its weights sum to. A NaN
+  or an infinity in the scene goes into the chain as black, so a shader that breaks one pixel spoils
+  only that pixel, not a square of it as wide as the deepest level reaches.
+- Three's vertex shaders bend normals by the instance's matrix (`three_instance_normal`). An axis
+  scaled to nothing, as a thing growing from nothing has for a frame, takes the cofactors' normal,
+  so a box flattened to no height still faces up.
 - `renderer.set_finish(fragment, block, bytes)` puts a game's own last pass in the tonemap's place,
   reading the scene at t0, the bloom at t1 and its block at b1, so grading and tonemap are one read
   of the scene.

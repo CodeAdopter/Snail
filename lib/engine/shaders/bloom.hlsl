@@ -23,6 +23,17 @@ float3 bloom_read(float2 uv)
     return source.SampleLevel(source_sampler, uv, 0.0).rgb;
 }
 
+// The scene at uv, a NaN or an infinity in it read as black. A shader that normalizes a zero vector
+// or divides by nothing writes one to a pixel, and each level of the chain mixes in its neighbours,
+// so that one pixel would come out of the chain as a black square as wide as the deepest level
+// reaches, flickering wherever it lands. The test reads the bits, which no optimizer assumes away.
+float3 bloom_scene(float2 uv)
+{
+    float3 c = bloom_read(uv);
+    uint3 e = asuint(c) & 0x7f800000u;
+    return any(e == 0x7f800000u) ? float3(0.0, 0.0, 0.0) : c;
+}
+
 // What of a colour is past the threshold, kept in its hue: none of a colour whose brightest channel
 // is at or under it, more the further over it goes.
 float3 bloom_bright(float3 c)
@@ -37,11 +48,11 @@ float3 bloom_bright(float3 c)
 float4 bloom_first_ps(FullscreenOut i) : SV_Target0
 {
     float2 t = bloom.xy;
-    float3 c = bloom_bright(bloom_read(i.uv)) * 4.0;
-    c += bloom_bright(bloom_read(i.uv + float2(-t.x, -t.y)));
-    c += bloom_bright(bloom_read(i.uv + float2(t.x, -t.y)));
-    c += bloom_bright(bloom_read(i.uv + float2(-t.x, t.y)));
-    c += bloom_bright(bloom_read(i.uv + float2(t.x, t.y)));
+    float3 c = bloom_bright(bloom_scene(i.uv)) * 4.0;
+    c += bloom_bright(bloom_scene(i.uv + float2(-t.x, -t.y)));
+    c += bloom_bright(bloom_scene(i.uv + float2(t.x, -t.y)));
+    c += bloom_bright(bloom_scene(i.uv + float2(-t.x, t.y)));
+    c += bloom_bright(bloom_scene(i.uv + float2(t.x, t.y)));
     return float4(c * 0.125, 1.0);
 }
 

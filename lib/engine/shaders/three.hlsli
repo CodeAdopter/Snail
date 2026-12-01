@@ -89,13 +89,23 @@ float4 three_shadow_coord(int k, float3 world, float3 n)
 
 // The normal an instance's matrix gives, as three bends normals for an InstancedMesh, each axis
 // divided by its squared length, then turned, which undoes a scale without a full inverse.
+// An axis scaled to nothing, as a thing growing from nothing has for a frame, has no inverse, and
+// dividing by its length would make the normal NaN, which bloom spreads into a black square. The
+// normal is then the cofactors' instead, which keep a flattened top facing as it will an instant
+// later, and straight up when two axes are gone and nothing of it shows.
 float3 three_instance_normal(float3 n, float4 model0, float4 model1, float4 model2)
 {
     float3 m0 = model0.xyz;
     float3 m1 = model1.xyz;
     float3 m2 = model2.xyz;
-    float3 k = n / float3(dot(m0, m0), dot(m1, m1), dot(m2, m2));
-    return m0 * k.x + m1 * k.y + m2 * k.z;
+    float3 len2 = float3(dot(m0, m0), dot(m1, m1), dot(m2, m2));
+    if (min(len2.x, min(len2.y, len2.z)) > 1.0e-30)
+    {
+        float3 k = n / len2;
+        return m0 * k.x + m1 * k.y + m2 * k.z;
+    }
+    float3 c = cross(m1, m2) * n.x + cross(m2, m0) * n.y + cross(m0, m1) * n.z;
+    return dot(c, c) > 1.0e-30 ? c : float3(0.0, 1.0, 0.0);
 }
 
 // The vertex shader of three's built in materials over the engine's Vertex, colours as written,

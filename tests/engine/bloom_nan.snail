@@ -1,0 +1,68 @@
+use engine/mesh/shapes
+use engine/render/renderer
+
+# A shader that writes NaN to a pixel, as one normalizing a zero vector does, must spoil only that
+# pixel: the bloom chain reads it as black, where each level mixing in its neighbours would spread it
+# into a black square. And a box flattened to no height, as a thing growing from nothing is for a
+# frame, must still get a normal from three_instance_normal.
+
+private var magenta = 0
+private var green_left = 0
+private var green_right = 0
+
+# The finish (shaders/bloom_check.hlsl) paints a NaN in the scene green, and one in the bloom magenta.
+private fn count_colours(p: *u8, w: int, h: int)
+    for y in 0..h
+        for x in 0..w
+            let q = p + (y * w + x) * 4
+            if q[0] > 200 and q[1] < 50 and q[2] > 200: magenta += 1
+            if q[0] < 50 and q[1] > 200 and q[2] < 50
+                if x < w / 2: green_left += 1
+                else: green_right += 1
+
+fn main()
+    if not SDL_Init(SDL_INIT_VIDEO): fail_sdl("SDL_Init")
+    var gpu: Gpu
+    gpu.open_headless(true)
+    var renderer: Renderer
+    renderer.init(&gpu, LinearAces)
+    renderer.output_size(160, 120)
+    renderer.bloom_levels = 4
+    renderer.bloom_threshold = 0.5
+    renderer.bloom_spread = 0.7
+    renderer.set_finish(shader("shaders/bloom_check.hlsl", fragment: "check_ps"))
+    var nan_desc = MaterialDesc.three(shader("shaders/bloom_nan.hlsl", fragment: "nan_ps"))
+    let nan = renderer.add_material_desc(&nan_desc)
+    var normal_desc = MaterialDesc.three(shader("shaders/bloom_nan.hlsl", fragment: "normal_ps"))
+    let normal = renderer.add_material_desc(&normal_desc)
+    var m: Mesh
+    m.init(256, 512)
+    add_box(&m, Vec3(1.0, 1.0, 1.0))
+    var box_mesh = gpu.upload_mesh(&m)
+    let box = renderer.add_mesh(&box_mesh)
+    var camera: Camera
+    camera.init()
+    camera.position = Vec3(0.0, 4.0, 3.0)
+    camera.look_at(Vec3(0.0, 0.0, 0.0))
+    renderer.sky = Color.hex(0x202028)
+    # a small box of NaN on the left, a box flattened to no height on the right
+    renderer.draw_with(nan, box, Mat4.trs(Vec3(-1.2, 0.0, 0.0), Quat.identity(), Vec3.splat(0.3)), Color.rgb(1.0, 1.0, 1.0))
+    renderer.draw_with(normal, box, Mat4.trs(Vec3(1.2, 0.0, 0.0), Quat.identity(), Vec3(1.0, 0.0, 1.0)), Color.rgb(1.0, 1.0, 1.0))
+    renderer.screenshot = "bloom_nan.png"
+    var frame = gpu.begin_frame()
+    renderer.finish(&frame, &camera)
+    let w = renderer.capture.width
+    let h = renderer.capture.height
+    let pixels = alloc[u32](w * h)
+    defer free(pixels)
+    gpu.read_pixels(&renderer.capture, pixels)
+    count_colours(pixels as *u8, w, h)
+    print("read back {w}x{h}")
+    print("the NaN material spoiled scene pixels: {green_left > 0}")
+    print("pixels the bloom spread a NaN to: {magenta}")
+    print("NaN pixels on the flattened box: {green_right}")
+    gpu.release_mesh(&box_mesh)
+    m.free_all()
+    renderer.release()
+    gpu.close()
+    SDL_Quit()
