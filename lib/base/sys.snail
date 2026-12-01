@@ -67,25 +67,23 @@ fn path_list_sep() -> u8
 # Windows, $XDG_CACHE_HOME or else ~/.cache on Linux. Reading it records the variables as build
 # inputs.
 fn local_data_dir() -> str
-    if on_windows()
-        let (local, _) = env_var("LOCALAPPDATA")
-        return local
-    let (cache, found) = env_var("XDG_CACHE_HOME")
-    if found: return cache
-    let (home, _) = env_var("HOME")
-    return cat2(home, "/.cache")
+    if on_windows(): return env_var("LOCALAPPDATA") or ""
+    return env_var("XDG_CACHE_HOME") or cat2(env_var("HOME") or "", "/.cache")
 
 const PathBytes = 16384
 
-# Reads a whole file and records it as a build input. A leading UTF-8 byte order mark is dropped.
-# The buffer is never freed and is followed by zero bytes, so views into it stay valid for the
-# whole compile.
-fn read_file(path: str) -> ([]u8, bool)
+# Reads a whole file and records it as a build input, or gives none when it cannot be read. A
+# leading UTF-8 byte order mark is dropped. The buffer is never freed and is followed by zero
+# bytes, so views into it stay valid for the whole compile.
+#
+#   let data = read_file(path) or return false
+#   let text = str(read_file(path) or [])         # empty when it cannot be read
+fn read_file(path: str) -> []u8?
     watch_file(path)
     var size: i64 = 0
     let data = snc_read_file(path.ptr, path.len as int, &size)
-    if data == null: return data[0..0], false
-    return file_bytes(data, size), true
+    if data == null: return null
+    return file_bytes(data, size)
 
 # The bytes read_file returns for a buffer from snc_read_file, which may have been read on another
 # thread.
@@ -129,6 +127,7 @@ struct Listing
     ascii: bool     # every name is ASCII, so a name not found does not exist under any case
     hash: str       # listing_hash of its entries
 
+# A file's size and last write time (100 ns ticks since 0001-01-01 UTC).
 struct FileStamp
     size: i64
     ticks: i64
@@ -147,18 +146,17 @@ fn path_kind(path: str) -> int
         return kind
     return s == null ? 0 : s.num as int
 
-# A file's size and write time, as file_stat returns them, answered from its folder's listing when
-# possible. Not ok when the path does not exist or is a folder.
-fn file_stamp(path: str) -> (i64, i64, bool)
+# A file's size and write time, as file_stat gives them, answered from its folder's listing when
+# possible. None when the path does not exist or is a folder.
+fn file_stamp(path: str) -> FileStamp?
     let (s, answered) = listed_entry(path)
     if not answered
-        var size: i64 = 0
-        var ticks: i64 = 0
-        let kind = snc_stat(path.ptr, path.len as int, &size, &ticks)
-        return size, ticks, kind == 1
-    if s == null or s.num != 1: return 0, 0, false
-    let st = s.ptr as *FileStamp
-    return st.size, st.ticks, true
+        var st: FileStamp
+        let kind = snc_stat(path.ptr, path.len as int, &st.size, &st.ticks)
+        if kind != 1: return null
+        return st
+    if s == null or s.num != 1: return null
+    return *(s.ptr as *FileStamp)
 
 # Looks path up in its folder's listing. Returns the entry, or null when the listing has none;
 # answered is false when the listing cannot decide and the OS must be queried.
@@ -220,8 +218,8 @@ fn watch_once(tag: str, path: str) -> bool
 
 fn watch_file(path: str)
     if not watching or not watch_once("F", path): return
-    let (size, ticks, ok) = file_stamp(path)
-    watch_lines.add(cat7("F\t", ok ? int_text(size) : "-1", "\t", ok ? int_text(ticks) : "-1", "\t", path, "\n"))
+    let (st, ok) = file_stamp(path)
+    watch_lines.add(cat7("F\t", ok ? int_text(st.size) : "-1", "\t", ok ? int_text(st.ticks) : "-1", "\t", path, "\n"))
 
 fn watch_folder(path: str, entries: []DirEntry, ok: bool)
     if not watching or not watch_once("D", path): return
@@ -259,14 +257,14 @@ fn plain_name(name: str) -> bool
             return false
     return true
 
-# A file's size and last write time (100 ns ticks since 0001-01-01 UTC), recorded as a build
-# input. Not ok when nothing exists at path.
-fn file_stat(path: str) -> (i64, i64, bool)
+# A file's size and last write time, recorded as a build input. None when nothing exists at path.
+#
+#   let size = (file_stat(path) ?? FileStamp()).size      # 0 when it does not exist
+fn file_stat(path: str) -> FileStamp?
     watch_file(path)
-    var size: i64 = 0
-    var ticks: i64 = 0
-    let ok = snc_stat(path.ptr, path.len as int, &size, &ticks) != 0
-    return size, ticks, ok
+    var st: FileStamp
+    if snc_stat(path.ptr, path.len as int, &st.size, &st.ticks) == 0: return null
+    return st
 
 fn delete_file(path: str) -> bool
     forget_listings()
@@ -307,30 +305,37 @@ fn temp_dir() -> str
     if n < 0: return ""
     return keep(path_buffer[0..n] as str)
 
-# Reads an environment variable and records it as a build input.
-fn env_var(name: str) -> (str, bool)
+# Reads an environment variable and records it as a build input. None when it is not set.
+#
+#   let home = env_var("HOME") or ""
+fn env_var(name: str) -> str?
     let n = snc_env(name.ptr, name.len as int, &path_buffer[0], PathBytes)
     if n < 0
         watch_env(name, "", false)
-        return "", false
+        return null
     let value = keep(path_buffer[0..n] as str)
     watch_env(name, value, true)
-    return value, true
+    return value
 
 fn set_env_var(name: str, value: str)
     snc_set_env(name.ptr, name.len as int, value.ptr, value.len as int)
 
-# A persistent user environment variable (HKEY_CURRENT_USER\Environment) and its registry type:
-# 1 for plain text, 2 for text whose %NAME% references expand when read. Writing a value back with
-# the same type keeps such references unexpanded. A value is at most 32767 UTF-16 units.
-fn user_env_var(name: str) -> (str, int, bool)
+# A persistent user environment variable (HKEY_CURRENT_USER\Environment), or none when it is not
+# set. A value is at most 32767 UTF-16 units.
+fn user_env_var(name: str) -> UserEnvVar?
     let cap = 32767 * 3
     let buffer = take(cap)
     var kind = 0
     let n = snc_user_env(name.ptr, name.len as int, buffer, cap as int, &kind)
-    if n < 0
-        return "", 0, false
-    return buffer[0..n] as str, kind, true
+    if n < 0: return null
+    return UserEnvVar(value: buffer[0..n] as str, kind: kind)
+
+# A user environment variable's text and its registry type: 1 for plain text, 2 for text whose
+# %NAME% references expand when read. Writing a value back with the same type keeps such
+# references unexpanded.
+struct UserEnvVar
+    value: str
+    kind: int
 
 fn set_user_env_var(name: str, value: str, kind: int) -> bool
     return snc_set_user_env(name.ptr, name.len as int, value.ptr, value.len as int, kind) == 0
@@ -384,14 +389,16 @@ struct DirEntry
 
 # Lists a folder, without . and .., in the order Windows returns the names (c/sys_posix.h sorts
 # Linux listings the same way for ASCII names; see snc_entry_order), and records it as a build
-# input. Returns false when the folder cannot be read.
-fn list_dir(path: str) -> ([..]DirEntry, bool)
+# input. None when the folder cannot be read.
+#
+#   for e in list_dir(path) or []
+fn list_dir(path: str) -> [..]DirEntry?
     var entries: [..]DirEntry
     var size: i64 = 0
     let data = snc_list_dir(path.ptr, path.len as int, &size)
     if data == null
         watch_folder(path, entries.ptr[0..0], false)
-        return entries, false
+        return null
     # Each record: the UTF-8 name, a kind byte (1 file, 2 folder), the size and write time as
     # 8 bytes each, and a zero byte. Names never contain bytes below 3, so the first such byte is
     # the kind.
@@ -408,7 +415,7 @@ fn list_dir(path: str) -> ([..]DirEntry, bool)
         i = j + 18
     snc_free(data)
     watch_folder(path, entries.ptr[0..entries.len], true)
-    return entries, true
+    return entries
 
 struct RunResult
     code: int

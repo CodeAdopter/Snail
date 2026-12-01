@@ -5,8 +5,8 @@ launching kernels. It comes with Snail: mount it with `libs = ["cuda"]` and `use
 
 The driver is loaded when a program first asks for a GPU (`nvcuda.dll` on Windows,
 `libcuda.so.1` on Linux), so nothing is linked: a program builds without the CUDA toolkit and
-runs on any machine. Without an NVIDIA driver or GPU, `gpu_count()` is 0 and `gpu_open` reports
-failure, so a program can fall back to the CPU.
+runs on any machine. Without an NVIDIA driver or GPU, `gpu_count()` is 0 and `gpu_open` gives
+none, so a program can fall back to the CPU.
 
 ## Kernels written in Snail
 
@@ -84,13 +84,13 @@ A failed CUDA call is an error a program cannot work around, such as a bad launc
 memory or a kernel that faulted, so it ends the program, naming the step and the driver's reason
 (`cuda: allocating GPU memory failed: CUDA_ERROR_OUT_OF_MEMORY (out of memory)`). Launches are
 queued, so a faulting kernel reports at the next `gpu_sync`, `stream_sync` or copy from the GPU.
-Only `gpu_open` returns failure instead.
+Only `gpu_open` reports failure instead, by giving none.
 
 ## Reference
 
 | Area | Functions |
 |---|---|
-| GPUs | `gpu_count()`, `gpu_open(ordinal) -> (Gpu, bool)`, `gpu_use(&gpu)` (on another thread), `gpu_close(&gpu)`, `gpu_sync()`, `gpu_memory() -> (free, total)`, `driver_version()`; `Gpu` has `name`, `major`, `minor`, `arch` (`"sm_120"`), `multiprocessors`, `max_threads`, `max_shared`, `memory` |
+| GPUs | `gpu_count()`, `gpu_open(ordinal) -> Gpu?`, `gpu_use(&gpu)` (on another thread), `gpu_close(&gpu)`, `gpu_sync()`, `gpu_memory() -> (free, total)`, `driver_version()`; `Gpu` has `name`, `major`, `minor`, `arch` (`"sm_120"`), `multiprocessors`, `max_threads`, `max_shared`, `memory` |
 | Memory | `device_alloc(bytes)` (zeroed), `device_free(&m)`, `m.at(offset)`, `upload`, `download`, `upload_async`, `download_async`, `device_copy`, `device_zero`, `device_zero_async`, `device_fill32`; `pinned_alloc(bytes)` / `pinned_free(p)` for host memory that asynchronous copies use without waiting |
 | Streams | `stream_create()`, `stream_sync(s)`, `stream_destroy(&s)`; the zeroed `Stream` is the default stream |
 | Timing | `gpu_timer()`, `t.start(stream)`, `t.stop(stream) -> ms`, `t.destroy()` |

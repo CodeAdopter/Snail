@@ -264,7 +264,7 @@ Mount it with `libs = ["base"]`, then `use` the files you need:
 | File | Functions |
 |---|---|
 | `base/text` | `starts_with`, `ends_with`, `contains_text`, `index_of_text`, `replace_text`, `trim`, `split_char` (a `[..]str`), `compare_ordinal`, `equals_ignore_case`, `lower_ascii(c)`, `upper_ascii(c)`, `is_ascii_letter(c)`, `is_digit(c)`, `pad_left`, `thousands` |
-| `base/sys` | `read_file(path)` gives `([]u8, bool)`, `write_text(path, text)`, `write_file`, `file_exists`, `dir_exists`, `make_dir`, `delete_file`, `copy_file`, `env_var(name)`, `current_dir()` |
+| `base/sys` | `read_file(path)` gives a `[]u8?` (`read_file(path) or []`), `write_text(path, text)`, `write_file`, `file_exists`, `dir_exists`, `make_dir`, `delete_file`, `copy_file`, `env_var(name)` a `str?`, `list_dir(path)` a `[..]DirEntry?`, `file_stat(path)` a `FileStamp?` (`size`, `ticks`), `current_dir()` |
 | `base/paths` | `combine(a, b)`, `directory_name`, `file_name_of`, `extension_of`, `change_extension`, `full_path` |
 | `base/maps` | `Map[K, V]` and `Set[T]`, zeroed and ready: `m.set(k, v)`, `m.get(k)` (panics on a missing key, naming your line), `m.get_or(k, fallback)`, `m.find(k)` (a `*V` or `null`), `let (v, added) = m.put(k)` (a `*V`, zeroed when just added), `m.has(k)`, `m.remove(k)`, `m.len`, `for (k, v) in m.items()` in insertion order; `s.add(x)` (false when already there). Keys: integers, enums, pointers, `str` (kept, not copied: the text must outlive the map; `m.ignore_case = true` for paths) or structs of those |
 | `base/pool` | `Pool[T]` of reusable slots: `let h = p.add(v)` gives a `Handle[T]`, `p.get(h)` a `*T` or `null` once removed, `p.remove(h)`, `for e in p.items()` (pointers). For enemies, bullets, particles |
@@ -282,10 +282,7 @@ fn main()
     let path = combine(temp_dir(), "words.txt")
     defer delete_file(path)
     write_text(path, "the cat saw the dog\nthe end\n")
-    let (data, ok) = read_file(path)
-    if not ok
-        print("cannot read {path}")
-        exit(1)
+    let data = read_file(path) or panic("cannot read {path}")
     var counts: Map[str, int]
     for line in str(data).split('\n')
         for word in line.split()
