@@ -219,6 +219,7 @@ embedded in `snailc`, so they always match the compiler you have.
 | [docs/gpu.md](docs/gpu.md) | Kernels in Snail for NVIDIA GPUs, and the GPU's math |
 | [docs/game.md](docs/game.md) | `lib/game`: a window, input, shapes, text, images and sound, from a moving square to a small game |
 | [docs/math.md](docs/math.md) | `lib/math`: vectors, matrices, colors, random numbers, noise, springs, collision, rays |
+| [docs/web.md](docs/web.md) | `lib/web`, `lib/app` and `lib/net`: web apps, JSON APIs, background services and TCP servers, with their settings, logging and hosting |
 | [docs/engine.md](docs/engine.md) | `lib/engine`: a GPU renderer, a UI canvas, a mixer and music, for 3D games (Windows for now) |
 | [docs/compiler.md](docs/compiler.md) | Compiler internals: stages, data structures and the generated C |
 | [docs/dependencies.md](docs/dependencies.md) | External requirements and the remaining non-Snail files |

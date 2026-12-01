@@ -1,7 +1,9 @@
-# snailc init [--game] [folder]: starts a project in folder (default: the current one) with a
-# snail.toml and a main.snail, so `snailc run` works in it at once. The plain project prints a
-# greeting; --game mounts lib/game and opens a window with a square the arrow keys move;
-# --example copies an example game (driver/init_example.snail). Each also gets an AGENTS.md that
+# snailc init [--game | --web | --api | --service | --net] [folder]: starts a project in folder
+# (default: the current one) with a snail.toml and a main.snail, so `snailc run` works in it at
+# once. The plain project prints a greeting; --game mounts lib/game and opens a window with a
+# square the arrow keys move; --web, --api, --service and --net start programs that run until they
+# are stopped (driver/init_apps.snail); --example copies an example game
+# (driver/init_example.snail). Each also gets an AGENTS.md that
 # points AI agents to snailc guide (driver/guides.snail). Existing files are never overwritten: a
 # folder that already holds a snail.toml or main.snail is refused.
 
@@ -12,21 +14,25 @@ use base/paths
 use driver/builder
 use driver/guides
 use driver/init_example
+use driver/init_apps
 
-const InitUsage = "usage: snailc init [--game | --example [name]] [folder]"
+const InitUsage = "usage: snailc init [--game | --web | --api | --service | --net | --example [name]] [folder]"
 
 fn init_run(args: *[..]str) -> int
     var folder = "."
     var given = false
-    var game = false
+    var kind = InitPlain
+    var kinds = 0
     var example_wanted = false
     var example = ""
     var i = 1
     while i < args.len
         let a = args[i]
         i += 1
-        if a == "--game"
-            game = true
+        let named = init_kind(a)
+        if named != InitPlain
+            kind = named
+            kinds += 1
             continue
         if a == "--example"
             example_wanted = true
@@ -42,8 +48,8 @@ fn init_run(args: *[..]str) -> int
             return 2
         folder = a
         given = true
-    if game and example_wanted
-        write_stderr(cat3("snailc init: --game and --example start different projects; give one. ", InitUsage, "\n"))
+    if kinds + (example_wanted ? 1 : 0) > 1
+        write_stderr(cat3("snailc init: those options start different projects; give one. ", InitUsage, "\n"))
         return 2
     if example_wanted: return init_example(example, given ? folder : "")
 
@@ -64,8 +70,9 @@ fn init_run(args: *[..]str) -> int
         write_stderr(cat3("snailc init: cannot create ", dir, "\n"))
         return 1
     let shown = quotable_name(name)
-    let source = game ? game_text(shown) : main_text(shown)
-    let wrote = write_text(toml, project_text(shown, game)) and write_text(main_file, source)
+    let source = kind == InitGame ? game_text(shown) : kind == InitPlain ? main_text(shown) : app_main_text(kind, shown)
+    var wrote = write_text(toml, project_text(shown, kind)) and write_text(main_file, source)
+    if wrote and kind >= InitWeb: wrote = write_app_files(kind, dir, shown)
     let ignore = combine(dir, ".gitignore")
     if wrote and not file_exists(ignore): write_text(ignore, "build/\n")
     let agents = combine(dir, "AGENTS.md")
@@ -74,13 +81,23 @@ fn init_run(args: *[..]str) -> int
         write_stderr(cat3("snailc init: cannot write the project files in ", dir, "\n"))
         return 1
 
-    write_stdout(cat3("created ", name, ": snail.toml and main.snail\n"))
+    write_stdout(cat3("created ", name, kind >= InitWeb ? ": snail.toml, main.snail and app.toml\n" : ": snail.toml and main.snail\n"))
+    let then = kind == InitWeb or kind == InitApi ? ", then open http://127.0.0.1:8080\n" : "\n"
     if folder == "."
-        write_stdout("run it with: snailc run\n")
+        write_stdout(cat2("run it with: snailc run", then))
     else
         let shown_folder = index_of(folder, ' ') >= 0 ? cat3("\"", folder, "\"") : folder
-        write_stdout(cat3("run it with: cd ", shown_folder, " && snailc run\n"))
+        write_stdout(cat4("run it with: cd ", shown_folder, " && snailc run", then))
     return 0
+
+# The kind of project an option asks for, or InitPlain when it asks for none.
+fn init_kind(option: str) -> int
+    if option == "--game": return InitGame
+    if option == "--web": return InitWeb
+    if option == "--api": return InitApi
+    if option == "--service": return InitService
+    if option == "--net": return InitNet
+    return InitPlain
 
 # The folder's name, written into the project's files inside quotes, with any character that
 # would need escaping there replaced by '_'.
@@ -91,14 +108,14 @@ fn quotable_name(name: str) -> str
         t.ch(c == '"' or c == '\\' or c == '{' or c == '}' or c < 32 ? '_' : c)
     return t.done()
 
-fn project_text(name: str, game: bool) -> str
+fn project_text(name: str, kind: int) -> str
     var t: Text
     t.add("# The project file. `snailc run` builds main and runs it; `snailc build -c release` makes the\n")
     t.add("# fast build at output.\n")
     t.add("main = \"main.snail\"\n")
     t.add("version = \"0.1.0\"\n")
     t.add(cat3("output = \"build/", name, ".exe\"\n"))
-    if game: t.add("libs = [\"game\"]                 # windows, input, drawing and sound: docs/game.md\n")
+    t.add(init_libs(kind))
     return t.done()
 
 fn main_text(name: str) -> str

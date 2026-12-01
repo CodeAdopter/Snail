@@ -1,0 +1,271 @@
+# snailc init --web, --api, --service and --net: projects that run until they are stopped, on lib/web,
+# lib/net and lib/app (docs/web.md). Each gets an app.toml of settings beside its main.snail, which
+# the program reads from the folder it runs in; a web project also gets public/, the page, style
+# sheet and script that embed_dir carries inside the program.
+
+use base/mem
+use base/text
+use base/sys
+use base/paths
+
+const InitPlain = 0
+const InitGame = 1
+const InitWeb = 2
+const InitApi = 3
+const InitService = 4
+const InitNet = 5
+
+# The libs line of the project's snail.toml, or "" when it mounts none.
+fn init_libs(kind: int) -> str
+    if kind == InitGame: return "libs = [\"game\"]                 # windows, input, drawing and sound: docs/game.md\n"
+    if kind == InitWeb or kind == InitApi: return "libs = [\"web\"]                  # HTTP apps, their settings and their hosting: docs/web.md\n"
+    if kind == InitService: return "libs = [\"app\"]                  # settings, logging, tasks and a clean stop: docs/web.md\n"
+    if kind == InitNet: return "libs = [\"net\", \"app\"]           # TCP servers and their hosting: docs/web.md\n"
+    return ""
+
+fn app_main_text(kind: int, name: str) -> str
+    if kind == InitWeb: return web_text(name)
+    if kind == InitApi: return api_text(name)
+    if kind == InitService: return service_text(name)
+    return net_text(name)
+
+# Writes app.toml, and for a web project public/. False when a file cannot be written.
+fn write_app_files(kind: int, dir: str, name: str) -> bool
+    let settings = combine(dir, "app.toml")
+    if not file_exists(settings) and not write_text(settings, app_toml_text(kind, name)): return false
+    if kind != InitWeb: return true
+    let public = combine(dir, "public")
+    make_dir(public)
+    let page = html_name(name)
+    var ok = true
+    for (file, text) in [("index.html", index_html(page)), ("site.css", site_css()), ("app.js", app_js())]
+        let path = combine(public, file)
+        if not file_exists(path) and not write_text(path, text): ok = false
+    return ok
+
+# The start of the program's environment variables: its name in capitals, with _ for - and . as
+# app/config reads them.
+fn env_prefix(name: str) -> str
+    var t: Text
+    for i in 0..name.len
+        let c = name[i]
+        t.ch(c == '-' or c == '.' ? '_' : c >= 'a' and c <= 'z' ? c - 32 : c)
+    return t.done()
+
+# The name with the characters HTML gives a meaning replaced by '_'.
+fn html_name(name: str) -> str
+    var t: Text
+    for i in 0..name.len
+        let c = name[i]
+        t.ch(c == '<' or c == '>' or c == '&' or c == 39 ? '_' : c)
+    return t.done()
+
+fn app_toml_text(kind: int, name: str) -> str
+    let env = env_prefix(name)
+    var t: Text
+    t.add("# The program's settings, read as it starts. A flag overrides each one, as --port 9000 does,\n")
+    t.add(cat3("# and so does an environment variable, as ", env, "_PORT=9000 does.\n"))
+    if kind == InitWeb or kind == InitApi
+        t.add("port = 8080\n")
+        t.add("address = \"127.0.0.1\"    # \"0.0.0.0\" serves other machines too\n")
+    elif kind == InitNet
+        t.add("port = 9000\n")
+        t.add("address = \"127.0.0.1\"    # \"0.0.0.0\" serves other machines too\n")
+    else
+        t.add("name = \"worker\"\n")
+    t.add("log = \"info\"             # \"debug\" shows more; log-file = \"app.log\" writes them to a file\n")
+    t.add("# supervise = true       # start the program again whenever it crashes\n")
+    return t.done()
+
+fn web_text(name: str) -> str
+    var t: Text
+    t.add(cat3("# ", name, ": a web app. Run it with `snailc run`, then open http://127.0.0.1:8080.\n"))
+    t.add("# Its pages are in public/, carried inside the program by embed_dir, and /api/hello answers\n")
+    t.add("# JSON. The settings are in app.toml. docs/web.md tells all that lib/web can do.\n")
+    t.add("\n")
+    t.add("use web\n")
+    t.add("\n")
+    t.add("# What the app keeps for its requests. Handlers run on several threads at once, so what they\n")
+    t.add("# change needs atomics or a lock.\n")
+    t.add("struct Site\n")
+    t.add("    visits: int\n")
+    t.add("\n")
+    t.add("struct Greeting\n")
+    t.add("    text: str\n")
+    t.add("    visits: int\n")
+    t.add("\n")
+    t.add("# Runs once as the app starts, after the settings are read; false stops it.\n")
+    t.add("fn setup(site: *Site, cfg: *Config) -> bool\n")
+    t.add("    return true\n")
+    t.add("\n")
+    t.add("fn hello(c: *Ctx[Site])\n")
+    t.add("    let visits = atomic_add(&c.app.visits, 1) + 1\n")
+    t.add(cat3("    c.json(Greeting(text: \"Hello from ", name, "!\", visits: visits))\n"))
+    t.add("\n")
+    t.add("fn main()\n")
+    t.add("    var app = web_app[Site](setup)\n")
+    t.add("    app.get(\"/api/hello\", hello)\n")
+    t.add("    app.files(\"/\", embed_dir(\"public\"))\n")
+    t.add("    app.run()\n")
+    return t.done()
+
+fn index_html(name: str) -> str
+    var t: Text
+    t.add("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
+    t.add("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
+    t.add(cat3("<title>", name, "</title>\n"))
+    t.add("<link rel=\"stylesheet\" href=\"/site.css\">\n</head>\n<body>\n<main>\n")
+    t.add(cat3("<h1>", name, "</h1>\n"))
+    t.add("<p id=\"greeting\">Asking the server...</p>\n</main>\n<script src=\"/app.js\"></script>\n</body>\n</html>\n")
+    return t.done()
+
+fn site_css() -> str
+    var t: Text
+    t.add("body {{ margin: 0; font-family: system-ui, sans-serif; background: #f7f6f2; color: #222; }\n")
+    t.add("main {{ max-width: 40rem; margin: 4rem auto; padding: 0 1rem; }\n")
+    t.add("h1 {{ font-weight: 600; }\n")
+    return t.done()
+
+fn app_js() -> str
+    var t: Text
+    t.add("// Asks the server for a greeting and shows it. Scripts go in files of their own, as the app's\n")
+    t.add("// security headers allow no script written inside a page.\n")
+    t.add("fetch('/api/hello')\n")
+    t.add("  .then(r => r.json())\n")
+    t.add("  .then(g => {{ document.getElementById('greeting').textContent = g.text + ' Visit ' + g.visits + '.' })\n")
+    return t.done()
+
+fn api_text(name: str) -> str
+    var t: Text
+    t.add(cat3("# ", name, ": a JSON API. Run it with `snailc run`, then try:\n"))
+    t.add("#     curl http://127.0.0.1:8080/todos\n")
+    t.add("#     curl -d \"{{\\\"title\\\":\\\"Write the docs\\\"}\" http://127.0.0.1:8080/todos\n")
+    t.add("#     curl -X PUT http://127.0.0.1:8080/todos/1/done\n")
+    t.add("# The settings are in app.toml. docs/web.md tells all that lib/web can do.\n")
+    t.add("\n")
+    t.add("use web\n")
+    t.add("\n")
+    t.add("struct Todo\n")
+    t.add("    id: i64\n")
+    t.add("    title: str\n")
+    t.add("    done: bool\n")
+    t.add("\n")
+    t.add("struct NewTodo\n")
+    t.add("    title: str\n")
+    t.add("\n")
+    t.add("# What the app keeps for its requests. Handlers run on several threads at once, so the list\n")
+    t.add("# is changed and read under its lock.\n")
+    t.add("struct Todos\n")
+    t.add("    list: [..]Todo\n")
+    t.add("    next: i64\n")
+    t.add("    lock: int\n")
+    t.add("\n")
+    t.add("# Runs once as the app starts, after the settings are read; false stops it.\n")
+    t.add("fn setup(todos: *Todos, cfg: *Config) -> bool\n")
+    t.add("    todos.next = 1\n")
+    t.add("    return true\n")
+    t.add("\n")
+    t.add("fn list_todos(c: *Ctx[Todos])\n")
+    t.add("    let todos = c.app\n")
+    t.add("    lock(&todos.lock)\n")
+    t.add("    defer unlock(&todos.lock)\n")
+    t.add("    c.json(todos.list)\n")
+    t.add("\n")
+    t.add("# A body that is not a NewTodo is answered 400, saying what was wrong, and or return leaves.\n")
+    t.add("fn add_todo(c: *Ctx[Todos])\n")
+    t.add("    let body = c.body[NewTodo]() or return\n")
+    t.add("    if body.title.len == 0 or body.title.len > 200\n")
+    t.add("        c.error(400, \"the title must be 1 to 200 bytes\")\n")
+    t.add("        return\n")
+    t.add("    let todos = c.app\n")
+    t.add("    lock(&todos.lock)\n")
+    t.add("    defer unlock(&todos.lock)\n")
+    t.add("    # The body's text lasts only while the request is answered, so the list keeps a copy.\n")
+    t.add("    let todo = Todo(id: todos.next, title: own_text(body.title), done: false)\n")
+    t.add("    todos.next += 1\n")
+    t.add("    todos.list.push(todo)\n")
+    t.add("    c.status(201)\n")
+    t.add("    c.json(todo)\n")
+    t.add("\n")
+    t.add("fn finish_todo(c: *Ctx[Todos])\n")
+    t.add("    let id = c.param_int(\"id\") or return\n")
+    t.add("    let todos = c.app\n")
+    t.add("    lock(&todos.lock)\n")
+    t.add("    defer unlock(&todos.lock)\n")
+    t.add("    for i in 0..todos.list.len\n")
+    t.add("        if todos.list[i].id == id\n")
+    t.add("            todos.list[i].done = true\n")
+    t.add("            c.json(todos.list[i])\n")
+    t.add("            return\n")
+    t.add("    c.error(404, \"there is no todo {{id}\")\n")
+    t.add("\n")
+    t.add("fn main()\n")
+    t.add("    var app = web_app[Todos](setup)\n")
+    t.add("    app.get(\"/todos\", list_todos)\n")
+    t.add("    app.post(\"/todos\", add_todo)\n")
+    t.add("    app.put(\"/todos/:id/done\", finish_todo)\n")
+    t.add("    app.run()\n")
+    return t.done()
+
+fn service_text(name: str) -> str
+    var t: Text
+    t.add(cat3("# ", name, ": a service that works in the background until Ctrl+C stops it. Run it with\n"))
+    t.add("# `snailc run`. The settings are in app.toml. docs/web.md tells all that lib/app can do.\n")
+    t.add("\n")
+    t.add("use app\n")
+    t.add("\n")
+    t.add("struct Worker\n")
+    t.add("    name: str\n")
+    t.add("    runs: int\n")
+    t.add("\n")
+    t.add("# Runs once as the service starts, after the settings are read; false stops it.\n")
+    t.add("fn setup(w: *Worker, cfg: *Config) -> bool\n")
+    t.add("    w.name = cfg.text(\"name\", \"worker\")\n")
+    t.add("    return true\n")
+    t.add("\n")
+    t.add("fn tick(w: *Worker)\n")
+    t.add("    w.runs += 1\n")
+    t.add("    log_info(\"{{w.name}: tick {{w.runs}\")\n")
+    t.add("\n")
+    t.add("fn main()\n")
+    t.add("    var app = service_app[Worker](setup)\n")
+    t.add("    app.every(1000, tick)\n")
+    t.add("    app.run()\n")
+    return t.done()
+
+fn net_text(name: str) -> str
+    var t: Text
+    t.add(cat3("# ", name, ": a TCP server that sends back each line it is sent. Run it with `snailc run`, then\n"))
+    t.add("# talk to it with a TCP client, such as ncat 127.0.0.1 9000. The settings are in app.toml.\n")
+    t.add("# docs/web.md tells all that lib/net and lib/app can do.\n")
+    t.add("\n")
+    t.add("use net\n")
+    t.add("use app\n")
+    t.add("\n")
+    t.add("# Given what a connection sent and the server has not used yet: answers each whole line with\n")
+    t.add("# itself and says how many bytes it used. The line quit ends the connection.\n")
+    t.add("fn echo(c: *TcpConn, data: []u8) -> i64\n")
+    t.add("    var used: i64 = 0\n")
+    t.add("    for i in 0..data.len\n")
+    t.add("        if data[i] != '\\n': continue\n")
+    t.add("        let line = str(data[used..i + 1])\n")
+    t.add("        if line == \"quit\\n\" or line == \"quit\\r\\n\"\n")
+    t.add("            c.close()\n")
+    t.add("            return i + 1\n")
+    t.add("        c.send(line)\n")
+    t.add("        used = i + 1\n")
+    t.add("    return used\n")
+    t.add("\n")
+    t.add("fn main()\n")
+    t.add("    var host: Host\n")
+    t.add("    if not host.start(program_args()): exit(1)\n")
+    t.add("    var server = TcpServer(handler: echo)\n")
+    t.add("    server.address = host.config.text(\"address\", \"127.0.0.1\")\n")
+    t.add("    server.port = host.config.int(\"port\", 9000) as int\n")
+    t.add("    if not server.start()\n")
+    t.add("        log_error(str(server.error))\n")
+    t.add("        exit(1)\n")
+    t.add("    log_info(\"listening on {{server.address}:{{server.bound_port()}; stop with Ctrl+C\")\n")
+    t.add("    host.wait()\n")
+    t.add("    server.stop()\n")
+    return t.done()

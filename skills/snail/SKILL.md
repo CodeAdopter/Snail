@@ -26,6 +26,7 @@ games run `snailc guide game`, and for changing a running game `snailc guide hot
 | `snailc check file.snail`, `snailc run file.snail` | A lone file, with no `snail.toml` |
 | `snailc run file.snail --lib base` | A lone file, with the `base` library mounted |
 | `snailc init name`, `snailc init --game name` | A new project folder that runs at once |
+| `snailc init --web name` (`--api`, `--service`, `--net`) | A web app, JSON API, background service or TCP server, with an `app.toml` of settings |
 
 Commands without a target use the `snail.toml` in the current folder or the nearest one above:
 
