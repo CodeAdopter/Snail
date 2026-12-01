@@ -283,7 +283,12 @@ static i64 sn_check_failed(i64 index, i64 length)
 
 // ---- Strings -----------------------------------------------------------------------------------
 
-static bool sn_str_eq(str a, str b) { return a.len == b.len && memcmp(a.ptr, b.ptr, (size_t)a.len) == 0; }
+// An empty str may have a null pointer, as a zeroed list read as text does, and memcmp's arguments
+// must not be null even for no bytes, so an empty one is never passed to it.
+static bool sn_str_eq(str a, str b)
+{
+    return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, (size_t)a.len) == 0);
+}
 
 // The byte order of two str, as memcmp gives it: below 0 when a comes first, a str that begins
 // the other first.

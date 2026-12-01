@@ -7,7 +7,8 @@
 // Whether a sorts before b: by bytes, so UTF-8 text sorts by code point, and a prefix sorts first.
 static bool sn_str_before(str a, str b)
 {
-    int c = memcmp(a.ptr, b.ptr, (size_t)(a.len < b.len ? a.len : b.len));
+    size_t n = (size_t)(a.len < b.len ? a.len : b.len);
+    int c = n ? memcmp(a.ptr, b.ptr, n) : 0;
     return c < 0 || (c == 0 && a.len < b.len);
 }
 
