@@ -23,6 +23,7 @@ project files, libraries and build configurations.
 | `snailc size [target] [options]` | Report machine-code size by function, compile-time copy, inlined call and line. |
 | `snailc uses [target \| library]` | Report `use` lines each file should add or remove. |
 | `snailc names <library> [programs...]` | Report global names declared more than once. |
+| `snailc api <library> [name]` | Every public declaration of a library with its signature and comment; a name narrows it to the files and declarations that hold it. |
 | `snailc bind <header.h> --prefix P_ [-I dir] [-o out.snail]` | Generate extern declarations for a C library. |
 | `snailc version` | Print the compiler's version and platform. |
 

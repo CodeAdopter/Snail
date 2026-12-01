@@ -19,6 +19,7 @@ games run `snailc guide game`, and for changing a running game `snailc guide hot
 | `snailc run -- a b` | Passes `a b` to the program (`arg(1)`, `arg(2)`) |
 | `snailc build -c release` | Optimized executable, in `build/` |
 | `snailc test`, `snailc test combo` | Runs the `test` blocks, each in its own process; a word runs only titles with it |
+| `snailc api math`, `snailc api base json` | A library's public declarations, signatures and comments: read before guessing a name |
 | `snailc fuzz`, `snailc fuzz json --seconds 60` | Runs a `fuzz` block under libFuzzer until a crash, which it saves for `snailc test` |
 | `snailc run --check address,undefined` | Stops at a use after free, a read past an `alloc` block or a signed overflow, naming the Snail line. Tests have it on by default |
 | `snailc check file.snail`, `snailc run file.snail` | A lone file, with no `snail.toml` |
@@ -265,7 +266,9 @@ Each of these is a compile error or a wrong value that costs a build cycle.
 
 ## The base library
 
-Mount it with `libs = ["base"]`, then `use` the files you need:
+Mount it with `libs = ["base"]`, then `use` the files you need. Before guessing a name in any
+library, `snailc api base json` (or `snailc api math spring`) prints its public declarations with
+their signatures and comments:
 
 | File | Functions |
 |---|---|

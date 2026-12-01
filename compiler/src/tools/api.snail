@@ -1,0 +1,140 @@
+# snailc api <library> [name]: every public declaration of a library, its signature as written and
+# the first paragraph of its comment, file by file: what to read before guessing a name. A name
+# shows only the files whose names hold it and, in the others, the declarations whose names do.
+#
+#     snailc api math              every file of the math library that came with snailc
+#     snailc api lib/base json     base's json file, and any declaration with json in its name
+#
+# The files are parsed, not checked, so a library that needs headers or other libraries still lists.
+# Tests, private declarations, extern functions and the bodies of functions are left out.
+
+use base/mem
+use base/text
+use base/sys
+use base/paths
+use base/sort
+use base/error
+use syntax/tokens
+use syntax/ast_decls
+use syntax/parser
+use syntax/lexer
+use tools/names
+use tools/analyze
+use driver/project
+
+# The width a comment is wrapped to.
+const ApiWidth = 100
+
+fn api_run(args: *[..]str) -> int
+    if args.len < 2
+        write_stderr("snailc api <library> [name]: a library folder, or the name of one that came with snailc, such as math\n")
+        return 2
+    let item = args[1]
+    let filter = args.len > 2 ? args[2] : ""
+    var root = full_path(item)
+    if not dir_exists(root)
+        root = library_root(current_dir(), item, Pos(file_id("snailc"), 0, 0)).root
+    if not dir_exists(root)
+        write_stderr(cat3("snailc api: no library '", item, "': name a folder, or a library that came with snailc\n"))
+        return 2
+    root = trim_end_seps(root)
+    var files: [..]str
+    snail_files_under(root, true, &files)
+    sort_ordinal(&files)
+    let library = file_name_of(root)
+    var out: Text
+    var shown = 0
+    for path in files
+        let rel = replace_char(relative_path(root, path), '\\', '/')
+        if starts_with(rel, "tests/") or contains_text(rel, "/tests/"): continue
+        let whole = filter.len > 0 and contains_ignore_case(rel, filter)
+        var part: Text
+        api_file(path, filter.len == 0 or whole ? "" : filter, &part)
+        if part.len > 0
+            if shown > 0: out.ch('\n')
+            out.add(cat4(library, "/", rel, "\n"))
+            out.add(part.view())
+            shown += 1
+        part.free_all()
+    if shown == 0
+        write_stderr(cat(["snailc api: ", library, filter.len > 0 ? cat3(" has nothing called '", filter, "'") : " declares nothing public", "\n"]))
+        return 1
+    write_stdout(out.view())
+    out.free_all()
+    return 0
+
+# Writes the public declarations of the file at path to out, only those whose names hold filter
+# when it is not empty.
+fn api_file(path: str, filter: str, out: *Text)
+    let sf = take(sizeof(SourceFile)) as *SourceFile
+    sf.path = path
+    sf.file = file_id(path)
+    let data = read_file(path) or []
+    var job = NamesParseJob(sf: sf, src: normalize_newlines(data))
+    parse_stack.items.clear()
+    if not try_call(names_parse_job, &job)
+        out.add(cat3("  (does not parse: ", error_message, ")\n"))
+        return
+    for d in sf.decls
+        if d.is_private or d.kind == DTest or d.kind == DInit or d.kind == DInclude or d.kind == DAssert: continue
+        if d.kind == DFn and (d as *FnDecl).is_extern: continue
+        if filter.len > 0 and not contains_ignore_case(d.name, filter): continue
+        api_comment(out, d.pos, "  ")
+        api_lines(out, d.pos, "  ")
+        if d.kind == DStruct
+            for f in (d as *StructDecl).fields
+                out.add(cat3("      ", trim(source_line(f.pos.file, f.pos.line)), "\n"))
+        elif d.kind == DPacked
+            for f in (d as *PackedDecl).fields
+                out.add(cat3("      ", trim(source_line(f.pos.file, f.pos.line)), "\n"))
+        elif d.kind == DEnum
+            var names: Text
+            for i, m in (d as *EnumDecl).members
+                if i > 0: names.add(", ")
+                names.add(m.name)
+            api_wrapped(out, names.view(), "      ", "")
+            names.free_all()
+        if d.is_type() or d.kind == DExtend
+            for m in (d as *TypeDecl).methods
+                if m.is_private: continue
+                api_lines(out, m.pos, "      ")
+
+# The source lines of the declaration at p, from its first to the one where its brackets close.
+fn api_lines(out: *Text, p: Pos, indent: str)
+    var depth = 0
+    var line = p.line
+    loop
+        let text = source_line(p.file, line)
+        for c in text
+            if c == '(' or c == '[': depth += 1
+            elif c == ')' or c == ']': depth -= 1
+        var shown = trim(text)
+        if shown.len > 0 and shown[shown.len - 1] == ':' and depth <= 0
+            shown = shown[0..shown.len - 1]
+        out.add(cat3(indent, shown, "\n"))
+        line += 1
+        if depth <= 0 or line > p.line + 20: break
+
+# The first paragraph of the comment above the declaration at p, as # lines.
+fn api_comment(out: *Text, p: Pos, indent: str)
+    var doc = doc_comment(p)
+    if doc.len == 0: return
+    let gap = index_of_text(doc, "\n\n")
+    if gap >= 0: doc = doc[0..gap]
+    api_wrapped(out, replace_char(doc, '\n', ' '), indent, "# ")
+
+# text in lines of at most ApiWidth columns, each starting with indent and lead.
+fn api_wrapped(out: *Text, text: str, indent: str, lead: str)
+    let room = max(ApiWidth - indent.len - lead.len, 20)
+    var start: i64 = 0
+    while start < text.len
+        var end = min(start + room, text.len)
+        if end < text.len
+            var cut = end
+            while cut > start and text[cut] != ' '
+                cut -= 1
+            if cut > start: end = cut
+        out.add(cat4(indent, lead, trim(text[start..end]), "\n"))
+        start = end
+        while start < text.len and text[start] == ' '
+            start += 1
