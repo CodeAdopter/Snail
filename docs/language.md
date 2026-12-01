@@ -595,9 +595,13 @@ apply(21, |x| x * 2)        # T is int, and U is int from the lambda's body
 - A generic function named where a function value is expected takes its type arguments from the
   expected type: `xs.sort(less)` with `fn less[T](a: T, b: T) -> bool`.
 - Methods may be generic too: `fn get[T](key: str) -> T`.
-- `T is int` tests a type at compile time, and `T is struct` whether it is a struct. In an
-  instance, a branch the test rules out is not checked, so it may hold code for other types, and
-  an `if` decided to return ends its block:
+- `T is int` tests a type at compile time. `T is struct`, `enum`, `integer` (any integer type,
+  or a distinct type over one), `float`, `list`, `slice`, `array`, `optional` (a `U?`),
+  `pointer` and `tuple` test its kind; a kind word other than `struct` and `enum` is a kind only
+  where no type of that name is declared. A generic helper takes the element type from what it is
+  given, as `fn first[U](xs: []U)` does from an array or a list, or `fn fill[U](p: *[..]U)` from
+  a pointer to a list. In an instance, a branch the test rules out is not checked, so it may hold
+  code for other types, and an `if` decided to return ends its block:
 
   ```snail
   fn hash_of[T](x: T) -> u64
