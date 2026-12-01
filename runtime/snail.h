@@ -303,11 +303,56 @@ static int sn_str_cmp(str a, str b)
 // inf. single reads it back as an f32, which needs at most 9 digits; a double needs at most 17. Any
 // decimal of at most 15 digits (6 for an f32) that reads back equals the value rounded to that many,
 // and %g drops trailing zeros, so the first precision tried that reads back is the shortest.
+//
+// Most values printed have few digits, and those take a path ten times as fast that gives the same
+// text: a value between 1e-4 and 1e15 (1e6 for an f32), which %g writes without an exponent, that
+// is k / 10^p for an integer k of at most 15 digits (6) and the fewest decimals p that read back.
+// k and 10^p are exact doubles, so their quotient rounds as strtod rounds the decimal, and that
+// decimal is the value rounded to 15 (6) digits, which %g writes.
+static const double sn_pow10[23] = { 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13,
+    1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22 };
+
 static const char *sn_float_text(char *buf, double d, int single)
 {
     if (d != d) return "nan";
     if (d == 1.0 / 0.0) return "inf";
     if (d == -1.0 / 0.0) return "-inf";
+    double a = d < 0 ? -d : d;
+    if (a >= 1e-4 && a < (single ? 1e6 : 1e15))
+    {
+        double limit = sn_pow10[single ? 6 : 15];
+        for (int p = 0; p <= 22; p++)
+        {
+            double scaled = a * sn_pow10[p];
+            if (scaled >= limit) break;
+            double k = __builtin_rint(scaled);
+            if (k == 0 || k >= limit) continue;
+            double back = k / sn_pow10[p];
+            if (single ? (float)back != (float)a : back != a) continue;
+            char digits[24];
+            int n = 0;
+            unsigned long long v = (unsigned long long)k;
+            do { digits[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+            char *o = buf;
+            if (d < 0) *o++ = '-';
+            if (n <= p)
+            {
+                *o++ = '0';
+                *o++ = '.';
+                for (int z = 0; z < p - n; z++) *o++ = '0';
+                while (n) *o++ = digits[--n];
+            }
+            else
+            {
+                while (n > p) *o++ = digits[--n];
+                *o++ = '.';
+                if (p == 0) *o++ = '0';
+                while (n) *o++ = digits[--n];
+            }
+            *o = 0;
+            return buf;
+        }
+    }
     for (int p = single ? 6 : 15; p <= (single ? 9 : 17); p++)
     {
         snprintf(buf, 32, "%.*g", p, d);
