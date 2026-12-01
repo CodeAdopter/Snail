@@ -1,0 +1,104 @@
+# Tests of base/pack: values written and read back, versions with @since, and data a read must
+# refuse.
+
+use base/pack
+
+private enum CoinKind: u8
+    Gold = 1
+    Gem = 7
+
+struct Coin
+    kind: CoinKind
+    value: u16
+
+struct SaveV1
+    level: int
+    name: str
+    coins: [..]Coin
+
+struct Save
+    level: int
+    name: str
+    coins: [..]Coin
+    music: f32 = 0.5 @since(2)
+    best: i64? @since(2)
+    grid: [3]u8 @since(2)
+    notes: [..][..]u8 @since(2)
+    cache: int @skip
+
+private fn sample() -> Save
+    var s = Save(level: 7, name: "ada", music: 0.25, best: -5)
+    s.coins.push(Coin(Gold, 10))
+    s.coins.push(Coin(Gem, 65535))
+    s.grid[2] = 9
+    s.notes.push("first")
+    s.cache = 99
+    return s
+
+test "a value reads back as it was written"
+    var s = sample()
+    var bytes = to_pack(s, 2)
+    var t = from_pack[Save](str(bytes), 2) or panic("not read")
+    assert(t.level == 7 and t.name == "ada" and t.coins.len == 2 and t.coins[1].kind == Gem and t.coins[1].value == 65535)
+    assert(t.music == 0.25 and (t.best ?? 0) == -5 and t.grid[2] == 9 and t.notes.len == 1 and str(t.notes[0]) == "first")
+    assert(t.cache == 0)
+    free_pack(&t)
+    free_pack(&s)
+    bytes.free()
+
+test "the encoding is compact"
+    var c = Coin(Gem, 258)
+    var bytes = to_pack(c, 1)
+    # version 1, kind 7, value 258 little-endian
+    assert(bytes.len == 4 and bytes[0] == 1 and bytes[1] == 7 and bytes[2] == 2 and bytes[3] == 1)
+    bytes.free()
+
+test "older data reads into a newer type, its newer fields at their defaults"
+    var old = SaveV1(level: 3, name: "old")
+    old.coins.push(Coin(Gold, 1))
+    var bytes = to_pack(old, 1)
+    var s = from_pack[Save](str(bytes), 2) or panic("not read")
+    assert(s.level == 3 and s.name == "old" and s.coins.len == 1 and s.music == 0.5 and s.best == null)
+    free_pack(&s)
+    free_pack(&old)
+    bytes.free()
+
+test "newer data does not read as an older version"
+    var s = sample()
+    var bytes = to_pack(s, 2)
+    assert(from_pack[Save](str(bytes), 1) == null)
+    var r = PackReader(data: str(bytes))
+    assert(r.read[Save](1) == null and r.error == "the data is of a later version")
+    free_pack(&s)
+    bytes.free()
+
+test "every cut of the data is refused, and so is data with bytes left over"
+    var s = sample()
+    var bytes = to_pack(s, 2)
+    for n in 0..bytes.len
+        assert(from_pack[Save](str(bytes[0..n]), 2) == null)
+    bytes.push(0)
+    assert(from_pack[Save](str(bytes), 2) == null)
+    free_pack(&s)
+    bytes.free()
+
+test "hostile counts and values are refused"
+    var r = PackReader(data: "")
+    # version 1, level, a name of length 2^62
+    var bytes: [..]u8
+    bytes.push(1)
+    for i in 0..4
+        bytes.push(0)
+    for i in 0..8
+        bytes.push(0xFF)
+    bytes.push(0x3F)
+    assert(from_pack[SaveV1](str(bytes), 1) == null)
+    bytes.clear()
+    # version 1, kind 3 (no member has it), value
+    bytes.push(1)
+    bytes.push(3)
+    bytes.push(0)
+    bytes.push(0)
+    r = PackReader(data: str(bytes))
+    assert(r.read[Coin](1) == null and r.error == "no member has that value")
+    bytes.free()
