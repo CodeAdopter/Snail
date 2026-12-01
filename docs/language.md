@@ -788,7 +788,7 @@ the other fields are text or floats. Elsewhere every branch is checked.
 `<`, `<=`, `>`, `>=` by their bytes, so a list of `str` sorts with `sort()`) and
 indexing (`s[i]` is a `u8`), and convert with `parse_int(s)`, `parse_hex(s)` and `parse_float(s)`. A
 `cstr` passes wherever a `str` is expected and is measured there; `str(bytes)` reads a `[]u8`, such
-as a file's contents, as text without copying.
+as a file's contents, or a `[N]u8`, such as a digest, as text without copying.
 
 ```snail
 print("frame {frame} took {ms:8.1} ms, key {key:016X}")
