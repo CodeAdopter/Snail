@@ -7,7 +7,15 @@ graphs, reverb and streamed music. Around them sit the window, input, a fixed-st
 and replay, screenshots and shader hot reload.
 
 Where `lib/game` is the quickest way to a 2D game, `lib/engine` is the layer underneath a bigger
-one. It comes with `snailc`, mounted by name:
+one. Both draw in the same `Window`, lib/game's, with the same `Input` and keys:
+
+- **3D in a lib/game window.** `use game/scene3d` and `win.scene3d()` put the engine's renderer
+  into a game's window, the picture drawn among the 2D shapes where `scene.show()` is called
+  ([game.md](game.md#3d-in-the-same-window)). This is the quickest way to 3D.
+- **The whole engine.** `App`, below, holds a `Window` opened without SDL's 2D renderer, the GPU
+  device that presents to it, the clock, the mixer, and recording and replay.
+
+It comes with `snailc`, mounted by name:
 
 ```toml
 libs = ["engine"]
@@ -73,7 +81,7 @@ TrueType font beside the program.
 
 | Folder | What it holds |
 |---|---|
-| `platform` | `App`: the window, the GPU device, `input` and `live` input, the clock, the mixer, recording and replay. `Clock` steps the simulation at `StepRate` (60) steps a second however long frames take. Keys, mouse and gamepad, files, the command line, and failures shown in a message box |
+| `platform` | `App`: lib/game's window, the GPU device, `input` and `live` input, the clock, the mixer, recording and replay. `Clock` steps the simulation at `StepRate` (60) steps a second however long frames take. Files, the command line, and failures shown in a message box. Keys, mouse and gamepad are lib/game's, shared with every window |
 | `gpu` | `Gpu` over SDL's GPU API: pipelines from `PipelineDesc` (blend, depth, cull, vertex layout), textures and render targets, buffers refilled every frame, frames and passes, screenshots, GPU timing, variable-rate shading, and shaders compiled again while the program runs (`gpu.hot_reload`) |
 | `render` | `Renderer`: meshes drawn instanced by material in linear light into a half-float target, then tonemapped. Materials from `MaterialDesc` with shaders of their own, soft sun shadow maps, exp2 and height fog, glass that sees what lies behind it, post passes before the tonemap and screen passes after, a bloom chain and a game's own finish in place of the tonemap, upscaling, and frames read back for clips |
 | `mesh` | `Mesh` (position, normal, uv and colour a vertex), shapes (`add_plane`, `add_box`, `add_sphere`, `add_cylinder`, `add_cone`, `add_disc`, `add_ring`, `add_torus`, `add_capsule`), meshes rebuilt every frame, and polygons with holes cut into triangles |
@@ -92,6 +100,12 @@ called. A game that wants to ask before it closes sets `app.hold_close` and is t
 By default **F11** switches the window to the full screen and back (`app.fullscreen_on_f11 = false`
 leaves the key to the game; `app.window.set_fullscreen(on)` and `toggle_fullscreen()` switch it from
 code), and **F12** saves a screenshot.
+
+`app.window` is lib/game's `Window`, opened with `Window.open` and no 2D renderer: `sdl` is the SDL
+window, `pixel_width` and `pixel_height` its size in pixels, `width` and `height` its size in
+points, `density` the pixels a point, and `resized` is true in a frame whose size changed.
+`app.input` and `app.live` are lib/game's `Input`: `down`, `pressed` (a tap shorter than a frame
+counts), `released`, `tapped`, `mouse`, `pad`, `typed_text()`, and lib/game's `move` and `stick`.
 
 Every program using `App` reads these from its command line:
 

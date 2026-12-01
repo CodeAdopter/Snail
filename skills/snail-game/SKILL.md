@@ -1,6 +1,6 @@
 ---
 name: snail-game
-description: Make 2D games in Snail with lib/game (a window, keyboard, mouse and gamepad, shapes, text, images, sound) and lib/math (Vec2, Color, Rng, Timer, springs, collision, noise), and point to lib/engine for 3D. Use when a Snail project mounts game, math or engine, or a Snail game is asked for. Read the snail skill first for the language.
+description: Make 2D games in Snail with lib/game (a window, keyboard, mouse and gamepad, shapes, text, images, sound) and lib/math (Vec2, Color, Rng, Timer, springs, collision, noise), with 3D in the same window through game/scene3d and the rest of lib/engine. Use when a Snail project mounts game, math or engine, or a Snail game is asked for. Read the snail skill first for the language.
 ---
 
 # Games in Snail
@@ -96,7 +96,7 @@ loop, never inside it.
 - **Everything is `f32`.** Write `300.0`, not `300`, where an `f32` is wanted; convert with
   `i as f32`. A float constant next to an `f32` stays `f32`.
 - **`use game` loads all of lib/math into the one namespace.** Its names are taken: types `Vec2`,
-  `Vec3`, `Color`, `Rect`, `Timer`, `Rng`, `Image`, `Sound`, `Window`, `Input`, `Ray`, `Plane`,
+  `Vec3`, `Color`, `Rect`, `Timer`, `Rng`, `Image`, `SoundFile`, `Window`, `Input`, `Ray`, `Plane`,
   `Quat`, `Mat4`, and functions `rgb`, `rgba`, `lerp`, `remap`, `sign`, `fract`, `saturate`,
   `smoothstep`, `radians`, `degrees`, `move_toward`, `damp`, `spring`, `noise2`, `hash2`,
   `window`. Name your own types and functions differently (`Hitbox`, `Cooldown`). Enum members
@@ -175,7 +175,37 @@ Split a game into files with `use` lines (`use enemies` reads `enemies.snail` be
 `main.snail`) and a struct per thing, with methods: `fn update(dt: f32)` and `fn draw(win:
 *Window)`. Pass the window as `&win`. Keep the frame loop in `main`, which also suits hot mode.
 
-`lib/engine` (`libs = ["engine"]`, Windows only for now) is for 3D and rich interfaces: GPU meshes
-and materials, shadows, a UI canvas with TrueType text, a mixer, a fixed-step clock, recording and
-replay. Its loop is `var app: App`, `app.open(title, w, h)`, then `while app.frame()`. Its guide is
-docs/engine.md in the Snail repository.
+## 3D in the same window
+
+`use game/scene3d` adds 3D to a lib/game window (Windows only for now): `win.scene3d()` gives a
+scene that lib/engine's renderer draws in light and shadow. `scene.show()` puts its picture among
+the 2D drawing at that point, so 2D drawn after it (a score, a health bar) is on top, and 2D drawn
+before it is covered.
+
+```snail
+use game
+use game/scene3d
+
+fn main()
+    var win = window("A turning box", 1280, 720)
+    let scene = win.scene3d()
+    let box = scene.box(Vec3(1.0, 1.0, 1.0))
+    scene.camera.position = Vec3(0.0, 1.5, 4.0)
+    scene.camera.look_at(Vec3(0.0, 0.0, 0.0))
+    while win.frame()
+        scene.draw(box, Mat4.rotation(Quat.axis_angle(Vec3.up(), win.time)), rgb(230, 160, 60))
+        scene.show()
+        win.text(16.0, 16.0, "fps {win.fps:.0}")
+```
+
+| Call | Gives |
+|---|---|
+| `scene.box(Vec3 size)`, `scene.sphere(r)`, `scene.plane(w, d)`, `scene.cylinder(r, h)` | A mesh number to draw; `scene.mesh(&m)` for a `Mesh` built with engine/mesh |
+| `scene.draw(mesh, Mat4 model, color)` | The mesh this frame, placed by `Mat4.trs(position, Quat, Vec3 scale)`, or `Mat4.translation(p)`, `Mat4.rotation(q)` and `Mat4.scaling(v)` multiplied |
+| `scene.camera` | `position`, `look_at(target)`, `fov_y`, `rotation` (a `Quat`) |
+| `scene.renderer` | lib/engine's renderer: materials, fog, bloom, sky (docs/engine.md) |
+
+The first `scene3d()` moves the window's drawing onto a Direct3D 12 device, about a quarter second,
+taking loaded images along; a 2D game that never asks for 3D keeps SDL's faster-starting renderer.
+The whole of `lib/engine` (UI canvas, mixer, fixed-step clock, recording and replay) runs on the
+same `Window` through its `App`: docs/engine.md in the Snail repository.

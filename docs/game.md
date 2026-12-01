@@ -148,6 +148,45 @@ win.play(hit)               # or win.play(hit, 0.5) at half the volume
 
 Sounds are WAV files. Up to 16 play at once; a seventeenth cuts the oldest short.
 
+## 3D in the same window
+
+`use game/scene3d` adds 3D to the window, drawn by [lib/engine](engine.md)'s renderer in light and
+shadow (Windows only for now, as the engine's shaders are compiled for Direct3D 12):
+
+```snail
+use game
+use game/scene3d
+
+fn main()
+    var win = window("A turning box", 1280, 720)
+    let scene = win.scene3d()
+    let box = scene.box(Vec3(1.0, 1.0, 1.0))
+    scene.camera.position = Vec3(0.0, 1.5, 4.0)
+    scene.camera.look_at(Vec3(0.0, 0.0, 0.0))
+    while win.frame()
+        scene.draw(box, Mat4.rotation(Quat.axis_angle(Vec3.up(), win.time)), rgb(230, 160, 60))
+        scene.show()
+        win.text(16.0, 16.0, "fps {win.fps:.0}")
+```
+
+- `win.scene3d()` gives the scene. Its meshes come from `scene.box(size)`, `scene.sphere(r)`,
+  `scene.plane(w, d)`, `scene.cylinder(r, h)`, or `scene.mesh(&m)` for any `Mesh` built with
+  `engine/mesh`; each gives a number that `scene.draw(mesh, model, color)` draws this frame.
+- `scene.show()` draws the scene through `scene.camera` and puts the picture among the 2D drawing
+  at that point, filling the drawing area: 2D drawn after it is on top, as a score wants, and 2D
+  drawn before it is covered. A frame that does not call it is plain 2D.
+- `scene.renderer` is the engine's `Renderer`, with its materials, fog, bloom and sky.
+- Under `snailc run --hot`, a change patched in leaves the scene drawing as it was. A reset hands
+  the program starting over the same scenes again, with a new camera, and a mesh asked for again
+  with the same vertices is the same mesh, so a reset makes nothing new on the GPU.
+- The first `scene3d()` moves the window's 2D drawing from SDL's renderer onto a Direct3D 12
+  device that the engine draws with too, which takes about a quarter of a second; the images
+  loaded so far move with it. A game that never asks for 3D keeps SDL's renderer, which starts
+  faster and runs anywhere.
+
+The rest of lib/engine (its UI canvas, mixer, fixed-step clock, and recording and replay) runs on
+the same `Window` through its `App` (engine.md).
+
 ## Changing a game while it runs
 
 `snailc run --hot` keeps the window open while you change the game: each save comes in at the next

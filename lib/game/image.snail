@@ -6,24 +6,39 @@ use math
 use sdl3
 use game/window
 
-struct Image
+# A loaded file's pixels on the GPU, shared by every Image cut from it. The window keeps each one,
+# so when it moves to another renderer (game/scene3d) the pixels move with it under the same slot.
+struct ImageSlot
     texture: *SDL_Texture
+    width: int
+    height: int
+    smooth: bool
+    pixels: *SDL_Surface        # the pixels between two renderers, while the window moves
+
+var image_slots: [..]*ImageSlot
+
+struct Image
+    slot: *ImageSlot
     width: f32
     height: f32
     x: f32          # where the image starts in the loaded file's pixels, for a part of one
     y: f32
 
+    fn texture() -> *SDL_Texture
+        return slot.texture
+
     # Blends neighboring pixels when the image is scaled, for photos and painted art. A part of an
     # image shares its pixels, so this applies to every part of the same file.
     fn smooth()
-        SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_LINEAR)
+        slot.smooth = true
+        SDL_SetTextureScaleMode(slot.texture, SDL_SCALEMODE_LINEAR)
 
     fn size() -> Vec2
         return Vec2(width, height)
 
     # The w by h part of this image whose top-left corner is (left, top) within it.
     fn part(left: f32, top: f32, w: f32, h: f32) -> Image
-        return Image(texture, w, h, x + left, y + top)
+        return Image(slot, w, h, x + left, y + top)
 
     # Frame n of a sprite sheet cut into cells of w by h, numbered from 0 left to right and then
     # top to bottom, as animation strips and tile sets are laid out: sheet.cell(frame, 16.0, 16.0).
@@ -31,21 +46,59 @@ struct Image
         let columns = max(1, (width / w) as int)
         return part((n % columns) as f32 * w, (n / columns) as f32 * h, w, h)
 
+# A texture of the file at path, made by renderer, and its size.
+private fn load_texture(renderer: *SDL_Renderer, path: str) -> (*SDL_Texture, f32, f32)
+    let ext = path.len >= 4 ? path[path.len - 4..path.len] : ""
+    let is_bmp = ext == ".bmp" or ext == ".BMP"
+    let surface = is_bmp ? SDL_LoadBMP("{path}") : SDL_LoadPNG("{path}")
+    if surface == null: panic("cannot load the image {path}: {str(SDL_GetError())}")
+    let texture = SDL_CreateTextureFromSurface(renderer, surface)
+    let w = surface.w as f32
+    let h = surface.h as f32
+    SDL_DestroySurface(surface)
+    if texture == null: panic("cannot use the image {path}: {str(SDL_GetError())}")
+    SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_NEAREST)
+    return texture, w, h
+
 extend Window
     # Loads an image. A path is relative to the folder the game runs in; a file that cannot be
     # read stops the game with a message naming it.
     fn image(path: str) -> Image
-        let ext = path.len >= 4 ? path[path.len - 4..path.len] : ""
-        let is_bmp = ext == ".bmp" or ext == ".BMP"
-        let surface = is_bmp ? SDL_LoadBMP("{path}") : SDL_LoadPNG("{path}")
-        if surface == null: panic("cannot load the image {path}: {str(SDL_GetError())}")
-        let texture = SDL_CreateTextureFromSurface(renderer, surface)
-        let w = surface.w as f32
-        let h = surface.h as f32
-        SDL_DestroySurface(surface)
-        if texture == null: panic("cannot use the image {path}: {str(SDL_GetError())}")
-        SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_NEAREST)
-        return Image(texture: texture, width: w, height: h)
+        let (texture, w, h) = load_texture(renderer, path)
+        var slot = new ImageSlot
+        slot.texture = texture
+        slot.width = w as int
+        slot.height = h as int
+        image_slots.push(slot)
+        return Image(slot: slot, width: w, height: h)
+
+    # Copies every image's pixels out of the window's renderer before it goes, as its textures go
+    # with it: each is drawn into a texture of its size and read back.
+    fn keep_images()
+        SDL_SetRenderLogicalPresentation(renderer, 0, 0, SDL_LOGICAL_PRESENTATION_DISABLED)
+        for slot in image_slots
+            let copy = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, slot.width, slot.height)
+            SDL_SetRenderTarget(renderer, copy)
+            SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0)
+            SDL_RenderClear(renderer)
+            SDL_SetTextureBlendMode(slot.texture, SDL_BLENDMODE_NONE)
+            SDL_SetTextureColorMod(slot.texture, 255, 255, 255)
+            SDL_SetTextureAlphaMod(slot.texture, 255)
+            SDL_RenderTexture(renderer, slot.texture, null, null)
+            slot.pixels = SDL_RenderReadPixels(renderer, null)
+            SDL_SetRenderTarget(renderer, null)
+            SDL_DestroyTexture(copy)
+
+    # Makes every image's texture again with the window's new renderer, from the pixels
+    # keep_images copied out.
+    fn reload_images()
+        for slot in image_slots
+            if slot.pixels == null: continue
+            slot.texture = SDL_CreateTextureFromSurface(renderer, slot.pixels)
+            SDL_DestroySurface(slot.pixels)
+            slot.pixels = null
+            if slot.texture == null: panic("cannot move an image to the new renderer: {str(SDL_GetError())}")
+            SDL_SetTextureScaleMode(slot.texture, slot.smooth ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST)
 
     # Draws img centered on center, scale times its size, turned by angle radians (clockwise on the
     # screen), mirrored left to right when flip is set, and multiplied by tint.
@@ -57,7 +110,8 @@ extend Window
         var src = SDL_FRect(x: img.x, y: img.y, w: img.width, h: img.height)
         var dst = SDL_FRect(x: p.x - w * 0.5, y: p.y - h * 0.5, w: w, h: h)
         let (r, g, b, a) = tint.bytes()
-        SDL_SetTextureColorMod(img.texture, r, g, b)
-        SDL_SetTextureAlphaMod(img.texture, a)
+        let texture = img.slot.texture
+        SDL_SetTextureColorMod(texture, r, g, b)
+        SDL_SetTextureAlphaMod(texture, a)
         let mirror = flip ? SDL_FLIP_HORIZONTAL : SDL_FLIP_NONE
-        SDL_RenderTextureRotated(renderer, img.texture, &src, &dst, (angle * (180.0 / Pi)) as f64, null, mirror)
+        SDL_RenderTextureRotated(renderer, texture, &src, &dst, (angle * (180.0 / Pi)) as f64, null, mirror)

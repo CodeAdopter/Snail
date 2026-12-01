@@ -60,9 +60,10 @@ code changes, as [tooling.md](tooling.md) shows from the outside. The parts:
   watchdog, which watches the first seconds after each change.
 - **A reset in the same window.** `snailc hot reset` starts the program over in the same process:
   every global and `main` variable goes back to its starting value, as the newest code gives it,
-  and `main` runs from the top. lib/game keeps its window, and lib/engine its window, GPU device
-  and sound output, so the game draws again at once. A global or a struct marked `@keep` is left as
-  it is. A change whose values cannot move for certain comes in with a reset too.
+  and `main` runs from the top. lib/game keeps its window, game/scene3d its scenes (handed back in
+  the order the program asks for them), and lib/engine its window, GPU device and sound output, so
+  the game draws again at once. A global or a struct marked `@keep` is left as it is. A change
+  whose values cannot move for certain comes in with a reset too.
 - **Commands for an agent** (`driver/hot_command.snail`). `snailc hot wait` waits until the session
   has taken every change saved so far and prints what it said about the last one, with the
   compile's errors and a crash that followed within a few frames; it exits 1 after an error or a

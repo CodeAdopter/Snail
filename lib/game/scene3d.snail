@@ -1,0 +1,215 @@
+# 3D in a lib/game window: lib/engine's renderer draws meshes in light and shadow on the GPU, and
+# show() puts the picture among the 2D drawing at that point, so what is drawn after it is on top,
+# as a score or a health bar wants:
+#
+#     use game
+#     use game/scene3d
+#
+#     fn main()
+#         var win = window("A turning box", 1280, 720)
+#         let scene = win.scene3d()
+#         let box = scene.box(Vec3(1.0, 1.0, 1.0))
+#         scene.camera.position = Vec3(0.0, 1.5, 4.0)
+#         scene.camera.look_at(Vec3(0.0, 0.0, 0.0))
+#         while win.frame()
+#             scene.draw(box, Mat4.rotation(Quat.axis_angle(Vec3.up(), win.time)), rgb(230, 160, 60))
+#             scene.show()
+#             win.text(16.0, 16.0, "the box turns")
+#
+# The first scene3d() moves the window's 2D drawing onto a GPU device lib/engine draws with too
+# (Direct3D 12, so Windows for now), loading the images it holds again. A 2D game that never asks
+# for 3D keeps SDL's own renderer, which starts faster and runs anywhere.
+#
+# The renderer's other powers (materials, fog, bloom, upscaling) are on scene.renderer, and the
+# camera's orbit and fly controls in engine/scene/camera.snail: docs/engine.md.
+#
+# Under snailc run --hot, a change patched in leaves the scene drawing as it was, and a reset hands
+# the program starting over the same scenes again, in the order it asks for them, with a new camera
+# and their meshes: one asked for again with the same vertices gives the same number. A reset so
+# makes no new pipelines or render targets, and a checkpoint put back finds the scenes it held.
+
+use game
+use engine/gpu/gpu
+use engine/gpu/frame
+use engine/mesh/mesh
+use engine/mesh/gpu_mesh
+use engine/mesh/shapes
+use engine/scene/camera
+use engine/render/renderer
+
+# The texture format the renderer draws the picture in, which the 2D renderer reads as ARGB8888.
+const ScenePictureFormat = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM
+
+struct Scene3D
+    win: *Window
+    gpu: Gpu
+    renderer: Renderer
+    camera: Camera
+    meshes: [..]*GpuMesh
+    mesh_keys: [..]u64          # each mesh's vertices and indices hashed, beside its number
+    mesh_numbers: [..]int
+    picture: *SDL_Texture       # what the renderer draws into, which the 2D renderer shows
+    picture_width: int
+    picture_height: int
+
+    # A mesh built on the CPU, sent to the GPU once, drawn by the number this gives. A mesh with
+    # the same vertices and indices as one sent before gives that one's number, so a program
+    # starting over after a hot reset sends nothing again.
+    fn mesh(m: *Mesh) -> int
+        let key = mesh_key(m)
+        for i, k in mesh_keys
+            if k == key: return mesh_numbers[i]
+        var g = alloc[GpuMesh](1)
+        g[0] = gpu.upload_mesh(m)
+        meshes.push(g)
+        let number = renderer.add_mesh(g)
+        mesh_keys.push(key)
+        mesh_numbers.push(number)
+        return number
+
+    # A box size.x wide, size.y high and size.z deep, centered on the origin.
+    fn box(size: Vec3) -> int
+        var m: Mesh
+        m.init(24, 36)
+        defer m.free_all()
+        add_box(&m, size)
+        return mesh(&m)
+
+    fn sphere(radius: f32) -> int
+        var m: Mesh
+        m.init(561, 3072)
+        defer m.free_all()
+        add_sphere(&m, radius, 32, 16)
+        return mesh(&m)
+
+    # A flat ground facing up, width along x and depth along z.
+    fn plane(width: f32, depth: f32) -> int
+        var m: Mesh
+        m.init(4, 6)
+        defer m.free_all()
+        add_plane(&m, width, depth, 1, 1)
+        return mesh(&m)
+
+    # Round on the sides with its axis up, centered on the origin.
+    fn cylinder(radius: f32, height: f32) -> int
+        var m: Mesh
+        m.init(132, 384)
+        defer m.free_all()
+        add_cylinder(&m, radius, height, 32, true)
+        return mesh(&m)
+
+    # Draws a mesh this frame, placed by model and tinted color.
+    fn draw(mesh: int, model: Mat4, color: Color)
+        renderer.draw(mesh, model, color)
+
+    # Draws the scene with the camera, and puts the picture into the window's 2D drawing here,
+    # filling the drawing area.
+    fn show()
+        fit_picture()
+        var frame = gpu.begin_frame()
+        renderer.finish(&frame, &camera)
+        var area = SDL_FRect(x: 0.0, y: 0.0, w: win.width, h: win.height)
+        SDL_RenderTexture(win.renderer, picture, null, &area)
+
+    # The picture as many pixels as the drawing area takes on the screen, made again when that
+    # changes.
+    fn fit_picture()
+        var area: SDL_FRect
+        SDL_GetRenderLogicalPresentationRect(win.renderer, &area)
+        let w = max(1, area.w as int)
+        let h = max(1, area.h as int)
+        if picture != null and w == picture_width and h == picture_height: return
+        if picture != null: SDL_DestroyTexture(picture)
+        picture = SDL_CreateTexture(win.renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, w, h)
+        if picture == null: panic("cannot make the 3D picture: {str(SDL_GetError())}")
+        let texture = SDL_GetPointerProperty(SDL_GetTextureProperties(picture), SDL_PROP_TEXTURE_GPU_TEXTURE_POINTER, null)
+        gpu.set_target(texture as *SDL_GPUTexture, w, h)
+        picture_width = w
+        picture_height = h
+
+    # Lets go of the scene's meshes, pipelines and picture; the window and its device stay.
+    fn close()
+        kept_scenes.retain(|k| k != self)
+        gpu.wait()
+        renderer.release()
+        for g in meshes
+            gpu.release_mesh(g)
+            free(g)
+        meshes.free()
+        mesh_keys.free()
+        mesh_numbers.free()
+        if picture != null: SDL_DestroyTexture(picture)
+        picture = null
+        gpu.close()
+
+# FNV-1a over a mesh's vertex and index bytes.
+private fn mesh_key(m: *Mesh) -> u64
+    var h: u64 = 14695981039346656037
+    let vertex_bytes = m.vertices as *u8
+    for i in 0..m.vertex_count as i64 * sizeof(Vertex)
+        h = (h ^ vertex_bytes[i] as u64) * 1099511628211
+    let index_bytes = m.indices as *u8
+    for i in 0..m.index_count as i64 * 4
+        h = (h ^ index_bytes[i] as u64) * 1099511628211
+    return h ^ (m.vertex_count as u64 << 32 | m.index_count as u64)
+
+# The scenes made in this window, which a running hot build's reset leaves as they are
+# (docs/hot.md), and which run of window() was handed how many of them.
+@keep
+var kept_scenes: [..]*Scene3D
+@keep
+var scenes_run: int
+@keep
+var scenes_given: int
+
+extend Window
+    # A 3D scene drawn in this window, its camera at the origin looking down -z. After a hot
+    # reset, the scene this call gave before the reset, with a new camera.
+    fn scene3d() -> *Scene3D
+        if device == null: use_gpu()
+        if scenes_run != open_window.opened
+            scenes_run = open_window.opened
+            scenes_given = 0
+        if scenes_given < kept_scenes.len
+            let kept = kept_scenes[scenes_given]
+            scenes_given += 1
+            kept.win = self
+            zero(&kept.camera)
+            kept.camera.init()
+            # draws asked for before the reset, in the frame it came in
+            kept.renderer.list.clear()
+            kept.renderer.line_count = 0
+            kept.renderer.overlay.clear()
+            return kept
+        var s = new Scene3D
+        s.win = self
+        s.gpu.open_shared(device, sdl, ScenePictureFormat)
+        s.camera.init()
+        s.fit_picture()
+        s.renderer.init(&s.gpu)
+        kept_scenes.push(s)
+        scenes_given += 1
+        return s
+
+    # Moves the 2D drawing onto a GPU device lib/engine can draw with too, taking the images'
+    # pixels along.
+    fn use_gpu()
+        let made = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_DXIL, false, null)
+        if made == null: panic("3D needs a graphics card that runs Direct3D 12: {str(SDL_GetError())}")
+        keep_images()
+        SDL_DestroyRenderer(renderer)
+        renderer = SDL_CreateGPURenderer(made, sdl)
+        if renderer == null and str(SDL_GetCurrentVideoDriver()) == "offscreen"
+            # A test without a screen (SNAIL_GAME_FRAMES) has a window no device can show into:
+            # the drawing goes into a texture of the drawing area's size instead, which save_frame
+            # and SDL_RenderReadPixels read as they would read the window.
+            renderer = SDL_CreateGPURenderer(made, null)
+            if renderer != null
+                let stage = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, width as int, height as int)
+                SDL_SetRenderTarget(renderer, stage)
+        if renderer == null: panic("cannot draw 3D in the window: {str(SDL_GetError())}")
+        device = made
+        setup_renderer()
+        reload_images()
+        open_window.renderer = renderer
+        open_window.device = device

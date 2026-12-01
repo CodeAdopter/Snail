@@ -1,8 +1,9 @@
-# A window to draw in and the frame loop around it. window(title, width, height) opens it; each
-# pass of `while win.frame()` shows what the previous pass drew, clears to the background color,
-# reads the input and the time step, and returns false once the window is closed (or Escape is
-# pressed, unless quit_on_escape is turned off). F11 switches between the window and the full
-# screen, unless fullscreen_on_f11 is turned off.
+# The window, shared by everything that draws: lib/game's 2D drawing, the 3D of game/3d, and
+# lib/engine's App. window(title, width, height) opens one with a 2D renderer; each pass of
+# `while win.frame()` shows what the previous pass drew, clears to the background color, reads the
+# input and the time step, and returns false once the window is closed (or Escape is pressed,
+# unless quit_on_escape is turned off). F11 switches between the window and the full screen,
+# unless fullscreen_on_f11 is turned off.
 #
 # For automated tests, the environment variable SNAIL_GAME_FRAMES=n runs a game without a screen
 # or speakers (SDL's offscreen video, software renderer and dummy audio) and makes frame() return
@@ -12,17 +13,48 @@
 # scaled to fit, with bars at the sides when the shapes differ. (0, 0) is the top-left corner and y
 # points down. Shapes and images are drawn in the world, seen through a camera: with camera at its
 # default (0, 0) and zoom 1 the world is the screen. Text is drawn on the screen, over the world.
+#
+# A running hot build's reset leaves an open window as it is (docs/hot.md): the game starting over
+# calls window() again and goes on drawing in it, with the sounds it set up.
 
 use math
 use sdl3
 use game/keys
 use game/input
 
+# Input a message from a hot session plays (Messages, below): a key held for some frames, and a
+# click.
+struct Play
+    key: int            # the key's number, or 0 for none
+    frames: int         # the frames it is held for yet
+    held: bool          # it went down already
+    click: bool         # the left button clicks at at in the next frame
+    at: Vec2
+
+# The sound output Window.play mixes into (game/sound.snail): a fixed set of SDL audio streams on
+# the default playback device, opened at the first sound played.
+const SoundStreams = 16
+
+struct Audio
+    device: SDL_AudioDeviceID
+    streams: [SoundStreams]*SDL_AudioStream
+    specs: [SoundStreams]SDL_AudioSpec
+    next: int                   # where to look for a free stream first
+    failed: bool                # no playback device opened; play then does nothing
+
+@keep
 struct Window
     sdl: *SDL_Window
-    renderer: *SDL_Renderer
-    width: f32
+    renderer: *SDL_Renderer     # the 2D renderer; none in a window lib/engine's App draws in
+    device: *SDL_GPUDevice      # the GPU device the 2D renderer shares, once 3D is drawn
+    id: SDL_WindowID
+    width: f32                  # the drawing area, in drawing units
     height: f32
+    pixel_width: int            # the window's size in pixels, more than its points on a dense display
+    pixel_height: int
+    density: f32                # pixels a point
+    resized: bool               # the pixel size changed this frame
+    hidden: bool
     dt: f32                     # seconds since the previous frame, at most a tenth of a second
     time: f32                   # seconds since the window opened
     frames: u64                 # frames shown so far
@@ -40,6 +72,48 @@ struct Window
     started: bool
     counter: u64
     frame_limit: u64            # SNAIL_GAME_FRAMES, or 0 for no limit
+
+    # Opens the window alone, with no 2D renderer, as lib/engine's App does before its GPU device
+    # takes it. Hidden, the window never shows, for tests and pictures taken while someone uses
+    # the machine.
+    fn open(title: cstr, w: int, h: int, hide: bool = false)
+        var flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
+        if hide: flags |= SDL_WINDOW_HIDDEN
+        sdl = SDL_CreateWindow(title, w, h, flags)
+        if sdl == null: panic("cannot open a window: {str(SDL_GetError())}")
+        id = SDL_GetWindowID(sdl)
+        hidden = hide
+        refresh_size()
+
+    fn close()
+        if renderer != null
+            SDL_DestroyRenderer(renderer)
+            renderer = null
+        if sdl != null: SDL_DestroyWindow(sdl)
+        sdl = null
+
+    # Width and height in pixels, which on a high density display is more than the window's points.
+    # A window without a 2D renderer draws in points.
+    fn refresh_size()
+        SDL_GetWindowSizeInPixels(sdl, &pixel_width, &pixel_height)
+        density = SDL_GetWindowPixelDensity(sdl)
+        if renderer == null and density > 0.0
+            width = pixel_width as f32 / density
+            height = pixel_height as f32 / density
+
+    fn set_title(title: str)
+        var text: [256]u8
+        copy(&text[0], title.ptr, min(title.len, 255))
+        SDL_SetWindowTitle(sdl, &text[0] as cstr)
+
+    # Keeps the size, density and full screen state up to date with SDL's window events.
+    fn handle_event(e: *SDL_Event)
+        if e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED and e.window.windowID == id
+            refresh_size()
+            resized = true
+        # the system can change it too, as a window manager's own fullscreen key does
+        if e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN and e.window.windowID == id: fullscreen = true
+        if e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN and e.window.windowID == id: fullscreen = false
 
     # The size of the drawing area, and its middle.
     fn size() -> Vec2
@@ -59,12 +133,16 @@ struct Window
     fn to_world(p: Vec2) -> Vec2
         return Vec2(p.x / zoom + camera.x, p.y / zoom + camera.y)
 
-    # The mouse on the screen, and where it points in the world.
+    # The mouse on the screen, in drawing coordinates, and where it points in the world.
     fn mouse() -> Vec2
-        return input.mouse
+        if renderer == null: return Vec2(input.mouse.x, input.mouse.y)
+        var x: f32 = 0.0
+        var y: f32 = 0.0
+        SDL_RenderCoordinatesFromWindow(renderer, input.mouse.x, input.mouse.y, &x, &y)
+        return Vec2(x, y)
 
     fn mouse_world() -> Vec2
-        return to_world(input.mouse)
+        return to_world(mouse())
 
     fn down(k: Key) -> bool
         return input.down(k)
@@ -75,11 +153,12 @@ struct Window
     fn released(k: Key) -> bool
         return input.released(k)
 
+    # The button went down this frame.
     fn clicked(b: MouseButton) -> bool
-        return input.clicked(b)
+        return input.mouse.pressed(b)
 
     fn mouse_held(b: MouseButton) -> bool
-        return input.mouse_held(b)
+        return input.mouse.down(b)
 
     # The player's steering from the keys and the gamepad, no longer than 1 (Input.move).
     fn move() -> Vec2
@@ -96,13 +175,18 @@ struct Window
         if started: SDL_RenderPresent(renderer)
         started = true
         input.begin_frame()
+        resized = false
         var e: SDL_Event
         while SDL_PollEvent(&e)
-            if e.type == SDL_EVENT_QUIT as u32: running = false
-            if e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN as u32: fullscreen = true
-            if e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN as u32: fullscreen = false
             input.handle(&e)
-        input.end_events(renderer)
+            handle_event(&e)
+        if input.quit_requested: running = false
+        # Where the mouse is now, which no event says before it first moves.
+        var mx: f32 = 0.0
+        var my: f32 = 0.0
+        SDL_GetMouseState(&mx, &my)
+        input.mouse.x = mx
+        input.mouse.y = my
         play_input()
         if quit_on_escape and input.pressed(Escape): running = false
         if fullscreen_on_f11 and input.pressed(F11): toggle_fullscreen()
@@ -117,7 +201,9 @@ struct Window
         time += dt
         frames += 1
         if dt > 0.0: fps = fps == 0.0 ? 1.0 / dt : fps * 0.95 + 0.05 / dt
-        clear(background)
+        let (r, g, b, a) = background.bytes()
+        SDL_SetRenderDrawColor(renderer, r, g, b, a)
+        SDL_RenderClear(renderer)
         return running
 
     # Fills the screen, or goes back to a window.
@@ -132,14 +218,25 @@ struct Window
     fn quit()
         running = false
 
+    # Sets up the 2D renderer: frames wait for the display, colors blend, and drawing coordinates
+    # are the window's drawing size whatever the window's size.
+    fn setup_renderer()
+        SDL_SetRenderVSync(renderer, 1)
+        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND)
+        SDL_SetRenderLogicalPresentation(renderer, width as int, height as int, SDL_LOGICAL_PRESENTATION_LETTERBOX)
+
 # The window that is open, which a running hot build's reset leaves as it is (docs/hot.md): the
 # game starting over calls window() again and goes on drawing in it, with the sounds it set up.
+# Opened counts the calls of window(), so what the window keeps across a reset (game/scene3d's
+# scenes) can tell a run that started over from the one before.
 struct OpenWindow
     sdl: *SDL_Window
     renderer: *SDL_Renderer
+    device: *SDL_GPUDevice
     width: int
     height: int
     audio: Audio
+    opened: int
 
 @keep
 var open_window: OpenWindow
@@ -155,23 +252,23 @@ fn window(title: str, width: int, height: int) -> Window
     if open_window.sdl != null
         w.sdl = open_window.sdl
         w.renderer = open_window.renderer
+        w.device = open_window.device
         w.audio = open_window.audio
+        w.id = SDL_GetWindowID(w.sdl)
         SDL_SetWindowTitle(w.sdl, "{title}")
         if width != open_window.width or height != open_window.height
             SDL_SetWindowSize(w.sdl, width, height)
     else
         if not SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)
             panic("SDL could not start: {str(SDL_GetError())}")
-        w.sdl = SDL_CreateWindow("{title}", width, height, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY)
-        if w.sdl == null: panic("cannot open a window: {str(SDL_GetError())}")
+        w.open("{title}", width, height)
         w.renderer = SDL_CreateRenderer(w.sdl, null)
         if w.renderer == null: panic("cannot draw in the window: {str(SDL_GetError())}")
-        SDL_SetRenderVSync(w.renderer, 1)
-        SDL_SetRenderDrawBlendMode(w.renderer, SDL_BLENDMODE_BLEND)
-    SDL_SetRenderLogicalPresentation(w.renderer, width, height, SDL_LOGICAL_PRESENTATION_LETTERBOX)
-    open_window = OpenWindow(w.sdl, w.renderer, width, height, w.audio)
     w.width = width as f32
     w.height = height as f32
+    w.setup_renderer()
+    w.refresh_size()
+    open_window = OpenWindow(w.sdl, w.renderer, w.device, width, height, w.audio, open_window.opened + 1)
     w.running = true
     w.counter = SDL_GetPerformanceCounter()
     return w
@@ -234,17 +331,21 @@ extend Window
     fn play_input()
         if played.key > 0
             if played.frames > 0
-                if not played.held: input.key_pressed[played.key] = true
-                input.key_down[played.key] = true
+                if not played.held: input.note_down(played.key)
+                input.keys[played.key] = true
                 played.held = true
                 played.frames -= 1
             else
-                input.key_down[played.key] = false
-                input.key_released[played.key] = true
+                input.keys[played.key] = false
+                input.note_up(played.key)
                 played.key = 0
         if played.click
-            input.mouse = played.at
-            input.mouse_pressed[MouseLeft as int] = true
+            var x = played.at.x
+            var y = played.at.y
+            if renderer != null: SDL_RenderCoordinatesToWindow(renderer, played.at.x, played.at.y, &x, &y)
+            input.mouse.x = x
+            input.mouse.y = y
+            input.mouse.went_down[MouseLeft as int] = true
             played.click = false
 
 # The text up to the first space, and what follows it.

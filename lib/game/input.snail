@@ -1,112 +1,164 @@
-# Keyboard, mouse and gamepad state for one frame. Window.frame feeds it SDL's events, so a key
-# tapped and let go between two frames still counts as pressed in the second; key repeats from
-# holding a key down are not presses. The first gamepad plugged in is the one read.
+# Keyboard, mouse and gamepad state for one frame, shared by lib/game's Window and lib/engine's App.
+# The window feeds it SDL's events: a key tapped and let go between two frames still counts as
+# pressed in the second, and key repeats from holding a key down are not presses (they are
+# repeated, for text editing). The first gamepad plugged in is the one read.
+#
+# Positions are in window coordinates; Window.mouse gives the mouse in drawing coordinates.
 
 use math/vec2
 use sdl3
 use game/keys
 
-# Input a message from a hot session plays (game/window.snail, Messages): a key held for some
-# frames, and a click.
-struct Play
-    key: int            # the key's number, or 0 for none
-    frames: int         # the frames it is held for yet
-    held: bool          # it went down already
-    click: bool         # the left button clicks at at in the next frame
-    at: Vec2
+# The mouse. A click is a press and release that hardly moved between, under 5 pixels, so a drag
+# that turns a camera is no click; pressed is any press.
+struct Mouse
+    x: f32
+    y: f32
+    dx: f32
+    dy: f32
+    wheel: f32                  # wheel turns this frame: positive away from the player
+    buttons: [8]bool
+    previous: [8]bool
+    went_down: [8]bool
+    came_up: [8]bool
+    clicks: [8]bool
+    # a press that is the second of a double click, for the one frame it came in
+    doubles: [8]bool
+    moved: f32
+
+    fn down(button: MouseButton) -> bool
+        return buttons[button]
+
+    # Went down this frame, however briefly.
+    fn pressed(button: MouseButton) -> bool
+        return went_down[button] or buttons[button] and not previous[button]
+
+    fn released(button: MouseButton) -> bool
+        return came_up[button] or previous[button] and not buttons[button]
+
+    fn clicked(button: MouseButton) -> bool
+        return clicks[button]
+
+    fn doubled(button: MouseButton) -> bool
+        return doubles[button]
+
+struct Pad
+    handle: *SDL_Gamepad
+    id: SDL_JoystickID
+    buttons: [32]bool
+    previous: [32]bool
+    went_down: [32]bool
+    axes: [8]f32
+
+    fn connected() -> bool
+        return handle != null
+
+    fn down(button: PadButton) -> bool
+        return buttons[button]
+
+    fn pressed(button: PadButton) -> bool
+        return went_down[button] or buttons[button] and not previous[button]
+
+    fn released(button: PadButton) -> bool
+        return previous[button] and not buttons[button]
+
+    # Sticks run from -1 to 1 with up negative, triggers from 0 to 1; 0 without a gamepad.
+    fn axis(which: PadAxis) -> f32
+        return axes[which]
+
+# What the player is pressing, as of the last frame. Pressed and released are true for the one
+# frame in which a key or button changed. Typed is the text typed this frame, and composing the
+# text an input method is still putting together.
+# The most key presses, and releases, a frame keeps beyond the held state; more are rare, and a
+# key held into the next frame is seen there anyway.
+const FrameKeyEvents = 16
 
 struct Input
-    key_down: [KeyCount]bool
-    key_pressed: [KeyCount]bool
-    key_released: [KeyCount]bool
-    mouse: Vec2                 # where the mouse is, in the window's drawing coordinates
-    mouse_down: [8]bool
-    mouse_pressed: [8]bool
-    mouse_released: [8]bool
-    wheel: f32                  # wheel turns this frame: positive away from the player
-    pad: *SDL_Gamepad
-    pad_down: [PadButtonCount]bool
-    pad_before: [PadButtonCount]bool
-
-    # Forgets the presses and releases of the previous frame.
-    fn begin_frame()
-        for ref k in key_pressed
-            k = false
-        for ref k in key_released
-            k = false
-        for ref b in mouse_pressed
-            b = false
-        for ref b in mouse_released
-            b = false
-        wheel = 0.0
-
-    fn handle(e: *SDL_Event)
-        let t = e.type
-        if t == SDL_EVENT_KEY_DOWN as u32 or t == SDL_EVENT_KEY_UP as u32
-            let code = e.key.scancode as int
-            if code < 0 or code >= KeyCount or e.key.repeat: return
-            if e.key.down
-                key_down[code] = true
-                key_pressed[code] = true
-            else
-                key_down[code] = false
-                key_released[code] = true
-        elif t == SDL_EVENT_MOUSE_BUTTON_DOWN as u32 or t == SDL_EVENT_MOUSE_BUTTON_UP as u32
-            let b = e.button.button as int
-            if b >= 8: return
-            mouse_down[b] = e.button.down
-            if e.button.down: mouse_pressed[b] = true
-            else: mouse_released[b] = true
-        elif t == SDL_EVENT_MOUSE_WHEEL as u32
-            wheel += e.wheel.y
-        elif t == SDL_EVENT_GAMEPAD_ADDED as u32
-            if pad == null: pad = SDL_OpenGamepad(e.gdevice.which)
-        elif t == SDL_EVENT_GAMEPAD_REMOVED as u32
-            if pad != null and SDL_GetGamepadID(pad) == e.gdevice.which
-                SDL_CloseGamepad(pad)
-                pad = null
-
-    # Reads what events do not carry: where the mouse is now, and the gamepad's buttons.
-    fn end_events(renderer: *SDL_Renderer)
-        var wx: f32 = 0.0
-        var wy: f32 = 0.0
-        SDL_GetMouseState(&wx, &wy)
-        var x: f32 = 0.0
-        var y: f32 = 0.0
-        SDL_RenderCoordinatesFromWindow(renderer, wx, wy, &x, &y)
-        mouse = Vec2(x, y)
-        pad_before = pad_down
-        for i in 0..PadButtonCount
-            pad_down[i] = pad != null and SDL_GetGamepadButton(pad, i as SDL_GamepadButton)
+    keys: [KeyCount]bool
+    previous: [KeyCount]bool
+    repeated: [KeyCount]bool
+    # The keys that went down and came up this frame, which the held state alone misses for a key
+    # tapped and let go between two frames. Kept short, as recordings keep a whole Input a frame.
+    downs: [FrameKeyEvents]u16
+    down_count: int
+    ups: [FrameKeyEvents]u16
+    up_count: int
+    mouse: Mouse
+    pad: Pad
+    quit_requested: bool
+    typed: [64]u8
+    typed_len: int
+    composing: [64]u8
+    composing_len: int
 
     # Held down now.
-    fn down(k: Key) -> bool
-        return key_down[k as int]
+    fn down(key: Key) -> bool
+        return keys[key]
 
-    # Went down since the previous frame.
-    fn pressed(k: Key) -> bool
-        return key_pressed[k as int]
+    # Went down this frame, however briefly.
+    fn pressed(key: Key) -> bool
+        if keys[key] and not previous[key]: return true
+        for i in 0..down_count
+            if downs[i] == key as u16: return true
+        return false
 
-    # Came up since the previous frame.
-    fn released(k: Key) -> bool
-        return key_released[k as int]
+    # Came up this frame.
+    fn released(key: Key) -> bool
+        if previous[key] and not keys[key]: return true
+        for i in 0..up_count
+            if ups[i] == key as u16: return true
+        return false
+
+    # Counts a key as gone down this frame, as an event does; a hot session's played keys come in
+    # through it.
+    fn note_down(code: int)
+        if down_count < FrameKeyEvents
+            downs[down_count] = code as u16
+            down_count += 1
+
+    fn note_up(code: int)
+        if up_count < FrameKeyEvents
+            ups[up_count] = code as u16
+            up_count += 1
+
+    # Pressed, or held long enough to repeat, as text editing keys want.
+    fn tapped(key: Key) -> bool
+        return pressed(key) or keys[key] and repeated[key]
+
+    fn typed_text() -> str
+        return str(typed[0..typed_len])
+
+    fn ctrl() -> bool
+        return keys[LeftCtrl] or keys[RightCtrl]
+
+    fn shift() -> bool
+        return keys[LeftShift] or keys[RightShift]
+
+    fn alt() -> bool
+        return keys[LeftAlt] or keys[RightAlt]
+
+    fn held_count() -> int
+        var count = 0
+        for held in keys
+            if held: count += 1
+        return count
+
+    # Wheel turns this frame: positive away from the player.
+    fn wheel() -> f32
+        return mouse.wheel
 
     fn mouse_held(b: MouseButton) -> bool
-        return mouse_down[b as int]
-
-    fn clicked(b: MouseButton) -> bool
-        return mouse_pressed[b as int]
+        return mouse.down(b)
 
     fn pad_held(b: PadButton) -> bool
-        return pad_down[b as int]
+        return pad.down(b)
 
     fn pad_pressed(b: PadButton) -> bool
-        return pad_down[b as int] and not pad_before[b as int]
+        return pad.pressed(b)
 
     # An axis from -1 to 1 (triggers from 0 to 1), 0 without a gamepad.
     fn pad_axis(a: PadAxis) -> f32
-        if pad == null: return 0.0
-        return SDL_GetGamepadAxis(pad, a as SDL_GamepadAxis) as f32 / 32767.0
+        return pad.axis(a)
 
     # The left stick, with the small movements of a stick at rest ignored.
     fn stick() -> Vec2
@@ -125,6 +177,84 @@ struct Input
         if down(D) or down(Right) or pad_held(DpadRight): x += 1.0
         if down(W) or down(Up) or pad_held(DpadUp): y -= 1.0
         if down(S) or down(Down) or pad_held(DpadDown): y += 1.0
-        let keys = Vec2(x, y)
-        if x != 0.0 or y != 0.0: return keys.normalized
+        if x != 0.0 or y != 0.0: return Vec2(x, y).normalized
         return stick()
+
+    # Forgets the presses, releases, motion and typing of the previous frame.
+    fn begin_frame()
+        previous = keys
+        mouse.previous = mouse.buttons
+        pad.previous = pad.buttons
+        mouse.dx = 0.0
+        mouse.dy = 0.0
+        mouse.wheel = 0.0
+        for i in 0..8
+            mouse.went_down[i] = false
+            mouse.came_up[i] = false
+            mouse.clicks[i] = false
+            mouse.doubles[i] = false
+        for i in 0..32: pad.went_down[i] = false
+        for i in 0..KeyCount: repeated[i] = false
+        down_count = 0
+        up_count = 0
+        typed_len = 0
+
+    fn handle(e: *SDL_Event)
+        match e.type
+            SDL_EVENT_QUIT: quit_requested = true
+            SDL_EVENT_KEY_DOWN
+                let code = e.key.scancode as int
+                if code >= KeyCount: return
+                if e.key.repeat
+                    repeated[code] = true
+                elif not keys[code]
+                    note_down(code)
+                keys[code] = true
+            SDL_EVENT_KEY_UP
+                let code = e.key.scancode as int
+                if code >= KeyCount: return
+                if keys[code]: note_up(code)
+                keys[code] = false
+            SDL_EVENT_TEXT_INPUT
+                let text = str(e.text.text)
+                for i in 0..text.len
+                    if typed_len < 63
+                        typed[typed_len] = text[i]
+                        typed_len += 1
+                composing_len = 0
+            SDL_EVENT_TEXT_EDITING
+                let text = str(e.edit.text)
+                composing_len = min(text.len, 63) as int
+                for i in 0..composing_len: composing[i] = text[i]
+            SDL_EVENT_MOUSE_MOTION
+                mouse.x = e.motion.x
+                mouse.y = e.motion.y
+                mouse.dx += e.motion.xrel
+                mouse.dy += e.motion.yrel
+                mouse.moved += abs(e.motion.xrel) + abs(e.motion.yrel)
+            SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_MOUSE_BUTTON_UP
+                let b = e.button.button
+                if b < 8
+                    mouse.buttons[b] = e.button.down
+                    if e.button.down
+                        mouse.went_down[b] = true
+                        mouse.moved = 0.0
+                        if e.button.clicks >= 2: mouse.doubles[b] = true
+                    else
+                        mouse.came_up[b] = true
+                        if mouse.moved < 5.0: mouse.clicks[b] = true
+            SDL_EVENT_MOUSE_WHEEL: mouse.wheel += e.wheel.y
+            SDL_EVENT_GAMEPAD_ADDED
+                if not pad.connected
+                    pad.handle = SDL_OpenGamepad(e.gdevice.which)
+                    pad.id = e.gdevice.which
+            SDL_EVENT_GAMEPAD_REMOVED
+                if pad.connected and e.gdevice.which == pad.id
+                    SDL_CloseGamepad(pad.handle)
+                    zero(&pad)
+            SDL_EVENT_GAMEPAD_BUTTON_DOWN, SDL_EVENT_GAMEPAD_BUTTON_UP
+                if pad.connected and e.gbutton.which == pad.id and e.gbutton.button < 32
+                    if e.gbutton.down and not pad.buttons[e.gbutton.button]: pad.went_down[e.gbutton.button] = true
+                    pad.buttons[e.gbutton.button] = e.gbutton.down
+            SDL_EVENT_GAMEPAD_AXIS_MOTION
+                if pad.connected and e.gaxis.which == pad.id and e.gaxis.axis < 8: pad.axes[e.gaxis.axis] = clamp(e.gaxis.value as f32 / 32767.0, -1.0, 1.0)
