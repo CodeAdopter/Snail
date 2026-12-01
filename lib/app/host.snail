@@ -1,0 +1,172 @@
+# The host under every kind of program that runs until it is stopped, as ASP.NET's Generic Host is
+# under C#'s: it reads the settings (app/config), sets up logging (base/log), runs background tasks,
+# and stops cleanly on Ctrl+C or SIGTERM: tasks see stopping() and return, and run returns.
+#
+# With supervise = true (in app.toml, --supervise, or NAME_SUPERVISE=1) the host also supervises
+# the program: it runs it again as a child and starts it once more whenever it crashes, so one bad
+# request costs a server only the requests in flight. It is off by default, as a debugger, hot
+# mode and a service manager (systemd, a Windows service) all want the program itself.
+#
+#     struct Worker
+#         jobs: Queue[Job]
+#
+#     fn setup(w: *Worker, cfg: *Config) -> bool
+#         return true
+#
+#     fn main()
+#         var app = service_app[Worker](setup)
+#         app.every(1000, |w| w.tick())
+#         app.run()
+
+use base/sys
+use base/log
+use base/process
+use app/config
+
+extern include "app.h"
+extern fn sn_app_on_stop(flag: *int, forward: int)
+
+# Set when the program is asked to stop; tasks look at it through stopping().
+var app_stop_flag: int
+
+# Whether the program has been asked to stop: background tasks return once it is.
+fn stopping() -> bool
+    return atomic_load(&app_stop_flag) != 0
+
+# Asks the program to stop, as Ctrl+C does.
+fn request_stop()
+    atomic_store(&app_stop_flag, 1)
+    wake_all(&app_stop_flag)
+
+# A task the host runs on a thread of its own: every ms milliseconds, or once (ms 0) for a task
+# that runs until stopping().
+struct HostTask[S]
+    target: *S
+    task: fn(*S)
+    ms: i64
+
+fn host_task_run[S](t: *HostTask[S])
+    if t.ms <= 0
+        let f = t.task
+        f(t.target)
+        return
+    var next = now_ms() + t.ms as f64
+    while not stopping()
+        let left = next - now_ms()
+        if left > 0.0
+            wait_change(&app_stop_flag, 0, min(left, 200.0) as int)
+            continue
+        let f = t.task
+        f(t.target)
+        next += t.ms as f64
+        if next < now_ms(): next = now_ms() + t.ms as f64
+
+# What every app keeps: its settings and its task threads.
+struct Host
+    config: Config
+    threads: [..]u64
+
+    # Reads the settings (--config FILE names the TOML file) and sets up the logging they ask for:
+    # log = "debug", log-file, log-json. Then supervises the program when they ask for that, ending
+    # this process when the child ends, and notices Ctrl+C. False after saying why when the
+    # settings cannot be read.
+    fn start(args: []str) -> bool
+        let program = file_name_without_extension(arg(0))
+        var file = ""
+        for i in 0..args.len
+            if args[i] == "--config" and i + 1 < args.len: file = args[i + 1]
+        if not config.load(program, args, file)
+            write_stderr("{config.path}:{config.toml.error_line}: {config.error}\n")
+            return false
+        log_level = log_level_named(config.text("log", "info")) ?? Info
+        log_as_json = config.boolean("log-json", false)
+        if config.boolean("supervise", false) and not supervised(): exit(supervise(args))
+        let log_file = config.text("log-file", "")
+        if log_file.len > 0 and not log_to_file(log_file): log_warn("cannot open the log file {log_file}")
+        sn_app_on_stop(&app_stop_flag, 0)
+        return true
+
+    # Starts task on a thread of its own, every ms milliseconds, or once when ms is 0.
+    fn spawn_task[S](target: *S, task: fn(*S), ms: i64)
+        let t = alloc[HostTask[S]](1)
+        t.target = target
+        t.task = task
+        t.ms = ms
+        threads.push(spawn(host_task_run[S], t))
+
+    # Starts the tasks a ServiceApp or WebApp was given.
+    fn start_tasks[S](target: *S, tasks: []HostTask[S])
+        for t in tasks
+            spawn_task(target, t.task, t.ms)
+
+    # Waits until the program is asked to stop.
+    fn wait()
+        while not stopping()
+            wait_change(&app_stop_flag, 0, 200)
+
+    # Waits for the tasks to return, after a stop.
+    fn join_tasks()
+        for t in threads
+            join(t)
+        threads.clear()
+
+# Whether this process is the one a supervisor runs.
+fn supervised() -> bool
+    return env_var("SNAIL_SUPERVISED") != null
+
+# Runs this program again as a child, with the same arguments, and starts it again whenever it
+# ends other than cleanly, waiting longer the faster it keeps failing. Returns the exit code to end
+# with: the child's when it stopped cleanly or was asked to stop.
+fn supervise(args: []str) -> int
+    set_env_var("SNAIL_SUPERVISED", "1")
+    sn_app_on_stop(&app_stop_flag, 1)
+    var pause = 250
+    loop
+        let started = now_ms()
+        let code = run_program(self_path(), args)
+        if code == 0 or stopping(): return code
+        log_error("the program ended with code {code}; starting it again")
+        if now_ms() - started > 30000.0: pause = 250
+        wait_change(&app_stop_flag, 0, pause)
+        if stopping(): return code
+        pause = min(pause * 2, 30000)
+
+# The arguments after the program's name.
+fn program_args() -> [..]str
+    var args: [..]str
+    for i in 1..arg_count()
+        args.push(arg(i))
+    return args
+
+# An app that runs background tasks until it is stopped: a worker, a queue reader, a scheduler.
+struct ServiceApp[S]
+    services: S
+    host: Host
+    setup: fn(*S, *Config) -> bool
+    tasks: [..]HostTask[S]
+
+    # Runs task every ms milliseconds, on a thread of its own.
+    fn every(ms: i64, task: fn(*S))
+        tasks.push(HostTask[S](task: task, ms: ms))
+
+    # Runs task once, on a thread of its own; it returns when stopping() is true.
+    fn background(task: fn(*S))
+        tasks.push(HostTask[S](task: task, ms: 0))
+
+    # Sets up the services and runs the tasks until the program is stopped. Exits with 1 when the
+    # settings or the setup fail.
+    fn run()
+        var args = program_args()
+        if not host.start(args): exit(1)
+        let make = setup
+        if not make(&services, &host.config)
+            log_error("the setup failed")
+            exit(1)
+        host.start_tasks(&services, tasks)
+        log_info("running; stop with Ctrl+C")
+        host.wait()
+        host.join_tasks()
+        log_info("stopped")
+
+fn service_app[S](setup: fn(*S, *Config) -> bool) -> ServiceApp[S]
+    return ServiceApp[S](setup: setup)

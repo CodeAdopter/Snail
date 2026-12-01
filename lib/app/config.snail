@@ -1,0 +1,110 @@
+# A program's settings, as ASP.NET's configuration reads them: a flag on the command line first, then
+# an environment variable, then app.toml beside the program, then the program's own default.
+#
+#     cfg.text("db", "shop.db")         --db x, --db=x, SHOP_DB=x, or db = "x" in app.toml
+#     cfg.int("server.port", 8080)      --server.port 9000, SHOP_SERVER_PORT, or [server] port = 9000
+#
+# The environment variable is the program's name and the key in capitals, with _ for . and -.
+
+use base/text
+use base/sys
+use base/paths
+use base/toml
+use base/config
+
+struct Config
+    name: str               # the program's name: the start of its environment variables
+    path: str               # the TOML file read, or "" when there was none
+    args: []str             # the command line after the program's name
+    toml: TomlReader
+    root: *TomlValue
+    error: str              # why the TOML file could not be read, with error_line
+
+    # Reads the TOML file at path, or when path is empty app.toml beside the program or else in the
+    # folder it runs in (a project's, under snailc run), and keeps the flags in args. False, with
+    # error set, when the file exists but is not TOML.
+    fn load(program: str, args: []str, file: str) -> bool
+        name = program
+        self.args = args
+        path = file.len > 0 ? file : combine(directory_name(self_path()), "app.toml")
+        if file.len == 0 and not file_exists(path) and file_exists("app.toml"): path = "app.toml"
+        let data = read_file(path)
+        if data == null
+            if file.len > 0
+                error = "cannot read the config file"
+                return false
+            path = ""
+            return true
+        toml.text = keep(str(data ?? []))
+        root = toml.read()
+        if root == null
+            error = toml.error
+            return false
+        return true
+
+    # The value for key as text, or fallback.
+    fn text(key: str, fallback: str) -> str
+        return flag(key) ?? environment(key) ?? toml_text(key) ?? fallback
+
+    fn int(key: str, fallback: i64) -> i64
+        let t = flag(key) ?? environment(key)
+        if t != null: return parse_int(t ?? "")
+        let v = toml_value(key)
+        if v != null and v.kind == TomlInteger: return v.integer
+        return fallback
+
+    fn boolean(key: str, fallback: bool) -> bool
+        let t = flag(key) ?? environment(key)
+        if t != null
+            let s = t ?? ""
+            return s == "true" or s == "1" or s == "yes" or s.len == 0
+        let v = toml_value(key)
+        if v != null and v.kind == TomlBool: return v.integer == 1
+        return fallback
+
+    # The whole TOML file read into a T, as base/config reads one; none when it does not fit, or a
+    # T with its defaults when there is no file.
+    fn read[T]() -> T?
+        if path.len == 0
+            var x: T
+            return x
+        var r: ConfigReader
+        return r.read[T](toml.text)
+
+    # --key value or --key=value, or a bare --key as "".
+    fn flag(key: str) -> str?
+        for i in 0..args.len
+            let a = args[i]
+            if a.len < key.len + 2 or a[0..2] != "--" or a[2..2 + key.len] != key: continue
+            if a.len == key.len + 2
+                return i + 1 < args.len and not starts_with(args[i + 1], "--") ? args[i + 1] : ""
+            if a[2 + key.len] == '=': return a[3 + key.len..a.len]
+        return null
+
+    fn environment(key: str) -> str?
+        var t: [..]u8
+        for c in name
+            t.push(c == '-' or c == '.' ? '_' : upper_ascii(c))
+        t.push('_')
+        for c in key
+            t.push(c == '-' or c == '.' ? '_' : upper_ascii(c))
+        let v = env_var(str(t))
+        t.free()
+        return v
+
+    fn toml_text(key: str) -> str?
+        let v = toml_value(key)
+        if v == null or v.kind == TomlTable or v.kind == TomlArray: return null
+        return v.text
+
+    # The value at a dotted key, server.port being port in [server].
+    fn toml_value(key: str) -> *TomlValue
+        if root == null: return null
+        var v = root
+        var start: i64 = 0
+        for i in 0..key.len + 1
+            if i == key.len or key[i] == '.'
+                v = v.get(key[start..i])
+                if v == null: return null
+                start = i + 1
+        return v
