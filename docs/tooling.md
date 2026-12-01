@@ -456,6 +456,10 @@ any editor with an LSP client can use it, and the VS Code extension starts it it
   order of the same fields would not ("Loose is 24 bytes, 8 of them padding between fields; listed
   from the largest alignment to the smallest, its fields take 16"), and a parameter larger than a
   cache line (64 bytes) that is copied on every call, which `ref` would pass by address.
+- **Quick fixes** for an unknown name or type that a library declares, from the libraries that
+  came with snailc and those `snail.toml` mounts: the `use` line that brings in its file, after
+  the file's other `use` lines, and the library added to `libs` in `snail.toml` when it is not
+  there yet (`use math/vec2` for `Vec2`).
 - **Hover**: the declaration of the name under the cursor, its comment, and for types, fields and
   structs their size, alignment and offset.
 - **Go to definition**, **highlights** of every use in the file of the name under the cursor,
