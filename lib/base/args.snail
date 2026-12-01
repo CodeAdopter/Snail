@@ -1,0 +1,324 @@
+# Command-line flags parsed into a struct through fields(T): each field is a flag named after it,
+# with - for _, and the struct's defaults are the flags' defaults.
+#
+#     struct Options
+#         port: int = 8080 @help("the port to listen on")
+#         host: str = "localhost"
+#         verbose: bool @short("v") @help("say more")
+#         level: LogLevel = Info
+#         tags: [..]str @flag("tag") @help("a tag; give it again for more")
+#         files: [..]str @rest
+#
+#     let o = parse_args[Options]()      # server --port 9000 -v --tag a --tag b x.txt y.txt
+#
+# A bool flag is set by --name and given a value by --name=false; any other flag takes a value, as
+# --port 9000, --port=9000 or -p9000. A list takes a value each time its flag is given. The field
+# tagged @rest takes the arguments that are not flags and every argument after --. @flag("name")
+# names a flag, @short("v") gives it a one-letter form, @help("...") says what it is for, and
+# @required makes leaving it out an error. Integers, floats, str, enums (by member name, in any
+# case), T? and lists of them can be flags.
+#
+# parse_args prints the usage, made from the fields, and ends the program for -h or --help, and
+# prints what is wrong and ends it with exit code 2 for a wrong flag. An ArgParser parses a list of
+# arguments without ending anything.
+
+use base/paths
+use base/text
+use base/sys
+
+# The flags of this program's command line, read into a T. See the top of the file.
+fn parse_args[T]() -> T
+    var args: [..]str
+    for i in 1..arg_count()
+        args.push(arg(i))
+    var p = ArgParser(program: file_name_without_extension(arg(0)))
+    var o: T
+    if not p.parse(args, &o)
+        if p.help_asked
+            var usage = p.usage[T]()
+            write(str(usage))
+            exit(0)
+        write_stderr("{p.program}: {str(p.error)}\n")
+        write_stderr("run {p.program} --help to see its flags\n")
+        exit(2)
+    args.free()
+    return o
+
+# Parses arguments into a struct's fields. After a parse that gives false, error says what was
+# wrong, or help_asked is set for -h and --help.
+struct ArgParser
+    program: str
+    error: [..]u8
+    help_asked: bool
+
+    # Reads args into the fields of into, which keep their values where no flag is given.
+    fn parse[T](args: []str, into: *T) -> bool
+        var given: u64 = 0
+        var only_rest = false
+        var i: i64 = 0
+        while i < args.len
+            let a = args[i]
+            i += 1
+            if only_rest or a.len < 2 or a[0] != '-'
+                rest(into, a) or return false
+                continue
+            if a == "--"
+                only_rest = true
+                continue
+            if a == "-h" or a == "--help"
+                help_asked = true
+                return false
+            # --name, --name=value, -n, -nvalue.
+            var name = a[1..2]
+            var value = ""
+            var has_value = false
+            let long = a[1] == '-'
+            if long
+                name = a[2..a.len]
+                let eq = index_of(name, '=')
+                if eq >= 0
+                    value = name[eq + 1..name.len]
+                    has_value = true
+                    name = name[0..eq]
+            elif a.len > 2
+                value = a[2..a.len]
+                has_value = true
+            let shown = long ? "--{name}" : "-{name}"
+            var found = false
+            for f in fields(T)
+                if not found and not f.has("rest") and not f.has("skip")
+                    if long and flag_named(name, f.tag("flag").len > 0 ? f.tag("flag") : f.name) or not long and name == f.tag("short")
+                        found = true
+                        given |= 1 << (f.index as u64 & 63)
+                        if takes_no_value(into.(f)) and not has_value
+                            set(&into.(f), "true", shown) or return false
+                        else
+                            if not has_value
+                                if i >= args.len: return failed("{shown} needs a value")
+                                value = args[i]
+                                i += 1
+                            set(&into.(f), value, shown) or return false
+            if not found: return failed("there is no flag {shown}")
+        for f in fields(T)
+            if f.has("required") and given & (1 << (f.index as u64 & 63)) == 0
+                return failed("--{flag_text(f.tag("flag").len > 0 ? f.tag("flag") : f.name)} is required")
+        return true
+
+    # An argument that is not a flag, for the field tagged @rest.
+    fn rest[T](into: *T, a: str) -> bool
+        for f in fields(T)
+            if f.has("rest"): return set(&into.(f), a, "an argument")
+        return failed("{a} is not a flag, and this program takes no other arguments")
+
+    fn set[F](p: *F, text: str, flag: str) -> bool
+        if F is str
+            *p = text
+            return true
+        elif F is bool
+            if text == "true" or text == "yes" or text == "1": *p = true
+            elif text == "false" or text == "no" or text == "0": *p = false
+            else: return failed("{flag} is true or false, not {text}")
+            return true
+        elif F is integer
+            *p = whole_arg[F](text) or return failed("{flag} needs a whole number that fits, not {text}")
+            return true
+        elif F is float
+            if not is_number_text(text): return failed("{flag} needs a number, not {text}")
+            *p = parse_float(text)
+            return true
+        elif F is enum
+            for m in F
+                if equals_ignore_case("{m}", text)
+                    *p = m
+                    return true
+            return failed("{flag} is one of {members_text(*p)}, not {text}")
+        elif F is optional
+            return set_some(p, text, flag)
+        elif F is list
+            return push_value(p, text, flag)
+        else
+            static_assert(false, "a flag holds a bool, an integer, a float, a str, an enum, a T? or a list of them")
+            return false
+
+    fn set_some[U](p: *(U?), text: str, flag: str) -> bool
+        var u: U
+        set(&u, text, flag) or return false
+        *p = u
+        return true
+
+    fn push_value[U](p: *[..]U, text: str, flag: str) -> bool
+        var u: U
+        set(&u, text, flag) or return false
+        p.push(u)
+        return true
+
+    fn failed(what: str) -> bool
+        error.clear()
+        error += what
+        return false
+
+    # The usage text of T's flags: each flag, what it takes, its @help and its default.
+    fn usage[T]() -> [..]u8
+        var defaults: T
+        var lefts: [..][..]u8
+        var helps: [..][..]u8
+        var rest_name = ""
+        for f in fields(T)
+            if f.has("rest")
+                rest_name = f.name
+            elif not f.has("skip")
+                var left: [..]u8
+                left += "  "
+                if f.tag("short").len > 0: left += "-{f.tag("short")}, "
+                left += "--{flag_text(f.tag("flag").len > 0 ? f.tag("flag") : f.name)}"
+                if not takes_no_value(defaults.(f)): left += " <{value_text(defaults.(f))}>"
+                var help: [..]u8
+                help += f.tag("help")
+                if f.has("required"): help += help.len > 0 ? " (required)" : "(required)"
+                else: default_text(&help, defaults.(f))
+                lefts.push(left)
+                helps.push(help)
+        lefts.push("  -h, --help")
+        helps.push("show this help")
+        var width: i64 = 0
+        for l in lefts
+            width = max(width, l.len)
+        var out: [..]u8
+        out += "Usage: {program} [flags]"
+        if rest_name.len > 0: out += " [{rest_name}...]"
+        out += "\n\nFlags:\n"
+        for i in 0..lefts.len
+            out += str(lefts[i])
+            if helps[i].len > 0
+                for k in lefts[i].len..width + 2
+                    out.push(' ')
+                out += str(helps[i])
+            out.push('\n')
+            lefts[i].free()
+            helps[i].free()
+        lefts.free()
+        helps.free()
+        return out
+
+# Whether a flag of x's type is given without a value: a bool.
+fn takes_no_value[F](x: F) -> bool
+    return F is bool
+
+# What a flag of x's type takes, for the usage: <int>, <number>, <text>, <a|b|c>.
+fn value_text[F](x: F) -> str
+    if F is integer: return "int"
+    if F is float: return "number"
+    if F is enum: return members_text(x)
+    if F is optional: return optional_value_text(x)
+    if F is list: return list_value_text(x)
+    return "text"
+
+private fn optional_value_text[U](x: U?) -> str
+    var u: U
+    return value_text(u)
+
+private fn list_value_text[U](x: [..]U) -> str
+    var u: U
+    return value_text(u)
+
+# An enum's members as a|b|c, in lowercase, for the usage and errors. The text is kept for the run.
+fn members_text[F](x: F) -> str
+    var out: [..]u8
+    for m in F
+        if out.len > 0: out.push('|')
+        for c in "{m}"
+            out.push(lower_ascii(c))
+    return str(out)
+
+# Appends " (default x)" for a value other than its type's zero, to help.
+fn default_text[F](help: *[..]u8, x: F)
+    var text = ""
+    var buffer: [64]u8
+    if F is integer
+        if x != 0: text = format(&buffer, "{x:d}")
+    elif F is float
+        if x != 0.0: text = format(&buffer, "{x}")
+    elif F is str
+        text = x
+    elif F is enum
+        text = format(&buffer, "{x}")
+    elif F is bool
+        if x: text = "true"
+    if text.len == 0: return
+    if help.len > 0: help.push(' ')
+    *help += "(default "
+    if F is enum
+        for c in text
+            help.push(lower_ascii(c))
+    else
+        *help += text
+    help.push(')')
+
+# Whether a flag written name is the field's: names compare with - and _ as one.
+fn flag_named(name: str, field: str) -> bool
+    if name.len != field.len: return false
+    for i in 0..name.len
+        let a = name[i] == '_' ? '-' : name[i]
+        let b = field[i] == '_' ? '-' : field[i]
+        if a != b: return false
+    return true
+
+# A field's name as its flag is written, with - for _. The text is kept for the run.
+fn flag_text(field: str) -> str
+    if index_of(field, '_') < 0: return field
+    var out: [..]u8
+    for c in field
+        out.push(c == '_' ? '-' : c)
+    return str(out)
+
+# A whole number of type T: an optional sign and digits, within T's range; none for other text.
+fn whole_arg[T](text: str) -> T?
+    var at: i64 = 0
+    var negative = false
+    if at < text.len and (text[at] == '-' or text[at] == '+')
+        negative = text[at] == '-'
+        at += 1
+    if at >= text.len: return null
+    var n: u64 = 0
+    while at < text.len
+        let c = text[at]
+        if not is_digit(c): return null
+        let d = (c - '0') as u64
+        if n > (0xFFFFFFFFFFFFFFFF - d) / 10: return null
+        n = n * 10 + d
+        at += 1
+    let minus_one: i64 = -1
+    let signed = minus_one as T < 0 as T
+    if negative
+        if not signed or n > 0x8000000000000000: return null
+        let v = n == 0x8000000000000000 ? -9223372036854775807 - 1 : -(n as i64)
+        let x = v as T
+        if x as i64 != v: return null
+        return x
+    if signed and n > 0x7FFFFFFFFFFFFFFF: return null
+    let x = n as T
+    if x as u64 != n: return null
+    return x
+
+# Whether text is a decimal number: a sign, digits with an optional point, an optional exponent.
+fn is_number_text(text: str) -> bool
+    var at: i64 = 0
+    if at < text.len and (text[at] == '-' or text[at] == '+'): at += 1
+    var digits = 0
+    while at < text.len and is_digit(text[at])
+        at += 1
+        digits += 1
+    if at < text.len and text[at] == '.'
+        at += 1
+        while at < text.len and is_digit(text[at])
+            at += 1
+            digits += 1
+    if digits == 0: return false
+    if at < text.len and (text[at] == 'e' or text[at] == 'E')
+        at += 1
+        if at < text.len and (text[at] == '-' or text[at] == '+'): at += 1
+        let start = at
+        while at < text.len and is_digit(text[at])
+            at += 1
+        if at == start: return false
+    return at == text.len
