@@ -1,0 +1,78 @@
+# Tests of base/config: TOML read into a struct, defaults, and the errors for settings that are
+# wrong.
+
+use base/config
+
+private enum Mode
+    Fast
+    Careful
+
+struct Tls
+    on: bool
+    cert: str
+
+struct Route
+    path: str
+    weight: u8 = 1
+
+struct AppConfig
+    name: str
+    port: int = 8080
+    ratio: f32
+    mode: Mode = Careful
+    tags: [..]str
+    tls: Tls
+    route: [..]Route
+    max_users: u16
+    limit: int?
+    pair: [2]int
+    cache: int @skip
+
+private fn config_of(lines: []str) -> AppConfig?
+    var text: [..]u8
+    for l in lines
+        text += l
+        text += '\n'
+    let c = from_toml[AppConfig](keep(str(text)))
+    text.free()
+    return c
+
+private fn error_of(lines: []str) -> str
+    var text: [..]u8
+    for l in lines
+        text += l
+        text += '\n'
+    var r: ConfigReader
+    assert(r.read[AppConfig](keep(str(text))) == null)
+    text.free()
+    return r.error
+
+test "settings fill the fields, and the rest keep their defaults"
+    let c = config_of(["name = \"shop\"", "ratio = 1", "mode = \"fast\"", "tags = [\"a\", \"b\"]", "max-users = 300",
+        "pair = [3, 4]", "[tls]", "on = true", "cert = \"x.pem\"", "[[route]]", "path = \"/\"", "[[route]]",
+        "path = \"/api\"", "weight = 5"]) or panic("not read")
+    assert(c.name == "shop" and c.port == 8080 and c.ratio == 1.0 and c.mode == Fast)
+    assert(c.tags.len == 2 and c.tags[1] == "b" and c.max_users == 300 and c.limit == null and c.pair[1] == 4)
+    assert(c.tls.on and c.tls.cert == "x.pem")
+    assert(c.route.len == 2 and c.route[0].weight == 1 and c.route[1].path == "/api" and c.route[1].weight == 5)
+
+test "a wrong setting says which and why"
+    assert(error_of(["prot = 1"]) == "there is no setting called 'prot'")
+    assert(error_of(["port = \"x\""]) == "'port' needs a whole number")
+    assert(error_of(["max_users = 70000"]) == "'max_users' does not fit a whole number of its size: 70000")
+    assert(error_of(["mode = \"slow\""]) == "'mode' needs one of the names it takes")
+    assert(error_of(["[tls]", "on = 1"]) == "'tls.on' needs true or false")
+    assert(error_of(["[tls]", "key = 1"]) == "there is no setting called 'tls.key'")
+    assert(error_of(["pair = [1, 2, 3]"]) == "'pair' holds at most 2 items")
+    assert(error_of(["cache = 1"]) == "there is no setting called 'cache'")
+    var r: ConfigReader
+    assert(r.read[AppConfig]("a = 1\n\nport = true\n") == null)
+    assert(r.error_line == 1)
+    assert(r.read[AppConfig]("name = \"x\"\n\nport = true\n") == null and r.error_line == 3)
+
+fuzz "config reads any text"
+    var r: ConfigReader
+    defer r.free()
+    var c = r.read[AppConfig](str(data)) or return
+    c.tags.free()
+    c.route.free()

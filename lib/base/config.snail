@@ -1,0 +1,162 @@
+# Config files read straight into a struct through fields(T): TOML (base/toml), each key a field,
+# each [table] a struct field, each [[table]] a list of structs.
+#
+#     struct Config
+#         name: str
+#         port: int = 8080
+#         level: LogLevel = Info
+#         server: Server              # [server]
+#         routes: [..]Route           # [[routes]]
+#
+#     let config = read_config[Config]("app.toml") or exit(2)    # says app.toml:3: what is wrong
+#
+# A key no field has is an error, as it is most often a typo, and so is a value of another kind; a
+# field the file leaves out keeps its default. Keys match field names with - for _, and
+# @toml("name") names a field's key; @skip leaves a field out. An integer must fit its field, an
+# enum is a member's name in any case, and a T? is none when its key is missing. Strings view the
+# reader's memory: read_config and from_toml keep it for the rest of the run, and a ConfigReader
+# frees it with free, which a program reading a config more than once calls.
+
+use base/mem
+use base/text
+use base/sys
+use base/toml
+
+# The T the TOML file at path holds, or none, after writing path:line: what is wrong to standard
+# error.
+fn read_config[T](path: str) -> T?
+    let data = read_file(path)
+    if data == null
+        write_stderr("cannot read {path}\n")
+        return null
+    var c: ConfigReader
+    let r = c.read[T](str(data ?? []))
+    if r == null: write_stderr("{path}:{c.error_line}: {c.error}\n")
+    return r
+
+# The T TOML text holds, or none when it is not TOML of that shape.
+fn from_toml[T](text: str) -> T?
+    var c: ConfigReader
+    return c.read[T](text)
+
+# Reads TOML into a struct. After a read that gives none, error says what was wrong and error_line
+# on which line.
+struct ConfigReader
+    error: str
+    error_line: int
+    toml: TomlReader
+
+    # Frees what the reads made, the text of the values' strings among it.
+    fn free()
+        toml.free()
+
+    fn read[T](text: str) -> T?
+        toml.text = text
+        let root = toml.read()
+        if root == null
+            error = toml.error
+            error_line = toml.error_line
+            return null
+        var x: T
+        if not value(root, &x, ""): return null
+        return x
+
+    fn value[T](v: *TomlValue, p: *T, key: str) -> bool
+        if T is bool
+            if v.kind != TomlBool: return wrong(v, key, "true or false")
+            *p = v.integer == 1
+            return true
+        elif T is integer
+            if v.kind != TomlInteger: return wrong(v, key, "a whole number")
+            let minus_one: i64 = -1
+            let x = v.integer as T
+            if x as i64 != v.integer or v.integer < 0 and not (minus_one as T < 0 as T)
+                return failed(v, cat3(named(key), " does not fit a whole number of its size: ", v.text))
+            *p = x
+            return true
+        elif T is float
+            if v.kind != TomlFloat and v.kind != TomlInteger: return wrong(v, key, "a number")
+            *p = v.float
+            return true
+        elif T is str
+            if v.kind != TomlString and v.kind != TomlDate: return wrong(v, key, "text")
+            *p = v.text
+            return true
+        elif T is [..]u8
+            if v.kind != TomlString: return wrong(v, key, "text")
+            p.clear()
+            *p += v.text
+            return true
+        elif T is enum
+            if v.kind == TomlString
+                for m in T
+                    if equals_ignore_case("{m}", v.text)
+                        *p = m
+                        return true
+            return wrong(v, key, "one of the names it takes")
+        elif T is optional
+            return some(v, p, key)
+        elif T is list
+            if v.kind != TomlArray: return wrong(v, key, "an array")
+            p.clear()
+            for i in 0..v.values.len
+                push_value(v.values[i], p, key) or return false
+            return true
+        elif T is array
+            if v.kind != TomlArray: return wrong(v, key, "an array")
+            return slots(v, *p, key)
+        elif T is struct
+            if v.kind != TomlTable: return wrong(v, key, "a table")
+            for i in 0..v.keys.len
+                let k = v.keys[i]
+                var found = false
+                for f in fields(T)
+                    if not f.has("skip") and not found and config_key(k, f.tag("toml").len > 0 ? f.tag("toml") : f.name)
+                        found = true
+                        value(v.values[i], &p.(f), key.len > 0 ? cat3(key, ".", k) : k) or return false
+                if not found
+                    return failed(v.values[i], cat3("there is no setting called '", key.len > 0 ? cat3(key, ".", k) : k, "'"))
+            return true
+        else
+            static_assert(false, "a config holds booleans, numbers, text, enums, lists, arrays, T? and structs of them")
+            return false
+
+    fn some[U](v: *TomlValue, p: *(U?), key: str) -> bool
+        var u: U
+        value(v, &u, key) or return false
+        *p = u
+        return true
+
+    fn push_value[U](v: *TomlValue, p: *[..]U, key: str) -> bool
+        var u: U
+        value(v, &u, key) or return false
+        p.push(u)
+        return true
+
+    fn slots[U](v: *TomlValue, items: []U, key: str) -> bool
+        if v.values.len > items.len
+            return failed(v, cat(["'", key, "' holds at most ", int_text(items.len), " items"]))
+        for i in 0..v.values.len
+            value(v.values[i], &items[i], key) or return false
+        return true
+
+    fn wrong(v: *TomlValue, key: str, what: str) -> bool
+        return failed(v, cat3(named(key), " needs ", what))
+
+    fn failed(v: *TomlValue, what: str) -> bool
+        error = what
+        error_line = v.line
+        return false
+
+# A key in an error: 'server.port', or the file itself for the root.
+fn named(key: str) -> str
+    return key.len > 0 ? cat3("'", key, "'") : "the file"
+
+# Whether a TOML key names the field: they compare with - and _ as one.
+fn config_key(key: str, field: str) -> bool
+    if key.len != field.len: return false
+    for i in 0..key.len
+        let a = key[i] == '-' ? '_' : key[i]
+        let b = field[i] == '-' ? '_' : field[i]
+        if a != b: return false
+    return true
