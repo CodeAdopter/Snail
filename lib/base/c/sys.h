@@ -1,6 +1,7 @@
 // Operating-system interface of lib/base: whole-file I/O, folder listings, paths, file times, the
-// environment, child processes with captured output, the wall clock, a non-local exit for failed
-// checks, a sampling profiler and hardware SHA-256. lib/base's files bind to it with `extern fn`.
+// environment, child processes with captured output, the wall clock, secure random bytes, a
+// non-local exit for failed checks, a sampling profiler and hardware SHA-256. lib/base's files
+// bind to it with `extern fn`.
 //
 // The platform code is in sys_windows.h (Win32) and sys_posix.h (Linux), which define the same
 // functions with the same behavior. _WIN32 selects one when clang compiles the generated C, so

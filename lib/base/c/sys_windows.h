@@ -511,9 +511,11 @@ static void snc_environment_changed(void)
 
 static int snc_pid(void) { return (int)GetCurrentProcessId(); }
 
-// ---- Clock -------------------------------------------------------------------------------------
+// ---- Clock and random bytes --------------------------------------------------------------------
 
 __declspec(dllimport) void __stdcall GetSystemTimePreciseAsFileTime(snc_filetime *time);
+// RtlGenRandom, in advapi32, which runtime/snail.h links.
+__declspec(dllimport) unsigned char __stdcall SystemFunction036(void *buffer, unsigned long length);
 
 // The wall-clock time in microseconds since 1970-01-01 UTC. 116444736000000000 ticks of 100 ns
 // lie between 1601-01-01, where a FILETIME counts from, and 1970-01-01.
@@ -523,6 +525,20 @@ static long long snc_wall_us(void)
     GetSystemTimePreciseAsFileTime(&t);
     long long ticks = (long long)(((unsigned long long)t.high << 32) | t.low);
     return (ticks - 116444736000000000LL) / 10;
+}
+
+// Fills buffer with len bytes from the system's cryptographically secure generator; 0 when it
+// fails, which it does not in practice.
+static int snc_random(unsigned char *buffer, long long len)
+{
+    while (len > 0)
+    {
+        unsigned long n = len > 0x40000000 ? 0x40000000 : (unsigned long)len;
+        if (!SystemFunction036(buffer, n)) return 0;
+        buffer += n;
+        len -= n;
+    }
+    return 1;
 }
 
 // Waiting for a change: snc_wait_change returns once *address no longer holds seen, after a

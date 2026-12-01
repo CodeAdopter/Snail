@@ -443,7 +443,7 @@ static void snc_environment_changed(void) {}
 
 static int snc_pid(void) { return (int)getpid(); }
 
-// ---- Clock -------------------------------------------------------------------------------------
+// ---- Clock and random bytes --------------------------------------------------------------------
 
 // The wall-clock time in microseconds since 1970-01-01 UTC.
 static long long snc_wall_us(void)
@@ -451,6 +451,24 @@ static long long snc_wall_us(void)
     struct timespec t;
     clock_gettime(CLOCK_REALTIME, &t);
     return (long long)t.tv_sec * 1000000LL + t.tv_nsec / 1000;
+}
+
+// Fills buffer with len bytes from the kernel's cryptographically secure generator (getrandom,
+// called through syscall so no newer header is needed); 0 when it fails.
+static int snc_random(unsigned char *buffer, long long len)
+{
+    while (len > 0)
+    {
+        long n = syscall(SYS_getrandom, buffer, (size_t)(len > 0x1000000 ? 0x1000000 : len), 0);
+        if (n < 0)
+        {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        buffer += n;
+        len -= n;
+    }
+    return 1;
 }
 
 // Waiting for a change, as in sys_windows.h: a futex wait on the 32-bit value, which returns once

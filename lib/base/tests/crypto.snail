@@ -1,0 +1,122 @@
+# Tests of base/crypto against the RFCs' test vectors: HMAC-SHA256 (RFC 4231), PBKDF2-HMAC-SHA256
+# (RFC 7914 section 11 and the common ones), base64 (RFC 4648 section 10), and round trips.
+
+use base/crypto
+use base/sha256
+
+fn hex_of(bytes: str) -> [..]u8
+    return to_hex(bytes)
+
+fn same_text(list: [..]u8, want: str) -> bool
+    let ok = str(list) == want
+    var l = list
+    l.free()
+    return ok
+
+test "the digest of SHA-256 matches its hex"
+    var s: Sha256
+    s.start()
+    s.update("abc")
+    let d = s.digest()
+    assert(same_text(to_hex(str(d)), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+
+test "HMAC-SHA256 gives RFC 4231's tags"
+    var key: [131]u8
+    for i in 0..20
+        key[i] = 0x0B
+    let t1 = hmac_sha256(str(key[0..20]), "Hi There")
+    assert(same_text(to_hex(str(t1)), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"))
+    let t2 = hmac_sha256("Jefe", "what do ya want for nothing?")
+    assert(same_text(to_hex(str(t2)), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"))
+    for i in 0..131
+        key[i] = 0xAA
+    let t6 = hmac_sha256(str(key), "Test Using Larger Than Block-Size Key - Hash Key First")
+    assert(same_text(to_hex(str(t6)), "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"))
+
+test "an HMAC taken in pieces matches one taken whole"
+    var h: Hmac
+    h.start("Jefe")
+    h.update("what do ya ")
+    h.update("want for nothing?")
+    let d = h.digest()
+    let whole = hmac_sha256("Jefe", "what do ya want for nothing?")
+    assert(str(d) == str(whole))
+
+test "PBKDF2-HMAC-SHA256 gives the known keys"
+    var key: [64]u8
+    pbkdf2_sha256("password", "salt", 1, key[0..32])
+    assert(same_text(to_hex(str(key[0..32])), "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"))
+    pbkdf2_sha256("password", "salt", 2, key[0..32])
+    assert(same_text(to_hex(str(key[0..32])), "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"))
+    pbkdf2_sha256("password", "salt", 4096, key[0..32])
+    assert(same_text(to_hex(str(key[0..32])), "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"))
+    pbkdf2_sha256("passwd", "salt", 1, key)
+    assert(same_text(to_hex(str(key)), "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783"))
+
+test "hash_password and check_password"
+    let stored = hash_password("hunter2", 1000)
+    let text = str(stored)
+    assert(text.len > 20 and text[0..19] == "pbkdf2-sha256$1000$")
+    assert(check_password("hunter2", text))
+    assert(not check_password("hunter3", text))
+    assert(not check_password("", text))
+    let again = hash_password("hunter2", 1000)
+    assert(str(again) != text)                  # a new salt each time
+    for bad in ["", "pbkdf2-sha256$", "pbkdf2-sha256$1000$abc", "pbkdf2-sha256$x$abc$def",
+            "pbkdf2-sha256$0$abc$def", "pbkdf2-sha256$1000$a$b$c", "sha1$1000$abc$def", "pbkdf2-sha256$1000$!!$def"]
+        assert(not check_password("hunter2", bad))
+    var s = stored
+    s.free()
+    var a = again
+    a.free()
+
+test "fixed_time_equals"
+    assert(fixed_time_equals("", ""))
+    assert(fixed_time_equals("secret", "secret"))
+    assert(not fixed_time_equals("secret", "secreT"))
+    assert(not fixed_time_equals("secret", "secrets"))
+
+test "base64 gives RFC 4648's texts and reads them back"
+    let plain = ["", "f", "fo", "foo", "foob", "fooba", "foobar"]
+    let coded = ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy"]
+    let url = ["", "Zg", "Zm8", "Zm9v", "Zm9vYg", "Zm9vYmE", "Zm9vYmFy"]
+    for i in 0..plain.len
+        assert(same_text(to_base64(plain[i]), coded[i]))
+        assert(same_text(to_base64_url(plain[i]), url[i]))
+        assert(same_text(from_base64(coded[i]) or panic("not read"), plain[i]))
+        assert(same_text(from_base64(url[i]) or panic("not read"), plain[i]))
+
+test "base64's two alphabets"
+    var bytes: [3]u8
+    bytes[0] = 0xFB
+    bytes[1] = 0xFF
+    bytes[2] = 0xBF
+    assert(same_text(to_base64(str(bytes)), "+/+/"))
+    assert(same_text(to_base64_url(str(bytes)), "-_-_"))
+    assert(same_text(from_base64("-_-_") or panic("not read"), str(bytes)))
+
+test "from_base64 refuses what no bytes encode"
+    for bad in ["Z", "Zg=", "Zg===", "Zh==", "Zm9=", "Zm9v!", "Zm 9v", "=Zg=", "Zm9vY"]
+        assert(from_base64(bad) == null)
+
+test "hex both ways"
+    var bytes: [4]u8
+    bytes[1] = 0x7F
+    bytes[2] = 0xFF
+    bytes[3] = 'a'
+    assert(same_text(to_hex(str(bytes)), "007fff61"))
+    assert(same_text(from_hex("007FfF61") or panic("not read"), str(bytes)))
+    assert(from_hex("abc") == null)
+    assert(from_hex("zz") == null)
+
+test "random bytes differ from call to call"
+    let a = random_key()
+    let b = random_key()
+    assert(str(a) != str(b))
+    assert(random_u64() != random_u64())
+    let token = random_token()
+    assert(str(token).len == 43)
+    for c in str(token)
+        assert(c >= 'A' and c <= 'Z' or c >= 'a' and c <= 'z' or c >= '0' and c <= '9' or c == '-' or c == '_')
+    var t = token
+    t.free()
