@@ -127,6 +127,9 @@ grade mid, kinds 3, Coin
 
 Each of these is a compile error or a wrong value that costs a build cycle.
 
+- **A kept function parameter takes no capturing lambda.** A function that stores a parameter of
+  a function type (`on_click = handler`) makes every caller pass a function's name or a lambda that
+  uses only its parameters: `'Box.set' keeps 'g', so it needs a value that reaches no variables`.
 - **One namespace, unless `private`.** Every public top-level name of every file and library is
   global, and two declarations of one are an error. Mark a file's helpers `private fn`,
   `private struct`, `private const` and so on: they are seen only in their file and never clash.

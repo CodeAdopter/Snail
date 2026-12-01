@@ -317,6 +317,29 @@ lambda using only its parameters, or a value read from another such place. A str
 hold function names. Inside a method, a field holding a function value is called directly. Function
 values cannot be placed in tuples. A parameter may default to `null` and be compared with it.
 
+A function may keep a parameter of a function type, as a web app keeps the handler that
+`app.get("/items", list_items)` gives it. The parameter is then kept, and every call must pass it
+such a value: a function's name, a lambda using only its parameters, or a kept parameter of its
+own caller, which is then kept too. A lambda that captures a variable is an error at the call, as
+in `'Box.set' keeps 'g', so it needs a value that reaches no variables`. A function that keeps a
+parameter cannot itself be a function value, since calls through the value could not be checked.
+
+```snail
+struct Button
+    on_click: fn()
+
+    fn listen(handler: fn())
+        on_click = handler                  # keeps handler
+
+fn beep()
+    print("beep")
+
+fn main()
+    var b: Button
+    b.listen(beep)                          # a function's name: fine
+    b.listen(|| print("click"))             # a lambda using no variables: fine
+```
+
 #### Returning function values
 
 ```snail

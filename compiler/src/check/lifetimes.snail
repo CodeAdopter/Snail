@@ -1,6 +1,7 @@
 # Rules for values that must not outlive what they refer to: function values that capture
 # variables, and arrays returned by calls, which last only until the end of their statement.
 
+use base/mem
 use base/error
 use check/types
 use check/symbols
@@ -68,8 +69,79 @@ fn require_kept(target: *Expr, value: *Expr)
     require_keepable(value)
 
 fn require_keepable(e: *Expr)
-    if not keepable(e)
+    if not keepable(e) and not keep_param(e)
         fail(e.pos, "a function value kept in a field, global, array, list or var must reach no variables, as it may outlive them: give a function's name or a lambda that uses only its parameters")
+
+# Kept parameters. A parameter of a function type may hold a lambda that reaches its caller's
+# variables, so a body that keeps one in a field, global, list or var makes it kept: every call must
+# then pass it a value that reaches no variables, a function's name, a lambda that uses only its
+# parameters, or a kept parameter of its own. app.get("/items", list_items) can so keep its
+# handler. Which parameters are kept is known once every body is checked, so the arguments of calls
+# are noted as they are checked and judged then, by check_kept_args.
+struct KeptArg
+    param: *LocalSym
+    arg: *Expr
+    callee: *FnSym
+
+var kept_args: [..]KeptArg
+# Functions named as values that have parameters of function types: one that keeps a parameter
+# cannot be a value, as its calls through the value could not be checked.
+var kept_fn_values: [..]*NameExpr
+# How many parameters have become kept; a hot session's fast patch takes a change as a full compile.
+var kept_marks: int
+
+# The parameter e names, when it is a function parameter that is not ref; null otherwise.
+fn fn_param(e: *Expr) -> *LocalSym
+    if e.kind != EName: return null
+    let n = e as *NameExpr
+    if n.name_kind != NLocal: return null
+    let l = n.target as *LocalSym
+    if not l.is_param or l.is_ref or l.ty.kind != KFn: return null
+    return l
+
+# Makes the parameter e names kept, and gives whether e names one.
+fn keep_param(e: *Expr) -> bool
+    let l = fn_param(e)
+    if l == null: return false
+    if not l.kept
+        l.kept = true
+        kept_marks += 1
+    return true
+
+# Notes an argument passed to a parameter of a function type, unless it reaches no variables.
+fn note_kept_arg(param: *LocalSym, arg: *Expr, callee: *FnSym)
+    if param.ty.kind == KFn and not keepable(arg)
+        kept_args.push(KeptArg(param: param, arg: arg, callee: callee))
+
+fn note_fn_value(n: *NameExpr, f: *FnSym)
+    for p in f.params
+        if p.ty.kind == KFn
+            kept_fn_values.push(n)
+            return
+
+# Judges the noted arguments, once every body is checked: a parameter passed on to a kept one is
+# kept too, and anything else passed to a kept one is an error.
+fn check_kept_args()
+    var changed = true
+    while changed
+        changed = false
+        for k in kept_args
+            let l = fn_param(k.arg)
+            if k.param.kept and l != null and not l.kept
+                keep_param(k.arg)
+                changed = true
+    for k in kept_args
+        if k.param.kept and fn_param(k.arg) == null
+            fail(k.arg.pos, cat(["'", k.callee.display(), "' keeps '", k.param.name,
+                "', so it needs a value that reaches no variables: a function's name or a lambda that uses only its parameters"]))
+    for n in kept_fn_values
+        let f = n.target as *FnSym
+        for p in f.params
+            if p.kept
+                fail(n.pos, cat(["'", f.display(), "' keeps its parameter '", p.name,
+                    "', so it cannot be a function value: only its direct calls can be checked"]))
+    kept_args.clear()
+    kept_fn_values.clear()
 
 # Whether an array literal can be emitted as a nested C brace list. A row that is not itself a
 # literal, as in [a, b] with arrays a and b, is copied in instead, since C cannot initialize an
