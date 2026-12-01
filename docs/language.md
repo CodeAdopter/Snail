@@ -674,7 +674,9 @@ apply(21, |x| x * 2)        # T is int, and U is int from the lambda's body
   the instance and the call that needed it, as in `no operator > for P and P; in largest[P],
   called at line 13`.
 - A generic function named where a function value is expected takes its type arguments from the
-  expected type: `xs.sort(less)` with `fn less[T](a: T, b: T) -> bool`.
+  expected type: `xs.sort(less)` with `fn less[T](a: T, b: T) -> bool`. Given its type arguments,
+  it is a function value anywhere: `let f = describe[Shop]`, or `spawn(run_job[Shop], &job)` to
+  start that instance on a thread.
 - Methods may be generic too: `fn get[T](key: str) -> T`.
 - `T is int` tests a type at compile time. `T is struct`, `enum`, `integer` (any integer type,
   or a distinct type over one), `float`, `list`, `slice`, `array`, `optional` (a `U?`),
