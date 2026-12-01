@@ -247,7 +247,7 @@ Each of these is a compile error or a wrong value that costs a build cycle.
 - **Strings.** `str` is a pointer and a length: `s.len`, `s[i]` (a `u8`), `s[a..b]`, `==`.
   `parse_int(s)`, `parse_float(s)`, `str(bytes)`. Formats: `{v:.2}`, `{v:8}` (right-aligned in
   8; numbers, text and enums alike), `{name:-12}` (left-aligned in 12), `{n:05}`, `{n:x}`,
-  `{code:c}`, and a literal inside: `{"Total":-20}`. `read_line()` gives `(str, bool)`.
+  `{code:c}`, and a literal inside: `{"Total":-20}`. `read_line()` gives a `str?`: `let line = read_line() or break`.
   `print(a, b)` prints values with a space between them, and a struct or tuple prints its fields:
   `Vec(x: 1.0, y: 2.0)`.
 - **Threads.** `let t = spawn(work, &data)` runs `fn work(d: *T)`; `join(t)`. `atomic_add(&x, 1)`

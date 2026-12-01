@@ -861,7 +861,7 @@ The list owns its bytes, so nothing is allocated behind the program's back: `cle
 buffer for reuse and `free()` releases it. A `str` taken from the list views its bytes and is
 valid until the list next grows or is freed.
 
-`read_line()` returns `(str, bool)`; `arg_count()` and `arg(i)` give the command line.
+`read_line()` gives a `str?`, none at the end of input; `arg_count()` and `arg(i)` give the command line.
 
 ## SIMD vectors
 
