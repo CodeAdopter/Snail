@@ -1,6 +1,6 @@
 ---
 name: snail-hot
-description: Change a running Snail program without restarting it, with snailc run --hot (Windows and Linux). Use when building or tuning a Snail game live, when asked to open a hot window or keep a game running while editing it, or when a session prints Patched, Kept, Paused, Reset, Saved, Restored, Error, Note or Restarting lines. Tells how to drive a session with snailc hot wait, what patches, what waits for a reset, how to save and restore the game's state, and what to do after a crash.
+description: Change a running Snail program without restarting it, with snailc run --hot (Windows and Linux). Use when building, testing or debugging a Snail game live, when asked to open a hot window or keep a game running while editing it, or when a session prints Patched, Kept, Paused, Reset, Saved, Restored, Error, Note or Restarting lines. Tells how to drive a session with snailc hot wait, how to test, look at and debug the game in its own window (shots, played input, probes, checkpoints) instead of in copies or scripts, what patches, what waits for a reset, how to save and restore the game's state, and what to do after a crash.
 ---
 
 # Hot mode: changing a running program
@@ -22,8 +22,10 @@ It works on Windows and Linux. The language is in `snailc guide`, games in `snai
 3. After each save, run `snailc hot wait`. It waits until the session has taken every change saved
    so far and prints what it said about the last one: `Patched` and `Kept`, the compile's errors,
    `Note`s, or `Paused` when the new code crashed. It exits 1 after an error or a crash.
-4. Every write of a file is a save. A change made in several edits gets a result per edit, and a
-   half-written one prints an Error, which is harmless. Write a whole change at once when you can.
+4. Every write of a file is a save. Make each save one small step that compiles, then run
+   `snailc hot wait` and look; order a change that needs several edits so each one compiles where
+   you can, a function or a field before its first use. An edit that leaves the code half-written
+   prints an Error, which is harmless: the game keeps its last good code.
 5. `snailc hot shot` saves a picture of the game's next frame and prints its path: look at it to
    see what the change did. `snailc hot shot path.png` saves it there. The game can be played too:
    `snailc hot send "press Space"`, `"hold Right 30"` (frames) or `"click 400 300"`; then take a
@@ -59,6 +61,50 @@ A `Patched` line also lists library functions used for the first time and functi
 moved, and a long list ends in `and 7 more`, so your function may be among those. A new function
 that nothing calls yet is not listed. Program output (`print`) goes to the same log, between the
 session's lines, which start with a right-aligned word; give your own prints a prefix to find them.
+
+## Test and debug in the window
+
+While a session runs, its window is where the game is built, tested and debugged, in the project's
+own files. Every check below uses `snailc hot` and the game's code. None needs a copy of the
+project, a second `snailc run`, a frames-only run (`SNAIL_GAME_FRAMES`) or a script in another
+language, and a copy starts with none of the state the window has built up.
+
+- **Try things in the real files.** The running game is safe to experiment in: a save that does
+  not compile leaves the last good code running, a crash pauses the game until a fix, and the next
+  save takes out what did not work.
+- **Look after each step** with `snailc hot shot`. To compare, take `snailc hot shot before.png`,
+  save the change, take `snailc hot shot after.png`, and look at both pictures; a reference
+  picture the user gave is looked at the same way. To see something small up close, zoom the
+  game's view on it for a shot (`win.zoom`, `win.look_at(p)`), then put the view back.
+- **Ask the game for numbers.** Draw them in the window and take a shot, or `print` them with a
+  prefix and read the log: `grep PROBE hot.log | tail -5`. Print once a second with a `Timer`,
+  not every frame. A `var` added to `main` starts when the code arrives, so a probe and its
+  counters can come and go while the game runs. Take probes out once they have answered.
+- **Get to the moment that matters.** Play there with `snailc hot send` (`"hold Right 120"`,
+  `"press Space"`, `"click 400 300"`). For one that is slow to reach, such as a hundred enemies,
+  add a debug key (`if win.pressed(F2)`) and run `snailc hot send "press F2"`. Once there,
+  `snailc hot save`: `snailc hot restore` brings that moment back under the newest code, and
+  `snailc hot loop` does it after every change.
+- **Keep what is worth keeping in the project, in Snail**: a debug key, an overlay behind F3, a
+  `test` block for logic that needs no window (`snailc test`).
+
+```snail
+use game
+
+fn main()
+    var win = window("Probe", 1280, 720)
+    var rng = Rng.seeded(1)
+    var dots: [..]Vec2
+    var probe = Timer.every(1.0)            # a probe, taken out once it has answered
+    while win.frame()
+        if win.pressed(F2)                  # a debug key: snailc hot send "press F2"
+            for _ in 0..100
+                dots.push(win.center + rng.in_circle(300.0))
+        for d in dots
+            win.circle(d, 4.0, rgb(240, 200, 80))
+        win.text(16.0, 16.0, "dots {dots.len}")         # seen in a snailc hot shot
+        if probe.tick(win.dt): print("PROBE dots {dots.len}, {win.fps:.0} fps")
+```
 
 ## What a save can do while the program runs
 
@@ -112,9 +158,12 @@ session's lines, which start with a right-aligned word; give your own prints a p
 - What a program opens, such as a file or a database, stays open through a reset, held by the old
   state: close it in a function marked `@on_reset`, which a reset calls first, or open it once and
   keep it in a `@keep` global.
-- `snailc hot send <message>` reaches the program's own code: `hot_message()` gives the message at
-  the next frame and `hot_reply(text)` answers it, so a game can take commands of its own, such as
-  a level to load. lib/game and lib/engine take `shot <file.png>`, `press`, `hold` and `click`.
+- `snailc hot send <message>` reaches a program with a loop of its own: `hot_message()` gives the
+  message at its next `hot_point()` and `hot_reply(text)` answers it. lib/game's `win.frame()`
+  takes every message itself (`shot <file.png>`, `press`, `hold` and `click`), so a lib/game game
+  takes commands of its own through debug keys. lib/engine passes the messages it does not know to
+  its remote: `pause`, `step 1`, `get` and `set` of a knob, and any other for the game to take
+  from `app.remote.next`.
 
 ```snail
 fn main()

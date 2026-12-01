@@ -16,12 +16,16 @@ snailc run                     # opens the window
 snailc run --hot               # the same, taking each saved change while it runs
 ```
 
-To check that a game starts and runs without a screen, run a fixed number of frames:
-`SNAIL_GAME_FRAMES=600 snailc run` (PowerShell: `$env:SNAIL_GAME_FRAMES=600; snailc run`). It
-exits 0 when nothing failed. Do this after every change you cannot look at. The line
-`Installed Vulkan doesn't implement the VK_EXT_headless_surface extension` is SDL's and
-harmless. No input arrives in this mode and `win.dt` is real time, so to test input paths, script
-them on `win.frames` in a throwaway copy, and `print` what happens.
+While a `snailc run --hot` session is open, test every change in its window, in the project's own
+files: save, run `snailc hot wait`, then look with `snailc hot shot` and play with
+`snailc hot send "hold Right 30"`, as `snailc guide hot` tells. Do not copy the game to test it,
+and do not start a second `snailc run` beside the window.
+
+Without a window, such as on a machine with no screen or to check that a game still starts, run a
+fixed number of frames: `SNAIL_GAME_FRAMES=600 snailc run` (PowerShell:
+`$env:SNAIL_GAME_FRAMES=600; snailc run`). It exits 0 when nothing failed. The line
+`Installed Vulkan doesn't implement the VK_EXT_headless_surface extension` is SDL's and harmless.
+No input arrives in this mode and `win.dt` is real time.
 
 ## A whole game
 
