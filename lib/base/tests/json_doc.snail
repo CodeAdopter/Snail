@@ -1,0 +1,129 @@
+# base/json's streaming JsonWriter and strict JsonDoc, which servers use where a typed read does not
+# fit, and json_whole, which reads a number node as a whole number.
+
+use base/json
+use base/text
+
+test "JsonWriter writes objects, arrays and each kind of value, with commas where they go"
+    var out: [..]u8
+    defer out.free()
+    var zero = 0.0
+    var w = JsonWriter(out: &out)
+    w.begin_object()
+    w.key("name")
+    w.string("a \"b\"\n")
+    w.key("n")
+    w.int(-3)
+    w.key("x")
+    w.number(1.5)
+    w.key("inf")
+    w.number(1.0 / zero)
+    w.key("ok")
+    w.boolean(true)
+    w.key("none")
+    w.null()
+    w.key("list")
+    w.begin_array()
+    w.int(1)
+    w.begin_object()
+    w.end_object()
+    w.begin_array()
+    w.end_array()
+    w.end_array()
+    w.end_object()
+    assert(str(out) == "{{\"name\":\"a \\\"b\\\"\\n\",\"n\":-3,\"x\":1.5,\"inf\":null,\"ok\":true,\"none\":null,\"list\":[1,{{},[]]}")
+
+test "JsonWriter takes typed values and strings written in place"
+    var out: [..]u8
+    defer out.free()
+    var w = JsonWriter(out: &out)
+    var xs: [..]int
+    defer xs.free()
+    xs.push(1)
+    xs.push(2)
+    let maybe: int? = null
+    w.begin_object()
+    w.key("xs")
+    w.value(xs)
+    w.key("maybe")
+    w.value(maybe)
+    w.key("at")
+    w.open_string()
+    out += "2026-12-01"
+    w.close_string()
+    w.end_object()
+    assert(str(out) == "{{\"xs\":[1,2],\"maybe\":null,\"at\":\"2026-12-01\"}")
+
+test "JsonDoc reads a tree, members by name, and strings with their escapes undone"
+    var doc: JsonDoc
+    defer doc.free()
+    var buf: [..]u8
+    defer buf.free()
+    assert(doc.parse("{{\"a\": [1, 2.5, \"x\\u00e9\"], \"b\": {{\"c\": null}, \"d\": true}"))
+    let root = doc.root()
+    assert(root.kind == JsonObject)
+    let a = doc.member(root, "a")
+    assert(a != null and a.kind == JsonArray)
+    let first = doc.node(a.first)
+    assert(first.kind == JsonNumber and doc.raw(first) == "1")
+    let second = doc.node(first.next)
+    assert(doc.raw(second) == "2.5")
+    let third = doc.node(second.next)
+    assert(third.kind == JsonString and doc.string_of(third, &buf) == "xé")
+    assert(third.next < 0)
+    assert(doc.member(doc.member(root, "b"), "c").kind == JsonNull)
+    assert(doc.member(root, "d").kind == JsonTrue)
+    assert(doc.member(root, "missing") == null)
+
+test "JsonDoc refuses what System.Text.Json refuses"
+    var doc: JsonDoc
+    defer doc.free()
+    for bad in ["", " ", "[1,]", "{{\"a\":1,}", "[01]", "['a']", "[1 2]", "{{a:1}", "[\"\\x\"]", "[1] [2]",
+            "// c\n1", "[\"tab\there\"]", "[1.]", "[-]", "[.5]", "[1e]", "[tru]", "nul", "[1", "{{\"a\"}"]
+        assert(not doc.parse(bad))
+    var bytes: [..]u8
+    defer bytes.free()
+    bytes += "[\""
+    bytes.push(0xFF)
+    bytes += "\"]"
+    assert(not doc.parse(str(bytes)))
+
+test "JsonDoc stops at max_depth and says where it failed"
+    var doc: JsonDoc
+    defer doc.free()
+    var deep: [..]u8
+    defer deep.free()
+    for i in 0..100: deep.push('[')
+    for i in 0..100: deep.push(']')
+    assert(not doc.parse(str(deep)))
+    doc.max_depth = 200
+    assert(doc.parse(str(deep)))
+    assert(not doc.parse("{{\"fens\": [\"a\", \"b\", 3x]}"))
+    assert(str(doc.path) == "$.fens[2]")
+
+test "json_whole reads whole numbers in range, both ends of i64 included"
+    let lo: i64 = -9223372036854775807 - 1
+    let hi: i64 = 9223372036854775807
+    assert((json_whole("42", 0, 100) ?? -1) == 42)
+    assert(json_whole("101", 0, 100) == null)
+    assert(json_whole("1.5", 0, 100) == null)
+    assert(json_whole("-", 0, 100) == null)
+    assert(json_whole("", 0, 100) == null)
+    assert((json_whole("9223372036854775807", lo, hi) ?? 0) == hi)
+    assert((json_whole("-9223372036854775808", lo, hi) ?? 0) == lo)
+    assert(json_whole("9223372036854775808", lo, hi) == null)
+    assert(json_whole("-9223372036854775809", lo, hi) == null)
+    assert(json_whole("99999999999999999999", lo, hi) == null)
+
+fuzz "JsonDoc reads any text, and what it reads walks cleanly"
+    var doc: JsonDoc
+    defer doc.free()
+    if not doc.parse(str(data)): return
+    var buf: [..]u8
+    defer buf.free()
+    for i in 0..doc.nodes.len
+        let n = doc.node(i as int)
+        assert(n.first < doc.nodes.len and n.next < doc.nodes.len)
+        if n.kind == JsonString: doc.string_of(n, &buf)
+        if n.key_end > n.key_start: doc.key_of(n, &buf)
+        if n.kind == JsonNumber: let _ = json_whole(doc.raw(n), -1000, 1000)
