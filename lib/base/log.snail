@@ -1,0 +1,111 @@
+# Log lines: the time, a level, the caller's place and a message, to standard error or a file. A
+# line below the level costs one test, as its message is not even formatted (@when).
+#
+#     log_info("listening on {port}")       # 2026-12-01T10:15:30.25Z INFO  server.snail:42 listening on 8080
+#     log_debug("request {id}")             # nothing while the level is Info, as it starts
+#     log_level = Debug
+#     log_to_file("server.log") or panic("cannot open server.log")
+#     log_as_json = true                    # {"time":"...","level":"info","at":"server.snail:42","message":"..."}
+#
+# Threads may log at once; each line is written whole.
+
+use base/time
+use base/sys
+use base/stream
+use base/json
+
+enum LogLevel: u8
+    Debug
+    Info
+    Warn
+    Error
+    Off
+
+# The least level written: lines below it are skipped before their message is made. Off writes
+# none.
+var log_level = Info
+
+# Whether lines are JSON objects, one a line, as log collectors read them, rather than text.
+var log_as_json = false
+
+@when(log_level <= Debug)
+fn log_debug(message: str, at: str = caller())
+    log_line(Debug, message, at)
+
+@when(log_level <= Info)
+fn log_info(message: str, at: str = caller())
+    log_line(Info, message, at)
+
+@when(log_level <= Warn)
+fn log_warn(message: str, at: str = caller())
+    log_line(Warn, message, at)
+
+@when(log_level <= Error)
+fn log_error(message: str, at: str = caller())
+    log_line(Error, message, at)
+
+# Writes one line at level, whatever log_level is. at is a place as caller() gives it,
+# file:line:col; the line names its file and line.
+fn log_line(level: LogLevel, message: str, at: str)
+    var place = at
+    let colon = last_index_of(at, ':')
+    if colon > 0 and index_of(at, ':') < colon: place = at[0..colon]
+    var line: [..]u8
+    line.reserve(64 + message.len)
+    if log_as_json
+        line += "{{\"time\":\""
+        now().write_iso(&line)
+        line += "\",\"level\":\""
+        line += LogJsonNames[level]
+        line += "\",\"at\":"
+        write_json_string(&line, place)
+        line += ",\"message\":"
+        write_json_string(&line, message)
+        line += "}\n"
+    else
+        line += "{now()} {LogNames[level]} {place} "
+        line += message
+        line += '\n'
+    lock(&log_lock)
+    if log_file != null
+        var f = log_file ?? File()
+        f.write(line)
+    else
+        write_stderr(str(line))
+    unlock(&log_lock)
+    line.free()
+
+# Sends lines to the end of the file at path, created when it does not exist, in place of standard
+# error. False when it cannot be opened, and lines go where they went before.
+fn log_to_file(path: str) -> bool
+    let f = append_file(path) or return false
+    lock(&log_lock)
+    var old = log_file ?? File()
+    old.close()
+    log_file = f
+    unlock(&log_lock)
+    return true
+
+# Sends lines to standard error again, closing the file log_to_file opened.
+fn log_to_stderr()
+    lock(&log_lock)
+    var old = log_file ?? File()
+    old.close()
+    log_file = null
+    unlock(&log_lock)
+
+# The level a word names, in any case: debug, info, warn or warning, error, off. None for another
+# word, so a flag or an environment variable can be checked: log_level_named(text) or Info.
+fn log_level_named(word: str) -> LogLevel?
+    if equals_ignore_case(word, "debug"): return Debug
+    if equals_ignore_case(word, "info"): return Info
+    if equals_ignore_case(word, "warn") or equals_ignore_case(word, "warning"): return Warn
+    if equals_ignore_case(word, "error"): return Error
+    if equals_ignore_case(word, "off"): return Off
+    return null
+
+const LogNames = ["DEBUG", "INFO ", "WARN ", "ERROR", "OFF  "]
+const LogJsonNames = ["debug", "info", "warn", "error", "off"]
+
+var log_file: File?
+var log_lock: int
