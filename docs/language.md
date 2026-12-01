@@ -300,7 +300,8 @@ let (value, ok) = port_of(text)             # both parts, as of a tuple
 - A `T?` compares with `null` only, has no fields, and does not print by itself: print its value,
   `{port ?? 0}`.
 - A call that gives a `T?` cannot stand alone as a statement: use what it gives, or drop it with
-  `let _ = call()`.
+  `let _ = call()`. Unpacking it drops its flag only with its value: `let (_, ok) = f()` tests,
+  but `let (value, _) = f()` is an error, as the value may not be real; write `f() or fallback`.
 
 ### Function values
 

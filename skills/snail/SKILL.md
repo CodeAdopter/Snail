@@ -192,7 +192,8 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   optional slice. Use one with `port_of(s) or 8080`, `?? 8080`, `or return` / `break` /
   `continue`, `or panic("...")`, `== null`, or `let (port, ok) = port_of(s)`. `p or return` works
   on pointers and `ok or return false` on bools too. A call giving a `T?` cannot stand alone
-  (`let _ = f()` drops it), and a `T?` prints only through its value: `{port ?? 0}`.
+  (`let _ = f()` drops it), `let (v, _) = f()` is an error (write `f() or fallback`), and a `T?`
+  prints only through its value: `{port ?? 0}`.
 - **Lists.** `push`, `pop`, `add()` (a pointer to a new zeroed item), `remove(i)` (keeps order),
   `swap_remove(i)` (constant time), `retain(keep)`, `resize(n)`, `reserve(n)`, `clear()`,
   `free()`, `sort()`, `sort(|a, b| a.score > b.score)` (true when `a` goes first), `len`. There
