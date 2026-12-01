@@ -6,8 +6,9 @@
 // Win32 is declared by hand rather than through windows.h, which is slow to parse and defines
 // macros that collide with ordinary names. Paths and text cross the interface as UTF-8 (pointer
 // and length) and become UTF-16 only here. The generated C includes this file before
-// runtime/snail.h, so it uses only plain C types, and a Win32 function that snail.h also declares
-// must have an identical prototype in both.
+// runtime/snail.h, so it uses only plain C types. Each Win32 function is declared under a name of
+// its own, snc_w_ and the function's, bound to the real one by an asm label: another header's
+// declaration of the same function, with other parameter types, cannot clash with it.
 #pragma once
 
 // A UTF-16 code unit (wchar_t on Windows).
@@ -58,71 +59,71 @@ typedef struct snc_find_data {
     unsigned long obsolete[3];
 } snc_find_data;
 
-__declspec(dllimport) int __stdcall MultiByteToWideChar(unsigned int page, unsigned long flags, const char *text,
-    int bytes, snc_wchar *wide, int chars);
-__declspec(dllimport) int __stdcall WideCharToMultiByte(unsigned int page, unsigned long flags, const snc_wchar *wide,
-    int chars, char *text, int bytes, const char *fallback, int *used);
+__declspec(dllimport) int __stdcall snc_w_MultiByteToWideChar(unsigned int page, unsigned long flags, const char *text,
+    int bytes, snc_wchar *wide, int chars) __asm__("MultiByteToWideChar");
+__declspec(dllimport) int __stdcall snc_w_WideCharToMultiByte(unsigned int page, unsigned long flags, const snc_wchar *wide,
+    int chars, char *text, int bytes, const char *fallback, int *used) __asm__("WideCharToMultiByte");
 
-__declspec(dllimport) void *__stdcall CreateFileW(const snc_wchar *name, unsigned long access, unsigned long share,
-    void *security, unsigned long disposition, unsigned long flags, void *template_file);
-__declspec(dllimport) int __stdcall ReadFile(void *file, void *buffer, unsigned long size, unsigned long *read,
-    void *overlapped);
-__declspec(dllimport) int __stdcall WriteFile(void *file, const void *buffer, unsigned long size,
-    unsigned long *written, void *overlapped);
-__declspec(dllimport) int __stdcall CloseHandle(void *handle);
-__declspec(dllimport) int __stdcall GetFileSizeEx(void *file, long long *size);
-__declspec(dllimport) int __stdcall SetFilePointerEx(void *file, long long distance, long long *position,
-    unsigned long method);
-__declspec(dllimport) void *__stdcall CreateFileMappingW(void *file, void *security, unsigned long protect,
-    unsigned long size_high, unsigned long size_low, const snc_wchar *name);
-__declspec(dllimport) void *__stdcall MapViewOfFile(void *mapping, unsigned long access, unsigned long offset_high,
-    unsigned long offset_low, size_t bytes);
-__declspec(dllimport) int __stdcall UnmapViewOfFile(const void *view);
-__declspec(dllimport) unsigned long __stdcall GetLastError(void);
-__declspec(dllimport) unsigned long __stdcall GetFileAttributesW(const snc_wchar *name);
-__declspec(dllimport) int __stdcall GetFileAttributesExW(const snc_wchar *name, int level, void *info);
-__declspec(dllimport) unsigned long __stdcall GetFullPathNameW(const snc_wchar *name, unsigned long size,
-    snc_wchar *buffer, snc_wchar **file_part);
-__declspec(dllimport) int __stdcall CreateDirectoryW(const snc_wchar *name, void *security);
-__declspec(dllimport) int __stdcall DeleteFileW(const snc_wchar *name);
-__declspec(dllimport) int __stdcall RemoveDirectoryW(const snc_wchar *name);
-__declspec(dllimport) int __stdcall MoveFileExW(const snc_wchar *from, const snc_wchar *to, unsigned long flags);
-__declspec(dllimport) int __stdcall CopyFileW(const snc_wchar *from, const snc_wchar *to, int fail_if_exists);
-__declspec(dllimport) void *__stdcall FindFirstFileW(const snc_wchar *pattern, snc_find_data *data);
-__declspec(dllimport) int __stdcall FindNextFileW(void *find, snc_find_data *data);
-__declspec(dllimport) int __stdcall FindClose(void *find);
+__declspec(dllimport) void *__stdcall snc_w_CreateFileW(const snc_wchar *name, unsigned long access, unsigned long share,
+    void *security, unsigned long disposition, unsigned long flags, void *template_file) __asm__("CreateFileW");
+__declspec(dllimport) int __stdcall snc_w_ReadFile(void *file, void *buffer, unsigned long size, unsigned long *read,
+    void *overlapped) __asm__("ReadFile");
+__declspec(dllimport) int __stdcall snc_w_WriteFile(void *file, const void *buffer, unsigned long size,
+    unsigned long *written, void *overlapped) __asm__("WriteFile");
+__declspec(dllimport) int __stdcall snc_w_CloseHandle(void *handle) __asm__("CloseHandle");
+__declspec(dllimport) int __stdcall snc_w_GetFileSizeEx(void *file, long long *size) __asm__("GetFileSizeEx");
+__declspec(dllimport) int __stdcall snc_w_SetFilePointerEx(void *file, long long distance, long long *position,
+    unsigned long method) __asm__("SetFilePointerEx");
+__declspec(dllimport) void *__stdcall snc_w_CreateFileMappingW(void *file, void *security, unsigned long protect,
+    unsigned long size_high, unsigned long size_low, const snc_wchar *name) __asm__("CreateFileMappingW");
+__declspec(dllimport) void *__stdcall snc_w_MapViewOfFile(void *mapping, unsigned long access, unsigned long offset_high,
+    unsigned long offset_low, size_t bytes) __asm__("MapViewOfFile");
+__declspec(dllimport) int __stdcall snc_w_UnmapViewOfFile(const void *view) __asm__("UnmapViewOfFile");
+__declspec(dllimport) unsigned long __stdcall snc_w_GetLastError(void) __asm__("GetLastError");
+__declspec(dllimport) unsigned long __stdcall snc_w_GetFileAttributesW(const snc_wchar *name) __asm__("GetFileAttributesW");
+__declspec(dllimport) int __stdcall snc_w_GetFileAttributesExW(const snc_wchar *name, int level, void *info) __asm__("GetFileAttributesExW");
+__declspec(dllimport) unsigned long __stdcall snc_w_GetFullPathNameW(const snc_wchar *name, unsigned long size,
+    snc_wchar *buffer, snc_wchar **file_part) __asm__("GetFullPathNameW");
+__declspec(dllimport) int __stdcall snc_w_CreateDirectoryW(const snc_wchar *name, void *security) __asm__("CreateDirectoryW");
+__declspec(dllimport) int __stdcall snc_w_DeleteFileW(const snc_wchar *name) __asm__("DeleteFileW");
+__declspec(dllimport) int __stdcall snc_w_RemoveDirectoryW(const snc_wchar *name) __asm__("RemoveDirectoryW");
+__declspec(dllimport) int __stdcall snc_w_MoveFileExW(const snc_wchar *from, const snc_wchar *to, unsigned long flags) __asm__("MoveFileExW");
+__declspec(dllimport) int __stdcall snc_w_CopyFileW(const snc_wchar *from, const snc_wchar *to, int fail_if_exists) __asm__("CopyFileW");
+__declspec(dllimport) void *__stdcall snc_w_FindFirstFileW(const snc_wchar *pattern, snc_find_data *data) __asm__("FindFirstFileW");
+__declspec(dllimport) int __stdcall snc_w_FindNextFileW(void *find, snc_find_data *data) __asm__("FindNextFileW");
+__declspec(dllimport) int __stdcall snc_w_FindClose(void *find) __asm__("FindClose");
 
-__declspec(dllimport) unsigned long __stdcall GetCurrentDirectoryW(unsigned long size, snc_wchar *buffer);
-__declspec(dllimport) unsigned long __stdcall GetTempPathW(unsigned long size, snc_wchar *buffer);
-__declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableW(const snc_wchar *name, snc_wchar *buffer,
-    unsigned long size);
-__declspec(dllimport) int __stdcall SetEnvironmentVariableW(const snc_wchar *name, const snc_wchar *value);
-__declspec(dllimport) unsigned long __stdcall GetCurrentProcessId(void);
-__declspec(dllimport) int __stdcall K32EnumProcesses(unsigned long *ids, unsigned long size, unsigned long *used);
-__declspec(dllimport) void *__stdcall OpenProcess(unsigned long access, int inherit, unsigned long id);
-__declspec(dllimport) int __stdcall QueryFullProcessImageNameW(void *process, unsigned long flags, snc_wchar *name,
-    unsigned long *size);
-__declspec(dllimport) int __stdcall CompareStringOrdinal(const snc_wchar *a, int a_len, const snc_wchar *b, int b_len,
-    int ignore_case);
+__declspec(dllimport) unsigned long __stdcall snc_w_GetCurrentDirectoryW(unsigned long size, snc_wchar *buffer) __asm__("GetCurrentDirectoryW");
+__declspec(dllimport) unsigned long __stdcall snc_w_GetTempPathW(unsigned long size, snc_wchar *buffer) __asm__("GetTempPathW");
+__declspec(dllimport) unsigned long __stdcall snc_w_GetEnvironmentVariableW(const snc_wchar *name, snc_wchar *buffer,
+    unsigned long size) __asm__("GetEnvironmentVariableW");
+__declspec(dllimport) int __stdcall snc_w_SetEnvironmentVariableW(const snc_wchar *name, const snc_wchar *value) __asm__("SetEnvironmentVariableW");
+__declspec(dllimport) unsigned long __stdcall snc_w_GetCurrentProcessId(void) __asm__("GetCurrentProcessId");
+__declspec(dllimport) int __stdcall snc_w_K32EnumProcesses(unsigned long *ids, unsigned long size, unsigned long *used) __asm__("K32EnumProcesses");
+__declspec(dllimport) void *__stdcall snc_w_OpenProcess(unsigned long access, int inherit, unsigned long id) __asm__("OpenProcess");
+__declspec(dllimport) int __stdcall snc_w_QueryFullProcessImageNameW(void *process, unsigned long flags, snc_wchar *name,
+    unsigned long *size) __asm__("QueryFullProcessImageNameW");
+__declspec(dllimport) int __stdcall snc_w_CompareStringOrdinal(const snc_wchar *a, int a_len, const snc_wchar *b, int b_len,
+    int ignore_case) __asm__("CompareStringOrdinal");
 
-__declspec(dllimport) int __stdcall CreatePipe(void **read, void **write, snc_security *security, unsigned long size);
-__declspec(dllimport) int __stdcall SetHandleInformation(void *handle, unsigned long mask, unsigned long flags);
-__declspec(dllimport) int __stdcall PeekNamedPipe(void *pipe, void *buffer, unsigned long size, unsigned long *read,
-    unsigned long *available, unsigned long *left);
-__declspec(dllimport) int __stdcall CreateProcessW(const snc_wchar *app, snc_wchar *command, snc_security *process,
+__declspec(dllimport) int __stdcall snc_w_CreatePipe(void **read, void **write, snc_security *security, unsigned long size) __asm__("CreatePipe");
+__declspec(dllimport) int __stdcall snc_w_SetHandleInformation(void *handle, unsigned long mask, unsigned long flags) __asm__("SetHandleInformation");
+__declspec(dllimport) int __stdcall snc_w_PeekNamedPipe(void *pipe, void *buffer, unsigned long size, unsigned long *read,
+    unsigned long *available, unsigned long *left) __asm__("PeekNamedPipe");
+__declspec(dllimport) int __stdcall snc_w_CreateProcessW(const snc_wchar *app, snc_wchar *command, snc_security *process,
     snc_security *thread, int inherit, unsigned long flags, void *environment, const snc_wchar *folder,
-    snc_startup *startup, snc_process_info *info);
-__declspec(dllimport) unsigned long __stdcall WaitForSingleObject(void *handle, unsigned long ms);
-__declspec(dllimport) int __stdcall GetExitCodeProcess(void *process, unsigned long *code);
-__declspec(dllimport) int __stdcall TerminateProcess(void *process, unsigned int code);
-__declspec(dllimport) void *__stdcall GetStdHandle(unsigned long which);
-__declspec(dllimport) int __stdcall GetConsoleMode(void *console, unsigned long *mode);
-__declspec(dllimport) int __stdcall SetConsoleMode(void *console, unsigned long mode);
-__declspec(dllimport) void *__stdcall CreateThread(void *attributes, size_t stack,
-    unsigned long (__stdcall *start)(void *), void *data, unsigned long flags, unsigned long *id);
-__declspec(dllimport) void __stdcall Sleep(unsigned long milliseconds);
-__declspec(dllimport) int __stdcall QueryPerformanceCounter(long long *count);
-__declspec(dllimport) int __stdcall QueryPerformanceFrequency(long long *frequency);
+    snc_startup *startup, snc_process_info *info) __asm__("CreateProcessW");
+__declspec(dllimport) unsigned long __stdcall snc_w_WaitForSingleObject(void *handle, unsigned long ms) __asm__("WaitForSingleObject");
+__declspec(dllimport) int __stdcall snc_w_GetExitCodeProcess(void *process, unsigned long *code) __asm__("GetExitCodeProcess");
+__declspec(dllimport) int __stdcall snc_w_TerminateProcess(void *process, unsigned int code) __asm__("TerminateProcess");
+__declspec(dllimport) void *__stdcall snc_w_GetStdHandle(unsigned long which) __asm__("GetStdHandle");
+__declspec(dllimport) int __stdcall snc_w_GetConsoleMode(void *console, unsigned long *mode) __asm__("GetConsoleMode");
+__declspec(dllimport) int __stdcall snc_w_SetConsoleMode(void *console, unsigned long mode) __asm__("SetConsoleMode");
+__declspec(dllimport) void *__stdcall snc_w_CreateThread(void *attributes, size_t stack,
+    unsigned long (__stdcall *start)(void *), void *data, unsigned long flags, unsigned long *id) __asm__("CreateThread");
+__declspec(dllimport) void __stdcall snc_w_Sleep(unsigned long milliseconds) __asm__("Sleep");
+__declspec(dllimport) int __stdcall snc_w_QueryPerformanceCounter(long long *count) __asm__("QueryPerformanceCounter");
+__declspec(dllimport) int __stdcall snc_w_QueryPerformanceFrequency(long long *frequency) __asm__("QueryPerformanceFrequency");
 
 // ---- UTF-8 and UTF-16 --------------------------------------------------------------------------
 
@@ -130,9 +131,9 @@ __declspec(dllimport) int __stdcall QueryPerformanceFrequency(long long *frequen
 // CP_UTF8.
 static snc_wchar *snc_wide(const char *text, int len)
 {
-    int n = len > 0 ? MultiByteToWideChar(65001, 0, text, len, NULL, 0) : 0;
+    int n = len > 0 ? snc_w_MultiByteToWideChar(65001, 0, text, len, NULL, 0) : 0;
     snc_wchar *w = (snc_wchar *)malloc(((size_t)n + 1) * sizeof(snc_wchar));
-    if (n > 0) MultiByteToWideChar(65001, 0, text, len, w, n);
+    if (n > 0) snc_w_MultiByteToWideChar(65001, 0, text, len, w, n);
     w[n] = 0;
     return w;
 }
@@ -142,9 +143,9 @@ static snc_wchar *snc_wide(const char *text, int len)
 static int snc_narrow(const snc_wchar *w, int chars, char *out, int cap)
 {
     if (chars == 0) return 0;
-    int n = WideCharToMultiByte(65001, 0, w, chars, NULL, 0, NULL, NULL);
+    int n = snc_w_WideCharToMultiByte(65001, 0, w, chars, NULL, 0, NULL, NULL);
     if (n > cap) return -1;
-    return WideCharToMultiByte(65001, 0, w, chars, out, n, NULL, NULL);
+    return snc_w_WideCharToMultiByte(65001, 0, w, chars, out, n, NULL, NULL);
 }
 
 // ---- Files -------------------------------------------------------------------------------------
@@ -157,14 +158,14 @@ static int snc_narrow(const snc_wchar *w, int chars, char *out, int cap)
 static unsigned char *snc_read_file(const char *path, int len, long long *size)
 {
     snc_wchar *w = snc_wide(path, len);
-    void *f = CreateFileW(w, 0x80000000UL, 1 | 2 | 4, NULL, 3, 0x80, NULL);
+    void *f = snc_w_CreateFileW(w, 0x80000000UL, 1 | 2 | 4, NULL, 3, 0x80, NULL);
     free(w);
     // INVALID_HANDLE_VALUE
     if (f == (void *)(long long)-1) return NULL;
     long long n = 0;
-    if (!GetFileSizeEx(f, &n))
+    if (!snc_w_GetFileSizeEx(f, &n))
     {
-        CloseHandle(f);
+        snc_w_CloseHandle(f);
         return NULL;
     }
     unsigned char *data = (unsigned char *)malloc((size_t)n + 16);
@@ -173,10 +174,10 @@ static unsigned char *snc_read_file(const char *path, int len, long long *size)
     {
         unsigned long chunk = n - got > (1 << 30) ? (1 << 30) : (unsigned long)(n - got);
         unsigned long read = 0;
-        if (!ReadFile(f, data + got, chunk, &read, NULL) || read == 0) break;
+        if (!snc_w_ReadFile(f, data + got, chunk, &read, NULL) || read == 0) break;
         got += read;
     }
-    CloseHandle(f);
+    snc_w_CloseHandle(f);
     memset(data + got, 0, 16);
     *size = got;
     return data;
@@ -188,7 +189,7 @@ static unsigned char *snc_read_file(const char *path, int len, long long *size)
 static int snc_write_file(const char *path, int len, const unsigned char *data, long long size)
 {
     snc_wchar *w = snc_wide(path, len);
-    void *f = CreateFileW(w, 0x40000000UL, 0, NULL, 2, 0x80, NULL);
+    void *f = snc_w_CreateFileW(w, 0x40000000UL, 0, NULL, 2, 0x80, NULL);
     free(w);
     if (f == (void *)(long long)-1) return 0;
     long long done = 0;
@@ -196,14 +197,14 @@ static int snc_write_file(const char *path, int len, const unsigned char *data, 
     {
         unsigned long chunk = size - done > (1 << 30) ? (1 << 30) : (unsigned long)(size - done);
         unsigned long wrote = 0;
-        if (!WriteFile(f, data + done, chunk, &wrote, NULL) || wrote == 0)
+        if (!snc_w_WriteFile(f, data + done, chunk, &wrote, NULL) || wrote == 0)
         {
-            CloseHandle(f);
+            snc_w_CloseHandle(f);
             return 0;
         }
         done += wrote;
     }
-    CloseHandle(f);
+    snc_w_CloseHandle(f);
     return 1;
 }
 
@@ -211,7 +212,7 @@ static int snc_write_file(const char *path, int len, const unsigned char *data, 
 static int snc_kind(const char *path, int len)
 {
     snc_wchar *w = snc_wide(path, len);
-    unsigned long a = GetFileAttributesW(w);
+    unsigned long a = snc_w_GetFileAttributesW(w);
     free(w);
     if (a == 0xFFFFFFFFUL) return 0;
     return (a & 0x10) ? 2 : 1;
@@ -225,7 +226,7 @@ static int snc_stat(const char *path, int len, long long *size, long long *ticks
 {
     snc_wchar *w = snc_wide(path, len);
     snc_attributes a;
-    int ok = GetFileAttributesExW(w, 0, &a);
+    int ok = snc_w_GetFileAttributesExW(w, 0, &a);
     free(w);
     if (!ok)
     {
@@ -244,7 +245,7 @@ static int snc_full_path(const char *path, int len, char *out, int cap)
 {
     snc_wchar *w = snc_wide(path, len);
     snc_wchar buffer[4096];
-    unsigned long n = GetFullPathNameW(w, 4096, buffer, NULL);
+    unsigned long n = snc_w_GetFullPathNameW(w, 4096, buffer, NULL);
     free(w);
     if (n == 0 || n >= 4096) return -1;
     return snc_narrow(buffer, (int)n, out, cap);
@@ -254,7 +255,7 @@ static int snc_full_path(const char *path, int len, char *out, int cap)
 static int snc_make_dir(const char *path, int len)
 {
     snc_wchar *w = snc_wide(path, len);
-    int ok = CreateDirectoryW(w, NULL);
+    int ok = snc_w_CreateDirectoryW(w, NULL);
     free(w);
     return ok;
 }
@@ -262,7 +263,7 @@ static int snc_make_dir(const char *path, int len)
 static int snc_delete_file(const char *path, int len)
 {
     snc_wchar *w = snc_wide(path, len);
-    int ok = DeleteFileW(w);
+    int ok = snc_w_DeleteFileW(w);
     free(w);
     return ok;
 }
@@ -270,7 +271,7 @@ static int snc_delete_file(const char *path, int len)
 static int snc_remove_dir(const char *path, int len)
 {
     snc_wchar *w = snc_wide(path, len);
-    int ok = RemoveDirectoryW(w);
+    int ok = snc_w_RemoveDirectoryW(w);
     free(w);
     return ok;
 }
@@ -280,7 +281,7 @@ static int snc_remove_dir(const char *path, int len)
 static int snc_move_file(const char *from, int from_len, const char *to, int to_len)
 {
     snc_wchar *a = snc_wide(from, from_len), *b = snc_wide(to, to_len);
-    int ok = MoveFileExW(a, b, 0);
+    int ok = snc_w_MoveFileExW(a, b, 0);
     free(a);
     free(b);
     return ok;
@@ -291,7 +292,7 @@ static int snc_move_file(const char *from, int from_len, const char *to, int to_
 static int snc_copy_file(const char *from, int from_len, const char *to, int to_len)
 {
     snc_wchar *a = snc_wide(from, from_len), *b = snc_wide(to, to_len);
-    int ok = CopyFileW(a, b, 0);
+    int ok = snc_w_CopyFileW(a, b, 0);
     free(a);
     free(b);
     return ok;
@@ -303,10 +304,10 @@ static int snc_copy_file(const char *from, int from_len, const char *to, int to_
 static int snc_in_use(const char *path, int len)
 {
     snc_wchar *w = snc_wide(path, len);
-    void *f = CreateFileW(w, 0x40000000UL, 0, NULL, 3, 0x80, NULL);
+    void *f = snc_w_CreateFileW(w, 0x40000000UL, 0, NULL, 3, 0x80, NULL);
     free(w);
     if (f == (void *)(long long)-1) return 1;
-    CloseHandle(f);
+    snc_w_CloseHandle(f);
     return 0;
 }
 
@@ -317,20 +318,20 @@ static int snc_running_as(const char *path, int len)
 {
     snc_wchar *w = snc_wide(path, len);
     snc_wchar full[4096], image[4096];
-    unsigned long n = GetFullPathNameW(w, 4096, full, NULL);
+    unsigned long n = snc_w_GetFullPathNameW(w, 4096, full, NULL);
     free(w);
     if (n == 0 || n >= 4096) return 0;
     unsigned long ids[4096], bytes = 0;
-    if (!K32EnumProcesses(ids, sizeof(ids), &bytes)) return 0;
-    unsigned long me = GetCurrentProcessId();
+    if (!snc_w_K32EnumProcesses(ids, sizeof(ids), &bytes)) return 0;
+    unsigned long me = snc_w_GetCurrentProcessId();
     for (unsigned long i = 0; i < bytes / sizeof(ids[0]); i++) {
         if (ids[i] == 0 || ids[i] == me) continue;
-        void *p = OpenProcess(0x1000UL, 0, ids[i]);  // PROCESS_QUERY_LIMITED_INFORMATION
+        void *p = snc_w_OpenProcess(0x1000UL, 0, ids[i]);  // PROCESS_QUERY_LIMITED_INFORMATION
         if (p == NULL) continue;
         unsigned long size = 4096;
-        int named = QueryFullProcessImageNameW(p, 0, image, &size);
-        CloseHandle(p);
-        if (named && CompareStringOrdinal(image, (int)size, full, (int)n, 1) == 2) return (int)ids[i];
+        int named = snc_w_QueryFullProcessImageNameW(p, 0, image, &size);
+        snc_w_CloseHandle(p);
+        if (named && snc_w_CompareStringOrdinal(image, (int)size, full, (int)n, 1) == 2) return (int)ids[i];
     }
     return 0;
 }
@@ -351,7 +352,7 @@ static unsigned char *snc_list_dir(const char *path, int len, long long *size)
     snc_wchar *w = snc_wide(pattern, n);
     free(pattern);
     snc_find_data data;
-    void *find = FindFirstFileW(w, &data);
+    void *find = snc_w_FindFirstFileW(w, &data);
     free(w);
     if (find == (void *)(long long)-1) return NULL;
     long long cap = 4096, used = 0;
@@ -380,8 +381,8 @@ static unsigned char *snc_list_dir(const char *path, int len, long long *size)
         used += 16;
         out[used++] = 0;
     }
-    while (FindNextFileW(find, &data));
-    FindClose(find);
+    while (snc_w_FindNextFileW(find, &data));
+    snc_w_FindClose(find);
     *size = used;
     return out;
 }
@@ -394,14 +395,14 @@ static unsigned char *snc_list_dir(const char *path, int len, long long *size)
 static int snc_cwd(char *out, int cap)
 {
     snc_wchar buffer[4096];
-    unsigned long n = GetCurrentDirectoryW(4096, buffer);
+    unsigned long n = snc_w_GetCurrentDirectoryW(4096, buffer);
     return n == 0 || n >= 4096 ? -1 : snc_narrow(buffer, (int)n, out, cap);
 }
 
 static int snc_temp_dir(char *out, int cap)
 {
     snc_wchar buffer[4096];
-    unsigned long n = GetTempPathW(4096, buffer);
+    unsigned long n = snc_w_GetTempPathW(4096, buffer);
     return n == 0 || n >= 4096 ? -1 : snc_narrow(buffer, (int)n, out, cap);
 }
 
@@ -412,7 +413,7 @@ static int snc_env(const char *name, int len, char *out, int cap)
 {
     snc_wchar *w = snc_wide(name, len);
     snc_wchar buffer[32768];
-    unsigned long n = GetEnvironmentVariableW(w, buffer, 32768);
+    unsigned long n = snc_w_GetEnvironmentVariableW(w, buffer, 32768);
     free(w);
     if (n == 0 || n >= 32768) return -1;
     return snc_narrow(buffer, (int)n, out, cap);
@@ -422,7 +423,7 @@ static int snc_env(const char *name, int len, char *out, int cap)
 static void snc_set_env(const char *name, int len, const char *value, int value_len)
 {
     snc_wchar *a = snc_wide(name, len), *b = snc_wide(value, value_len);
-    SetEnvironmentVariableW(a, b);
+    snc_w_SetEnvironmentVariableW(a, b);
     free(a);
     free(b);
 }
@@ -433,15 +434,15 @@ static void snc_set_env(const char *name, int len, const char *value, int value_
 // program that does not call them, so only a program that calls them needs advapi32. user32 is
 // loaded only when the change is announced, so no program loads it at startup for this.
 
-__declspec(dllimport) long __stdcall RegOpenKeyExW(void *key, const snc_wchar *subkey, unsigned long options,
-                                                   unsigned long access, void **result);
-__declspec(dllimport) long __stdcall RegQueryValueExW(void *key, const snc_wchar *name, unsigned long *reserved,
-                                                      unsigned long *type, unsigned char *data, unsigned long *size);
-__declspec(dllimport) long __stdcall RegSetValueExW(void *key, const snc_wchar *name, unsigned long reserved,
-                                                    unsigned long type, const unsigned char *data, unsigned long size);
-__declspec(dllimport) long __stdcall RegCloseKey(void *key);
-__declspec(dllimport) void *__stdcall LoadLibraryA(const char *name);
-__declspec(dllimport) void *__stdcall GetProcAddress(void *module, const char *name);
+__declspec(dllimport) long __stdcall snc_w_RegOpenKeyExW(void *key, const snc_wchar *subkey, unsigned long options,
+                                                   unsigned long access, void **result) __asm__("RegOpenKeyExW");
+__declspec(dllimport) long __stdcall snc_w_RegQueryValueExW(void *key, const snc_wchar *name, unsigned long *reserved,
+                                                      unsigned long *type, unsigned char *data, unsigned long *size) __asm__("RegQueryValueExW");
+__declspec(dllimport) long __stdcall snc_w_RegSetValueExW(void *key, const snc_wchar *name, unsigned long reserved,
+                                                    unsigned long type, const unsigned char *data, unsigned long size) __asm__("RegSetValueExW");
+__declspec(dllimport) long __stdcall snc_w_RegCloseKey(void *key) __asm__("RegCloseKey");
+__declspec(dllimport) void *__stdcall snc_w_LoadLibraryA(const char *name) __asm__("LoadLibraryA");
+__declspec(dllimport) void *__stdcall snc_w_GetProcAddress(void *module, const char *name) __asm__("GetProcAddress");
 typedef long long (__stdcall *snc_send_message_timeout)(void *window, unsigned message, unsigned long long wparam,
                                                         long long lparam, unsigned flags, unsigned timeout,
                                                         unsigned long long *result);
@@ -459,14 +460,14 @@ typedef long long (__stdcall *snc_send_message_timeout)(void *window, unsigned m
 static int snc_user_env(const char *name, int len, char *out, int cap, int *kind)
 {
     void *key = NULL;
-    if (RegOpenKeyExW(SNC_HKEY_CURRENT_USER, L"Environment", 0, SNC_KEY_QUERY_VALUE, &key) != 0) return -1;
+    if (snc_w_RegOpenKeyExW(SNC_HKEY_CURRENT_USER, L"Environment", 0, SNC_KEY_QUERY_VALUE, &key) != 0) return -1;
     snc_wchar *w = snc_wide(name, len);
     unsigned long type = 0, size = 0;
     int result = -1;
-    if (RegQueryValueExW(key, w, NULL, &type, NULL, &size) == 0 && (type == SNC_REG_SZ || type == SNC_REG_EXPAND_SZ))
+    if (snc_w_RegQueryValueExW(key, w, NULL, &type, NULL, &size) == 0 && (type == SNC_REG_SZ || type == SNC_REG_EXPAND_SZ))
     {
         snc_wchar *buffer = (snc_wchar *)malloc((size_t)size + sizeof(snc_wchar));
-        if (buffer && RegQueryValueExW(key, w, NULL, &type, (unsigned char *)buffer, &size) == 0)
+        if (buffer && snc_w_RegQueryValueExW(key, w, NULL, &type, (unsigned char *)buffer, &size) == 0)
         {
             // The stored size may or may not include the terminating zero.
             int chars = (int)(size / sizeof(snc_wchar));
@@ -477,7 +478,7 @@ static int snc_user_env(const char *name, int len, char *out, int cap, int *kind
         free(buffer);
     }
     free(w);
-    RegCloseKey(key);
+    snc_w_RegCloseKey(key);
     return result;
 }
 
@@ -485,15 +486,15 @@ static int snc_user_env(const char *name, int len, char *out, int cap, int *kind
 static int snc_set_user_env(const char *name, int len, const char *value, int value_len, int kind)
 {
     void *key = NULL;
-    if (RegOpenKeyExW(SNC_HKEY_CURRENT_USER, L"Environment", 0, SNC_KEY_SET_VALUE, &key) != 0) return -1;
+    if (snc_w_RegOpenKeyExW(SNC_HKEY_CURRENT_USER, L"Environment", 0, SNC_KEY_SET_VALUE, &key) != 0) return -1;
     snc_wchar *a = snc_wide(name, len), *b = snc_wide(value, value_len);
     unsigned long chars = 0;
     while (b[chars]) chars++;
-    long status = RegSetValueExW(key, a, 0, (unsigned long)kind, (const unsigned char *)b,
+    long status = snc_w_RegSetValueExW(key, a, 0, (unsigned long)kind, (const unsigned char *)b,
                                  (chars + 1) * (unsigned long)sizeof(snc_wchar));
     free(a);
     free(b);
-    RegCloseKey(key);
+    snc_w_RegCloseKey(key);
     return status == 0 ? 0 : -1;
 }
 
@@ -501,28 +502,28 @@ static int snc_set_user_env(const char *name, int len, const char *value, int va
 // programs they start see the new values. A window that does not respond within 5 s is skipped.
 static void snc_environment_changed(void)
 {
-    void *user32 = LoadLibraryA("user32.dll");
-    snc_send_message_timeout send = user32 ? (snc_send_message_timeout)GetProcAddress(user32, "SendMessageTimeoutW") : 0;
+    void *user32 = snc_w_LoadLibraryA("user32.dll");
+    snc_send_message_timeout send = user32 ? (snc_send_message_timeout)snc_w_GetProcAddress(user32, "SendMessageTimeoutW") : 0;
     if (!send) return;
     unsigned long long result = 0;
     // 0xFFFF is HWND_BROADCAST, 0x001A WM_SETTINGCHANGE and 0x0002 SMTO_ABORTIFHUNG.
     send((void *)0xFFFF, 0x001A, 0, (long long)L"Environment", 0x0002, 5000, &result);
 }
 
-static int snc_pid(void) { return (int)GetCurrentProcessId(); }
+static int snc_pid(void) { return (int)snc_w_GetCurrentProcessId(); }
 
 // ---- Clock and random bytes --------------------------------------------------------------------
 
-__declspec(dllimport) void __stdcall GetSystemTimePreciseAsFileTime(snc_filetime *time);
+__declspec(dllimport) void __stdcall snc_w_GetSystemTimePreciseAsFileTime(snc_filetime *time) __asm__("GetSystemTimePreciseAsFileTime");
 // RtlGenRandom, in advapi32, which runtime/snail.h links.
-__declspec(dllimport) unsigned char __stdcall SystemFunction036(void *buffer, unsigned long length);
+__declspec(dllimport) unsigned char __stdcall snc_w_SystemFunction036(void *buffer, unsigned long length) __asm__("SystemFunction036");
 
 // The wall-clock time in microseconds since 1970-01-01 UTC. 116444736000000000 ticks of 100 ns
 // lie between 1601-01-01, where a FILETIME counts from, and 1970-01-01.
 static long long snc_wall_us(void)
 {
     snc_filetime t;
-    GetSystemTimePreciseAsFileTime(&t);
+    snc_w_GetSystemTimePreciseAsFileTime(&t);
     long long ticks = (long long)(((unsigned long long)t.high << 32) | t.low);
     return (ticks - 116444736000000000LL) / 10;
 }
@@ -534,7 +535,7 @@ static int snc_random(unsigned char *buffer, long long len)
     while (len > 0)
     {
         unsigned long n = len > 0x40000000 ? 0x40000000 : (unsigned long)len;
-        if (!SystemFunction036(buffer, n)) return 0;
+        if (!snc_w_SystemFunction036(buffer, n)) return 0;
         buffer += n;
         len -= n;
     }
@@ -545,15 +546,15 @@ static int snc_random(unsigned char *buffer, long long len)
 // snc_wake_all on it, or after ms milliseconds, whichever comes first; it may also return early.
 // WaitOnAddress (Windows 8 and later) puts the thread to sleep instead of spinning.
 #pragma comment(lib, "synchronization")
-__declspec(dllimport) int __stdcall WaitOnAddress(volatile void *address, void *compare, size_t size, unsigned long ms);
-__declspec(dllimport) void __stdcall WakeByAddressAll(void *address);
+__declspec(dllimport) int __stdcall snc_w_WaitOnAddress(volatile void *address, void *compare, size_t size, unsigned long ms) __asm__("WaitOnAddress");
+__declspec(dllimport) void __stdcall snc_w_WakeByAddressAll(void *address) __asm__("WakeByAddressAll");
 
 static void snc_wait_change(int *address, int seen, int ms)
 {
-    WaitOnAddress(address, &seen, sizeof seen, (unsigned long)ms);
+    snc_w_WaitOnAddress(address, &seen, sizeof seen, (unsigned long)ms);
 }
 
-static void snc_wake_all(int *address) { WakeByAddressAll(address); }
+static void snc_wake_all(int *address) { snc_w_WakeByAddressAll(address); }
 
 int __cdecl _setmode(int fd, int mode);
 int __cdecl _read(int fd, void *buffer, unsigned int count);
@@ -581,11 +582,11 @@ static long long snc_read_in(unsigned char *buffer, long long len)
 // pipe or file, as when an editor or a test runner reads the output, has no console mode.
 static int snc_stderr_colors(void)
 {
-    void *h = GetStdHandle((unsigned long)-12);
+    void *h = snc_w_GetStdHandle((unsigned long)-12);
     unsigned long mode;
-    if (!h || h == (void *)-1 || !GetConsoleMode(h, &mode)) return 0;
+    if (!h || h == (void *)-1 || !snc_w_GetConsoleMode(h, &mode)) return 0;
     if (mode & 4) return 1;
-    return SetConsoleMode(h, mode | 4) != 0;
+    return snc_w_SetConsoleMode(h, mode | 4) != 0;
 }
 
 static void snc_write_out(int to_error, const unsigned char *text, long long len)
@@ -621,7 +622,7 @@ static unsigned long __stdcall snc_drain(void *p)
             r->data = (unsigned char *)realloc(r->data, (size_t)r->cap);
         }
         unsigned long got = 0;
-        if (!ReadFile(r->pipe, r->data + r->len, 65536, &got, NULL) || got == 0) break;
+        if (!snc_w_ReadFile(r->pipe, r->data + r->len, 65536, &got, NULL) || got == 0) break;
         r->len += got;
     }
     return 0;
@@ -639,10 +640,10 @@ static unsigned long __stdcall snc_feed(void *p)
     {
         unsigned long wrote = 0;
         unsigned long chunk = w->len - done > 65536 ? 65536 : (unsigned long)(w->len - done);
-        if (!WriteFile(w->pipe, w->data + done, chunk, &wrote, NULL) || wrote == 0) break;
+        if (!snc_w_WriteFile(w->pipe, w->data + done, chunk, &wrote, NULL) || wrote == 0) break;
         done += wrote;
     }
-    CloseHandle(w->pipe);
+    snc_w_CloseHandle(w->pipe);
     return 0;
 }
 
@@ -665,7 +666,7 @@ static volatile long snc_spawning;
 static int snc_run(const char *command, int command_len, int capture, const unsigned char *input, long long input_len,
     unsigned char **out, long long *out_len, unsigned char **err, long long *err_len)
 {
-    while (__atomic_exchange_n(&snc_spawning, 1, __ATOMIC_ACQUIRE)) Sleep(0);
+    while (__atomic_exchange_n(&snc_spawning, 1, __ATOMIC_ACQUIRE)) snc_w_Sleep(0);
     snc_security inherit = { sizeof(snc_security), NULL, 1 };
     void *out_read = NULL, *out_write = NULL, *err_read = NULL, *err_write = NULL, *in_read = NULL, *in_write = NULL;
     snc_startup startup;
@@ -678,28 +679,28 @@ static int snc_run(const char *command, int command_len, int capture, const unsi
     if (capture || input)
     {
         startup.flags = 0x100; // STARTF_USESTDHANDLES
-        startup.std_input = GetStdHandle((unsigned long)-10);
-        startup.std_output = GetStdHandle((unsigned long)-11);
-        startup.std_error = GetStdHandle((unsigned long)-12);
+        startup.std_input = snc_w_GetStdHandle((unsigned long)-10);
+        startup.std_output = snc_w_GetStdHandle((unsigned long)-11);
+        startup.std_error = snc_w_GetStdHandle((unsigned long)-12);
     }
 
     // This process's end of each pipe is made non-inheritable (HANDLE_FLAG_INHERIT is 1).
     if (capture)
     {
-        CreatePipe(&out_read, &out_write, &inherit, 0);
-        SetHandleInformation(out_read, 1, 0);
+        snc_w_CreatePipe(&out_read, &out_write, &inherit, 0);
+        snc_w_SetHandleInformation(out_read, 1, 0);
         startup.std_output = out_write;
         if (capture == 1)
         {
-            CreatePipe(&err_read, &err_write, &inherit, 0);
-            SetHandleInformation(err_read, 1, 0);
+            snc_w_CreatePipe(&err_read, &err_write, &inherit, 0);
+            snc_w_SetHandleInformation(err_read, 1, 0);
             startup.std_error = err_write;
         }
     }
     if (input)
     {
-        CreatePipe(&in_read, &in_write, &inherit, 0);
-        SetHandleInformation(in_write, 1, 0);
+        snc_w_CreatePipe(&in_read, &in_write, &inherit, 0);
+        snc_w_SetHandleInformation(in_write, 1, 0);
         startup.std_input = in_read;
     }
 
@@ -707,17 +708,17 @@ static int snc_run(const char *command, int command_len, int capture, const unsi
     snc_wchar *w = snc_wide(command, command_len);
     snc_process_info info;
     memset(&info, 0, sizeof info);
-    int started = CreateProcessW(NULL, w, NULL, NULL, 1, 0, NULL, NULL, &startup, &info);
+    int started = snc_w_CreateProcessW(NULL, w, NULL, NULL, 1, 0, NULL, NULL, &startup, &info);
     free(w);
-    if (out_write) CloseHandle(out_write);
-    if (err_write) CloseHandle(err_write);
-    if (in_read) CloseHandle(in_read);
+    if (out_write) snc_w_CloseHandle(out_write);
+    if (err_write) snc_w_CloseHandle(err_write);
+    if (in_read) snc_w_CloseHandle(in_read);
     __atomic_store_n(&snc_spawning, 0, __ATOMIC_RELEASE);
     if (!started)
     {
-        if (out_read) CloseHandle(out_read);
-        if (err_read) CloseHandle(err_read);
-        if (in_write) CloseHandle(in_write);
+        if (out_read) snc_w_CloseHandle(out_read);
+        if (err_read) snc_w_CloseHandle(err_read);
+        if (in_write) snc_w_CloseHandle(in_write);
         return -1;
     }
 
@@ -725,21 +726,21 @@ static int snc_run(const char *command, int command_len, int capture, const unsi
     snc_pipe_writer i = { in_write, input, input_len };
     void *threads[3];
     int count = 0;
-    if (in_write) threads[count++] = CreateThread(NULL, 0, snc_feed, &i, 0, NULL);
-    if (err_read) threads[count++] = CreateThread(NULL, 0, snc_drain, &e, 0, NULL);
+    if (in_write) threads[count++] = snc_w_CreateThread(NULL, 0, snc_feed, &i, 0, NULL);
+    if (err_read) threads[count++] = snc_w_CreateThread(NULL, 0, snc_drain, &e, 0, NULL);
     if (out_read) snc_drain(&o);
     for (int t = 0; t < count; t++)
     {
-        WaitForSingleObject(threads[t], 0xFFFFFFFFUL);
-        CloseHandle(threads[t]);
+        snc_w_WaitForSingleObject(threads[t], 0xFFFFFFFFUL);
+        snc_w_CloseHandle(threads[t]);
     }
-    WaitForSingleObject(info.process, 0xFFFFFFFFUL);
+    snc_w_WaitForSingleObject(info.process, 0xFFFFFFFFUL);
     unsigned long code = 1;
-    GetExitCodeProcess(info.process, &code);
-    CloseHandle(info.process);
-    CloseHandle(info.thread);
-    if (out_read) CloseHandle(out_read);
-    if (err_read) CloseHandle(err_read);
+    snc_w_GetExitCodeProcess(info.process, &code);
+    snc_w_CloseHandle(info.process);
+    snc_w_CloseHandle(info.thread);
+    if (out_read) snc_w_CloseHandle(out_read);
+    if (err_read) snc_w_CloseHandle(err_read);
     if (out)
     {
         *out = o.data;
@@ -761,27 +762,27 @@ static int snc_run(const char *command, int command_len, int capture, const unsi
 // when it cannot start. snc_ended tells when it has exited and snc_stop ends it.
 static long long snc_start(const char *command, int command_len)
 {
-    while (__atomic_exchange_n(&snc_spawning, 1, __ATOMIC_ACQUIRE)) Sleep(0);
+    while (__atomic_exchange_n(&snc_spawning, 1, __ATOMIC_ACQUIRE)) snc_w_Sleep(0);
     snc_startup startup;
     memset(&startup, 0, sizeof startup);
     startup.cb = sizeof startup;
     snc_wchar *w = snc_wide(command, command_len);
     snc_process_info info;
     memset(&info, 0, sizeof info);
-    int started = CreateProcessW(NULL, w, NULL, NULL, 1, 0, NULL, NULL, &startup, &info);
+    int started = snc_w_CreateProcessW(NULL, w, NULL, NULL, 1, 0, NULL, NULL, &startup, &info);
     free(w);
     __atomic_store_n(&snc_spawning, 0, __ATOMIC_RELEASE);
     if (!started) return 0;
-    CloseHandle(info.thread);
+    snc_w_CloseHandle(info.thread);
     return (long long)info.process;
 }
 
 // Whether the process has exited, waiting up to ms for it to; its exit code goes to *code.
 static int snc_ended(long long process, int ms, int *code)
 {
-    if (WaitForSingleObject((void *)process, (unsigned long)ms) != 0) return 0;
+    if (snc_w_WaitForSingleObject((void *)process, (unsigned long)ms) != 0) return 0;
     unsigned long c = 1;
-    GetExitCodeProcess((void *)process, &c);
+    snc_w_GetExitCodeProcess((void *)process, &c);
     *code = (int)c;
     return 1;
 }
@@ -789,8 +790,8 @@ static int snc_ended(long long process, int ms, int *code)
 // Ends the process and waits until it has.
 static void snc_stop(long long process)
 {
-    TerminateProcess((void *)process, 1);
-    WaitForSingleObject((void *)process, 0xFFFFFFFFUL);
+    snc_w_TerminateProcess((void *)process, 1);
+    snc_w_WaitForSingleObject((void *)process, 0xFFFFFFFFUL);
 }
 
 // Releases buffers from snc_read_file, snc_list_dir and snc_run. They come from malloc, not from
@@ -812,11 +813,11 @@ static long long snc_open(const char *path, int len, int mode)
     snc_wchar *w = snc_wide(path, len);
     void *f;
     if (mode == 0)
-        f = CreateFileW(w, 0x80000000UL, 1 | 2 | 4, NULL, 3, 0x80 | 0x08000000UL, NULL);
+        f = snc_w_CreateFileW(w, 0x80000000UL, 1 | 2 | 4, NULL, 3, 0x80 | 0x08000000UL, NULL);
     else if (mode == 1)
-        f = CreateFileW(w, 0x40000000UL, 1, NULL, 2, 0x80, NULL);
+        f = snc_w_CreateFileW(w, 0x40000000UL, 1, NULL, 2, 0x80, NULL);
     else
-        f = CreateFileW(w, 0x4UL | 0x00100000UL, 1, NULL, 4, 0x80, NULL);
+        f = snc_w_CreateFileW(w, 0x4UL | 0x00100000UL, 1, NULL, 4, 0x80, NULL);
     free(w);
     return f == (void *)(long long)-1 ? -1 : (long long)f;
 }
@@ -830,9 +831,9 @@ static long long snc_read(long long handle, unsigned char *buffer, long long byt
     {
         unsigned long chunk = bytes - got > (1 << 30) ? (1 << 30) : (unsigned long)(bytes - got);
         unsigned long n = 0;
-        if (!ReadFile((void *)handle, buffer + got, chunk, &n, NULL))
+        if (!snc_w_ReadFile((void *)handle, buffer + got, chunk, &n, NULL))
         {
-            if (GetLastError() == 109) break;
+            if (snc_w_GetLastError() == 109) break;
             return -1;
         }
         if (n == 0) break;
@@ -849,7 +850,7 @@ static int snc_write(long long handle, const unsigned char *data, long long byte
     {
         unsigned long chunk = bytes - done > (1 << 30) ? (1 << 30) : (unsigned long)(bytes - done);
         unsigned long wrote = 0;
-        if (!WriteFile((void *)handle, data + done, chunk, &wrote, NULL) || wrote == 0) return 0;
+        if (!snc_w_WriteFile((void *)handle, data + done, chunk, &wrote, NULL) || wrote == 0) return 0;
         done += wrote;
     }
     return 1;
@@ -859,17 +860,17 @@ static int snc_write(long long handle, const unsigned char *data, long long byte
 static int snc_seek(long long handle, long long offset)
 {
     long long position = 0;
-    return SetFilePointerEx((void *)handle, offset, &position, 0) ? 1 : 0;
+    return snc_w_SetFilePointerEx((void *)handle, offset, &position, 0) ? 1 : 0;
 }
 
 // The file's size in bytes; -1 for a pipe or on an error.
 static long long snc_size(long long handle)
 {
     long long n = 0;
-    return GetFileSizeEx((void *)handle, &n) ? n : -1;
+    return snc_w_GetFileSizeEx((void *)handle, &n) ? n : -1;
 }
 
-static void snc_close(long long handle) { CloseHandle((void *)handle); }
+static void snc_close(long long handle) { snc_w_CloseHandle((void *)handle); }
 
 // The bytes an empty file maps to, since Windows cannot map a file of size 0.
 static unsigned char snc_empty_map[16];
@@ -882,21 +883,21 @@ static unsigned char *snc_map(const char *path, int len, long long *size)
     long long f = snc_open(path, len, 0);
     if (f < 0) return NULL;
     long long n = 0;
-    if (!GetFileSizeEx((void *)f, &n))
+    if (!snc_w_GetFileSizeEx((void *)f, &n))
     {
-        CloseHandle((void *)f);
+        snc_w_CloseHandle((void *)f);
         return NULL;
     }
     if (n == 0)
     {
-        CloseHandle((void *)f);
+        snc_w_CloseHandle((void *)f);
         return snc_empty_map;
     }
-    void *mapping = CreateFileMappingW((void *)f, NULL, 2, 0, 0, NULL);
-    CloseHandle((void *)f);
+    void *mapping = snc_w_CreateFileMappingW((void *)f, NULL, 2, 0, 0, NULL);
+    snc_w_CloseHandle((void *)f);
     if (!mapping) return NULL;
-    void *view = MapViewOfFile(mapping, 4, 0, 0, 0);
-    CloseHandle(mapping);
+    void *view = snc_w_MapViewOfFile(mapping, 4, 0, 0, 0);
+    snc_w_CloseHandle(mapping);
     if (!view) return NULL;
     *size = n;
     return (unsigned char *)view;
@@ -904,7 +905,7 @@ static unsigned char *snc_map(const char *path, int len, long long *size)
 
 static void snc_unmap(unsigned char *data, long long size)
 {
-    if (size > 0) UnmapViewOfFile(data);
+    if (size > 0) snc_w_UnmapViewOfFile(data);
 }
 
 // Starts a command line, already quoted, with its standard output going to a pipe that this
@@ -914,35 +915,35 @@ static void snc_unmap(unsigned char *data, long long size)
 // created and the child started under the snc_spawning lock.
 static long long snc_spawn(const char *command, int command_len, long long *output)
 {
-    while (__atomic_exchange_n(&snc_spawning, 1, __ATOMIC_ACQUIRE)) Sleep(0);
+    while (__atomic_exchange_n(&snc_spawning, 1, __ATOMIC_ACQUIRE)) snc_w_Sleep(0);
     snc_security inherit = { sizeof(snc_security), NULL, 1 };
     void *out_read = NULL, *out_write = NULL;
-    if (!CreatePipe(&out_read, &out_write, &inherit, 1 << 20))
+    if (!snc_w_CreatePipe(&out_read, &out_write, &inherit, 1 << 20))
     {
         __atomic_store_n(&snc_spawning, 0, __ATOMIC_RELEASE);
         return -1;
     }
-    SetHandleInformation(out_read, 1, 0);
+    snc_w_SetHandleInformation(out_read, 1, 0);
     snc_startup startup;
     memset(&startup, 0, sizeof startup);
     startup.cb = sizeof startup;
     startup.flags = 0x100; // STARTF_USESTDHANDLES
-    startup.std_input = GetStdHandle((unsigned long)-10);
+    startup.std_input = snc_w_GetStdHandle((unsigned long)-10);
     startup.std_output = out_write;
-    startup.std_error = GetStdHandle((unsigned long)-12);
+    startup.std_error = snc_w_GetStdHandle((unsigned long)-12);
     snc_wchar *w = snc_wide(command, command_len);
     snc_process_info info;
     memset(&info, 0, sizeof info);
-    int started = CreateProcessW(NULL, w, NULL, NULL, 1, 0, NULL, NULL, &startup, &info);
+    int started = snc_w_CreateProcessW(NULL, w, NULL, NULL, 1, 0, NULL, NULL, &startup, &info);
     free(w);
-    CloseHandle(out_write);
+    snc_w_CloseHandle(out_write);
     __atomic_store_n(&snc_spawning, 0, __ATOMIC_RELEASE);
     if (!started)
     {
-        CloseHandle(out_read);
+        snc_w_CloseHandle(out_read);
         return -1;
     }
-    CloseHandle(info.thread);
+    snc_w_CloseHandle(info.thread);
     *output = (long long)out_read;
     return (long long)info.process;
 }
@@ -952,23 +953,23 @@ static long long snc_spawn(const char *command, int command_len, long long *outp
 // one talks with, as a hot session talks with its compiler.
 static long long snc_spawn_piped(const char *command, int command_len, long long *output, long long *input)
 {
-    while (__atomic_exchange_n(&snc_spawning, 1, __ATOMIC_ACQUIRE)) Sleep(0);
+    while (__atomic_exchange_n(&snc_spawning, 1, __ATOMIC_ACQUIRE)) snc_w_Sleep(0);
     snc_security inherit = { sizeof(snc_security), NULL, 1 };
     void *out_read = NULL, *out_write = NULL, *in_read = NULL, *in_write = NULL;
-    if (!CreatePipe(&out_read, &out_write, &inherit, 1 << 20))
+    if (!snc_w_CreatePipe(&out_read, &out_write, &inherit, 1 << 20))
     {
         __atomic_store_n(&snc_spawning, 0, __ATOMIC_RELEASE);
         return -1;
     }
-    if (!CreatePipe(&in_read, &in_write, &inherit, 1 << 16))
+    if (!snc_w_CreatePipe(&in_read, &in_write, &inherit, 1 << 16))
     {
-        CloseHandle(out_read);
-        CloseHandle(out_write);
+        snc_w_CloseHandle(out_read);
+        snc_w_CloseHandle(out_write);
         __atomic_store_n(&snc_spawning, 0, __ATOMIC_RELEASE);
         return -1;
     }
-    SetHandleInformation(out_read, 1, 0);
-    SetHandleInformation(in_write, 1, 0);
+    snc_w_SetHandleInformation(out_read, 1, 0);
+    snc_w_SetHandleInformation(in_write, 1, 0);
     snc_startup startup;
     memset(&startup, 0, sizeof startup);
     startup.cb = sizeof startup;
@@ -979,18 +980,18 @@ static long long snc_spawn_piped(const char *command, int command_len, long long
     snc_wchar *w = snc_wide(command, command_len);
     snc_process_info info;
     memset(&info, 0, sizeof info);
-    int started = CreateProcessW(NULL, w, NULL, NULL, 1, 0, NULL, NULL, &startup, &info);
+    int started = snc_w_CreateProcessW(NULL, w, NULL, NULL, 1, 0, NULL, NULL, &startup, &info);
     free(w);
-    CloseHandle(out_write);
-    CloseHandle(in_read);
+    snc_w_CloseHandle(out_write);
+    snc_w_CloseHandle(in_read);
     __atomic_store_n(&snc_spawning, 0, __ATOMIC_RELEASE);
     if (!started)
     {
-        CloseHandle(out_read);
-        CloseHandle(in_write);
+        snc_w_CloseHandle(out_read);
+        snc_w_CloseHandle(in_write);
         return -1;
     }
-    CloseHandle(info.thread);
+    snc_w_CloseHandle(info.thread);
     *output = (long long)out_read;
     *input = (long long)in_write;
     return (long long)info.process;
@@ -1001,33 +1002,33 @@ static long long snc_spawn_piped(const char *command, int command_len, long long
 static long long snc_waiting(long long handle)
 {
     unsigned long n = 0;
-    if (!PeekNamedPipe((void *)handle, NULL, 0, NULL, &n, NULL)) return -1;
+    if (!snc_w_PeekNamedPipe((void *)handle, NULL, 0, NULL, &n, NULL)) return -1;
     return (long long)n;
 }
 
 // This process's standard input.
-static long long snc_stdin(void) { return (long long)GetStdHandle((unsigned long)-10); }
+static long long snc_stdin(void) { return (long long)snc_w_GetStdHandle((unsigned long)-10); }
 
 // Waits for a process from snc_spawn to end, releases it, and returns its exit code.
 static int snc_wait(long long process)
 {
-    WaitForSingleObject((void *)process, 0xFFFFFFFFUL);
+    snc_w_WaitForSingleObject((void *)process, 0xFFFFFFFFUL);
     unsigned long code = 1;
-    GetExitCodeProcess((void *)process, &code);
-    CloseHandle((void *)process);
+    snc_w_GetExitCodeProcess((void *)process, &code);
+    snc_w_CloseHandle((void *)process);
     return (int)code;
 }
 
 // Ends a process from snc_spawn at once; snc_wait still releases it.
-static void snc_kill(long long process) { TerminateProcess((void *)process, 1); }
+static void snc_kill(long long process) { snc_w_TerminateProcess((void *)process, 1); }
 
 // Ends this process at once with code, without the C library's and the loaded libraries'
 // shutdown, which can wait forever on a driver that has stopped answering.
-__declspec(dllimport) void *__stdcall GetCurrentProcess(void);
+__declspec(dllimport) void *__stdcall snc_w_GetCurrentProcess(void) __asm__("GetCurrentProcess");
 static void snc_quit(int code)
 {
     fflush(stdout);
-    TerminateProcess(GetCurrentProcess(), (unsigned int)code);
+    snc_w_TerminateProcess(snc_w_GetCurrentProcess(), (unsigned int)code);
 }
 
 // ---- Sampling profiler -------------------------------------------------------------------------
@@ -1040,20 +1041,20 @@ static void snc_quit(int code)
 // The x86-64 CONTEXT: 1232 bytes, 16-byte aligned. Fields are read by offset: ContextFlags at 48,
 // Rsp at 152, Rip at 248.
 typedef struct snc_context { unsigned char bytes[1232]; } __attribute__((aligned(16))) snc_context;
-__declspec(dllimport) void *__stdcall GetCurrentThread(void);
-__declspec(dllimport) void *__stdcall GetCurrentProcess(void);
-__declspec(dllimport) int __stdcall DuplicateHandle(void *sp, void *sh, void *tp, void **th, unsigned long access,
-    int inherit, unsigned long options);
-__declspec(dllimport) unsigned long __stdcall SuspendThread(void *thread);
-__declspec(dllimport) unsigned long __stdcall ResumeThread(void *thread);
-__declspec(dllimport) int __stdcall GetThreadContext(void *thread, void *context);
-__declspec(dllimport) void *__stdcall GetModuleHandleW(const snc_wchar *name);
-__declspec(dllimport) int __stdcall GetModuleHandleExW(unsigned long flags, const void *address, void **module);
-__declspec(dllimport) unsigned long __stdcall GetModuleFileNameW(void *module, snc_wchar *name, unsigned long size);
-__declspec(dllimport) void *__stdcall RtlLookupFunctionEntry(unsigned long long pc, unsigned long long *base,
-    void *history);
-__declspec(dllimport) void *__stdcall RtlVirtualUnwind(unsigned long type, unsigned long long base,
-    unsigned long long pc, void *entry, void *context, void **data, unsigned long long *frame, void *pointers);
+__declspec(dllimport) void *__stdcall snc_w_GetCurrentThread(void) __asm__("GetCurrentThread");
+__declspec(dllimport) void *__stdcall snc_w_GetCurrentProcess(void) __asm__("GetCurrentProcess");
+__declspec(dllimport) int __stdcall snc_w_DuplicateHandle(void *sp, void *sh, void *tp, void **th, unsigned long access,
+    int inherit, unsigned long options) __asm__("DuplicateHandle");
+__declspec(dllimport) unsigned long __stdcall snc_w_SuspendThread(void *thread) __asm__("SuspendThread");
+__declspec(dllimport) unsigned long __stdcall snc_w_ResumeThread(void *thread) __asm__("ResumeThread");
+__declspec(dllimport) int __stdcall snc_w_GetThreadContext(void *thread, void *context) __asm__("GetThreadContext");
+__declspec(dllimport) void *__stdcall snc_w_GetModuleHandleW(const snc_wchar *name) __asm__("GetModuleHandleW");
+__declspec(dllimport) int __stdcall snc_w_GetModuleHandleExW(unsigned long flags, const void *address, void **module) __asm__("GetModuleHandleExW");
+__declspec(dllimport) unsigned long __stdcall snc_w_GetModuleFileNameW(void *module, snc_wchar *name, unsigned long size) __asm__("GetModuleFileNameW");
+__declspec(dllimport) void *__stdcall snc_w_RtlLookupFunctionEntry(unsigned long long pc, unsigned long long *base,
+    void *history) __asm__("RtlLookupFunctionEntry");
+__declspec(dllimport) void *__stdcall snc_w_RtlVirtualUnwind(unsigned long type, unsigned long long base,
+    unsigned long long pc, void *entry, void *context, void **data, unsigned long long *frame, void *pointers) __asm__("RtlVirtualUnwind");
 
 // The most frames recorded per sample.
 #define SNC_FRAMES 48
@@ -1069,23 +1070,23 @@ static unsigned long __stdcall snc_sampler(void *unused)
 {
     (void)unused;
     long long frequency, start, now;
-    QueryPerformanceFrequency(&frequency);
+    snc_w_QueryPerformanceFrequency(&frequency);
     while (snc_profiling)
     {
         // Sleep(1) lasts a whole timer tick, about 15 ms, so the sampler spins between samples.
-        QueryPerformanceCounter(&start);
-        do QueryPerformanceCounter(&now);
+        snc_w_QueryPerformanceCounter(&start);
+        do snc_w_QueryPerformanceCounter(&now);
         while (now - start < frequency / 2000);
 
         if (snc_sample_used + SNC_FRAMES + 1 > snc_sample_cap) break;
-        if (SuspendThread(snc_profiled) == (unsigned long)-1) break;
+        if (snc_w_SuspendThread(snc_profiled) == (unsigned long)-1) break;
         snc_context c;
         memset(&c, 0, sizeof c);
         *(unsigned long *)(c.bytes + 48) = 0x100003;  // CONTEXT_CONTROL | CONTEXT_INTEGER
 
         // Nothing here may take a lock the suspended thread could hold, such as the heap's, so
         // samples go into the buffer allocated before sampling started.
-        if (GetThreadContext(snc_profiled, &c))
+        if (snc_w_GetThreadContext(snc_profiled, &c))
         {
             unsigned long long *count = &snc_samples[snc_sample_used++];
             *count = 0;
@@ -1097,9 +1098,9 @@ static unsigned long __stdcall snc_sampler(void *unused)
                 *count += 1;
                 unsigned long long base = 0, frame = 0;
                 void *data = NULL;
-                void *entry = RtlLookupFunctionEntry(*rip, &base, NULL);
+                void *entry = snc_w_RtlLookupFunctionEntry(*rip, &base, NULL);
                 if (entry)
-                    RtlVirtualUnwind(0, base, *rip, entry, &c, &data, &frame, NULL);
+                    snc_w_RtlVirtualUnwind(0, base, *rip, entry, &c, &data, &frame, NULL);
                 else
                 {
                     // A function without unwind data is a leaf, whose return address is on top
@@ -1109,7 +1110,7 @@ static unsigned long __stdcall snc_sampler(void *unused)
                 }
             }
         }
-        ResumeThread(snc_profiled);
+        snc_w_ResumeThread(snc_profiled);
     }
     return 0;
 }
@@ -1119,10 +1120,10 @@ static unsigned long __stdcall snc_sampler(void *unused)
 static void snc_profile_dump(void)
 {
     snc_profiling = 0;
-    Sleep(5);
+    snc_w_Sleep(5);
     FILE *f = fopen(snc_profile_path, "w");
     if (!f) return;
-    void *exe = GetModuleHandleW(NULL);
+    void *exe = snc_w_GetModuleHandleW(NULL);
     for (long long i = 0; i < snc_sample_used;)
     {
         long long n = (long long)snc_samples[i++];
@@ -1130,7 +1131,7 @@ static void snc_profile_dump(void)
         {
             void *module = NULL;
             // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
-            GetModuleHandleExW(6, (const void *)snc_samples[i], &module);
+            snc_w_GetModuleHandleExW(6, (const void *)snc_samples[i], &module);
             if (k) fputc(' ', f);
             if (module == exe)
                 fprintf(f, "0x%llx", snc_samples[i] - (unsigned long long)exe);
@@ -1138,7 +1139,7 @@ static void snc_profile_dump(void)
             {
                 snc_wchar w[512];
                 char name[1024];
-                unsigned long len = module ? GetModuleFileNameW(module, w, 512) : 0;
+                unsigned long len = module ? snc_w_GetModuleFileNameW(module, w, 512) : 0;
                 int bytes = len ? snc_narrow(w, (int)len, name, 1023) : 0;
                 name[bytes > 0 ? bytes : 0] = 0;
                 const char *last = name;
@@ -1157,16 +1158,16 @@ static void snc_profile_dump(void)
 // DUPLICATE_SAME_ACCESS). The sample buffer holds 2^24 entries (128 MB).
 static void snc_profile_start(void)
 {
-    unsigned long n = GetEnvironmentVariableW(L"SNAILC_PROFILE", NULL, 0);
+    unsigned long n = snc_w_GetEnvironmentVariableW(L"SNAILC_PROFILE", NULL, 0);
     if (n == 0) return;
     snc_wchar w[1024];
-    n = GetEnvironmentVariableW(L"SNAILC_PROFILE", w, 1024);
+    n = snc_w_GetEnvironmentVariableW(L"SNAILC_PROFILE", w, 1024);
     snc_narrow(w, (int)n, snc_profile_path, 1023);
-    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &snc_profiled, 0, 0, 2);
+    snc_w_DuplicateHandle(snc_w_GetCurrentProcess(), snc_w_GetCurrentThread(), snc_w_GetCurrentProcess(), &snc_profiled, 0, 0, 2);
     snc_sample_cap = 1 << 24;
     snc_samples = (unsigned long long *)malloc((size_t)snc_sample_cap * 8);
     snc_profiling = 1;
-    CreateThread(NULL, 0, snc_sampler, NULL, 0, NULL);
+    snc_w_CreateThread(NULL, 0, snc_sampler, NULL, 0, NULL);
     atexit(snc_profile_dump);
 }
 
@@ -1251,6 +1252,6 @@ __attribute__((naked, noreturn, noinline)) static void snc_restore(snc_jump *j)
 static int snc_self_path(char *out, int cap)
 {
     snc_wchar buffer[4096];
-    unsigned long n = GetModuleFileNameW(NULL, buffer, 4096);
+    unsigned long n = snc_w_GetModuleFileNameW(NULL, buffer, 4096);
     return n == 0 || n >= 4096 ? -1 : snc_narrow(buffer, (int)n, out, cap);
 }
