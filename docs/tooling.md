@@ -39,7 +39,9 @@ finds `use gw/state`. A file elsewhere, such as an example beside a project, is 
 
 ## Project files
 
-A program's `snail.toml` sits beside its sources. Paths are relative to the file.
+A program's `snail.toml` sits beside its sources. It is TOML, read by `lib/base/toml`: text goes in
+quotes, a key is given once, and paths are relative to the file, written with `/` (a `\` in quotes
+starts an escape, as in TOML).
 
 ```toml
 main = "src/main.snail"          # required: the main file

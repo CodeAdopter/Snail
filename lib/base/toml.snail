@@ -1,0 +1,538 @@
+# TOML (toml.io, version 1.0) read into a tree of TomlValue nodes, each with the line it is written
+# on, for config files and for snailc's own snail.toml (compiler/src/driver/project.snail).
+# base/config reads TOML straight into a struct.
+#
+#     var toml = TomlReader(text: str(read_file("app.toml") or []))
+#     let root = toml.read() or return fail_with("app.toml:{toml.error_line}: {toml.error}")
+#     let port = root.get("server").get("port")       # null where a key is missing
+#
+# Everything TOML holds is read: bare, quoted and dotted keys; [tables] and [[arrays of tables]];
+# basic, literal and multi-line strings with their escapes; integers in decimal, hex, octal and
+# binary, with _ between digits; floats, inf and nan; booleans; arrays over several lines; inline
+# tables. Dates and times are kept as their text (TomlDate). A key or table given twice is an
+# error, as TOML says. The reader holds the tree and its text until free, and keys view the text
+# read.
+
+use base/mem
+use base/text
+
+enum TomlKind: u8
+    TomlTable
+    TomlArray
+    TomlString
+    TomlInteger
+    TomlFloat
+    TomlBool
+    TomlDate
+
+struct TomlValue
+    kind: TomlKind
+    text: str               # a string's text; a number, bool or date as written
+    integer: i64
+    float: f64
+    line: int               # the line it is written on, from 1
+    keys: [..]str           # a table's keys, in the order written
+    values: [..]*TomlValue  # a table's values, one per key, or an array's items
+    tables: bool            # an array made by [[name]] headers
+    header: bool            # a table a [name] header opened
+
+    # A table's value for key, or null when it has none or is not a table.
+    fn get(key: str) -> *TomlValue
+        if kind != TomlTable: return null
+        for i in 0..keys.len
+            if keys[i] == key: return values[i]
+        return null
+
+    fn len() -> i64
+        return values.len
+
+    fn item(i: i64) -> *TomlValue
+        return values[i]
+
+# How deep arrays and inline tables may nest.
+const TomlMaxDepth = 256
+
+# Reads TOML text. After a read that gives null, error says what was wrong and error_line where.
+struct TomlReader
+    text: str
+    at: i64
+    line: int
+    depth: int
+    error: str
+    error_line: int
+    nodes: [..]*TomlValue   # every value read, for free
+    texts: [..][..]u8       # the strings' decoded text
+
+    # Frees the values read and their text.
+    fn free()
+        for v in nodes
+            v.keys.free()
+            v.values.free()
+            free(v)
+        nodes.free()
+        for i in 0..texts.len
+            texts[i].free()
+        texts.free()
+
+    fn node(kind: TomlKind, at_line: int) -> *TomlValue
+        let v = alloc[TomlValue](1)
+        v.kind = kind
+        v.line = at_line
+        nodes.push(v)
+        return v
+
+    # The root table, or null when the text is not TOML.
+    fn read() -> *TomlValue
+        at = 0
+        line = 1
+        depth = 0
+        error = ""
+        let root = node(TomlTable, 1)
+        var table = root
+        loop
+            skip_blank()
+            if at >= text.len: return root
+            let c = text[at]
+            if c == '['
+                let many = at + 1 < text.len and text[at + 1] == '['
+                at += many ? 2 : 1
+                table = header(root, many)
+                if table == null: return null
+            elif not key_value(table)
+                return null
+            if not line_end(): return null
+
+    # [a.b] or [[a.b]], its brackets passed: the table the lines after it set.
+    fn header(root: *TomlValue, many: bool) -> *TomlValue
+        var t = root
+        loop
+            skip_space()
+            let k = key() or return failed_null("expected a table name")
+            skip_space()
+            let last = at >= text.len or text[at] != '.'
+            if not last
+                at += 1
+                t = child_table(t, k, false)
+                if t == null: return null
+                continue
+            if many
+                if at + 1 >= text.len or text[at] != ']' or text[at + 1] != ']': return failed_null("expected ]] after the table name")
+                at += 2
+                var list = t.get(k)
+                if list == null
+                    list = node(TomlArray, line)
+                    list.tables = true
+                    t.keys.push(k)
+                    t.values.push(list)
+                elif list.kind != TomlArray or not list.tables
+                    return failed_null(cat3("'", k, "' is given already, and not as [[ ]]"))
+                let item = node(TomlTable, line)
+                item.header = true
+                list.values.push(item)
+                return item
+            if at >= text.len or text[at] != ']': return failed_null("expected ] after the table name")
+            at += 1
+            let found = t.get(k)
+            if found != null and found.kind == TomlTable and not found.header
+                found.header = true
+                return found
+            if found != null: return failed_null(cat3("the table '", k, "' is given twice"))
+            let made = node(TomlTable, line)
+            made.header = true
+            t.keys.push(k)
+            t.values.push(made)
+            return made
+
+    # The table key names in t, made when it has none; the last table of an array of tables.
+    fn child_table(t: *TomlValue, key: str, inline: bool) -> *TomlValue
+        let found = t.get(key)
+        if found == null
+            let made = node(TomlTable, line)
+            t.keys.push(key)
+            t.values.push(made)
+            return made
+        if found.kind == TomlTable: return found
+        if found.kind == TomlArray and found.tables and found.values.len > 0 and not inline
+            return found.values[found.values.len - 1]
+        return failed_null(cat3("'", key, "' is a value already, not a table"))
+
+    # key = value, or a.b.c = value, into table.
+    fn key_value(table: *TomlValue) -> bool
+        var t = table
+        loop
+            let k = key() or return failed("expected a key, a [table] or a comment")
+            skip_space()
+            if at < text.len and text[at] == '.'
+                at += 1
+                skip_space()
+                t = child_table(t, k, true)
+                if t == null: return false
+                continue
+            if at >= text.len or text[at] != '=': return failed("expected = after the key")
+            at += 1
+            skip_space()
+            if t.get(k) != null: return failed(cat3("the key '", k, "' is given twice"))
+            let v = value() or return false
+            t.keys.push(k)
+            t.values.push(v)
+            return true
+
+    # A bare key (letters, digits, - and _) or a quoted one.
+    fn key() -> str?
+        if at < text.len and (text[at] == '"' or text[at] == '\'')
+            let v = string_value() or return null
+            return v.text
+        let start = at
+        while at < text.len and (is_ascii_letter(text[at]) or is_digit(text[at]) or text[at] == '-' or text[at] == '_')
+            at += 1
+        if at == start: return null
+        return text[start..at]
+
+    fn value() -> *TomlValue
+        if at >= text.len
+            failed("expected a value")
+            return null
+        let c = text[at]
+        if c == '"' or c == '\'': return string_value()
+        if c == '[': return array_value()
+        if c == '{': return inline_table()
+        if word("true") or word("false")
+            let v = node(TomlBool, line)
+            v.integer = text[at - 1] == 'e' and text[at - 2] == 'u' ? 1 : 0
+            v.text = v.integer == 1 ? "true" : "false"
+            return v
+        return number_or_date()
+
+    fn array_value() -> *TomlValue
+        let v = node(TomlArray, line)
+        at += 1
+        depth += 1
+        if depth > TomlMaxDepth
+            failed("the value nests too deep")
+            return null
+        loop
+            skip_blank()
+            if at < text.len and text[at] == ']'
+                at += 1
+                depth -= 1
+                return v
+            let item = value() or return null
+            v.values.push(item)
+            skip_blank()
+            if at < text.len and text[at] == ','
+                at += 1
+                continue
+            if at < text.len and text[at] == ']'
+                at += 1
+                depth -= 1
+                return v
+            failed("expected , or ] in the array")
+            return null
+
+    fn inline_table() -> *TomlValue
+        let v = node(TomlTable, line)
+        at += 1
+        depth += 1
+        if depth > TomlMaxDepth
+            failed("the value nests too deep")
+            return null
+        skip_space()
+        if at < text.len and text[at] == '}'
+            at += 1
+            depth -= 1
+            return v
+        loop
+            skip_blank()
+            if not key_value(v): return null
+            skip_blank()
+            if at < text.len and text[at] == ','
+                at += 1
+                continue
+            if at < text.len and text[at] == '}'
+                at += 1
+                depth -= 1
+                return v
+            failed("expected , or } in the inline table")
+            return null
+
+    # A basic "..." or literal '...' string, or their multi-line """ and ''' forms.
+    fn string_value() -> *TomlValue
+        let v = node(TomlString, line)
+        let quote = text[at]
+        let multi = at + 2 < text.len and text[at + 1] == quote and text[at + 2] == quote
+        at += multi ? 3 : 1
+        # A line break right after the opening quotes is not part of a multi-line string.
+        if multi and at < text.len and text[at] == '\r': at += 1
+        if multi and at < text.len and text[at] == '\n'
+            at += 1
+            line += 1
+        var b: [..]u8
+        loop
+            if at >= text.len
+                b.free()
+                failed("the string does not end")
+                return null
+            let c = text[at]
+            if c == quote
+                if not multi
+                    at += 1
+                    break
+                if at + 2 < text.len and text[at + 1] == quote and text[at + 2] == quote
+                    # Up to two quotes may end the text just before the closing three.
+                    var extra = 0
+                    while extra < 2 and at + 3 + extra < text.len and text[at + 3 + extra] == quote
+                        extra += 1
+                    for k in 0..extra
+                        b.push(quote)
+                    at += 3 + extra
+                    break
+            if c == '\n'
+                if not multi
+                    b.free()
+                    failed("a string ends on its line; use \"\"\" for more lines")
+                    return null
+                line += 1
+            elif c < 0x20 and c != '\t' and c != '\r'
+                b.free()
+                failed("a control character in a string must be escaped")
+                return null
+            if c == '\\' and quote == '"'
+                at += 1
+                if not escape(&b, multi)
+                    b.free()
+                    return null
+                continue
+            b.push(c)
+            at += 1
+        texts.push(b)
+        v.text = str(texts[texts.len - 1])
+        return v
+
+    # The escape after a backslash in a basic string, into b.
+    fn escape(b: *[..]u8, multi: bool) -> bool
+        if at >= text.len: return failed("the string does not end")
+        let e = text[at]
+        at += 1
+        if e == 'n': b.push('\n')
+        elif e == 't': b.push('\t')
+        elif e == 'r': b.push('\r')
+        elif e == 'b': b.push(8)
+        elif e == 'f': b.push(12)
+        elif e == '"' or e == '\\': b.push(e)
+        elif e == 'u' or e == 'U'
+            let n = e == 'u' ? 4 : 8
+            if at + n > text.len: return failed("a \\u escape needs its hex digits")
+            var code: i64 = 0
+            for k in 0..n
+                let c = text[at + k]
+                var d = 0
+                if c >= '0' and c <= '9': d = (c - '0') as int
+                elif c >= 'a' and c <= 'f': d = (c - 'a') as int + 10
+                elif c >= 'A' and c <= 'F': d = (c - 'A') as int + 10
+                else: return failed("a \\u escape needs its hex digits")
+                code = code * 16 + d
+                if code > 0x10FFFF: return failed("a \\u escape names no character")
+            at += n
+            if code >= 0xD800 and code < 0xE000: return failed("a \\u escape names no character")
+            utf8_into(b, code as int)
+        elif multi and (e == ' ' or e == '\t' or e == '\r' or e == '\n')
+            # A backslash at a line's end joins the next line, without the white space between.
+            at -= 1
+            while at < text.len and (text[at] == ' ' or text[at] == '\t' or text[at] == '\r' or text[at] == '\n')
+                if text[at] == '\n': line += 1
+                at += 1
+        else
+            return failed("unknown escape in a string")
+        return true
+
+    # An integer, float, or date or time, as one word: digits, letters, _, +, -, ., :, and the space
+    # between a date and its time.
+    fn number_or_date() -> *TomlValue
+        let start = at
+        while at < text.len and (is_ascii_letter(text[at]) or is_digit(text[at]) or text[at] == '_' or text[at] == '+' or
+                text[at] == '-' or text[at] == '.' or text[at] == ':')
+            # 1979-05-27 07:32:00: the space after a date leads to its time.
+            at += 1
+            if at - start == 10 and at + 2 < text.len and text[at] == ' ' and is_digit(text[at + 1]) and is_date(text[start..at])
+                at += 1
+        let word = text[start..at]
+        if word.len == 0
+            failed("expected a value")
+            return null
+        if is_date(word) or word.len >= 5 and is_digit(word[0]) and is_digit(word[1]) and word[2] == ':'
+            let v = node(TomlDate, line)
+            v.text = word
+            return v
+        return number(word)
+
+    fn number(word: str) -> *TomlValue
+        var w = word
+        var negative = false
+        if w[0] == '+' or w[0] == '-'
+            negative = w[0] == '-'
+            w = w[1..w.len]
+        if w == "inf" or w == "nan"
+            let v = node(TomlFloat, line)
+            v.text = word
+            let inf = 1e300 * 1e300
+            v.float = w == "nan" ? inf - inf : negative ? -inf : inf
+            return v
+        if is_ascii_letter(word[0])
+            failed(cat(["'", word, "' is not a value; text goes in quotes, as \"", word, "\""]))
+            return null
+        var base: u64 = 10
+        if w.len > 2 and w[0] == '0' and (w[1] == 'x' or w[1] == 'o' or w[1] == 'b')
+            if word[0] == '+' or word[0] == '-'
+                failed("a hex, octal or binary integer takes no sign")
+                return null
+            base = w[1] == 'x' ? 16 : w[1] == 'o' ? 8 : 2
+            w = w[2..w.len]
+        var digits: [..]u8
+        var float = false
+        var last: u8 = '_'
+        for c in w
+            if c == '_'
+                if not is_digit(last) and not (base == 16 and is_hex_digit(last))
+                    digits.free()
+                    failed("_ goes only between digits")
+                    return null
+                last = c
+                continue
+            if base == 10 and (c == '.' or c == 'e' or c == 'E' or c == '+' or c == '-'): float = true
+            elif base == 10 and not is_digit(c) or base == 16 and not is_hex_digit(c) or base == 8 and (c < '0' or c > '7') or base == 2 and c != '0' and c != '1'
+                digits.free()
+                failed(cat3("'", word, "' is not a value"))
+                return null
+            digits.push(c)
+            last = c
+        let d = str(digits)
+        if last == '_' or d.len == 0
+            digits.free()
+            failed(cat3("'", word, "' is not a value"))
+            return null
+        if float
+            if not float_text(d)
+                digits.free()
+                failed(cat3("'", word, "' is not a number"))
+                return null
+            let v = node(TomlFloat, line)
+            v.text = word
+            v.float = parse_float(d)
+            if negative: v.float = -v.float
+            digits.free()
+            return v
+        if base == 10 and d.len > 1 and d[0] == '0'
+            digits.free()
+            failed("an integer cannot start with 0")
+            return null
+        var n: u64 = 0
+        for c in d
+            let k = (c >= 'a' ? c - 'a' + 10 : c >= 'A' ? c - 'A' + 10 : c - '0') as u64
+            if n > (0xFFFFFFFFFFFFFFFF - k) / base
+                digits.free()
+                failed("the integer is too large")
+                return null
+            n = n * base + k
+        digits.free()
+        if negative and n > 0x8000000000000000 or not negative and n > 0x7FFFFFFFFFFFFFFF
+            failed("the integer is too large for 64 bits")
+            return null
+        let v = node(TomlInteger, line)
+        v.text = word
+        v.integer = n == 0x8000000000000000 ? -9223372036854775807 - 1 : negative ? -(n as i64) : n as i64
+        v.float = v.integer as f64
+        return v
+
+    # After a value or header: spaces, then a comment or the line's end.
+    fn line_end() -> bool
+        skip_space()
+        if at < text.len and text[at] == '#': skip_comment()
+        if at >= text.len: return true
+        if text[at] == '\r': at += 1
+        if at < text.len and text[at] == '\n'
+            at += 1
+            line += 1
+            return true
+        return failed("expected the line to end here")
+
+    # Spaces, tabs, line breaks and comments.
+    fn skip_blank()
+        loop
+            skip_space()
+            if at >= text.len: return
+            if text[at] == '#': skip_comment()
+            elif text[at] == '\n'
+                at += 1
+                line += 1
+            elif text[at] == '\r': at += 1
+            else: return
+
+    fn skip_space()
+        while at < text.len and (text[at] == ' ' or text[at] == '\t')
+            at += 1
+
+    fn skip_comment()
+        while at < text.len and text[at] != '\n'
+            at += 1
+
+    fn word(w: str) -> bool
+        let end = at + w.len
+        if end > text.len or text[at..end] != w: return false
+        if end < text.len and (is_ascii_letter(text[end]) or is_digit(text[end]) or text[end] == '_'): return false
+        at = end
+        return true
+
+    fn failed(what: str) -> bool
+        if error.len == 0
+            error = what
+            error_line = line
+        return false
+
+    fn failed_null(what: str) -> *TomlValue
+        failed(what)
+        return null
+
+# Whether text starts as a date, YYYY-MM-DD.
+fn is_date(text: str) -> bool
+    return (text.len >= 10 and is_digit(text[0]) and is_digit(text[1]) and is_digit(text[2]) and is_digit(text[3]) and
+        text[4] == '-' and is_digit(text[5]) and is_digit(text[6]) and text[7] == '-' and is_digit(text[8]) and is_digit(text[9]))
+
+# Whether text is a decimal float: digits, then a fraction, an exponent or both.
+fn float_text(text: str) -> bool
+    var at: i64 = 0
+    var digits = 0
+    while at < text.len and is_digit(text[at])
+        at += 1
+        digits += 1
+    if digits == 0 or digits > 1 and text[0] == '0': return false
+    if at < text.len and text[at] == '.'
+        at += 1
+        let start = at
+        while at < text.len and is_digit(text[at])
+            at += 1
+        if at == start: return false
+    if at < text.len and (text[at] == 'e' or text[at] == 'E')
+        at += 1
+        if at < text.len and (text[at] == '+' or text[at] == '-'): at += 1
+        let start = at
+        while at < text.len and is_digit(text[at])
+            at += 1
+        if at == start: return false
+    return at == text.len
+
+# Appends code point code to b as UTF-8.
+fn utf8_into(b: *[..]u8, code: int)
+    if code < 0x80
+        b.push(code as u8)
+    elif code < 0x800
+        b.push((0xC0 | (code >> 6)) as u8)
+        b.push((0x80 | (code & 0x3F)) as u8)
+    elif code < 0x10000
+        b.push((0xE0 | (code >> 12)) as u8)
+        b.push((0x80 | ((code >> 6) & 0x3F)) as u8)
+        b.push((0x80 | (code & 0x3F)) as u8)
+    else
+        b.push((0xF0 | (code >> 18)) as u8)
+        b.push((0x80 | ((code >> 12) & 0x3F)) as u8)
+        b.push((0x80 | ((code >> 6) & 0x3F)) as u8)
+        b.push((0x80 | (code & 0x3F)) as u8)

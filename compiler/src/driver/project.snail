@@ -1,11 +1,12 @@
-# Project files: a program's snail.toml and a library's library.toml. Paths in a file are relative
-# to the file's folder.
+# Project files: a program's snail.toml and a library's library.toml, which are TOML (base/toml).
+# Paths in a file are relative to the file's folder.
 
 use base/mem
 use base/text
 use base/sys
 use base/error
 use base/paths
+use base/toml
 use driver/options
 
 struct ProjectValue
@@ -58,107 +59,61 @@ fn apply_enclosing_project(entry: str, o: *Options)
         apply_library_setting(p, v, o)
     o.root = root
 
-# Strips the surrounding quotes and unescapes \" and \\, reading left to right so that \\" is a
-# backslash followed by the closing quote.
-fn unquote(text: str) -> str
-    let inner = text[1..text.len - 1]
-    if not contains_char(inner, '\\'): return inner
-    var b: Text
-    var i: i64 = 0
-    while i < inner.len
-        if inner[i] == '\\' and i + 1 < inner.len and (inner[i + 1] == '"' or inner[i + 1] == '\\')
-            b.ch(inner[i + 1])
-            i += 2
-            continue
-        b.ch(inner[i])
-        i += 1
-    let r = b.done()
-    b.free_all()
-    return r
-
-# Cuts line at the first '#' outside quotes. Inside quotes a backslash escapes the character after
-# it, so \" does not close the string and \\ is one backslash, which leaves a following quote to
-# close it.
-fn strip_comment(line: str) -> str
-    var quoted = false
-    var i: i64 = 0
-    while i < line.len
-        let c = line[i]
-        if quoted and c == '\\'
-            i += 2
-            continue
-        if c == '"': quoted = not quoted
-        elif c == '#' and not quoted: return line[0..i]
-        i += 1
-    return line
-
-# Reads key = value lines, where a value is bare text, a quoted string, or a one-line list of
-# quoted strings. Fails on a malformed line.
+# Reads a project file as TOML (base/toml): keys whose values are text, numbers, booleans or arrays
+# of text, and [windows] and [linux] sections. Fails on a file that is not TOML, or holds another
+# table or an array of anything but text.
 #
-# A [windows] or [linux] line starts a section whose settings apply only on that platform, up to
-# the next section or the end of the file. Both are parsed on every platform, so an error in
-# either is reported on both. On the platform they name, a list adds to the same list given above the
-# sections (link = [...] there links both), and any other value replaces it.
+# A [windows] or [linux] section's settings apply only on that platform. Both are read on every
+# platform, so an error in either is reported on both. On the platform they name, a list adds to
+# the same list given above the sections (link = [...] there links both), and any other value
+# replaces it.
 fn load_project(path: str) -> *Project
     let project = take(sizeof(Project)) as *Project
     project.path = path
     project.file = file_id(path)
-    let text = (read_file(path) or []) as str
-    var section = ""    # the platform the current section is for; "" above the first section
-    var n = 0
-    var start: i64 = 0
-    var k: i64 = 0
-    # Lines end at \r\n, \n or \r, and a final line break ends the last line rather than starting
-    # another.
-    while start < text.len
-        k = start
-        while k < text.len and text[k] != '\n' and text[k] != '\r'
-            k += 1
-        let raw = text[start..k]
-        n += 1
-        start = k < text.len and text[k] == '\r' and k + 1 < text.len and text[k + 1] == '\n' ? k + 2 : k + 1
-        let line = trim(strip_comment(raw))
-        if line.len == 0: continue
-        let eq = index_of(line, '=')
-        if line[0] == '[' and eq < 0
-            let name = line[line.len - 1] == ']' ? trim(line[1..line.len - 1]) : ""
-            if name != "windows" and name != "linux"
-                fail(project.pos(n), "expected key = value, or a [windows] or [linux] section")
-            section = name
+    var toml = TomlReader(text: (read_file(path) or []) as str)
+    let root = toml.read()
+    if root == null: fail(project.pos(toml.error_line), toml.error)
+    for i in 0..root.keys.len
+        let key = root.keys[i]
+        let v = root.values[i]
+        if v.kind != TomlTable
+            add_project_value(project, project_value(project, key, v), false)
             continue
-        if eq <= 0: fail(project.pos(n), "expected key = value")
-        let key = trim(line[0..eq])
-        var value = trim(line[eq + 1..line.len])
-        let v = take(sizeof(ProjectValue)) as *ProjectValue
-        v.line = n
-        if value.len > 0 and value[0] == '['
-            if value[value.len - 1] != ']'
-                fail(project.pos(n), "a list must close on the same line: key = [\"a\", \"b\"]")
-            v.has_list = true
-            let inner = value[1..value.len - 1]
-            var s: i64 = 0
-            for j in 0..inner.len + 1
-                if j == inner.len or inner[j] == ','
-                    let item = trim(inner[s..j])
-                    s = j + 1
-                    if item.len == 0: continue
-                    if item.len < 2 or item[0] != '"' or item[item.len - 1] != '"'
-                        fail(project.pos(n), "list items must be quoted strings")
-                    v.list.push(unquote(item))
-        elif value.len >= 2 and value[0] == '"' and value[value.len - 1] == '"'
-            value = unquote(value)
-        v.key = key
-        v.value = value
-        if section.len > 0 and section != os_name(): continue
-        let existing = project.find(key)
-        if existing != null and not (section.len > 0 and v.has_list)
-            existing.value = v.value
-            existing.list = v.list
-            existing.has_list = v.has_list
-            existing.line = v.line
-        else
-            project.values.push(v)
+        if key != "windows" and key != "linux"
+            fail(project.pos(v.line), cat3("'", key, "' is a table; a project file has [windows] and [linux] sections and no others"))
+        for k in 0..v.keys.len
+            let pv = project_value(project, v.keys[k], v.values[k])
+            if key == os_name(): add_project_value(project, pv, true)
     return project
+
+# The setting key = v, with its value as written for a number or boolean.
+fn project_value(project: *Project, key: str, v: *TomlValue) -> *ProjectValue
+    let pv = take(sizeof(ProjectValue)) as *ProjectValue
+    pv.key = key
+    pv.line = v.line
+    if v.kind == TomlArray
+        pv.has_list = true
+        for item in v.values
+            if item.kind != TomlString: fail(project.pos(item.line), "list items must be quoted strings")
+            pv.list.push(item.text)
+    elif v.kind == TomlTable
+        fail(project.pos(v.line), cat3("'", key, "' is a table; a project file's values are text, numbers, booleans and lists"))
+    else
+        pv.value = v.text
+    return pv
+
+# A repeated key replaces the earlier value in place, except that a list in a platform section is
+# kept as an entry of its own, so it adds to the earlier list.
+fn add_project_value(project: *Project, v: *ProjectValue, in_section: bool)
+    let existing = project.find(v.key)
+    if existing != null and not (in_section and v.has_list)
+        existing.value = v.value
+        existing.list = v.list
+        existing.has_list = v.has_list
+        existing.line = v.line
+    else
+        project.values.push(v)
 
 # Sets the build options the file gives and returns the full path of the main file.
 fn project_apply(p: *Project, o: *Options) -> str
