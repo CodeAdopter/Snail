@@ -450,6 +450,22 @@ static str sn_arg(int i)
     return (str){ (u8 *)sn_argv[i], (i64)strlen(sn_argv[i]) };
 }
 
+// The items of fn main(args: []str): the arguments after the program's name, sn_arg_total() of
+// them. Made once, since a hot build calls main again after a patch replaced it.
+static str *sn_args(void)
+{
+    static str *list;
+    if (!list)
+    {
+        int n = sn_argc > 1 ? sn_argc - 1 : 0;
+        list = (str *)malloc((size_t)(n + 1) * sizeof(str));
+        for (int i = 0; i < n; i++) list[i] = sn_arg(i + 1);
+    }
+    return list;
+}
+
+static i64 sn_arg_total(void) { return sn_argc > 1 ? sn_argc - 1 : 0; }
+
 // ---- Time --------------------------------------------------------------------------------------
 
 // Win32 functions here and below are declared by hand rather than through windows.h, which would
@@ -1284,10 +1300,49 @@ str sn_hot_message(void);
 void sn_hot_reply(str text);
 #endif
 
+#ifdef _WIN32
+// Windows gives main its arguments in the system's ANSI code page, which has no room for most of
+// Unicode: "日本" arrives as "??". When the command line holds anything but ASCII, the program
+// takes the C runtime's wide arguments instead, split by the same rules, as UTF-8. All of them
+// live in one block after the pointers, kept for the whole run.
+#ifndef SN_WINDOWS_H
+__declspec(dllimport) unsigned short *__stdcall GetCommandLineW(void);
+__declspec(dllimport) int __stdcall WideCharToMultiByte(unsigned int page, unsigned long flags,
+    const unsigned short *wide, int chars, char *text, int bytes, const char *fallback, int *used);
+#endif
+int __cdecl _configure_wide_argv(int mode); // corecrt_startup.h; mode 1 is _crt_argv_unexpanded_arguments
+
+static char **sn_utf8_argv(int *argc, char **argv)
+{
+    const unsigned short *c = GetCommandLineW();
+    while (*c && *c < 0x80) c++;
+    if (!*c || _configure_wide_argv(1) != 0) return argv;
+    unsigned short **wide = (unsigned short **)__wargv;
+    int n = __argc;
+    int bytes = 0;
+    for (int i = 0; i < n; i++) bytes += WideCharToMultiByte(65001, 0, wide[i], -1, NULL, 0, NULL, NULL);
+    char **out = (char **)malloc((size_t)(n + 1) * sizeof(char *) + (size_t)bytes);
+    char *text = (char *)(out + n + 1);
+    for (int i = 0; i < n; i++)
+    {
+        out[i] = text;
+        int len = WideCharToMultiByte(65001, 0, wide[i], -1, text, bytes, NULL, NULL);
+        text += len;
+        bytes -= len;
+    }
+    out[n] = NULL;
+    *argc = n;
+    return out;
+}
+#endif
+
 // Called first in main. stdout gets a 64 KB, fully buffered stream (see sn_print); the buffer is
 // static because it must outlive every use of stdout.
 static void sn_start(int argc, char **argv)
 {
+#ifdef _WIN32
+    argv = sn_utf8_argv(&argc, argv);
+#endif
     sn_argc = argc;
     sn_argv = argv;
     static char out[1 << 16];

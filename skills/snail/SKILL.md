@@ -176,8 +176,9 @@ Each of these is a compile error or a wrong value that costs a build cycle.
 - **A function value kept in a field, list, global or `var` captures nothing.** Store a
   function's name or a lambda that uses only its parameters. A `let` or a parameter may capture.
 - **Spaces only.** A tab in indentation is an error.
-- **`main` takes no parameters.** `arg(0)` is the program and `arg(1)` the first argument, so
-  `arg_count() < 2` means none was given. `exit(code)` or `fn main() -> int` gives the exit code.
+- **The command line comes in as `fn main(args: []str)`**, the arguments after the program's
+  name, so `args.len == 0` means none was given; plain `fn main()` takes none. `exit(code)` or
+  `-> int` on main gives the exit code.
 
 ## The rest of the language
 

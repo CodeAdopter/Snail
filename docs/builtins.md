@@ -46,8 +46,8 @@ The language reference ([language.md](language.md)) shows how the built-ins fit 
 | `text += piece` | | On a `[..]u8` (or a pointer to one): appends a `str`, an interpolated string formatted in place, or a byte. See [Strings and printing](language.md#strings-and-printing). |
 | `text.split(sep)`, `text.split()` | `str` pieces | Only as a `for` loop's sequence: the pieces between occurrences of `sep` (a `str` or a byte), or between runs of whitespace, each a view into `text`, found as the loop runs without allocating. See [Loops](language.md#loops). |
 | `read_line()` | `str?` | The next line of standard input, without its line break (a `\r` before the `\n` is dropped too), or none at the end of input: `let line = read_line() or break`. The text lives in a buffer that the next `read_line` reuses, so copy it to keep it. |
-| `arg_count()` | `int` | The number of command-line arguments, the program's own path included. |
-| `arg(i)` | `str` | Argument `i`; `arg(0)` is the program. An index out of range gives `""`. |
+| `arg_count()` | `int` | The number of command-line arguments, the program's own path included. `fn main(args: []str)` gives the arguments without it. |
+| `arg(i)` | `str` | Argument `i` as UTF-8; `arg(0)` is the program. An index out of range gives `""`. |
 
 `print` and `write` take values or an interpolated string, and `format` one value or an
 interpolated string:

@@ -559,6 +559,16 @@ fuzz "json reads any text"
 
 ## Functions
 
+- `main` is where the program starts. It takes no parameters, or the command line's arguments
+  after the program's name, as UTF-8 on every platform:
+
+  ```snail
+  fn main(args: []str)
+      if args.len == 0: print("usage: greet <name>...")
+      for name in args: print("hello {name}")
+  ```
+
+  `fn main() -> int` returns the exit code, as `exit(code)` gives it from anywhere.
 - Parameters may have defaults: `fn noise(duration: f32, q: f32 = 1.0, gain: f32 = 0.5)`. Calls
   omit them or name the ones they set: `noise(0.1, gain: 0.2)`.
 - `ref` parameters pass by reference: `fn bump(ref x: int)`, called as `bump(ref count)`.
@@ -878,7 +888,8 @@ The list owns its bytes, so nothing is allocated behind the program's back: `cle
 buffer for reuse and `free()` releases it. A `str` taken from the list views its bytes and is
 valid until the list next grows or is freed.
 
-`read_line()` gives a `str?`, none at the end of input; `arg_count()` and `arg(i)` give the command line.
+`read_line()` gives a `str?`, none at the end of input. The command line comes in through
+`fn main(args: []str)` (see [Functions](#functions)); `arg_count()` and `arg(i)` read it too.
 
 ## SIMD vectors
 

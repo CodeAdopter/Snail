@@ -19,6 +19,7 @@ alter the generated code.
 | `cases/NAME.snail` + `NAME.out` | The program builds, runs and prints exactly `NAME.out`. |
 | `cases/NAME.snail` starting `# error N: TEXT` | `snailc check` fails with an error at line `N` containing `TEXT`. |
 | `hello.snail` | A tour of the language. |
+| `main_args/` | `fn main(args: []str)` gets the arguments after the program's name, quoted and non-ASCII ones as UTF-8. |
 | `library/` | Libraries: `library.toml`, C headers, embedded files and versions. |
 | `embed/` | `embed()`. |
 | `tune/` | Tune builds and their errors. |
