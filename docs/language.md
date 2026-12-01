@@ -643,7 +643,8 @@ apply(21, |x| x * 2)        # T is int, and U is int from the lambda's body
   lambda is checked after the other arguments, so its parameters take the types they gave, and
   a result type that nothing else gives comes from the lambda's body.
 - Type arguments may be given instead, in the brackets before any compile-time values:
-  `scaled[f32, 3](0.5)`. A type argument is a type's name or a pointer to one (`*Node`).
+  `scaled[f32, 3](0.5)`. A type argument is any type: a name, `*Node`, `[..]str`, `[]u8`, `[4]f32`,
+  `int?` or `(int, str)`, as in `json.read[[..]Player]()`.
 - Each list of type arguments used makes one instance of the function, compiled as if the
   function had been written for those types, so a generic function costs what a hand-written one
   does. A type argument must support what the body does with it: an error in an instance names
