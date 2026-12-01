@@ -282,7 +282,7 @@ their signatures and comments:
 
 | File | Functions |
 |---|---|
-| `base/text` | `starts_with`, `ends_with`, `contains_text`, `index_of_text`, `replace_text`, `trim`, `split_char` (a `[..]str`), `compare_ordinal`, `equals_ignore_case`, `lower_ascii(c)`, `upper_ascii(c)`, `is_ascii_letter(c)`, `is_digit(c)`, `pad_left`, `thousands` |
+| `base/text` | `starts_with`, `ends_with`, `contains_text`, `index_of_text`, `replace_text`, `trim`, `split_char` (a `[..]str`), `compare_ordinal`, `equals_ignore_case`, `lower_ascii(c)`, `upper_ascii(c)`, `is_ascii_letter(c)`, `is_digit(c)`, `pad_left`, `thousands`, `own_text(s)` (a copy in memory of its own, from any thread) |
 | `base/sys` | `read_file(path)` gives a `[]u8?` (`read_file(path) or []`), `write_text(path, text)`, `write_file`, `file_exists`, `dir_exists`, `make_dir`, `delete_file`, `copy_file`, `env_var(name)` a `str?`, `list_dir(path)` a `[..]DirEntry?`, `file_stat(path)` a `FileStamp?` (`size`, `ticks`), `current_dir()` |
 | `base/args` | `let o = parse_args[Options]()`: each field of the struct is a flag (`max_count` is `--max-count`), its default the flag's; tags `@help("...")`, `@short("v")`, `@flag("name")`, `@required`, and `@rest` on a `[..]str` for the other arguments. Prints the usage for `-h`, exits with 2 on a wrong flag; `ArgParser` to parse without exiting |
 | `base/log` | `log_info("listening on {port}")`, `log_debug`, `log_warn`, `log_error` (time, level, your file:line); `log_level = Debug`, `log_to_file(path)`, `log_as_json = true`. A line below the level is not formatted at all |
