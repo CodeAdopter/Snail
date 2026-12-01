@@ -443,6 +443,16 @@ static void snc_environment_changed(void) {}
 
 static int snc_pid(void) { return (int)getpid(); }
 
+// ---- Clock -------------------------------------------------------------------------------------
+
+// The wall-clock time in microseconds since 1970-01-01 UTC.
+static long long snc_wall_us(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return (long long)t.tv_sec * 1000000LL + t.tv_nsec / 1000;
+}
+
 // Waiting for a change, as in sys_windows.h: a futex wait on the 32-bit value, which returns once
 // it no longer holds seen, after a wake, after ms milliseconds, or early. 128 and 129 are
 // FUTEX_WAIT_PRIVATE and FUTEX_WAKE_PRIVATE; the futex is private to this process.

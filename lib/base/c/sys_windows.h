@@ -511,6 +511,20 @@ static void snc_environment_changed(void)
 
 static int snc_pid(void) { return (int)GetCurrentProcessId(); }
 
+// ---- Clock -------------------------------------------------------------------------------------
+
+__declspec(dllimport) void __stdcall GetSystemTimePreciseAsFileTime(snc_filetime *time);
+
+// The wall-clock time in microseconds since 1970-01-01 UTC. 116444736000000000 ticks of 100 ns
+// lie between 1601-01-01, where a FILETIME counts from, and 1970-01-01.
+static long long snc_wall_us(void)
+{
+    snc_filetime t;
+    GetSystemTimePreciseAsFileTime(&t);
+    long long ticks = (long long)(((unsigned long long)t.high << 32) | t.low);
+    return (ticks - 116444736000000000LL) / 10;
+}
+
 // Waiting for a change: snc_wait_change returns once *address no longer holds seen, after a
 // snc_wake_all on it, or after ms milliseconds, whichever comes first; it may also return early.
 // WaitOnAddress (Windows 8 and later) puts the thread to sleep instead of spinning.

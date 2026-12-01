@@ -1,7 +1,6 @@
-// Operating-system interface of lib/base, for snailc and the repository's tools rather than the
-// programs snailc compiles: whole-file I/O, folder listings, paths, file times, the environment,
-// child processes with captured output, a non-local exit for failed checks, a sampling profiler
-// and hardware SHA-256. lib/base/sys.snail and lib/base/sha256.snail bind to it with `extern fn`.
+// Operating-system interface of lib/base: whole-file I/O, folder listings, paths, file times, the
+// environment, child processes with captured output, the wall clock, a non-local exit for failed
+// checks, a sampling profiler and hardware SHA-256. lib/base's files bind to it with `extern fn`.
 //
 // The platform code is in sys_windows.h (Win32) and sys_posix.h (Linux), which define the same
 // functions with the same behavior. _WIN32 selects one when clang compiles the generated C, so
