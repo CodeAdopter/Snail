@@ -8,6 +8,15 @@ A path whose first segment is a mounted library is resolved inside that library,
 is: `embed("engine/ui/font.txt")`. The same rule applies to `shader` paths and to an HLSL
 `#include` that is not found beside the including file.
 
+## embed_dir
+
+`embed_dir("public")` bakes every file under a folder into the executable and returns them as a
+`[]EmbeddedFile`, a built-in struct of the file's `path` under the folder, with `/` between
+folders (`css/site.css`), and its `data: []u8`. Files and folders whose names start with `.` are
+left out, and the order is the folder listing's. The folder is found as `embed`'s path is. A web
+app serves them with `app.files("/", embed_dir("public"))` ([web.md](web.md)), so it ships as one
+file.
+
 ## shader
 
 ```snail

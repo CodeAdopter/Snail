@@ -1,0 +1,74 @@
+# embed_dir("public") embeds every file under a folder in the program, as a []EmbeddedFile: each
+# file's path under the folder, with / between folders, and its bytes. A web app carries its pages,
+# scripts and pictures this way, so it ships as one file. Files and folders whose names start with
+# . are left out.
+
+use base/mem
+use base/text
+use base/sys
+use base/error
+use base/paths
+use check/types
+use check/builtin_types
+use check/type_interning
+use syntax/ast_exprs
+use gpu/shaders
+use check/checker
+use check/shader_calls
+
+# A file embed_dir found: its path under the folder, and its path on the disk.
+struct DirFile
+    name: str
+    path: str
+
+# What the checker keeps for one embed_dir call: the folder and the files under it, in a fixed order.
+struct DirFiles
+    folder: str
+    files: [..]DirFile
+
+# The built-in struct embed_dir gives a list of, created the first time a program names it.
+fn embedded_file_type() -> *StructTy
+    if ck.embedded_file != null: return ck.embedded_file
+    let taken = named_type("EmbeddedFile")
+    if taken != null
+        var none = Pos(file_id("?"), 0, 0)
+        if taken.decl != null
+            none = taken.decl.pos
+        fail(none, "EmbeddedFile is a built-in type; give this one another name")
+    let st = take(sizeof(StructTy)) as *StructTy
+    st.kind = KStruct
+    st.type_name = "EmbeddedFile"
+    st.resolved = true
+    add_field(st, "path", ty_str)
+    add_field(st, "data", slice_of(ty_u8))
+    ck.types.set("EmbeddedFile", st as *NamedTy)
+    ck.embedded_file = st
+    return st
+
+fn check_embed_dir(c: *CallExpr, args: []*Expr)
+    if args.len != 1 or not is_plain_str(args[0])
+        fail(c.pos, "embed_dir needs the folder's name in quotes: embed_dir(\"public\")")
+    let lit = args[0] as *StrLit
+    lit.ty = ty_str
+    let named = lit.parts[0].text
+    let (folder, other) = locate_named_file(named, c.pos, &ck.options.libraries)
+    if not is_null(other)
+        let library = named[0..index_of(named, '/')]
+        fail(c.pos, cat(["'", named, "' could mean ", other, " or the library '", library, "'; rename one of them"]))
+    if not dir_exists(folder): fail(c.pos, cat(["cannot find the folder '", folder, "'"]))
+    let found = take(sizeof(DirFiles)) as *DirFiles
+    found.folder = folder
+    gather_dir(folder, "", &found.files)
+    c.builtin_data = found
+    c.ty = slice_of(embedded_file_type() as *Ty)
+
+# Adds the files under folder to files, prefix being the folder's own path under the embedded one.
+fn gather_dir(folder: str, prefix: str, files: *[..]DirFile)
+    let (entries, ok) = list_dir(folder)
+    if not ok: return
+    for e in entries
+        if e.name.len == 0 or e.name[0] == '.': continue
+        let name = prefix.len > 0 ? cat3(prefix, "/", e.name) : e.name
+        let path = combine(folder, e.name)
+        if e.is_dir: gather_dir(path, name, files)
+        else: files.push(DirFile(name: name, path: path))

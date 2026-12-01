@@ -21,7 +21,7 @@ alter the generated code.
 | `hello.snail` | A tour of the language. |
 | `main_args/` | `fn main(args: []str)` gets the arguments after the program's name, quoted and non-ASCII ones as UTF-8. |
 | `library/` | Libraries: `library.toml`, C headers, embedded files and versions. |
-| `embed/` | `embed()`. |
+| `embed/` | `embed()` and `embed_dir()`. |
 | `tune/` | Tune builds and their errors. |
 | `debug/` | Debug-build bounds and alignment checks report the Snail line. |
 | `crashes/` | Crash reports: a null pointer and a division by zero placed at their Snail lines, callers included, under `snailc run` and by `snailc crash`. |

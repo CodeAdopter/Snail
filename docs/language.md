@@ -1064,7 +1064,7 @@ it folds at compile time or runs in GPU code.
 | Time and system | `now_ms()`, `now_ns()`, `cycles()`, `sleep_ms(n)`, `cpu_count()`, `pin(cpu_mask)`, `pin(cpus)` |
 | Control | `assert`, `static_assert`, `panic`, `exit`, `unreachable`; the branch hints `likely(c)` and `unlikely(c)` |
 | Build information | `build_date()` (`"2026-11-09"`), `version()` (the `version` in `snail.toml`, `""` otherwise), `cpu_variant()` (the running copy of a `--universal` build, `""` otherwise) |
-| Files and shaders | `embed(path)`, `shader(path, ...)` (see [shaders.md](shaders.md)) |
+| Files and shaders | `embed(path)`, `embed_dir(folder)`, `shader(path, ...)` (see [shaders.md](shaders.md)) |
 | GPU | `gpu_code()`, `gpu_args(kernel, ...)`, `gpu_arch()`; in GPU code `thread_index block_index block_size grid_size lane_index sync_threads sync_warp thread_fence warp_shuffle warp_shuffle_xor warp_shuffle_down warp_shuffle_up warp_any warp_all warp_ballot shared_memory[T] warp_mma warp_load_matrix warp_load_matrix_transposed shared_copy_async shared_copy_commit shared_copy_wait` (see [gpu.md](gpu.md)) |
 
 Notes:

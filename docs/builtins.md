@@ -293,6 +293,7 @@ anyway. In a release build, reaching it is undefined behavior.
 | Built-in | Result | Notes |
 |---|---|---|
 | `embed("path")` | `[]u8` | The file's bytes, built into the executable ([shaders.md](shaders.md)). |
+| `embed_dir("folder")` | `[]EmbeddedFile` | Every file under the folder, each its `path` under it (with `/`) and its `data`; names starting with `.` are left out ([shaders.md](shaders.md)). |
 | `shader("path", vertex: "entry")` | `ShaderCode` | An HLSL shader compiled with DXC during the build ([shaders.md](shaders.md)). |
 | `gpu_code()` | `[]u8` | The program's `@kernel` functions compiled to PTX ([gpu.md](gpu.md)). |
 | `gpu_args(kernel, ...)` | `GpuArgs` | One launch's arguments, checked against the kernel's parameters. |
