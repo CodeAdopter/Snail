@@ -366,7 +366,7 @@ Conditions accept bools, integers (non-zero is true) and pointers.
 | `+` `-` | |
 | `<<` `>>` | as in C: `1 + 2 << 1` is `6` |
 | `&`, then `^`, then `\|` | above the comparisons, unlike C |
-| `==` `!=` `<` `<=` `>` `>=` `in` `not in` | they chain as in Python: `a < b < c` is `a < b and b < c`, with `b` evaluated once and `c` only when `a < b` holds |
+| `==` `!=` `<` `<=` `>` `>=` `in` `not in` | comparisons chain as in Python: `a < b < c` is `a < b and b < c`, with `b` evaluated once and `c` only when `a < b` holds; `in` does not chain ([searching with in](#searching-with-in)) |
 | `not` | `not x == 6` is `not (x == 6)` |
 | `and`, then `or` | |
 | `a ?? b` | `a` unless it is null, else `b`; groups to the right |
@@ -375,7 +375,8 @@ Conditions accept bools, integers (non-zero is true) and pointers.
 The generated C is always fully parenthesized.
 
 - An untyped constant shifted by a run-time amount is 64 bits wide, so `1 << n` does not overflow.
-- `i in bits` tests whether bit `i` of an integer is set.
+- `x in c` searches `c` ([searching with in](#searching-with-in)); with an integer on the right,
+  `i in bits` tests whether bit `i` is set.
 - `a ?? b` gives `a` unless it is null, and otherwise `b`, which must have `a`'s type. It applies
   to the values that can be null: pointers, `cstr`, distinct types over pointers, C function
   pointers and function values, and to a `T?`, where it gives the value or `b`
@@ -387,6 +388,39 @@ The generated C is always fully parenthesized.
   one is expected: with `i: int`, `a * (i + 0.5)`, `let x: f32 = i / 4.0` and an `f32` argument
   `i * 0.25` all compute in `f32`, rather than in `f64` converted back. Next to `f16` or `bf16`
   it stays `f64`, which holds integers those types cannot.
+
+### Searching with in
+
+`x in c` is whether `c` holds `x`, and `x not in c` is the opposite. What `c` is decides how it
+is searched:
+
+| `c` | `x in c` is |
+|---|---|
+| a list written in place, `[a, b, c]` | `x == a or x == b or x == c`, stopping at the first that holds; no array is made |
+| a range, `lo..hi` | `lo <= x and x < hi`: the values `for i in lo..hi` counts through |
+| an array, slice or list | whether an item equals `x`, searched first to last |
+| a `str` | for an integer, whether the text has that byte; for a `str`, whether it occurs in the text |
+| a type with a `contains` method | `c.contains(x)`: base's `Map`, `Set` and `Pool`, lib/math's `Rect` and `Aabb`, a seq with base/seq |
+| an integer | whether bit `x` is set |
+
+```snail
+if state in [Idle, Walk]: idle_time += dt   # the members of state's enum, written bare
+if c in " \t\n": continue                   # a byte of the text
+if "ss" in name: print("hiss")              # a piece of the text
+if key not in seen: seen.add(key)           # seen.contains(key), a Set[str] from base/maps
+if mouse in button: hovered = true          # button.contains(mouse), a Rect from lib/math
+if t in 0.0..1.0: draw(t)
+```
+
+`x` is evaluated first, once. Each comparison is the one written out would be, so numbers of
+different widths, enum members, text by its bytes and structs field by field (or with their own
+`==`) compare as they do elsewhere, and the items of a list or range written in place take `x`'s
+type, as the other side of `==` does. A range works for any type with `<=` and `<`: integers,
+floats, `str` and a struct with those operators. Items are searched with a loop as `for` would
+make, which over a string literal clang turns into a test of bits, and the bytes of other text
+with `memchr`; a `Set` or a sorted array with binary search is faster for many lookups among many
+items. A type joins in by declaring `fn contains(x: T) -> bool`, which `in`
+calls with `x` as its argument.
 
 ### Operator functions
 

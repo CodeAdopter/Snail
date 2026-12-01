@@ -165,7 +165,7 @@ Colors: `rgb(r, g, b)` and `rgba(r, g, b, a)` from 0 to 255, `Color.hex(0x336699
 | `Timer` | `Timer.every(0.5)`, then `if t.tick(win.dt)` once per interval; `t.interval = 0.3` changes it; `t.restart()` |
 | Motion | `damp(x, target, halflife, dt)`, `damp2` for `Vec2`; `spring(ref x, ref v, target, halflife, dt)`, `spring2`; `ease_out`, `ease_in_out`, `ease_out_back`, `ease_out_bounce` |
 | Scalars | `lerp(a, b, t)`, `remap`, `saturate`, `smoothstep`, `sign`, `fract`, `wrap_angle`, `angle_diff`, `Pi`, `Tau` |
-| Collision | `Rect.centered(c, size)`, `r.contains(p)`, `r.overlaps(o)`; `circles_overlap(a, ra, b, rb)`, `circle_overlaps_rect(c, r, rect)`, `circle_push(a, ra, b, rb)` |
+| Collision | `Rect.centered(c, size)`, `r.contains(p)` or `p in r`, `r.overlaps(o)`; `circles_overlap(a, ra, b, rb)`, `circle_overlaps_rect(c, r, rect)`, `circle_push(a, ra, b, rb)` |
 | `SpatialGrid` | Many things near each other: `grid.clear()`, `grid.add(i, pos)` each frame, then `grid.query(pos, radius, &found)` or `grid.nearest(pos, radius)` |
 | Noise | `noise2(x, y)`, `fbm2(x, y, octaves)` from 0 to 1 |
 

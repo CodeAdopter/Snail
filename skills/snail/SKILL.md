@@ -167,6 +167,11 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   `x` evaluated once. `x & mask == 0` means `(x & mask) == 0`, as bit operators bind tighter than
   comparisons. The words are `and`, `or`, `not`. `as` binds tighter than arithmetic:
   `i as f32 * k` converts `i`, and `a * b as u64` only `b`.
+- **`in` searches what is on its right.** `x in [a, b]` (the items take `x`'s type, so enum
+  members go bare), `x in 0..n` (`0 <= x < n`), `x in items` (an array, slice or list),
+  `c in " \t"` and `"ab" in text`, and `key in m` for any type with a `contains` method, such as
+  base's `Map`, `Set` and `Pool`. `not in` negates. With an integer on the right it tests a bit:
+  `3 in flags`.
 - **A loop's item is a copy, and a `let` never changes.** `for e in es: e.hp -= 1` is an error,
   and so is calling a method that changes fields on the copy (`e.hit()`) or on a `let` (even
   `buf.free_all()`). Use `for ref e in es`, `es[i].hit()`, or `var`. To drop items,
@@ -284,8 +289,8 @@ their signatures and comments:
 | `base/time` | `now()` gives a `Time` (UTC, prints as ISO 8601: `2026-12-01T10:15:30.25Z`), `t.date()` (`year`, `month`, `day`, `hour`, `minute`, `second`, `micro`, `weekday`), `Date(...).time()`, `parse_time(text)` a `Time?`, `t.http_date()`, `parse_http_date`; `Duration` from `5 * Minute`, `1.5 * Second` (`Microsecond` .. `Day`), prints as `1m30s`; `later - t` is a `Duration`. `now_ms()` stays the stopwatch |
 | `base/crypto` | `random_bytes(buf)`, `random_key()` (32 bytes), `random_token()` (URL-safe text), `hmac_sha256(key, msg)` a `[32]u8` (`str(tag)` reads it), `fixed_time_equals(a, b)`, `hash_password(pw)` / `check_password(pw, stored)` (PBKDF2), `to_hex` / `from_hex`, `to_base64` / `to_base64_url` / `from_base64` (each gives a `[..]u8` to free; `from_` ones a `[..]u8?`) |
 | `base/paths` | `combine(a, b)`, `directory_name`, `file_name_of`, `extension_of`, `change_extension`, `full_path` |
-| `base/maps` | `Map[K, V]` and `Set[T]`, zeroed and ready: `m.set(k, v)`, `m.get(k)` (panics on a missing key, naming your line), `m.get_or(k, fallback)`, `m.find(k)` (a `*V` or `null`), `let (v, added) = m.put(k)` (a `*V`, zeroed when just added), `m.has(k)`, `m.remove(k)`, `m.len`, `for (k, v) in m.items()` in insertion order; `s.add(x)` (false when already there). Keys: integers, enums, pointers, `str` (kept, not copied: the text must outlive the map; `m.ignore_case = true` for paths) or structs of those |
-| `base/pool` | `Pool[T]` of reusable slots: `let h = p.add(v)` gives a `Handle[T]`, `p.get(h)` a `*T` or `null` once removed, `p.remove(h)`, `for e in p.items()` (pointers). For enemies, bullets, particles |
+| `base/maps` | `Map[K, V]` and `Set[T]`, zeroed and ready: `m.set(k, v)`, `m.get(k)` (panics on a missing key, naming your line), `m.get_or(k, fallback)`, `m.find(k)` (a `*V` or `null`), `let (v, added) = m.put(k)` (a `*V`, zeroed when just added), `m.has(k)` or `k in m`, `m.remove(k)`, `m.len`, `for (k, v) in m.items()` in insertion order; `s.add(x)` (false when already there). Keys: integers, enums, pointers, `str` (kept, not copied: the text must outlive the map; `m.ignore_case = true` for paths) or structs of those |
+| `base/pool` | `Pool[T]` of reusable slots: `let h = p.add(v)` gives a `Handle[T]`, `p.get(h)` a `*T` or `null` once removed, `h in p`, `p.remove(h)`, `for e in p.items()` (pointers). For enemies, bullets, particles |
 | `base/queue` | `Queue[T]` (`push` at the back, `pop` from the front) and `Heap[T]` (`pop` gives the smallest by `<`; a struct declares `fn <(a: T, b: T) -> bool`) |
 | `base/map` | the untyped `Map` from before generics, keyed by text through slots; prefer `base/maps` |
 | `base/sort` | `sort_ordinal(&names)` for a `[..]str` |

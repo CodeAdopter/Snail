@@ -1,0 +1,86 @@
+# C for x in c when c is searched (check/membership.snail). x is held in a temporary unless it is
+# a constant, then the comparisons the checker made run in order:
+#
+#   x in [a, b]         ({ T x_ = x; (x_ == a) || (x_ == b); })
+#   x in lo..hi         ({ T x_ = x; (lo <= x_) && (x_ < hi); })
+#   x in items          a loop that stops at the first item equal to x; memchr for the bytes of
+#                       text not written in place
+#   piece in text       sn_str_has(text, piece)
+
+use base/mem
+use base/text
+use base/error
+use check/types
+use check/builtin_types
+use check/symbols
+use syntax/ast_exprs
+use check/lifetimes
+use emit/emitter
+use emit/c_types
+
+fn em_in_test(b: *BinaryExpr) -> str
+    let t = b.in_test
+    var head = ""
+    if t.held != null
+        t.held.cname = temp()
+        need_type(t.held.ty)
+        head = cat4(c_decl(t.held.ty, t.held.cname), " = ", em_expr(b.left, t.held.ty), "; ")
+    if t.form == InItems: return em_in_items(b, t, head)
+    var body = ""
+    if t.form == InText
+        if em.device: fail(b.pos, "GPU code (a @kernel and the functions it calls) cannot search text")
+        let piece = t.held != null ? t.held.cname : em_expr(b.left, ty_str)
+        body = cat5("sn_str_has(", em_expr(b.right, ty_str), ", ", piece, ")")
+    else
+        var parts: [..]str
+        for test in t.tests
+            parts.push(paren(em_expr(test, ty_bool)))
+        body = cat3("(", join_list(t.form == InListed ? " || " : " && ", &parts), ")")
+        parts.free()
+    if t.held == null: return body
+    return cat4("({{ ", head, body, "; })")
+
+# x in an array, slice, list or str: the items are read through a pointer and a count, x compared
+# with each through a pointer to it, so a large item is not copied.
+fn em_in_items(b: *BinaryExpr, t: *InTest, head: str) -> str
+    let rt = b.right.ty
+    let elem = t.item.ty
+    var lines: [..]str
+    var ptr = ""
+    var count = ""
+    if rt.kind == KArray
+        let at = rt as *ArrayTy
+        # A temporary array lives only until the end of its statement, so it is copied first.
+        var items = ""
+        if is_temporary_array(b.right): items = copy_temporary(b.right, at, &lines)
+        else: items = em_expr(b.right, null)
+        ptr = temp()
+        lines.push(cat5(c_type(elem), " *", ptr, " = ", cat2(items, ";")))
+        count = int_text(at.length)
+    else
+        let seq = temp()
+        need_type(rt)
+        lines.push(cat5(c_decl(rt, seq), " = ", em_expr(b.right, null), ";", ""))
+        ptr = cat2(seq, ".ptr")
+        count = cat2(seq, ".len")
+    let decls = join_list(" ", &lines)
+    lines.free()
+
+    # memchr finds a byte many at a time; GPU code has no C library, so it loops there.
+    if t.bytes and not em.device
+        let x = t.held != null ? t.held.cname : em_expr(b.left, elem)
+        let find = cat6("sn_has_byte(", ptr, ", ", count, ", (u8)", cat2(paren(x), ")"))
+        # A wider integer matches a byte only from 0 to 255; one unsigned test rejects the rest.
+        let wide = t.held != null and t.held.ty != elem
+        let test = wide ? cat5("((u64)", x, " <= 255 && ", find, ")") : find
+        return cat6("({{ ", head, decls, " ", test, "; })")
+
+    let found = temp()
+    let i = temp()
+    t.item.cname = temp()
+    t.item.is_ref = true
+    need_type(elem)
+    let item = cat6(c_type(elem), " *", t.item.cname, " = &", ptr, cat3("[", i, "];"))
+    let test = em_expr(t.tests[0], ty_bool)
+    return cat([ "({{ ", head, decls, " ", c_type(ty_bool), " ", found, " = 0; for (i64 ", i, " = 0; ", i, " < ", count,
+        "; ", i, "++) {{ ", item, " if (", test, ") {{ ", found, " = 1; break; } } ", found, "; })"])

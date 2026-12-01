@@ -33,9 +33,9 @@ interfaces may change between releases.
 | `motion` | Frame-rate independent `damp`, `damp2`, `damp3`; critically damped springs `spring`, `spring2`, `spring3`; easing `ease_in`, `ease_out`, `ease_in_out`, `ease_out_back`, `ease_out_elastic`, `ease_out_bounce` |
 | `timer` | `Timer.every(seconds)`, whose `tick(dt)` is true once each interval, at the same average rate at any frame rate; `restart` waits a whole interval again |
 | `curve` | `catmull_rom` (for `f32`, `catmull_rom2`, `catmull_rom3`), `quadratic_bezier`, `cubic_bezier` |
-| `shapes` | `Rect` (`contains`, `overlaps`, `closest`, `center`, `expanded`, `Rect.centered`); `circles_overlap`, `circle_overlaps_rect`, `circle_push` |
+| `shapes` | `Rect` (`contains`, which `p in r` calls, `overlaps`, `closest`, `center`, `expanded`, `Rect.centered`); `circles_overlap`, `circle_overlaps_rect`, `circle_push` |
 | `grid` | `SpatialGrid`: rebuilt each frame with `clear` and `add(id, pos)`, then `query(center, radius, &found)` and `nearest(center, radius)` find what is close without checking everything |
-| `geometry` | `Aabb` (`empty`, `around`, `grow`, `union`, `contains`, `overlaps`, `transformed` by a `Mat4`), `Plane` (`through`, `distance`), `Ray` (`at`, and `Ray.from_screen(view_projection, point, size)`, the ray under the mouse); `ray_plane`, `ray_sphere`, `ray_aabb`, `ray_triangle`, each the distance along the ray to the first hit or -1; `Frustum` from a view projection matrix, with `sees_sphere` and `sees_box` |
+| `geometry` | `Aabb` (`empty`, `around`, `grow`, `union`, `contains` (`p in box`), `overlaps`, `transformed` by a `Mat4`), `Plane` (`through`, `distance`), `Ray` (`at`, and `Ray.from_screen(view_projection, point, size)`, the ray under the mouse); `ray_plane`, `ray_sphere`, `ray_aabb`, `ray_triangle`, each the distance along the ray to the first hit or -1; `Frustum` from a view projection matrix, with `sees_sphere` and `sees_box` |
 | `vec2d` | `Vec2d`, a 2D vector in `f64` for sums `f32` would round away: `+ - *`, `dot`, `cross`, `length`, `normalized`, `single` (to `Vec2`) |
 | `fft` | `FftPlan`: a complex FFT of a power-of-two size in `f64`, `forward` and `inverse` in place, its sines worked out once in `init` |
 

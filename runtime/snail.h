@@ -377,6 +377,32 @@ SN_INLINE i64 sn_word_count(str s)
     return n;
 }
 
+// ---- in: a byte among bytes, and a piece of text in a str (compiler/src/emit/membership) --------
+
+// Whether byte c is among the n bytes at p, as c in text and c in bytes ask. memchr compares many
+// bytes at a time.
+SN_INLINE bool sn_has_byte(const void *p, i64 n, u8 c)
+{
+    return n > 0 && memchr(p, c, (size_t)n) != NULL;
+}
+
+// Whether piece occurs in s, as piece in s asks; an empty piece occurs in every str. Each place
+// memchr finds piece's first byte is compared in full.
+SN_INLINE bool sn_str_has(str s, str piece)
+{
+    if (piece.len == 0) return true;
+    if (piece.len > s.len) return false;
+    const u8 *at = s.ptr, *last = s.ptr + (s.len - piece.len);
+    while (at <= last)
+    {
+        const u8 *hit = (const u8 *)memchr(at, piece.ptr[0], (size_t)(last - at + 1));
+        if (!hit) return false;
+        if (memcmp(hit, piece.ptr, (size_t)piece.len) == 0) return true;
+        at = hit + 1;
+    }
+    return false;
+}
+
 // An optionally signed decimal integer after leading spaces and tabs. Parsing stops at the first
 // non-digit; no digits gives 0. Overflow is not detected.
 static i64 sn_parse_int(str s)

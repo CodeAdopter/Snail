@@ -1,0 +1,208 @@
+# x in c: whether c holds x. What c is decides how it is searched:
+#
+#   x in [a, b, c]      x == a, then x == b, then x == c, stopping at the first that holds
+#   x in lo..hi         lo <= x and x < hi, the values a for loop over lo..hi counts through
+#   x in items          an array, slice, list or str, its items compared with x first to last
+#   piece in text       a str found as a piece of a str
+#   x in c              c.contains(x), for a type with a contains method, such as base's Map
+#   i in bits           whether bit i of an integer is set
+#
+# x is evaluated first, once. Each comparison is checked as x == item written out would be, so
+# numbers of different widths, enums by their members, text by its bytes and structs field by
+# field (or by their own ==) all compare as they do elsewhere. The emitter is emit/membership.
+
+use base/mem
+use base/text
+use base/error
+use syntax/tokens
+use check/types
+use check/builtin_types
+use check/type_interning
+use check/symbols
+use syntax/ast_exprs
+use check/checker
+use check/scopes
+use check/relations
+
+fn check_in(b: *BinaryExpr, scope: *Scope)
+    b.ty = ty_bool
+    b.in_test = null
+    b.op_call = null
+    # A list or range written in place is never made: its items are compared one by one.
+    if b.right.kind == EArray and (b.right as *ListExpr).keys.len == 0
+        check_in_listed(b, b.right as *ListExpr, scope)
+        return
+    if b.right.kind == ERange
+        check_in_range(b, b.right as *RangeExpr, scope)
+        return
+
+    check_expr(b.right, scope, null)
+    var rt = b.right.ty
+    # A pointer to an array, slice or list is searched through an inserted dereference, as a for
+    # loop iterates one.
+    if rt.kind == KPtr
+        let elem = (rt as *PtrTy).elem
+        if elem.kind == KArray or elem.kind == KSlice or elem.kind == KList
+            let d = new_expr(EDeref, sizeof(OperandExpr), b.right.pos) as *OperandExpr
+            d.operand = b.right
+            d.ty = elem
+            b.right = d as *Expr
+            rt = elem
+
+    if is_integer_like(rt)
+        check_expr(b.left, scope, null)
+        if not is_integer_like(b.left.ty)
+            fail(b.pos, cat(["'in' with an integer on the right tests a bit, as in i in bits, so the left side ",
+                "must be an integer, not ", ty_name(b.left.ty),
+                "; to search, put the items on the right: x in [a, b] or x in items"]))
+        return
+
+    if rt.kind == KArray or rt.kind == KSlice or rt.kind == KList or rt == ty_str
+        let elem = seq_item_type(rt)
+        check_expr(b.left, scope, rt == ty_str ? null : elem)
+        if rt == ty_str and is_text(b.left.ty)
+            if b.left.ty != ty_str
+                fail(b.left.pos, "a cstr is not measured; search for str(text)")
+            new_in_test(b, InText)
+            in_subject(b, ty_str)
+            return
+        check_in_items(b, elem)
+        return
+
+    let value = rt.kind == KPtr ? (rt as *PtrTy).elem : rt
+    let has_method = is_named(value) and (value as *NamedTy).methods.has("contains")
+    if has_method or rt.kind == KSeq and ck.seq_methods.has("contains")
+        check_in_contains(b, rt, scope)
+        return
+    if value.kind == KSeq
+        fail(b.pos, "x in a seq calls its contains method, which base/seq gives: add use base/seq")
+    if value.kind == KStruct
+        fail(b.pos, cat(["x in c calls c.contains(x), and ", ty_name(value),
+            " has no contains method; declare fn contains(x: ...) -> bool in it"]))
+    fail(b.pos, cat(["cannot search ", ty_name(rt), " with 'in': search a list written in place as in ",
+        "x in [a, b], a range lo..hi, an array, slice, list or str, or a type with a contains method"]))
+
+fn new_in_test(b: *BinaryExpr, form: InForm) -> *InTest
+    let t = take(sizeof(InTest)) as *InTest
+    t.form = form
+    b.in_test = t
+    return t
+
+# x as the comparisons read it: x itself when it is a constant, else a temporary of type ty
+# holding it, which the emitter declares and fills before c is evaluated.
+fn in_subject(b: *BinaryExpr, ty: *Ty) -> *Expr
+    if is_comptime(b.left): return b.left
+    let t = b.in_test
+    t.held = new_local("x", concrete(ty))
+    return in_local_name(t.held, b.left.pos)
+
+fn in_local_name(sym: *LocalSym, pos: Pos) -> *Expr
+    let n = new_name(sym.name, pos)
+    n.name_kind = NLocal
+    n.target = sym
+    n.ty = sym.ty
+    return n as *Expr
+
+# The comparison left op right, checked as it would be written.
+fn in_comparison(op: Tok, left: *Expr, right: *Expr, pos: Pos) -> *Expr
+    let c = new_expr(EBinary, sizeof(BinaryExpr), pos) as *BinaryExpr
+    c.op = op
+    c.left = left
+    c.right = right
+    compare_checked(c)
+    if c.ty != ty_bool
+        fail(pos, cat(["'in' compares with ", op_text(op), ", which gives ", ty_name(c.ty), " for ",
+            ty_name(left.ty), " and ", ty_name(right.ty), ", not a bool"]))
+    return c as *Expr
+
+# Whether ty is an untyped constant's type, which a constant takes from what it meets.
+fn is_untyped_const(ty: *Ty) -> bool
+    return ty == ty_untyped_int or ty == ty_untyped_float
+
+# x in [a, b, c]. Each item is checked as the other side of x == item, so it takes x's type:
+# state in [Idle, Walk] names the members of state's enum.
+fn check_in_listed(b: *BinaryExpr, l: *ListExpr, scope: *Scope)
+    if l.items.len == 0
+        fail(l.pos, "x in [] is always false: list the values to look for")
+    check_expr(b.left, scope, null)
+    let x = b.left.ty
+    let known = x.kind != KMeta and not is_untyped_const(x)
+    var ty = x
+    for item in l.items
+        check_expr(item, scope, known ? x : null)
+        if is_untyped_const(ty) and not is_untyped_const(item.ty)
+            ty = item.ty
+    let t = new_in_test(b, InListed)
+    let subject = in_subject(b, ty)
+    let tests = take(l.items.len * sizeof(*Expr)) as **Expr
+    for i, item in l.items
+        tests[i] = in_comparison(EqEq, subject, item, item.pos)
+    t.tests = tests[0..l.items.len]
+    l.ty = array_of(concrete(ty), l.items.len, null)
+
+# x in lo..hi: lo <= x and x < hi. Like x, the bounds are evaluated once each, the upper only
+# when x is not below the lower.
+fn check_in_range(b: *BinaryExpr, r: *RangeExpr, scope: *Scope)
+    check_expr(b.left, scope, null)
+    let x = b.left.ty
+    let known = x.kind != KMeta and not is_untyped_const(x)
+    check_expr(r.lo, scope, known ? x : null)
+    check_expr(r.hi, scope, known ? x : null)
+    var ty = x
+    if is_untyped_const(ty) and not is_untyped_const(r.lo.ty): ty = r.lo.ty
+    if is_untyped_const(ty) and not is_untyped_const(r.hi.ty): ty = r.hi.ty
+    let t = new_in_test(b, InRange)
+    let subject = in_subject(b, ty)
+    let tests = take(2 * sizeof(*Expr)) as **Expr
+    tests[0] = in_comparison(Le, r.lo, subject, r.pos)
+    tests[1] = in_comparison(Lt, subject, r.hi, r.pos)
+    t.tests = tests[0..2]
+    r.ty = concrete(ty)
+
+# x in items, for an array, slice, list or str: x == item for each item, first to last. Bytes are
+# found with memchr: i8 items for an i8, and u8 items, a str's too, for any integer, which the
+# emitter first tests to be from 0 to 255 when it is wider. A string literal is searched with the
+# loop instead, which clang unrolls over the known bytes into a test of bits: c in " \t\n" costs a
+# few instructions, where memchr would be a call.
+fn check_in_items(b: *BinaryExpr, elem: *Ty)
+    let t = new_in_test(b, InItems)
+    let x = b.left.ty
+    let subject = in_subject(b, is_untyped_const(x) ? elem : x)
+    t.item = new_local("item", elem)
+    let tests = take(sizeof(*Expr)) as **Expr
+    tests[0] = in_comparison(EqEq, subject, in_local_name(t.item, b.right.pos), b.pos)
+    t.tests = tests[0..1]
+    # A wider x is tested from its temporary, so a typed constant written in place must be a byte.
+    let constant = x == ty_untyped_int
+    let fits = elem == ty_u8 and (constant or is_prim_int(x)) or elem == ty_i8 and (constant or x == ty_i8)
+    t.bytes = fits and (constant or x == elem or t.held != null) and not is_plain_str(b.right)
+
+# x in c for a type with a contains method, or a seq with base/seq's: the call c.contains(x),
+# which checks x as its argument, so x takes the parameter's type. The call is bound to c as
+# already checked: checking c again would declare a lambda's parameters in it twice.
+fn check_in_contains(b: *BinaryExpr, rt: *Ty, scope: *Scope)
+    let m = new_expr(EMember, sizeof(MemberExpr), b.pos) as *MemberExpr
+    m.target = b.right
+    m.name = "contains"
+    m.name_pos = b.pos
+    let c = new_expr(ECall, sizeof(CallExpr), b.pos) as *CallExpr
+    c.callee = m as *Expr
+    let args = take(sizeof(*Arg)) as **Arg
+    let a = take(sizeof(Arg)) as *Arg
+    a.value = b.left
+    args[0] = a
+    c.args = args[0..1]
+    var none: []*Expr
+    if rt.kind == KSeq
+        let sm = ck.seq_methods.get_or("contains", null)
+        refer(b.pos, sm.decl.pos, true, "contains")
+        bind_seq_method(c, sm, b.right, (rt as *SeqTy).elem, none, false, scope, ty_bool)
+    else
+        let value = rt.kind == KPtr ? (rt as *PtrTy).elem : rt
+        let method = (value as *NamedTy).methods.get_or("contains", null)
+        if method.is_static
+            fail(b.pos, cat(["x in c calls c.contains(x), and ", ty_name(value), "'s contains is static"]))
+        bind_call(c, method, b.right, none, false, scope, ty_bool)
+    if c.ty != ty_bool
+        fail(b.pos, cat(["x in c calls c.contains(x), which must give a bool, not ", ty_name(c.ty)]))
+    b.op_call = c
