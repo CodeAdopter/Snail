@@ -1,219 +1,533 @@
-# A JSON reader for clang's -ast-dump=json output (compiler/src/tools/bind.snail).
+# JSON written from and read into Snail values through fields(T).
 #
-# The input may hold several top-level values in sequence; each value() call reads one. Numbers and
-# strings without escapes are views into the input; object members and array items are stored in
-# arena arrays.
+#     struct Player
+#         name: str
+#         hp: int
+#         speed: f64 @json("move_speed")
+#         cache: [..]int @skip
+#
+#     var text = to_json(player)                    # {"name":"ada","hp":30,"move_speed":2.5}
+#     let p = from_json[Player](str(text)) or return    # none for text that is not such a Player
+#
+#     var json = JsonReader(text: body)             # for a server: errors, and memory to free
+#     defer json.free()
+#     let login = json.read[Login]() or return reply(400, json.error)
+#
+# A bool is true or false; an integer or float a number (a float that is not finite, null); a str
+# or [..]u8 a string; an enum its member's name; a list, slice or array an array; a T? its value or
+# null; a struct an object of its fields, each named by its @json("name") tag or its own name.
+# @skip leaves a field out both ways. Reading ignores keys no field has, leaves fields whose key is
+# missing as they started (zero, or the field's default), and gives none for anything malformed or
+# of another shape, a number too large for its field included.
+#
+# base/json_tree reads JSON of any shape into a tree.
 
-use base/mem
 use base/text
-use base/error
 
-enum JsonKind
-    JNull
-    JBool
-    JNumber
-    JString
-    JArray
-    JObject
+# The deepest a value may nest, in arrays and objects, before reading stops: a request body of a
+# million [ cannot run the stack out.
+const JsonMaxDepth = 256
 
-struct Json
-    kind: JsonKind
-    text: str           # string contents, number as written, or "true"/"false"
-    keys: *str          # object keys
-    values: **Json      # object values or array items
-    count: i64
+# x as JSON text, a new list the program frees. pretty breaks it into indented lines.
+fn to_json[T](x: T, pretty: bool = false) -> [..]u8
+    var out: [..]u8
+    write_json(&out, x, pretty)
+    return out
 
-    fn get(key: str) -> *Json
-        if kind != JObject: return null
-        for i in 0..count
-            if keys[i] == key: return values[i]
-        return null
+# Appends x as JSON text to out.
+fn write_json[T](out: *[..]u8, x: T, pretty: bool = false)
+    var w = JsonWriter(out: out, pretty: pretty)
+    w.value(x)
 
-    # The string value of member key, or null_text() when the member is missing or not a string.
-    fn text_of(key: str) -> str
-        let v = get(key)
-        if v == null or v.kind != JString: return null_text()
-        return v.text
+# The T text holds, or none when it is not JSON of that shape. Text with escapes, \n or é, is
+# decoded into memory kept for the rest of the run, which suits configs and saves; a server reads
+# with a JsonReader, which also says what was wrong, and frees it.
+fn from_json[T](text: str) -> T?
+    var r = JsonReader(text: text)
+    return r.read[T]()
 
-    fn is_true(key: str) -> bool
-        let v = get(key)
-        return v != null and v.kind == JBool and v.text == "true"
+# Frees the lists that a JSON read made in the value at p, in its fields and items at any depth,
+# and leaves them empty. Its str fields view the text or a reader's memory and are not freed.
+fn free_json[T](p: *T)
+    if T is list
+        free_json_items(p)
+    elif T is array
+        free_json_slots(*p)
+    elif T is optional
+        free_json_some(p)
+    elif T is struct
+        for f in fields(T)
+            if not f.has("skip"): free_json(&p.(f))
 
-    fn item(i: i64) -> *Json
-        return values[i]
+private fn free_json_items[U](p: *[..]U)
+    for i in 0..p.len
+        free_json(&p[i])
+    p.free()
 
+private fn free_json_slots[U](items: []U)
+    for i in 0..items.len
+        free_json(&items[i])
+
+private fn free_json_some[U](p: *(U?))
+    # A T? holds its value first.
+    free_json(p as *U)
+
+# Appends s to out as a JSON string, in quotes, with ", \ and control characters escaped.
+fn write_json_string(out: *[..]u8, s: str)
+    out.push('"')
+    var start: i64 = 0
+    for i in 0..s.len
+        let c = s[i]
+        if c >= 0x20 and c != '"' and c != '\\': continue
+        if i > start: *out += s[start..i]
+        if c == '"': *out += "\\\""
+        elif c == '\\': *out += "\\\\"
+        elif c == '\n': *out += "\\n"
+        elif c == '\r': *out += "\\r"
+        elif c == '\t': *out += "\\t"
+        else
+            *out += "\\u00"
+            out.push(JsonHexDigits[c >> 4])
+            out.push(JsonHexDigits[c & 15])
+        start = i + 1
+    if s.len > start: *out += s[start..s.len]
+    out.push('"')
+
+const JsonHexDigits = "0123456789abcdef"
+
+# Writes values as JSON, compact or in indented lines.
+struct JsonWriter
+    out: *[..]u8
+    pretty: bool
+    depth: int
+
+    fn value[T](x: T)
+        if T is bool
+            *out += x ? "true" : "false"
+        elif T is integer
+            *out += "{x:d}"
+        elif T is f32
+            let v = x as f32
+            *out += v - v == 0.0 ? "{v}" : "null"
+        elif T is float
+            let v = x as f64
+            *out += v - v == 0.0 ? "{v}" : "null"
+        elif T is str
+            write_json_string(out, x)
+        elif T is [..]u8
+            write_json_string(out, str(x))
+        elif T is enum
+            write_json_string(out, "{x}")
+        elif T is optional
+            let (v, ok) = x
+            if ok: value(v)
+            else: *out += "null"
+        elif T is list or T is slice or T is array
+            items(x)
+        elif T is struct
+            object(x)
+        else
+            static_assert(false, "JSON holds booleans, numbers, text, enums, lists, arrays, T? and structs of them")
+
+    fn items[U](xs: []U)
+        out.push('[')
+        depth += 1
+        for i in 0..xs.len
+            if i > 0: out.push(',')
+            line()
+            value(xs[i])
+        depth -= 1
+        if xs.len > 0: line()
+        out.push(']')
+
+    fn object[T](x: T)
+        out.push('{')
+        depth += 1
+        var first = true
+        for f in fields(T)
+            if f.has("skip"): continue
+            if not first: out.push(',')
+            first = false
+            line()
+            if f.tag("json").len > 0: write_json_string(out, f.tag("json"))
+            else: write_json_string(out, f.name)
+            *out += pretty ? ": " : ":"
+            value(x.(f))
+        depth -= 1
+        if not first: line()
+        out.push('}')
+
+    # In pretty output, a line break and the indent of the current depth.
+    fn line()
+        if not pretty: return
+        out.push('\n')
+        for i in 0..depth * 2
+            out.push(' ')
+
+# Reads JSON into Snail values. A string views the text when it has no escapes; one with escapes is
+# decoded into blocks the reader holds until free. The lists a read fills belong to the value,
+# freed with free_json. After a read that gives none, error says what was wrong and error_at at
+# which byte.
+#
+#     var json = JsonReader(text: body)
+#     defer json.free()
+#     let login = json.read[Login]() or return reply(400, "{json.error} at byte {json.error_at}")
 struct JsonReader
     text: str
     at: i64
+    error: str
+    error_at: i64
+    depth: int
+    blocks: [..][..]u8
 
-    fn white()
+    # The T the text holds, or none when it is not JSON of that shape, with nothing left allocated.
+    fn read[T]() -> T?
+        var x: T
+        if read_into(&x): return x
+        return null
+
+    # Reads the text into the value at p, whose fields the text leaves out keep what they hold.
+    # When the text is not JSON of its shape, gives false and frees the lists the read made, which
+    # leaves those fields empty.
+    fn read_into[T](p: *T) -> bool
+        at = 0
+        depth = 0
+        error = ""
+        error_at = 0
+        if value(p)
+            skip_white()
+            if at == text.len: return true
+            failed("there is more after the value")
+        free_json(p)
+        return false
+
+    # Frees the decoded text of strings that had escapes; the values read must not be used after.
+    fn free()
+        for i in 0..blocks.len
+            blocks[i].free()
+        blocks.free()
+
+    fn value[T](p: *T) -> bool
+        skip_white()
+        if T is bool
+            if word("true"): *p = true
+            elif word("false"): *p = false
+            else: return failed("expected true or false")
+            return true
+        elif T is integer
+            return integer(p)
+        elif T is float
+            let n = number_text() or return false
+            *p = parse_float(n)
+            return true
+        elif T is str
+            *p = string() or return false
+            return true
+        elif T is [..]u8
+            let s = string() or return false
+            p.clear()
+            *p += s
+            return true
+        elif T is enum
+            let name = string() or return false
+            for m in T
+                if "{m}" == name
+                    *p = m
+                    return true
+            return failed("no member has that name")
+        elif T is optional
+            if word("null")
+                *p = null
+                return true
+            return some(p)
+        elif T is list
+            free_json(p)
+            return items(p)
+        elif T is array
+            return slots(*p)
+        elif T is struct
+            return object(p)
+        else
+            static_assert(false, "JSON holds booleans, numbers, text, enums, lists, arrays, T? and structs of them")
+            return false
+
+    fn some[U](p: *(U?)) -> bool
+        var u: U
+        if not value(&u)
+            free_json(&u)
+            return false
+        *p = u
+        return true
+
+    fn items[U](p: *[..]U) -> bool
+        open('[') or return false
+        if close(']'): return true
+        loop
+            var u: U
+            if not value(&u)
+                free_json(&u)
+                return false
+            p.push(u)
+            if close(']'): return true
+            comma(']') or return false
+
+    fn slots[U](items: []U) -> bool
+        open('[') or return false
+        if close(']'): return true
+        var n: i64 = 0
+        loop
+            if n == items.len: return failed("the array has more items than it holds")
+            value(&items[n]) or return false
+            n += 1
+            if close(']'): return true
+            comma(']') or return false
+
+    fn object[T](p: *T) -> bool
+        open('{') or return false
+        if close('}'): return true
+        loop
+            skip_white()
+            let key = string() or return false
+            skip_white()
+            if at >= text.len or text[at] != ':': return failed("expected : after the key")
+            at += 1
+            var known = false
+            for f in fields(T)
+                if not f.has("skip") and not known
+                    if key == (f.tag("json").len > 0 ? f.tag("json") : f.name)
+                        known = true
+                        value(&p.(f)) or return false
+            if not known
+                skip_value() or return false
+            if close('}'): return true
+            comma('}') or return false
+
+    fn integer[T](p: *T) -> bool
+        var negative = false
+        if at < text.len and text[at] == '-'
+            negative = true
+            at += 1
+        if at >= text.len or not is_digit(text[at]): return failed("expected a number")
+        if text[at] == '0' and at + 1 < text.len and is_digit(text[at + 1]): return failed("a number cannot start with 0")
+        var n: u64 = 0
+        while at < text.len and is_digit(text[at])
+            let d = (text[at] - '0') as u64
+            if n > (0xFFFFFFFFFFFFFFFF - d) / 10: return failed("the number is too large")
+            n = n * 10 + d
+            at += 1
+        if at < text.len and (text[at] == '.' or text[at] == 'e' or text[at] == 'E')
+            return failed("expected a whole number")
+        let minus_one: i64 = -1
+        let signed = minus_one as T < 0 as T
+        if negative
+            if not signed or n > 0x8000000000000000: return failed("the number does not fit")
+            let v = n == 0x8000000000000000 ? -9223372036854775807 - 1 : -(n as i64)
+            let x = v as T
+            if x as i64 != v: return failed("the number does not fit")
+            *p = x
+        else
+            if signed and n > 0x7FFFFFFFFFFFFFFF: return failed("the number does not fit")
+            let x = n as T
+            if x as u64 != n: return failed("the number does not fit")
+            *p = x
+        return true
+
+    # Starts an array or an object: its opening bracket, one level deeper.
+    fn open(c: u8) -> bool
+        skip_white()
+        if at >= text.len or text[at] != c: return failed(c == '[' ? "expected [" : "expected {{")
+        at += 1
+        depth += 1
+        if depth > JsonMaxDepth: return failed("the value nests too deep")
+        return true
+
+    # Whether the array or object ends here, at c, which is then passed.
+    fn close(c: u8) -> bool
+        skip_white()
+        if at < text.len and text[at] == c
+            at += 1
+            depth -= 1
+            return true
+        return false
+
+    fn comma(c: u8) -> bool
+        if at < text.len and text[at] == ','
+            at += 1
+            return true
+        return failed(c == ']' ? "expected , or ]" : "expected , or }")
+
+    # Notes why reading stopped, keeping the first reason, and gives false.
+    fn failed(what: str) -> bool
+        if error.len == 0
+            error = what
+            error_at = at
+        return false
+
+    fn skip_white()
         while at < text.len and (text[at] == ' ' or text[at] == '\n' or text[at] == '\r' or text[at] == '\t')
             at += 1
 
-    # Skips whitespace and reports whether any input remains.
-    fn more() -> bool
-        white()
-        return at < text.len
+    # Whether the literal w is here, ending there, which is then passed.
+    fn word(w: str) -> bool
+        let end = at + w.len
+        if end > text.len or text[at..end] != w: return false
+        if end < text.len and (is_ascii_letter(text[end]) or is_digit(text[end])): return false
+        at = end
+        return true
 
-    fn bad(what: str)
-        fail(Pos(file_id("json"), 0, 0), cat3("bad JSON: ", what, cat2(" at byte ", int_text(at))))
-
-    fn value() -> *Json
-        white()
-        if at >= text.len: bad("the text ends")
-        let j = take(sizeof(Json)) as *Json
-        let c = text[at]
-        if c == '{'
-            j.kind = JObject
-            at += 1
-            # Enclosing objects share the key and value stacks. A nested object starts after the
-            # outer key is pushed but before its value is, so each stack needs its own mark.
-            let mark = json_keys.len
-            let value_mark = json_values.len
-            white()
-            if at < text.len and text[at] == '}'
-                at += 1
-                return j
-            loop
-                white()
-                if at >= text.len or text[at] != '"': bad("expected a key")
-                json_keys.push(string())
-                white()
-                if at >= text.len or text[at] != ':': bad("expected ':'")
-                at += 1
-                json_values.push(value())
-                white()
-                if at < text.len and text[at] == ','
-                    at += 1
-                    continue
-                if at < text.len and text[at] == '}'
-                    at += 1
-                    break
-                bad("expected ',' or '}'")
-            j.count = json_keys.len - mark
-            j.keys = take(j.count * sizeof(str) + 8) as *str
-            j.values = take(j.count * sizeof(*Json) + 8) as **Json
-            for i in 0..j.count
-                j.keys[i] = json_keys[mark + i]
-                j.values[i] = json_values[value_mark + i]
-            json_keys.resize(mark)
-            json_values.resize(value_mark)
-            return j
-        if c == '['
-            j.kind = JArray
-            at += 1
-            let mark = json_values.len
-            white()
-            if at < text.len and text[at] == ']'
-                at += 1
-                return j
-            loop
-                json_values.push(value())
-                white()
-                if at < text.len and text[at] == ','
-                    at += 1
-                    continue
-                if at < text.len and text[at] == ']'
-                    at += 1
-                    break
-                bad("expected ',' or ']'")
-            j.count = json_values.len - mark
-            j.values = take(j.count * sizeof(*Json) + 8) as **Json
-            for i in 0..j.count
-                j.values[i] = json_values[mark + i]
-            json_values.resize(mark)
-            return j
-        if c == '"'
-            j.kind = JString
-            j.text = string()
-            return j
+    # The text of a JSON number here: -, digits without a leading 0, a fraction, an exponent.
+    fn number_text() -> str?
         let start = at
-        while at < text.len and text[at] != ',' and text[at] != '}' and text[at] != ']' and text[at] != ' ' and text[at] != '\n' and text[at] != '\r' and text[at] != '\t'
+        if at < text.len and text[at] == '-': at += 1
+        if at >= text.len or not is_digit(text[at])
+            failed("expected a number")
+            return null
+        if text[at] == '0'
             at += 1
-        let word = text[start..at]
-        if word == "null": j.kind = JNull
-        elif word == "true" or word == "false": j.kind = JBool
-        elif word.len > 0: j.kind = JNumber
-        else: bad("expected a value")
-        j.text = word
-        return j
+        else
+            while at < text.len and is_digit(text[at])
+                at += 1
+        if at < text.len and text[at] == '.'
+            at += 1
+            if at >= text.len or not is_digit(text[at])
+                failed("expected digits after the point")
+                return null
+            while at < text.len and is_digit(text[at])
+                at += 1
+        if at < text.len and (text[at] == 'e' or text[at] == 'E')
+            at += 1
+            if at < text.len and (text[at] == '+' or text[at] == '-'): at += 1
+            if at >= text.len or not is_digit(text[at])
+                failed("expected digits in the exponent")
+                return null
+            while at < text.len and is_digit(text[at])
+                at += 1
+        return text[start..at]
 
-    # Reads the string literal whose opening quote is at the current position. Returns a view into
-    # the input when the literal has no escapes, else a decoded copy in the arena.
-    fn string() -> str
+    # The string here: a view of the text, or its escapes decoded into a block.
+    fn string() -> str?
+        if at >= text.len or text[at] != '"'
+            failed("expected a string")
+            return null
         at += 1
         let start = at
-        while at < text.len and text[at] != '"' and text[at] != '\\'
+        while at < text.len and text[at] != '"' and text[at] != '\\' and text[at] >= 0x20
             at += 1
         if at < text.len and text[at] == '"'
             at += 1
             return text[start..at - 1]
-        var b: Text
-        b.add(text[start..at])
-        loop
-            if at >= text.len: bad("a string does not end")
+        # Escapes only shorten the text, so a block with room for the raw string holds it decoded.
+        var end = at
+        while end < text.len and text[end] != '"'
+            if text[end] == '\\': end += 1
+            end += 1
+        if end >= text.len
+            failed("the string does not end")
+            return null
+        let out = room(end - start)
+        let first = out.len
+        *out += text[start..at]
+        while at < end
             let c = text[at]
-            if c == '"'
-                at += 1
-                break
-            if c != '\\'
-                b.ch(c)
-                at += 1
-                continue
+            if c < 0x20
+                failed("a control character in a string must be escaped")
+                return null
             at += 1
-            if at >= text.len: bad("a string does not end")
+            if c != '\\'
+                out.push(c)
+                continue
             let e = text[at]
             at += 1
-            if e == 'n': b.ch('\n')
-            elif e == 't': b.ch('\t')
-            elif e == 'r': b.ch('\r')
-            elif e == 'b': b.ch(8)
-            elif e == 'f': b.ch(12)
+            if e == '"' or e == '\\' or e == '/': out.push(e)
+            elif e == 'n': out.push('\n')
+            elif e == 't': out.push('\t')
+            elif e == 'r': out.push('\r')
+            elif e == 'b': out.push(8)
+            elif e == 'f': out.push(12)
             elif e == 'u'
                 var code = hex4()
-                # A high surrogate followed by another \u escape is combined with it as a pair.
-                if code >= 0xD800 and code < 0xDC00 and at + 1 < text.len and text[at] == '\\' and text[at + 1] == 'u'
+                if code < 0
+                    failed("a \\u escape needs four hex digits")
+                    return null
+                # A high surrogate and a low one after it make one code point; a lone one cannot
+                # be UTF-8 and reads as U+FFFD.
+                if code >= 0xD800 and code < 0xDC00 and at + 1 < end and text[at] == '\\' and text[at + 1] == 'u'
+                    let save = at
                     at += 2
                     let low = hex4()
-                    code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
-                utf8(&b, code)
-            else: b.ch(e)
-        let r = b.done()
-        b.free_all()
-        return r
+                    if low >= 0xDC00 and low < 0xE000: code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                    else: at = save
+                if code >= 0xD800 and code < 0xE000: code = 0xFFFD
+                push_utf8(out, code)
+            else
+                failed("unknown escape in a string")
+                return null
+        at = end + 1
+        return out.ptr[first..out.len] as str
 
     fn hex4() -> int
+        if at + 4 > text.len: return -1
         var v = 0
         for k in 0..4
-            if at >= text.len: bad("a \\u escape is cut short")
-            let c = text[at]
-            at += 1
+            let c = text[at + k]
             var d = 0
-            if c >= '0' and c <= '9': d = c - '0'
-            elif c >= 'a' and c <= 'f': d = c - 'a' + 10
-            elif c >= 'A' and c <= 'F': d = c - 'A' + 10
-            else: bad("a \\u escape is not hex")
+            if c >= '0' and c <= '9': d = (c - '0') as int
+            elif c >= 'a' and c <= 'f': d = (c - 'a') as int + 10
+            elif c >= 'A' and c <= 'F': d = (c - 'A') as int + 10
+            else: return -1
             v = v * 16 + d
+        at += 4
         return v
 
-# Appends code point code to b as UTF-8.
-fn utf8(b: *Text, code: int)
-    if code < 0x80
-        b.ch(code as u8)
-    elif code < 0x800
-        b.ch((0xC0 | (code >> 6)) as u8)
-        b.ch((0x80 | (code & 0x3F)) as u8)
-    elif code < 0x10000
-        b.ch((0xE0 | (code >> 12)) as u8)
-        b.ch((0x80 | ((code >> 6) & 0x3F)) as u8)
-        b.ch((0x80 | (code & 0x3F)) as u8)
-    else
-        b.ch((0xF0 | (code >> 18)) as u8)
-        b.ch((0x80 | ((code >> 12) & 0x3F)) as u8)
-        b.ch((0x80 | ((code >> 6) & 0x3F)) as u8)
-        b.ch((0x80 | (code & 0x3F)) as u8)
+    # A block with room for bytes more, whose earlier text never moves.
+    fn room(bytes: i64) -> *[..]u8
+        if blocks.len > 0
+            let last = &blocks[blocks.len - 1]
+            if last.cap - last.len >= bytes: return last
+        let b = blocks.add()
+        b.reserve(max(bytes, 4096))
+        return b
 
-# Stacks of the keys and values read so far for every object and array still open. Each value()
-# copies its own range into the arena when it closes and truncates the stacks back to its marks.
-var json_keys: [..]str
-var json_values: [..]*Json
+    # Passes over one value of any kind, for a key no field has.
+    fn skip_value() -> bool
+        skip_white()
+        if at >= text.len: return failed("expected a value")
+        let c = text[at]
+        if c == '"'
+            let s = string()
+            return s != null
+        if c == '[' or c == '{'
+            let end = c == '[' ? ']' : '}'
+            open(c) or return false
+            if close(end): return true
+            loop
+                if c == '{'
+                    skip_white()
+                    let key = string()
+                    if key == null: return false
+                    skip_white()
+                    if at >= text.len or text[at] != ':': return failed("expected : after the key")
+                    at += 1
+                skip_value() or return false
+                if close(end): return true
+                comma(end) or return false
+        if word("true") or word("false") or word("null"): return true
+        let n = number_text()
+        return n != null
+
+# Appends code point code to out as UTF-8.
+fn push_utf8(out: *[..]u8, code: int)
+    if code < 0x80
+        out.push(code as u8)
+    elif code < 0x800
+        out.push((0xC0 | (code >> 6)) as u8)
+        out.push((0x80 | (code & 0x3F)) as u8)
+    elif code < 0x10000
+        out.push((0xE0 | (code >> 12)) as u8)
+        out.push((0x80 | ((code >> 6) & 0x3F)) as u8)
+        out.push((0x80 | (code & 0x3F)) as u8)
+    else
+        out.push((0xF0 | (code >> 18)) as u8)
+        out.push((0x80 | ((code >> 12) & 0x3F)) as u8)
+        out.push((0x80 | ((code >> 6) & 0x3F)) as u8)
+        out.push((0x80 | (code & 0x3F)) as u8)

@@ -1,29 +1,159 @@
-# Tests of base/json's reader.
+# Tests of base/json: Snail values written as JSON and read back, field tags, and the inputs a read
+# must refuse.
 
-use base/mem
 use base/json
 
-test "objects, arrays and scalars read back"
-    var r = JsonReader(text: "{{\"name\": \"snail\", \"legs\": 0, \"fast\": true, \"tags\": [\"a\", \"b\"], \"x\": null}")
-    let v = r.value()
-    assert(v.kind == JObject)
-    assert(v.text_of("name") == "snail")
-    assert(v.get("legs").kind == JNumber and v.get("legs").text == "0")
-    assert(v.is_true("fast"))
-    let tags = v.get("tags")
-    assert(tags.kind == JArray and tags.count == 2)
-    assert(tags.item(1).text == "b")
-    assert(v.get("x").kind == JNull)
-    assert(v.get("missing") == null)
+enum Class
+    Knight
+    Mage
 
-test "escapes are decoded"
-    var r = JsonReader(text: "\"tab\\there \\u00e9 \\\"q\\\"\"")
-    let v = r.value()
-    assert(v.kind == JString)
-    assert(v.text == "tab\there é \"q\"")
+struct Point
+    x: int
+    y: int
 
-test "several values in sequence read one at a time"
-    var r = JsonReader(text: "1 [2] {{\"a\": 3}")
-    assert(r.value().text == "1")
-    assert(r.value().item(0).text == "2")
-    assert(r.value().get("a").text == "3")
+struct Player
+    name: str
+    hp: int
+    level: u8
+    speed: f64 @json("move_speed")
+    alive: bool
+    class: Class
+    tags: [..]str
+    spots: [..]Point
+    home: Point
+    pair: [2]f32
+    pet: str?
+    lives: int? = 3
+    note: [..]u8
+    cache: [..]int @skip
+
+private fn same_text(list: [..]u8, want: str) -> bool
+    let ok = str(list) == want
+    if not ok: print(str(list))
+    var l = list
+    l.free()
+    return ok
+
+private fn sample() -> Player
+    var p = Player(name: "ada \"the\" bold", hp: -30, level: 7, speed: 2.5, alive: true, class: Mage)
+    p.tags.push("a")
+    p.tags.push("b")
+    p.spots.push(Point(1, 2))
+    p.home = Point(-3, 4)
+    p.pair[0] = 0.5
+    p.pair[1] = 0.1
+    p.note += "tab\there"
+    p.cache.push(9)
+    return p
+
+test "a struct writes as an object of its fields"
+    var p = sample()
+    assert(same_text(to_json(p), "{{\"name\":\"ada \\\"the\\\" bold\",\"hp\":-30,\"level\":7,\"move_speed\":2.5,\"alive\":true,\"class\":\"Mage\",\"tags\":[\"a\",\"b\"],\"spots\":[{{\"x\":1,\"y\":2}],\"home\":{{\"x\":-3,\"y\":4},\"pair\":[0.5,0.1],\"pet\":null,\"lives\":3,\"note\":\"tab\\there\"}"))
+    free_json(&p)
+    p.cache.free()
+
+test "pretty output breaks lines and indents"
+    var p = Point(1, 2)
+    assert(same_text(to_json(p, true), "{{\n  \"x\": 1,\n  \"y\": 2\n}"))
+    var empty: [..]int
+    assert(same_text(to_json(empty, true), "[]"))
+
+test "what a struct writes reads back the same"
+    var p = sample()
+    var text = to_json(p)
+    var json = JsonReader(text: str(text))
+    var q = json.read[Player]() or panic("not read: {json.error} at {json.error_at}")
+    assert(q.name == p.name and q.hp == p.hp and q.level == 7 and q.speed == 2.5 and q.alive)
+    assert(q.class == Mage and q.tags.len == 2 and q.tags[1] == "b")
+    assert(q.spots.len == 1 and q.spots[0] == Point(1, 2) and q.home == Point(-3, 4))
+    assert(q.pair[0] == 0.5 and q.pair[1] == 0.1 and q.pet == null and (q.lives ?? 0) == 3)
+    assert(str(q.note) == "tab\there" and q.cache.len == 0)
+    free_json(&q)
+    json.free()
+    free_json(&p)
+    p.cache.free()
+    text.free()
+
+test "missing keys keep defaults, unknown keys are passed over"
+    let text = "{{\"hp\": 5, \"extra\": {{\"deep\": [1, {{\"x\": null}, \"s\"]}, \"pet\": \"cat\", \"more\": -1.5e3}"
+    var p = from_json[Player](text) or panic("not read")
+    assert(p.hp == 5 and p.name == "" and (p.lives ?? 0) == 3 and (p.pet ?? "") == "cat")
+    free_json(&p)
+
+test "escapes decode, and plain strings view the text"
+    let text = "[\"plain\", \"a\\n\\u00e9\\ud83d\\ude00\\\"\\/\", \"\\ud800x\"]"
+    var json = JsonReader(text: text)
+    var words: [..]str
+    json.read_into(&words) or panic("not read")
+    assert(words.len == 3 and words[0] == "plain" and words[0].ptr == text.ptr + 2)
+    assert(words[1] == "a\né😀\"/")
+    assert(words[2] == "�x")
+    words.free()
+    json.free()
+
+test "integers must fit their type"
+    assert((from_json[u8]("255") ?? 0) == 255)
+    assert(from_json[u8]("256") == null)
+    assert(from_json[u8]("-1") == null)
+    assert((from_json[i8]("-128") ?? 0) == -128)
+    assert(from_json[i8]("128") == null)
+    assert((from_json[i64]("-9223372036854775808") ?? 0) == -9223372036854775807 - 1)
+    assert(from_json[i64]("9223372036854775808") == null)
+    assert((from_json[u64]("18446744073709551615") ?? 0) == 18446744073709551615)
+    assert(from_json[u64]("18446744073709551616") == null)
+    assert(from_json[int]("1.5") == null)
+    assert(from_json[int]("01") == null)
+
+test "floats"
+    assert((from_json[f64]("-1.5e3") ?? 0.0) == -1500.0)
+    let tenth: f32 = 0.1
+    assert((from_json[f32]("0.1") ?? 0.0) == tenth)
+    assert(from_json[f64]("1.") == null)
+    assert(from_json[f64](".5") == null)
+    assert(from_json[f64]("1e") == null)
+    let inf = 1e300 * 1e300
+    assert(same_text(to_json(inf), "null"))
+
+test "a read refuses malformed text and other shapes"
+    let bad = ["", "{{", "{{\"hp\": }", "{{\"hp\" 1}", "{{\"hp\": 1,}", "{{\"hp\": 1 \"x\": 2}", "[1, 2",
+        "{{\"class\": \"Rogue\"}", "{{\"hp\": \"5\"}", "{{\"alive\": 1}", "{{\"pair\": [1, 2, 3]}",
+        "{{\"name\": \"a\nb\"}", "{{\"name\": \"\\q\"}", "{{\"name\": \"\\u12\"}", "{{} x", "nul", "{{\"tags\": [\"a\", 1]}"]
+    for text in bad
+        var json = JsonReader(text: text)
+        let p = json.read[Player]()
+        assert(p == null)
+        assert(json.error.len > 0)
+        json.free()
+
+test "the error says what was wrong and where"
+    var json = JsonReader(text: "{{\"hp\": true}")
+    let p = json.read[Player]()
+    assert(p == null and json.error == "expected a number" and json.error_at == 7)
+
+test "nesting deeper than the limit is refused, not followed"
+    var deep: [..]u8
+    deep += "{{\"z\": "
+    for i in 0..10000
+        deep += "["
+    var json = JsonReader(text: str(deep))
+    assert(json.read[Point]() == null and json.error == "the value nests too deep")
+    deep.free()
+
+test "an optional reads null as none"
+    var p = from_json[Player]("{{\"pet\": null, \"lives\": null}") or panic("not read")
+    assert(p.pet == null and p.lives == null)
+
+struct Tree
+    kids: [..]Tree
+
+test "a type that holds itself stops at the depth limit too"
+    var deep: [..]u8
+    for i in 0..5000
+        deep += "{{\"kids\": ["
+    var json = JsonReader(text: str(deep))
+    assert(json.read[Tree]() == null and json.error == "the value nests too deep")
+    deep.free()
+    var tree = from_json[Tree]("{{\"kids\": [{{\"kids\": []}, {{\"kids\": [{{\"kids\": []}]}]}") or panic("not read")
+    assert(tree.kids.len == 2 and tree.kids[1].kids.len == 1)
+    free_json(&tree)
+    assert(tree.kids.len == 0)

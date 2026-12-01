@@ -1,0 +1,219 @@
+# A reader of JSON of any shape into a tree of Json nodes in the arena, which fails the compile on
+# bad input: snailc bind reads clang's -ast-dump=json output with it (compiler/src/tools/bind.snail).
+# The input may hold several top-level values in sequence; each value() call reads one. Numbers and
+# strings without escapes are views into the input. base/json reads and writes JSON as Snail values.
+
+use base/mem
+use base/text
+use base/error
+
+enum JsonKind
+    JNull
+    JBool
+    JNumber
+    JString
+    JArray
+    JObject
+
+struct Json
+    kind: JsonKind
+    text: str           # string contents, number as written, or "true"/"false"
+    keys: *str          # object keys
+    values: **Json      # object values or array items
+    count: i64
+
+    fn get(key: str) -> *Json
+        if kind != JObject: return null
+        for i in 0..count
+            if keys[i] == key: return values[i]
+        return null
+
+    # The string value of member key, or null_text() when the member is missing or not a string.
+    fn text_of(key: str) -> str
+        let v = get(key)
+        if v == null or v.kind != JString: return null_text()
+        return v.text
+
+    fn is_true(key: str) -> bool
+        let v = get(key)
+        return v != null and v.kind == JBool and v.text == "true"
+
+    fn item(i: i64) -> *Json
+        return values[i]
+
+struct JsonTreeReader
+    text: str
+    at: i64
+
+    fn white()
+        while at < text.len and (text[at] == ' ' or text[at] == '\n' or text[at] == '\r' or text[at] == '\t')
+            at += 1
+
+    # Skips whitespace and reports whether any input remains.
+    fn more() -> bool
+        white()
+        return at < text.len
+
+    fn bad(what: str)
+        fail(Pos(file_id("json"), 0, 0), cat3("bad JSON: ", what, cat2(" at byte ", int_text(at))))
+
+    fn value() -> *Json
+        white()
+        if at >= text.len: bad("the text ends")
+        let j = take(sizeof(Json)) as *Json
+        let c = text[at]
+        if c == '{'
+            j.kind = JObject
+            at += 1
+            # Enclosing objects share the key and value stacks. A nested object starts after the
+            # outer key is pushed but before its value is, so each stack needs its own mark.
+            let mark = json_keys.len
+            let value_mark = json_values.len
+            white()
+            if at < text.len and text[at] == '}'
+                at += 1
+                return j
+            loop
+                white()
+                if at >= text.len or text[at] != '"': bad("expected a key")
+                json_keys.push(string())
+                white()
+                if at >= text.len or text[at] != ':': bad("expected ':'")
+                at += 1
+                json_values.push(value())
+                white()
+                if at < text.len and text[at] == ','
+                    at += 1
+                    continue
+                if at < text.len and text[at] == '}'
+                    at += 1
+                    break
+                bad("expected ',' or '}'")
+            j.count = json_keys.len - mark
+            j.keys = take(j.count * sizeof(str) + 8) as *str
+            j.values = take(j.count * sizeof(*Json) + 8) as **Json
+            for i in 0..j.count
+                j.keys[i] = json_keys[mark + i]
+                j.values[i] = json_values[value_mark + i]
+            json_keys.resize(mark)
+            json_values.resize(value_mark)
+            return j
+        if c == '['
+            j.kind = JArray
+            at += 1
+            let mark = json_values.len
+            white()
+            if at < text.len and text[at] == ']'
+                at += 1
+                return j
+            loop
+                json_values.push(value())
+                white()
+                if at < text.len and text[at] == ','
+                    at += 1
+                    continue
+                if at < text.len and text[at] == ']'
+                    at += 1
+                    break
+                bad("expected ',' or ']'")
+            j.count = json_values.len - mark
+            j.values = take(j.count * sizeof(*Json) + 8) as **Json
+            for i in 0..j.count
+                j.values[i] = json_values[mark + i]
+            json_values.resize(mark)
+            return j
+        if c == '"'
+            j.kind = JString
+            j.text = string()
+            return j
+        let start = at
+        while at < text.len and text[at] != ',' and text[at] != '}' and text[at] != ']' and text[at] != ' ' and text[at] != '\n' and text[at] != '\r' and text[at] != '\t'
+            at += 1
+        let word = text[start..at]
+        if word == "null": j.kind = JNull
+        elif word == "true" or word == "false": j.kind = JBool
+        elif word.len > 0: j.kind = JNumber
+        else: bad("expected a value")
+        j.text = word
+        return j
+
+    # Reads the string literal whose opening quote is at the current position. Returns a view into
+    # the input when the literal has no escapes, else a decoded copy in the arena.
+    fn string() -> str
+        at += 1
+        let start = at
+        while at < text.len and text[at] != '"' and text[at] != '\\'
+            at += 1
+        if at < text.len and text[at] == '"'
+            at += 1
+            return text[start..at - 1]
+        var b: Text
+        b.add(text[start..at])
+        loop
+            if at >= text.len: bad("a string does not end")
+            let c = text[at]
+            if c == '"'
+                at += 1
+                break
+            if c != '\\'
+                b.ch(c)
+                at += 1
+                continue
+            at += 1
+            if at >= text.len: bad("a string does not end")
+            let e = text[at]
+            at += 1
+            if e == 'n': b.ch('\n')
+            elif e == 't': b.ch('\t')
+            elif e == 'r': b.ch('\r')
+            elif e == 'b': b.ch(8)
+            elif e == 'f': b.ch(12)
+            elif e == 'u'
+                var code = hex4()
+                # A high surrogate followed by another \u escape is combined with it as a pair.
+                if code >= 0xD800 and code < 0xDC00 and at + 1 < text.len and text[at] == '\\' and text[at + 1] == 'u'
+                    at += 2
+                    let low = hex4()
+                    code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                utf8(&b, code)
+            else: b.ch(e)
+        let r = b.done()
+        b.free_all()
+        return r
+
+    fn hex4() -> int
+        var v = 0
+        for k in 0..4
+            if at >= text.len: bad("a \\u escape is cut short")
+            let c = text[at]
+            at += 1
+            var d = 0
+            if c >= '0' and c <= '9': d = c - '0'
+            elif c >= 'a' and c <= 'f': d = c - 'a' + 10
+            elif c >= 'A' and c <= 'F': d = c - 'A' + 10
+            else: bad("a \\u escape is not hex")
+            v = v * 16 + d
+        return v
+
+# Appends code point code to b as UTF-8.
+fn utf8(b: *Text, code: int)
+    if code < 0x80
+        b.ch(code as u8)
+    elif code < 0x800
+        b.ch((0xC0 | (code >> 6)) as u8)
+        b.ch((0x80 | (code & 0x3F)) as u8)
+    elif code < 0x10000
+        b.ch((0xE0 | (code >> 12)) as u8)
+        b.ch((0x80 | ((code >> 6) & 0x3F)) as u8)
+        b.ch((0x80 | (code & 0x3F)) as u8)
+    else
+        b.ch((0xF0 | (code >> 18)) as u8)
+        b.ch((0x80 | ((code >> 12) & 0x3F)) as u8)
+        b.ch((0x80 | ((code >> 6) & 0x3F)) as u8)
+        b.ch((0x80 | (code & 0x3F)) as u8)
+
+# Stacks of the keys and values read so far for every object and array still open. Each value()
+# copies its own range into the arena when it closes and truncates the stacks back to its marks.
+var json_keys: [..]str
+var json_values: [..]*Json
+
