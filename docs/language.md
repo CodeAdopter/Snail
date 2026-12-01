@@ -951,6 +951,7 @@ build.
 | `@keep` | globals, structs | a running hot build's reset leaves the global, or every value of the struct a global or `main`'s variable holds, as it is, such as a library's open window (see [hot.md](hot.md)) |
 | `@on_panic` | functions | runs once when the program panics, fails an assert or crashes, after the message and before it ends: the program's last words, such as saving the game or flushing a log; a free function taking and giving nothing, one per program. A panic inside it ends the program at once (see [tooling.md](tooling.md#crash-reports)) |
 | `@on_reset` | functions | a running hot build's reset calls it first, to close what the program opened, such as a file or a database; a free function taking and giving nothing (see [hot.md](hot.md)) |
+| `@when(cond)` | functions | a call runs, and its arguments are evaluated, only while `cond` holds, so `log_debug("{state}")` costs one test while debug lines are off; the function gives nothing, and `cond` reads globals and constants, not parameters |
 
 Any other attribute name is an error, so a misspelled one does not go unnoticed, except on a
 struct's field, where any other attribute is a tag for `fields(T)` to read (see
