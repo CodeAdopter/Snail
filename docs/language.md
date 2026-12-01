@@ -241,7 +241,8 @@ type Celsius = i32
   so it is a constant, a plain string or a literal of them.
 - `[]T` is a slice (pointer and length).
 - `[..]T` is a list that grows as items are pushed. A zeroed list is empty, so lists need no setup
-  as locals or fields. Methods: `push(v)`, `pop()`, `add()` (a pointer to a new zeroed item),
+  as locals or fields, and `[]` is an empty list wherever one is wanted, as in
+  `list_dir(path) or []`. Methods: `push(v)`, `pop()`, `add()` (a pointer to a new zeroed item),
   `remove(i)` (preserves order, returns the item), `swap_remove(i)` (moves the last item into
   `i`'s place and returns the removed one: constant time, but the order changes), `retain(keep)`
   (keeps, in order, the items for which `keep` is true, as in `enemies.retain(|e| e.hp > 0)`, in

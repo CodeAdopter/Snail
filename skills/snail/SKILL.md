@@ -197,7 +197,8 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   `swap_remove(i)` (constant time), `retain(keep)`, `resize(n)`, `reserve(n)`, `clear()`,
   `free()`, `sort()`, `sort(|a, b| a.score > b.score)` (true when `a` goes first), `len`. There
   is no `insert`: for a queue, push and keep a head index, or `remove(0)`. A list passes where a
-  slice is expected. Copying a list copies its handle, not its items.
+  slice is expected. Copying a list copies its handle, not its items. `[]` is an empty list where
+  one is wanted: `list_dir(path) or []`.
 - **Structs.** Literals by position or name, `..base` copies the rest: `Style(width: 3, ..base)`.
   `a == b` compares fields when the struct declares no `==` (not through list or array fields).
   `union`, `packed Cell: u16` (bit fields: `x: u8 : 6`), `type Port = u16` and
