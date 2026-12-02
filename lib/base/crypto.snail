@@ -1,7 +1,7 @@
-# The pieces tokens, signed cookies and stored passwords need: secure random bytes, HMAC-SHA256, a
+# What tokens, signed cookies and stored passwords need: secure random bytes, HMAC-SHA256, a
 # comparison that takes the same time whatever the bytes, PBKDF2 password hashes, and base64 and
-# hex text. SHA-256 itself is base/sha256. There are no ciphers here: encryption and TLS belong to
-# the system's own libraries, which have been checked far longer than new code could be.
+# hex text. SHA-256 itself is in base/sha256. There are no ciphers here. Encryption and TLS belong
+# to the system's own libraries, which have been reviewed far longer than new code could be.
 #
 #     let key = random_key()                            # 32 bytes from the system's generator
 #     let tag = hmac_sha256(str(key), "user=7")         # sign
@@ -11,34 +11,36 @@
 #     let stored = hash_password("hunter2")             # pbkdf2-sha256$600000$salt$hash
 #     check_password("hunter2", str(stored))            # true
 #
-# Inputs are str, which holds any bytes; str(bytes) reads a [N]u8, []u8 or [..]u8 as one. The text
-# functions give a new [..]u8 that the program frees, and their write_ forms append to a list.
+# Inputs are str, which holds any bytes. `str(bytes)` reads a `[N]u8`, `[]u8` or `[..]u8` as one.
+# The text functions return a new `[..]u8` that the caller frees, and their `write_` forms append
+# to a list instead.
 
 use base/sha256
 
 extern include "sys.h"
 extern fn snc_random(buffer: *u8, len: i64) -> int
 
-# Fills out with bytes from the system's cryptographically secure generator (RtlGenRandom on
-# Windows, getrandom on Linux). The generator does not fail in practice; if it does, nothing safe
-# can go on, so the program panics.
+# Fills `out` with bytes from the system's cryptographically secure generator: `RtlGenRandom` on
+# Windows, `getrandom` on Linux. The generator does not fail in practice. If it does, nothing can
+# safely continue, so the program panics.
 fn random_bytes(out: []u8)
     if out.len > 0 and snc_random(out.ptr, out.len) == 0
         panic("the system's secure random generator failed")
 
+# Returns a secure random 64-bit number.
 fn random_u64() -> u64
     var x: u64 = 0
     random_bytes((&x as *u8)[0..8])
     return x
 
-# 32 secure random bytes: a key for hmac_sha256, or a secret of any kind.
+# Returns 32 secure random bytes: a key for `hmac_sha256`, or a secret of any kind.
 fn random_key() -> [32]u8
     var key: [32]u8
     random_bytes(key)
     return key
 
-# bytes secure random bytes as URL-safe base64 text, for session ids and one-time tokens. 32 bytes
-# give 43 characters.
+# Returns `bytes` secure random bytes as URL-safe base64 text, for session ids and one-time tokens.
+# 32 bytes give 43 characters.
 fn random_token(bytes: int = 32) -> [..]u8
     var raw: [..]u8
     raw.resize(bytes)
@@ -47,9 +49,9 @@ fn random_token(bytes: int = 32) -> [..]u8
     raw.free()
     return token
 
-# Whether a and b hold the same bytes, taking the same time wherever they differ, so comparing a
-# secret, such as a tag a client sent, tells nothing about how much of it was right. Only the
-# lengths are compared early.
+# Returns true if `a` and `b` hold the same bytes. It takes the same time wherever they differ, so
+# comparing a secret, such as a tag a client sent, reveals nothing about how much of it was right.
+# Only a difference in length returns early.
 fn fixed_time_equals(a: str, b: str) -> bool
     if a.len != b.len: return false
     var diff: u8 = 0
@@ -57,18 +59,20 @@ fn fixed_time_equals(a: str, b: str) -> bool
         diff |= a[i] ^ b[i]
     return diff == 0
 
-# HMAC-SHA256 (RFC 2104): a tag of message under key that only a holder of the key can make.
+# Returns the HMAC-SHA256 tag (RFC 2104) of `message` under `key`, which only a holder of the key
+# can make.
 fn hmac_sha256(key: str, message: str) -> [32]u8
     var h: Hmac
     h.start(key)
     h.update(message)
     return h.digest()
 
-# HMAC-SHA256 taken in pieces: start, then update with each piece, then digest.
+# HMAC-SHA256 computed in pieces: call `start`, then `update` with each piece, then `digest`.
 struct Hmac
     inner: Sha256
     outer: Sha256
 
+    # Starts a new tag under `key`.
     fn start(key: str)
         # A key longer than a block is hashed first; a shorter one is padded with zeros.
         var block: [64]u8
@@ -90,17 +94,19 @@ struct Hmac
         outer.start()
         outer.update(str(pad))
 
+    # Adds `data` to the message.
     fn update(data: str)
         inner.update(data)
 
-    # The tag of everything given to update. It ends the HMAC; start it again for another.
+    # Returns the tag of everything given to `update`. This ends the HMAC; call `start` again for
+    # another.
     fn digest() -> [32]u8
         let d = inner.digest()
         outer.update(str(d))
         return outer.digest()
 
-# PBKDF2 with HMAC-SHA256 (RFC 8018): fills out with a key derived from password and salt by
-# iterations rounds, which make each guess at the password that much slower to try.
+# Fills `out` with a key derived from `password` and `salt` by PBKDF2 with HMAC-SHA256 (RFC 8018).
+# The `iterations` rounds make each guess at the password that much slower to try.
 fn pbkdf2_sha256(password: str, salt: str, iterations: int, out: []u8)
     var keyed: Hmac
     keyed.start(password)
@@ -126,12 +132,12 @@ fn pbkdf2_sha256(password: str, salt: str, iterations: int, out: []u8)
         done += n
         index += 1
 
-# The rounds hash_password uses by default: OWASP's 2023 advice for PBKDF2-HMAC-SHA256.
+# The rounds `hash_password` uses by default: OWASP's 2023 advice for PBKDF2-HMAC-SHA256.
 const PasswordRounds = 600000
 
-# A salted hash of password to store in place of it: pbkdf2-sha256$<rounds>$<salt>$<hash>, the salt
-# 16 random bytes and the hash 32, both in URL-safe base64. Check a password against it with
-# check_password.
+# Returns a salted hash of `password` to store in its place: `pbkdf2-sha256$<rounds>$<salt>$<hash>`,
+# with a 16-byte random salt and a 32-byte hash, both in URL-safe base64. Check a password against
+# it with `check_password`.
 fn hash_password(password: str, rounds: int = PasswordRounds) -> [..]u8
     var salt: [16]u8
     random_bytes(salt)
@@ -144,8 +150,8 @@ fn hash_password(password: str, rounds: int = PasswordRounds) -> [..]u8
     write_base64(&out, str(hash), true)
     return out
 
-# Whether password is the one hash_password made stored from, compared in fixed time. False for
-# stored text of any other form.
+# Returns true if `password` is the one `hash_password` made `stored` from, compared in fixed time.
+# Returns false for stored text of any other form.
 fn check_password(password: str, stored: str) -> bool
     let prefix = "pbkdf2-sha256$"
     if stored.len < prefix.len or stored[0..prefix.len] != prefix: return false
@@ -173,12 +179,13 @@ fn check_password(password: str, stored: str) -> bool
     pbkdf2_sha256(password, str(salt), rounds, got[0..want.len])
     return fixed_time_equals(str(got[0..want.len]), str(want))
 
-# data as lowercase hex, two digits a byte.
+# Returns `data` as lowercase hex, two digits a byte.
 fn to_hex(data: str) -> [..]u8
     var out: [..]u8
     write_hex(&out, data)
     return out
 
+# Appends `data` to `out` as lowercase hex.
 fn write_hex(out: *[..]u8, data: str)
     let digits = "0123456789abcdef"
     out.reserve(out.len + data.len * 2)
@@ -186,8 +193,8 @@ fn write_hex(out: *[..]u8, data: str)
         out.push(digits[c >> 4])
         out.push(digits[c & 15])
 
-# The bytes hex text holds, in either case; none when it has an odd length or a character that is
-# not a hex digit.
+# Returns the bytes the hex `text` holds, in either case. Returns none if the text has an odd
+# length or a character that is not a hex digit.
 fn from_hex(text: str) -> [..]u8?
     if text.len % 2 != 0: return null
     var out: [..]u8
@@ -203,18 +210,21 @@ fn from_hex(text: str) -> [..]u8?
         i += 2
     return out
 
-# data as base64 (RFC 4648) with + and / and = padding, as MIME and data: URLs write it.
+# Returns `data` as base64 (RFC 4648) with + and / and = padding, as MIME and data: URLs write it.
 fn to_base64(data: str) -> [..]u8
     var out: [..]u8
     write_base64(&out, data, false)
     return out
 
-# data as URL-safe base64, with - and _ and no padding, as tokens, cookies and JWTs write it.
+# Returns `data` as URL-safe base64, with - and _ and no padding, as tokens, cookies and JWTs write
+# it.
 fn to_base64_url(data: str) -> [..]u8
     var out: [..]u8
     write_base64(&out, data, true)
     return out
 
+# Appends `data` to `out` as base64: URL-safe without padding if `url` is true, else standard with
+# padding.
 fn write_base64(out: *[..]u8, data: str, url: bool)
     let digits = url ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
     out.reserve(out.len + (data.len + 2) / 3 * 4)
@@ -236,9 +246,9 @@ fn write_base64(out: *[..]u8, data: str, url: bool)
         if left == 1: out.push('=')
         out.push('=')
 
-# The bytes base64 text holds, in either alphabet, with or without padding; none for any other
-# text, including text whose last character has bits set that no byte holds, so each value has
-# one text.
+# Returns the bytes the base64 `text` holds, in either alphabet, with or without padding. Returns
+# none for any other text, including text whose last character sets bits that no byte holds, so
+# each value has exactly one text.
 fn from_base64(text: str) -> [..]u8?
     var end = text.len
     if end > 0 and text[end - 1] == '='
@@ -276,12 +286,14 @@ fn from_base64(text: str) -> [..]u8?
         out.push((n >> 2) as u8)
     return out
 
+# Returns the value of the hex digit `c`, or -1 if it is not one.
 private fn hex_value(c: u8) -> int
     if c >= '0' and c <= '9': return (c - '0') as int
     if c >= 'a' and c <= 'f': return (c - 'a') as int + 10
     if c >= 'A' and c <= 'F': return (c - 'A') as int + 10
     return -1
 
+# Returns the value of the base64 digit `c` in either alphabet, or -1 if it is not one.
 private fn base64_value(c: u8) -> int
     if c >= 'A' and c <= 'Z': return (c - 'A') as int
     if c >= 'a' and c <= 'z': return (c - 'a') as int + 26
