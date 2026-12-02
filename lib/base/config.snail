@@ -1,5 +1,6 @@
-# Config files read straight into a struct through fields(T): TOML (base/toml), each key a field,
-# each [table] a struct field, each [[table]] a list of structs.
+# Reads TOML config files straight into a struct, using `fields(T)` to match keys to fields. Each
+# key fills a field, each `[table]` fills a struct field, and each `[[table]]` fills a list of
+# structs.
 #
 #     struct Config
 #         name: str
@@ -8,22 +9,25 @@
 #         server: Server              # [server]
 #         routes: [..]Route           # [[routes]]
 #
-#     let config = read_config[Config]("app.toml") or exit(2)    # says app.toml:3: what is wrong
+#     let config = read_config[Config]("app.toml") or exit(2)    # prints app.toml:3: what is wrong
 #
-# A key no field has is an error, as it is most often a typo, and so is a value of another kind; a
-# field the file leaves out keeps its default. Keys match field names with - for _, and
-# @toml("name") names a field's key; @skip leaves a field out. An integer must fit its field, an
-# enum is a member's name in any case, and a T? is none when its key is missing. Strings view the
-# reader's memory: read_config and from_toml keep it for the rest of the run, and a ConfigReader
-# frees it with free, which a program reading a config more than once calls.
+# - A key with no matching field is an error, since it is usually a typo. So is a value of the
+#   wrong kind. A field the file leaves out keeps its default.
+# - Keys match field names with `-` read as `_`. `@toml("name")` sets a field's key, and `@skip`
+#   leaves a field out.
+# - An integer must fit its field. An enum value is a member's name, in any case. A `T?` field is
+#   none when its key is missing.
+# - Strings point into the reader's memory. `read_config` and `from_toml` never free it, so it
+#   lasts for the rest of the run. A program that reads configs more than once should use a
+#   `ConfigReader` and call its `free`.
 
 use base/mem
 use base/text
 use base/sys
 use base/toml
 
-# The T the TOML file at path holds, or none, after writing path:line: what is wrong to standard
-# error.
+# Reads the TOML file at `path` into a `T`. On failure, prints the problem to standard error, as
+# `path:line: problem` for bad TOML, and returns none.
 fn read_config[T](path: str) -> T?
     let data = read_file(path)
     if data == null
@@ -34,22 +38,24 @@ fn read_config[T](path: str) -> T?
     if r == null: write_stderr("{path}:{c.error_line}: {c.error}\n")
     return r
 
-# The T TOML text holds, or none when it is not TOML of that shape.
+# Parses `text` as TOML into a `T`. Returns none if the text is not valid TOML or its keys do not
+# match `T`'s fields.
 fn from_toml[T](text: str) -> T?
     var c: ConfigReader
     return c.read[T](text)
 
-# Reads TOML into a struct. After a read that gives none, error says what was wrong and error_line
-# on which line.
+# Reads TOML text into a struct. After a read returns none, `error` says what was wrong and
+# `error_line` gives its line.
 struct ConfigReader
     error: str
     error_line: int
     toml: TomlReader
 
-    # Frees what the reads made, the text of the values' strings among it.
+    # Frees everything the reads allocated, including the text of string values.
     fn free()
         toml.free()
 
+    # Parses `text` as TOML into a `T`. Returns none and sets `error` if it fails.
     fn read[T](text: str) -> T?
         toml.text = text
         let root = toml.read()
@@ -61,6 +67,8 @@ struct ConfigReader
         if not value(root, &x, ""): return null
         return x
 
+    # Converts the TOML value `v` to a `T` and stores it in `*p`. `key` is the value's dotted name,
+    # used in errors. Returns false and sets `error` if the value does not fit `T`.
     fn value[T](v: *TomlValue, p: *T, key: str) -> bool
         if T is bool
             if v.kind != TomlBool: return wrong(v, key, "true or false")
@@ -133,6 +141,7 @@ struct ConfigReader
         p.push(u)
         return true
 
+    # Fills the fixed-size array `items` from a TOML array. Fails if the TOML array is longer.
     fn slots[U](v: *TomlValue, items: []U, key: str) -> bool
         if v.values.len > items.len
             return failed(v, cat(["'", key, "' holds at most ", int_text(items.len), " items"]))
@@ -140,19 +149,21 @@ struct ConfigReader
             value(v.values[i], &items[i], key) or return false
         return true
 
+    # Fails with "'key' needs `what`", such as "'port' needs a whole number".
     fn wrong(v: *TomlValue, key: str, what: str) -> bool
         return failed(v, cat3(named(key), " needs ", what))
 
+    # Records the error `what` at the line of `v`, and returns false.
     fn failed(v: *TomlValue, what: str) -> bool
         error = what
         error_line = v.line
         return false
 
-# A key in an error: 'server.port', or the file itself for the root.
+# Returns how an error names `key`: `'server.port'`, or "the file" for the root table.
 fn named(key: str) -> str
     return key.len > 0 ? cat3("'", key, "'") : "the file"
 
-# Whether a TOML key names the field: they compare with - and _ as one.
+# Returns true if the TOML `key` names `field`, treating `-` and `_` as the same.
 fn config_key(key: str, field: str) -> bool
     if key.len != field.len: return false
     for i in 0..key.len
