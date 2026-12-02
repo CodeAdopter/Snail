@@ -1,17 +1,17 @@
-# TOML (toml.io, version 1.0) read into a tree of TomlValue nodes, each with the line it is written
-# on, for config files and for snailc's own snail.toml (compiler/src/driver/project.snail).
-# base/config reads TOML straight into a struct.
+# Reads TOML (toml.io, version 1.0) into a tree of `TomlValue` nodes, each with the line it is
+# written on. It serves config files and snailc's own snail.toml
+# (compiler/src/driver/project.snail). To read TOML straight into a struct, use base/config.
 #
 #     var toml = TomlReader(text: str(read_file("app.toml") or []))
 #     let root = toml.read() or return fail_with("app.toml:{toml.error_line}: {toml.error}")
 #     let port = root.get("server").get("port")       # null where a key is missing
 #
-# Everything TOML holds is read: bare, quoted and dotted keys; [tables] and [[arrays of tables]];
+# The reader handles all of TOML: bare, quoted and dotted keys; [tables] and [[arrays of tables]];
 # basic, literal and multi-line strings with their escapes; integers in decimal, hex, octal and
-# binary, with _ between digits; floats, inf and nan; booleans; arrays over several lines; inline
-# tables. Dates and times are kept as their text (TomlDate). A key or table given twice is an
-# error, as TOML says. The reader holds the tree and its text until free, and keys view the text
-# read.
+# binary, with _ between digits; floats, inf and nan; booleans; arrays over several lines; and
+# inline tables. Dates and times are kept as their text (`TomlDate`). A key or table given twice is
+# an error, as TOML requires. The reader owns the tree and its text until `free`, and keys point
+# into the text read.
 
 use base/mem
 use base/text
@@ -25,6 +25,7 @@ enum TomlKind: u8
     TomlBool
     TomlDate
 
+# One TOML value: a table, an array, a string, a number, a bool or a date.
 struct TomlValue
     kind: TomlKind
     text: str               # a string's text; a number, bool or date as written
@@ -36,23 +37,26 @@ struct TomlValue
     tables: bool            # an array made by [[name]] headers
     header: bool            # a table a [name] header opened
 
-    # A table's value for key, or null when it has none or is not a table.
+    # Returns the table's value for `key`, or null if it has none or is not a table.
     fn get(key: str) -> *TomlValue
         if kind != TomlTable: return null
         for i in 0..keys.len
             if keys[i] == key: return values[i]
         return null
 
+    # Returns the number of a table's values or an array's items.
     fn len() -> i64
         return values.len
 
+    # Returns an array's item `i`, or a table's value `i`.
     fn item(i: i64) -> *TomlValue
         return values[i]
 
 # How deep arrays and inline tables may nest.
 const TomlMaxDepth = 256
 
-# Reads TOML text. After a read that gives null, error says what was wrong and error_line where.
+# Reads TOML text. After a read returns null, `error` says what was wrong and `error_line` gives its
+# line.
 struct TomlReader
     text: str
     at: i64
@@ -74,6 +78,7 @@ struct TomlReader
             texts[i].free()
         texts.free()
 
+    # Allocates a value of `kind` written on `at_line`, and keeps it for `free`.
     fn node(kind: TomlKind, at_line: int) -> *TomlValue
         let v = alloc[TomlValue](1)
         v.kind = kind
@@ -81,7 +86,7 @@ struct TomlReader
         nodes.push(v)
         return v
 
-    # The root table, or null when the text is not TOML.
+    # Reads `text` and returns the root table, or null if the text is not TOML.
     fn read() -> *TomlValue
         at = 0
         line = 1
@@ -102,7 +107,8 @@ struct TomlReader
                 return null
             if not line_end(): return null
 
-    # [a.b] or [[a.b]], its brackets passed: the table the lines after it set.
+    # Reads a [a.b] or [[a.b]] header after its opening brackets, and returns the table that the
+    # lines after it fill.
     fn header(root: *TomlValue, many: bool) -> *TomlValue
         var t = root
         loop
@@ -143,7 +149,8 @@ struct TomlReader
             t.values.push(made)
             return made
 
-    # The table key names in t, made when it has none; the last table of an array of tables.
+    # Returns the table named `key` in `t`, making it if `t` has none. For an array of tables,
+    # returns its last table.
     fn child_table(t: *TomlValue, key: str, inline: bool) -> *TomlValue
         let found = t.get(key)
         if found == null
@@ -156,7 +163,7 @@ struct TomlReader
             return found.values[found.values.len - 1]
         return failed_null(cat3("'", key, "' is a value already, not a table"))
 
-    # key = value, or a.b.c = value, into table.
+    # Reads `key = value`, or `a.b.c = value`, into `table`.
     fn key_value(table: *TomlValue) -> bool
         var t = table
         loop
@@ -177,7 +184,7 @@ struct TomlReader
             t.values.push(v)
             return true
 
-    # A bare key (letters, digits, - and _) or a quoted one.
+    # Reads a bare key (letters, digits, - and _) or a quoted one.
     fn key() -> str?
         if at < text.len and (text[at] == '"' or text[at] == '\'')
             let v = string_value() or return null
@@ -188,6 +195,7 @@ struct TomlReader
         if at == start: return null
         return text[start..at]
 
+    # Reads one value: a string, array, inline table, bool, number or date.
     fn value() -> *TomlValue
         if at >= text.len
             failed("expected a value")
@@ -203,6 +211,7 @@ struct TomlReader
             return v
         return number_or_date()
 
+    # Reads an array that starts at the current position.
     fn array_value() -> *TomlValue
         let v = node(TomlArray, line)
         at += 1
@@ -229,6 +238,7 @@ struct TomlReader
             failed("expected , or ] in the array")
             return null
 
+    # Reads an inline table that starts at the current position.
     fn inline_table() -> *TomlValue
         let v = node(TomlTable, line)
         at += 1
@@ -255,7 +265,7 @@ struct TomlReader
             failed("expected , or } in the inline table")
             return null
 
-    # A basic "..." or literal '...' string, or their multi-line """ and ''' forms.
+    # Reads a basic "..." or literal '...' string, or their multi-line """ and ''' forms.
     fn string_value() -> *TomlValue
         let v = node(TomlString, line)
         let quote = text[at]
@@ -308,7 +318,7 @@ struct TomlReader
         v.text = str(texts[texts.len - 1])
         return v
 
-    # The escape after a backslash in a basic string, into b.
+    # Reads the escape after a backslash in a basic string, and appends what it stands for to `b`.
     fn escape(b: *[..]u8, multi: bool) -> bool
         if at >= text.len: return failed("the string does not end")
         let e = text[at]
@@ -345,8 +355,8 @@ struct TomlReader
             return failed("unknown escape in a string")
         return true
 
-    # An integer, float, or date or time, as one word: digits, letters, _, +, -, ., :, and the space
-    # between a date and its time.
+    # Reads an integer, float, date or time as one word: digits, letters, _, +, -, ., :, and the
+    # space between a date and its time.
     fn number_or_date() -> *TomlValue
         let start = at
         while at < text.len and (is_ascii_letter(text[at]) or is_digit(text[at]) or text[at] == '_' or text[at] == '+' or
@@ -365,6 +375,7 @@ struct TomlReader
             return v
         return number(word)
 
+    # Parses `word` as an integer or float, in decimal, hex, octal or binary.
     fn number(word: str) -> *TomlValue
         var w = word
         var negative = false
@@ -443,7 +454,8 @@ struct TomlReader
         v.float = v.integer as f64
         return v
 
-    # After a value or header: spaces, then a comment or the line's end.
+    # Skips the spaces, comment and line break after a value or header. Fails if anything else
+    # comes first.
     fn line_end() -> bool
         skip_space()
         if at < text.len and text[at] == '#': skip_comment()
@@ -455,7 +467,7 @@ struct TomlReader
             return true
         return failed("expected the line to end here")
 
-    # Spaces, tabs, line breaks and comments.
+    # Skips spaces, tabs, line breaks and comments.
     fn skip_blank()
         loop
             skip_space()
@@ -467,14 +479,17 @@ struct TomlReader
             elif text[at] == '\r': at += 1
             else: return
 
+    # Skips spaces and tabs.
     fn skip_space()
         while at < text.len and (text[at] == ' ' or text[at] == '\t')
             at += 1
 
+    # Skips a comment, up to its line break.
     fn skip_comment()
         while at < text.len and text[at] != '\n'
             at += 1
 
+    # Reads the keyword `w` and returns true if it comes next as a whole word.
     fn word(w: str) -> bool
         let end = at + w.len
         if end > text.len or text[at..end] != w: return false
@@ -482,22 +497,24 @@ struct TomlReader
         at = end
         return true
 
+    # Records `what` as the error, unless an earlier error is recorded, and returns false.
     fn failed(what: str) -> bool
         if error.len == 0
             error = what
             error_line = line
         return false
 
+    # Like `failed`, but returns null.
     fn failed_null(what: str) -> *TomlValue
         failed(what)
         return null
 
-# Whether text starts as a date, YYYY-MM-DD.
+# Returns true if `text` starts with a date, YYYY-MM-DD.
 fn is_date(text: str) -> bool
     return (text.len >= 10 and is_digit(text[0]) and is_digit(text[1]) and is_digit(text[2]) and is_digit(text[3]) and
         text[4] == '-' and is_digit(text[5]) and is_digit(text[6]) and text[7] == '-' and is_digit(text[8]) and is_digit(text[9]))
 
-# Whether text is a decimal float: digits, then a fraction, an exponent or both.
+# Returns true if `text` is a decimal float: digits, then a fraction, an exponent or both.
 fn float_text(text: str) -> bool
     var at: i64 = 0
     var digits = 0
@@ -520,7 +537,7 @@ fn float_text(text: str) -> bool
         if at == start: return false
     return at == text.len
 
-# Appends code point code to b as UTF-8.
+# Appends the code point `code` to `b` as UTF-8.
 fn utf8_into(b: *[..]u8, code: int)
     if code < 0x80
         b.push(code as u8)
