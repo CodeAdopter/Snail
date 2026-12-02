@@ -1,13 +1,14 @@
+# A frame's commands, and the render passes that draw into its targets.
 use gpu/buffer
 use gpu/texture
 use gpu/reload
 use gpu/pipeline_aside
 
-# How long the last frame's hand over took.
+# How long handing over the last frame took, in nanoseconds.
 var gpu_submit_ns: i64
 
-# One frame's commands, drawn into the window's next image. A minimised window has no image, so
-# ok is false and nothing should be drawn, but submit must still run.
+# One frame's commands, drawn into the window's next image. A minimized window has no image, so
+# `ok` returns false and nothing should be drawn, but `submit` must still run.
 struct Frame
     cmd: *SDL_GPUCommandBuffer
     target: *SDL_GPUTexture
@@ -16,24 +17,29 @@ struct Frame
     timer: *GpuTimer
     coarse: *CoarseShading
 
+    # Returns true if the frame has an image to draw into.
     fn ok() -> bool
         return target != null
 
-    # Clears to the colour, and the depth target to 0 for reverse-Z, when one is given.
+    # Begins a pass into the frame's image, cleared to `clear`. If `depth` is given, it is cleared
+    # to 0, the far depth for reverse-Z.
     fn pass(clear: Color, depth: *Texture) -> Pass
         var p = begin_pass(cmd, target, clear, depth)
         p.timer = timer
         p.coarse = coarse
         return p
 
+    # Begins a pass into `texture`, cleared to `clear`. If `depth` is given, it is cleared to
+    # `depth_clear`.
     fn pass_to(texture: *Texture, clear: Color, depth: *Texture, depth_clear: f32 = 0.0) -> Pass
         var p = begin_pass(cmd, texture.handle, clear, depth, depth_clear)
         p.timer = timer
         p.coarse = coarse
         return p
 
-    # Into two targets at once, both cleared to clear. Multisampled targets are resolved into the
-    # matching resolve textures when the pass ends, and with them the targets are only scratch.
+    # Begins a pass into the two targets `first` and `second` at once, both cleared to `clear`.
+    # Multisampled targets are resolved into the matching resolve textures when the pass ends, and
+    # then the targets themselves are only scratch.
     fn pass_pair(first: *Texture, second: *Texture, clear: Color, depth: *Texture, first_resolve: *Texture = null, second_resolve: *Texture = null) -> Pass
         var colors: [2]SDL_GPUColorTargetInfo
         colors[0] = SDL_GPUColorTargetInfo(texture: first.handle, clear_color: sdl_color(clear), load_op: SDL_GPU_LOADOP_CLEAR, store_op: first_resolve ? SDL_GPU_STOREOP_RESOLVE : SDL_GPU_STOREOP_STORE, resolve_texture: first_resolve ? first_resolve.handle : null)
@@ -51,9 +57,9 @@ struct Frame
         p.coarse = coarse
         return p
 
-    # Into a multisampled texture, resolved into resolve when the pass ends, which leaves the
-    # samples as scratch, the depth target cleared to depth_clear when one is given, 0 the far
-    # depth for reverse-Z.
+    # Begins a pass into the multisampled `texture`, cleared to `clear` and resolved into `resolve`
+    # when the pass ends, which leaves the samples as scratch. If `depth` is given, it is cleared to
+    # `depth_clear`, where 0 is the far depth for reverse-Z.
     fn pass_resolve(texture: *Texture, resolve: *Texture, clear: Color, depth: *Texture, depth_clear: f32 = 0.0) -> Pass
         let color = SDL_GPUColorTargetInfo(texture: texture.handle, clear_color: sdl_color(clear), load_op: SDL_GPU_LOADOP_CLEAR, store_op: SDL_GPU_STOREOP_RESOLVE, resolve_texture: resolve.handle)
         var depth_info: SDL_GPUDepthStencilTargetInfo
@@ -69,14 +75,16 @@ struct Frame
         p.coarse = coarse
         return p
 
-    # On top of what the texture already holds, with no depth, as part of a picture is drawn again.
+    # Begins a pass that draws on top of what `texture` already holds, with no depth, as when part
+    # of a picture is drawn again.
     fn pass_over(texture: *Texture) -> Pass
         var p = begin_pass_over(cmd, texture.handle)
         p.timer = timer
         p.coarse = coarse
         return p
 
-    # Into a depth target alone, keeping what it holds, as part of a shadow map is drawn again.
+    # Begins a pass into the depth target `depth` alone, keeping what it holds, as when part of a
+    # shadow map is drawn again.
     fn depth_pass_over(depth: *Texture) -> Pass
         var info: SDL_GPUDepthStencilTargetInfo
         info.texture = depth.handle
@@ -89,7 +97,8 @@ struct Frame
         p.coarse = coarse
         return p
 
-    # Into a depth target alone, cleared to 0 for reverse-Z, as a shadow map is drawn.
+    # Begins a pass into the depth target `depth` alone, cleared to 0 for reverse-Z, as a shadow
+    # map is drawn.
     fn depth_pass(depth: *Texture) -> Pass
         var info: SDL_GPUDepthStencilTargetInfo
         info.texture = depth.handle
@@ -103,18 +112,20 @@ struct Frame
         p.coarse = coarse
         return p
 
-    # Ends the part of the frame's GPU work named, timed when the GPU is being timed.
+    # Ends the part of the frame's GPU work called `name`, which is timed if the GPU is being timed.
     fn lap(name: cstr)
         if timer: timer.lap(name)
 
-    # The frame handed over, how long that took kept, as presenting it can wait on the display or a
-    # busy graphics card.
+    # Hands the frame over to the GPU, and keeps how long that took in `gpu_submit_ns`, since
+    # presenting can wait on the display or a busy graphics card.
     fn submit()
         let t0 = now_ns()
         if timer: timer.submit(cmd)
         else: SDL_SubmitGPUCommandBuffer(cmd)
         gpu_submit_ns = (now_ns() - t0) as i64
 
+# Begins a pass into `texture`, cleared to `clear`. If `depth` is given, it is cleared to
+# `depth_clear`, and not kept after the pass.
 fn begin_pass(cmd: *SDL_GPUCommandBuffer, texture: *SDL_GPUTexture, clear: Color, depth: *Texture, depth_clear: f32 = 0.0) -> Pass
     let color = SDL_GPUColorTargetInfo(texture: texture, clear_color: sdl_color(clear), load_op: SDL_GPU_LOADOP_CLEAR, store_op: SDL_GPU_STOREOP_STORE)
     var depth_info: SDL_GPUDepthStencilTargetInfo
@@ -128,12 +139,13 @@ fn begin_pass(cmd: *SDL_GPUCommandBuffer, texture: *SDL_GPUTexture, clear: Color
     let handle = SDL_BeginGPURenderPass(cmd, &color, 1, depth ? &depth_info : null)
     return Pass(handle, cmd)
 
-# Draws on top of what the texture already holds, with no depth.
+# Begins a pass that draws on top of what `texture` already holds, with no depth.
 fn begin_pass_over(cmd: *SDL_GPUCommandBuffer, texture: *SDL_GPUTexture) -> Pass
     let color = SDL_GPUColorTargetInfo(texture: texture, load_op: SDL_GPU_LOADOP_LOAD, store_op: SDL_GPU_STOREOP_STORE)
     return Pass(SDL_BeginGPURenderPass(cmd, &color, 1, null), cmd)
 
-# Draws after binding a pipeline still being built aside are skipped and counted in aside_missed.
+# A render pass. Draws after binding a pipeline that is still being built aside are skipped and
+# counted in `aside_missed`.
 struct Pass
     handle: *SDL_GPURenderPass
     cmd: *SDL_GPUCommandBuffer
@@ -141,19 +153,23 @@ struct Pass
     coarse: *CoarseShading
     skipping: bool
 
-    # Ends the part of the frame's GPU work named, timed when the GPU is being timed.
+    # Ends the part of the frame's GPU work called `name`, which is timed if the GPU is being timed.
     fn lap(name: cstr)
         if timer: timer.lap(name)
 
-    # Shades the draws from here on one pixel shader run a block of pixels, where the GPU can.
+    # Shades the draws from here on with one pixel shader run per block of pixels of `rate`, where
+    # the GPU can.
     fn shade(rate: ShadingRate)
         if coarse: coarse.set(rate)
 
-    # Draws only inside x y w h of the target's pixels from here until the pass ends.
+    # Draws only inside the rectangle `x`, `y`, `w`, `h` of the target's pixels from here until the
+    # pass ends.
     fn scissor(x: int, y: int, w: int, h: int)
         let r = SDL_Rect(x: x, y: y, w: w, h: h)
         SDL_SetGPUScissor(handle, &r)
 
+    # Binds `pipeline` for the draws that follow. If it is still being built aside, they are
+    # skipped.
     fn bind(pipeline: *Pipeline)
         skipping = pipeline.handle == null
         if skipping
@@ -161,37 +177,47 @@ struct Pass
             return
         SDL_BindGPUGraphicsPipeline(handle, pipeline.handle)
 
+    # Binds `b` as the vertex buffer.
     fn vertices(b: *Buffer)
         let binding = SDL_GPUBufferBinding(buffer: b.handle, offset: 0)
         SDL_BindGPUVertexBuffers(handle, 0, &binding, 1)
 
+    # Binds `b` as the instance buffer, in vertex buffer slot 1.
     fn instances(b: *Buffer)
         let binding = SDL_GPUBufferBinding(buffer: b.handle, offset: 0)
         SDL_BindGPUVertexBuffers(handle, 1, &binding, 1)
 
+    # Binds `b` as the index buffer, of 16-bit or 32-bit indices as it was made.
     fn indices(b: *Buffer)
         let binding = SDL_GPUBufferBinding(buffer: b.handle, offset: 0)
         SDL_BindGPUIndexBuffer(handle, &binding, b.wide_indices ? SDL_GPU_INDEXELEMENTSIZE_32BIT : SDL_GPU_INDEXELEMENTSIZE_16BIT)
 
-    # Uniform data is copied when pushed, so it can live on the stack.
+    # Pushes `size` bytes at `data` to the vertex shader's uniform slot `slot`. Uniform data is
+    # copied when pushed, so it can live on the stack.
     fn vertex_uniforms(slot: u32, data: *void, size: i64)
         SDL_PushGPUVertexUniformData(cmd, slot, data, size as u32)
 
+    # Pushes `size` bytes at `data` to the fragment shader's uniform slot `slot`, copied as
+    # `vertex_uniforms` copies them.
     fn fragment_uniforms(slot: u32, data: *void, size: i64)
         SDL_PushGPUFragmentUniformData(cmd, slot, data, size as u32)
 
+    # Binds `texture` with `sampler` to the fragment shader's sampler slot `slot`.
     fn fragment_texture(slot: u32, texture: *Texture, sampler: *SDL_GPUSampler)
         let binding = SDL_GPUTextureSamplerBinding(texture: texture.handle, sampler: sampler)
         SDL_BindGPUFragmentSamplers(handle, slot, &binding, 1)
 
+    # Binds `texture` with `sampler` to the vertex shader's sampler slot `slot`.
     fn vertex_texture(slot: u32, texture: *Texture, sampler: *SDL_GPUSampler)
         let binding = SDL_GPUTextureSamplerBinding(texture: texture.handle, sampler: sampler)
         SDL_BindGPUVertexSamplers(handle, slot, &binding, 1)
 
-    # Storage buffers a shader reads as StructuredBuffers, bound from slot first up.
+    # Binds `buffers`, which a vertex shader reads as StructuredBuffers, from storage slot `first`
+    # up.
     fn vertex_storage(first: u32, buffers: []*SDL_GPUBuffer)
         SDL_BindGPUVertexStorageBuffers(handle, first, buffers.ptr, buffers.len as u32)
 
+    # Binds `buffers` for the fragment shader, as `vertex_storage` binds them for the vertex shader.
     fn fragment_storage(first: u32, buffers: []*SDL_GPUBuffer)
         SDL_BindGPUFragmentStorageBuffers(handle, first, buffers.ptr, buffers.len as u32)
 
@@ -207,7 +233,7 @@ struct Pass
         if skipping: return
         SDL_DrawGPUIndexedPrimitives(handle, index_count, 1, 0, 0, 0)
 
-    # The index buffer's pattern drawn over vertices starting at vertex_offset.
+    # Draws the index buffer's pattern over the vertices starting at `vertex_offset`.
     fn draw_indexed_offset(index_count: u32, vertex_offset: int)
         if skipping: return
         SDL_DrawGPUIndexedPrimitives(handle, index_count, 1, 0, vertex_offset, 0)
@@ -216,12 +242,13 @@ struct Pass
         if skipping: return
         SDL_DrawGPUIndexedPrimitives(handle, index_count, instance_count, 0, 0, 0)
 
-    # Instances first to first + count of the bound instance buffer.
+    # Draws the instances from `first_instance` up to `first_instance + instance_count` of the bound
+    # instance buffer.
     fn draw_indexed_range(index_count: u32, instance_count: u32, first_instance: u32)
         if skipping: return
         SDL_DrawGPUIndexedPrimitives(handle, index_count, instance_count, 0, 0, first_instance)
 
-    # Indices first to first + count of the bound index buffer.
+    # Draws the `count` indices from index `first` of the bound index buffer.
     fn draw_indices(first: u32, count: u32)
         if skipping: return
         SDL_DrawGPUIndexedPrimitives(handle, count, 1, first, 0, 0)
@@ -230,8 +257,7 @@ struct Pass
         SDL_EndGPURenderPass(handle)
 
 extend Gpu
-    # Waits for the window's next image. Headless, the frame has no target and only draws into textures.
-    # Commands that draw only into textures, with no window image to wait for.
+    # Begins a frame of commands that draw only into textures, with no window image to wait for.
     fn offscreen_frame() -> Frame
         var frame: Frame
         frame.cmd = SDL_AcquireGPUCommandBuffer(device)
@@ -241,6 +267,9 @@ extend Gpu
             frame.timer = timer
         return frame
 
+    # Begins a frame: reloads changed shaders, then waits for the window's next image. A shared
+    # device's frame draws into its target, and a hidden window's frame into a stand-in. Headless,
+    # the frame has no target and only draws into textures.
     fn begin_frame() -> Frame
         if hot_reload: reload_shaders()
         var frame: Frame
@@ -264,7 +293,7 @@ extend Gpu
         if coarse.list: frame.coarse = &coarse
         return frame
 
-    # A hidden window's frame draws into a stand-in of the window's size in place of its image. No
+    # Points a hidden window's `frame` at a stand-in of the window's size in place of its image. No
     # image is waited for, so the frame waits for the last one to finish instead, and frames never
     # pile up on the GPU.
     fn take_stand_in(frame: *Frame)
