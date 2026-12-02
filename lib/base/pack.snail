@@ -1,5 +1,6 @@
-# Binary encoding of Snail values through fields(T), for save files and network messages: compact
-# and fast, with no names, and a version first, so a program reads the saves of its older versions.
+# Encodes Snail values as compact binary through `fields(T)`, for save files and network messages.
+# The encoding is fast and stores no names. It starts with a version, so a program can read the
+# saves of its older versions.
 #
 #     struct Save
 #         level: int
@@ -10,39 +11,45 @@
 #     var bytes = to_pack(save, 2)              # a [..]u8 the program frees
 #     let s = from_pack[Save](str(bytes), 2) or return    # none for bytes that are not a Save
 #
-# The data starts with the version it was written with. A read takes data of any version up to its
-# own: a field tagged @since(n) is read only from data of version n or later, and keeps its default
-# when older data has none. @skip leaves a field out.
+# The data starts with the version it was written with. A read accepts data of any version up to
+# its own. A field tagged `@since(n)` is read only from data of version n or later, and keeps its
+# default when older data lacks it. `@skip` leaves a field out.
 #
-# Integers, floats and bools are their bytes, little-endian; an enum is its member's value; a str
-# or [..]u8 is its length, then its bytes; a list or slice is its count, then its items, and an
-# array its items alone; a T? is a byte, 0 for none or 1, then its value; a struct is its fields in
-# order. Lengths and counts are LEB128: 7 bits a byte, low first. A str read views the data, which
-# must outlive it; free_pack frees the lists a read made.
+# The encoding:
+# - Integers, floats and bools are their bytes, little-endian. An enum is its member's value.
+# - A str or `[..]u8` is its length, then its bytes.
+# - A list or slice is its count, then its items. An array is its items alone.
+# - A `T?` is a byte, 0 for none or 1, then the value.
+# - A struct is its fields in order.
+# - Lengths and counts are LEB128: 7 bits a byte, low bits first.
+#
+# A str that a read returns points into the data, which must outlive it. `free_pack` frees the
+# lists a read made.
 
 use base/mem
 
-# The deepest a value may nest, in lists and structs that hold lists, before a read stops.
+# How deep a value may nest, in lists and structs that hold lists, before a read gives up.
 const PackMaxDepth = 256
 
-# x encoded with version first, as a new list the program frees.
+# Encodes `x`, with `version` first, into a new list that the caller frees.
 fn to_pack[T](x: T, version: int) -> [..]u8
     var out: [..]u8
     write_pack(&out, x, version)
     return out
 
-# Appends version, then x encoded, to out.
+# Appends `version`, then `x` encoded, to `out`.
 fn write_pack[T](out: *[..]u8, x: T, version: int)
     pack_count(out, version as u64)
     pack_value(out, x)
 
-# The T data holds, written with to_pack at a version up to version; none for data of a later
-# version, data that is cut short or has bytes left over, or anything else that is not such a T.
+# Decodes the `T` that `to_pack` wrote into `data`, at a version up to `version`. Returns none for
+# data of a later version, data that is cut short or has bytes left over, or anything else that is
+# not such a `T`.
 fn from_pack[T](data: str, version: int) -> T?
     var r = PackReader(data: data)
     return r.read[T](version)
 
-# Frees the lists a read made in the value at p, in its fields and items at any depth.
+# Frees the lists a read made in the value at `p`, in its fields and items at any depth.
 fn free_pack[T](p: *T)
     if T is list
         free_pack_items(p)
@@ -66,6 +73,7 @@ private fn free_pack_slots[U](items: []U)
 private fn free_pack_some[U](p: *(U?))
     free_pack(p as *U)
 
+# Appends `x` encoded to `out`, without a version.
 fn pack_value[T](out: *[..]u8, x: T)
     if T is bool
         out.push(x ? 1 : 0)
@@ -101,7 +109,8 @@ private fn pack_items[U](out: *[..]u8, xs: []U, counted: bool)
     for i in 0..xs.len
         pack_value(out, xs[i])
 
-# Appends n as LEB128: 7 bits a byte, low first, the top bit set on every byte but the last.
+# Appends `n` as LEB128: 7 bits a byte, low bits first, with the top bit set on every byte but the
+# last.
 fn pack_count(out: *[..]u8, n: u64)
     var v = n
     while v >= 0x80
@@ -109,7 +118,7 @@ fn pack_count(out: *[..]u8, n: u64)
         v >>= 7
     out.push(v as u8)
 
-# Reads values to_pack wrote. After a read that gives none, error says what was wrong.
+# Reads values that `to_pack` wrote. After a read returns none, `error` says what was wrong.
 struct PackReader
     data: str
     at: i64
@@ -117,7 +126,7 @@ struct PackReader
     depth: int
     error: str
 
-    # The T the data holds, written at a version up to newest, or none.
+    # Decodes the `T` in `data`, written at a version up to `newest`. Returns none if it fails.
     fn read[T](newest: int) -> T?
         at = 0
         depth = 0
@@ -134,6 +143,7 @@ struct PackReader
         free_pack(&x)
         return null
 
+    # Decodes one value into `*p`. Returns false and sets `error` if it fails.
     fn value[T](p: *T) -> bool
         if T is bool
             let b = byte() or return false
@@ -213,6 +223,7 @@ struct PackReader
             value(&items[i]) or return false
         return true
 
+    # Reads one byte. Returns none if the data is cut short.
     fn byte() -> u8?
         if at >= data.len
             failed("the data is cut short")
@@ -220,7 +231,8 @@ struct PackReader
         at += 1
         return data[at - 1]
 
-    # A LEB128 count, of at most 64 bits.
+    # Reads a LEB128 count of at most 64 bits. Returns none if the data is cut short or the count
+    # is too large.
     fn count() -> u64?
         var n: u64 = 0
         var shift: u64 = 0
@@ -240,6 +252,7 @@ struct PackReader
                 failed("a count is too large")
                 return null
 
+    # Reads a length, then that many bytes, as a str that points into the data.
     fn text() -> str?
         let n = count() or return null
         if n > (data.len - at) as u64
@@ -248,6 +261,7 @@ struct PackReader
         at += n as i64
         return data[at - n as i64..at]
 
+    # Records `what` as the error, unless an earlier error is recorded, and returns false.
     fn failed(what: str) -> bool
         if error.len == 0: error = what
         return false
