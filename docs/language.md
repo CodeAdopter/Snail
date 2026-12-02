@@ -239,7 +239,8 @@ type Celsius = i32
   enum is an error until each such table gives it a value, where a plain literal would silently
   shift. The items are evaluated in the enum's order. The `else` value is used for several items,
   so it is a constant, a plain string or a literal of them.
-- `[]T` is a slice (pointer and length).
+- `[]T` is a slice (pointer and length). `xs[a..b]` views the items from `a` up to `b`, which
+  it excludes, so it holds `b - a` items; `xs[a..=b]` includes `b`.
 - `[..]T` is a list that grows as items are pushed. A zeroed list is empty, so lists need no setup
   as locals or fields, and `[]` is an empty list wherever one is wanted, as in
   `list_dir(path) or []`. Methods: `push(v)`, `pop()`, `add()` (a pointer to a new zeroed item),
@@ -421,6 +422,7 @@ is searched:
 |---|---|
 | a list written in place, `[a, b, c]` | `x == a or x == b or x == c`, stopping at the first that holds; no array is made |
 | a range, `lo..hi` | `lo <= x and x < hi`: the values `for i in lo..hi` counts through |
+| a range, `lo..=hi` | `lo <= x and x <= hi`, so `t in 0.0..=1.0` holds at 1.0 |
 | an array, slice or list | whether an item equals `x`, searched first to last |
 | a `str` | for an integer, whether the text has that byte; for a `str`, whether it occurs in the text |
 | a type with a `contains` method | `c.contains(x)`: base's `Map`, `Set` and `Pool`, lib/math's `Rect` and `Aabb`, a seq with base/seq |
@@ -432,7 +434,7 @@ if c in " \t\n": continue                   # a byte of the text
 if "ss" in name: print("hiss")              # a piece of the text
 if key not in seen: seen.add(key)           # seen.contains(key), a Set[str] from base/maps
 if mouse in button: hovered = true          # button.contains(mouse), a Rect from lib/math
-if t in 0.0..1.0: draw(t)
+if t in 0.0..=1.0: draw(t)
 ```
 
 `x` is evaluated first, once. Each comparison is the one written out would be, so numbers of
@@ -485,7 +487,11 @@ then passed in parameter order.
 
 ### Loops
 
-- `for i in 0..n` iterates a range.
+- `for i in 0..n` iterates a range. `lo..hi` stops before `hi`, so `0..n` gives `n` values,
+  the indices of `n` items, and `0..mid` and `mid..n` split them with nothing counted twice.
+  `lo..=hi` includes `hi`: `for i in 1..=n` counts from 1 to `n`, and `for c in 'a'..='z'` gives
+  every lowercase letter. An empty range (`5..5`, `5..=4`) runs no passes. A range that includes
+  its type's largest value, such as `0..=255` on a `u8`, ends there instead of wrapping around.
 - `for d in Dir` iterates the members of the enum `Dir` in declaration order, whatever their
   values, as an array of them would be iterated.
 - `for bit in mask` iterates the set bits of an unsigned integer, lowest first, as `int` (or the
@@ -545,8 +551,8 @@ A `match` on a `str` names texts known at compile time, string literals or strin
 tests them in turn: `match command` with arms `"quit", "q": running = false` and `else: help()`.
 
 An arm's label is `label: statement` on one line, or the label alone with the arm's block indented
-on the lines below it. A label may be a range of integers or characters, `lo..hi`, which like
-every range excludes `hi`:
+on the lines below it. A label may be a range of integers or characters: `lo..hi`, which like
+every such range excludes `hi`, or `lo..=hi`, which includes it:
 
 ```snail
 match index
@@ -555,8 +561,8 @@ match index
     else: return false
 
 match c
-    '0'..'9' + 1: skip_squares(c - '0')
-    'a'..'z' + 1, 'A'..'Z' + 1: place(c)
+    '0'..='9': skip_squares(c - '0')
+    'a'..='z', 'A'..='Z': place(c)
 ```
 
 Labels and ranges may not overlap, and a range may not be empty. An enum's cases are named, not
@@ -871,8 +877,8 @@ the other fields are text or floats. Elsewhere every branch is checked.
 
 ## Strings and printing
 
-`str` is a pointer and a length. Strings support slicing (`s[a..b]`), comparison (`s == "go"`, and
-`<`, `<=`, `>`, `>=` by their bytes, so a list of `str` sorts with `sort()`) and
+`str` is a pointer and a length. Strings support slicing (`s[a..b]`, or `s[a..=b]` with `b`),
+comparison (`s == "go"`, and `<`, `<=`, `>`, `>=` by their bytes, so a list of `str` sorts with `sort()`) and
 indexing (`s[i]` is a `u8`), and convert with `parse_int(s)`, `parse_hex(s)` and `parse_float(s)`. A
 `cstr` passes wherever a `str` is expected and is measured there; `str(bytes)` reads a `[]u8`, such
 as a file's contents, or a `[N]u8`, such as a digest, as text without copying.

@@ -501,9 +501,11 @@ fn emit_step(f: *ForStmt) -> str
     line(cat5("if (!(", s, " > 0)) sn_panic(", message, ");"))
     return s
 
-# for i in lo..hi step k, forward or reversed. The loop counts its passes in a u64 and computes
-# each pass's value from the pass number, so no value past hi is ever formed and a variable near
-# its type's limit never wraps. The bounds and the step are evaluated once, in source order.
+# for i in lo..hi step k or lo..=hi step k, forward or reversed. The loop counts its passes in a
+# u64 and computes each pass's value from the pass number, so no value past hi is ever formed and
+# a variable near its type's limit never wraps. The bounds and the step are evaluated once, in
+# source order. The one count a u64 cannot hold, every value of a 64-bit type at step 1, wraps to
+# no passes; that loop would run for centuries.
 fn emit_for_range_step(f: *ForStmt)
     let range = f.iter as *RangeExpr
     let type = c_type(f.sym.ty)
@@ -516,8 +518,12 @@ fn emit_for_range_step(f: *ForStmt)
     let step = cat3("(u64)(", emit_step(f), ")")
     # (u64)hi - (u64)lo is the exact distance for any integer type when hi > lo.
     let count = temp()
-    line(cat12("u64 ", count, " = ", hi, " > ", lo, " ? ((u64)", hi, " - (u64)", lo, " - 1) / ",
-        cat2(step, " + 1 : 0;")))
+    if range.inclusive
+        line(cat12("u64 ", count, " = ", hi, " >= ", lo, " ? ((u64)", hi, " - (u64)", lo, ") / ",
+            cat2(step, " + 1 : 0;")))
+    else
+        line(cat12("u64 ", count, " = ", hi, " > ", lo, " ? ((u64)", hi, " - (u64)", lo, " - 1) / ",
+            cat2(step, " + 1 : 0;")))
     let k = temp()
     unroll_hint(f)
     line(cat9("for (u64 ", k, " = 0; ", k, " < ", count, "; ", k, "++)"))
@@ -578,6 +584,40 @@ fn emit_for_range_reverse(f: *ForStmt)
     if not lo_fixed
         em.indent -= 1
         line("}")
+
+# for i in lo..=hi, forward or reversed. The variable starts at one bound, and the test at the
+# end of each pass stops it at the other before it steps, so no value past the range is ever
+# formed: a range that ends at its type's largest value, as 0..=255 on a u8 does, ends instead of
+# wrapping around. A continue in a do-while goes to that test. The bounds are evaluated once, in
+# source order, and the one compared on every pass is held unless it is fixed.
+fn emit_for_range_inclusive(f: *ForStmt)
+    let range = f.iter as *RangeExpr
+    let type = c_type(f.sym.ty)
+    let v = f.sym.cname
+    line("{{")
+    em.indent += 1
+    var end = ""
+    if f.reverse: end = loop_bound(range.lo, f.sym.ty)
+    line(cat5(type, " ", v, " = ", cat2(em_expr(f.reverse ? range.hi : range.lo, f.sym.ty), ";")))
+    if not f.reverse: end = loop_bound(range.hi, f.sym.ty)
+    line(cat3("if (", f.reverse ? cat3(end, " <= ", v) : cat3(v, " <= ", end), ")"))
+    unroll_hint(f)
+    line("do")
+    line("{{")
+    em.indent += 1
+    emit_pass(f)
+    em.indent -= 1
+    line(cat(["} while (", v, " != ", end, " && (", v, f.reverse ? " -= 1" : " += 1", ", 1));"]))
+    em.indent -= 1
+    line("}")
+
+# A range bound that a loop compares on every pass, as C text: the bound itself when it is fixed,
+# else a temporary that holds it.
+fn loop_bound(e: *Expr, ty: *Ty) -> str
+    if is_fixed_bound(e): return em_expr(e, ty)
+    let t = temp()
+    line(cat5(c_type(ty), " ", t, " = ", cat2(em_expr(e, ty), ";")))
+    return t
 
 # for piece in text.split(sep), text.split() or either reversed. The text and the separator are
 # held, in source order; each pass then asks the split helpers of snail.h for the next piece's
@@ -659,6 +699,9 @@ fn emit_for(f: *ForStmt)
         ForRange
             if f.step != null
                 emit_for_range_step(f)
+                return
+            if (f.iter as *RangeExpr).inclusive
+                emit_for_range_inclusive(f)
                 return
             if f.reverse
                 emit_for_range_reverse(f)
@@ -820,10 +863,13 @@ fn emit_match(m: *MatchStmt)
     em.indent += 1
     for k, arm in m.arms
         for label in arm.labels
-            # A range label is a C case range, which includes its end, so it ends at hi - 1.
+            # A range label is a C case range, which includes its end, so lo..hi ends at hi - 1.
             if label.kind == ERange
                 let r = label as *RangeExpr
-                line(cat5("case ", em_expr(r.lo, subject_ty), " ... ", paren(em_expr(r.hi, subject_ty)), " - 1:"))
+                if r.inclusive
+                    line(cat5("case ", em_expr(r.lo, subject_ty), " ... ", em_expr(r.hi, subject_ty), ":"))
+                else
+                    line(cat5("case ", em_expr(r.lo, subject_ty), " ... ", paren(em_expr(r.hi, subject_ty)), " - 1:"))
             else
                 line(cat3("case ", em_expr(label, subject_ty), ":"))
         if m.closes and k == m.arms.len - 1

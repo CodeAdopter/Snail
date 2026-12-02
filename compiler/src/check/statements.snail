@@ -324,19 +324,24 @@ fn check_stmt(stmt: *Stmt, scope: *Scope)
             texts.free()
             ranges.free()
 
-# A range among a match's labels: lo to hi, hi excluded.
+# A range among a match's labels: lo to last, both included. Held this way, a label can end at
+# its type's largest value: 0..=255 on a u8 has no end past it to store.
 struct LabelRange
     lo: i64
-    hi: i64
+    last: i64
 
 # Whether a comes before b among the values of a subject's type, compared as the type stores them:
 # signed, or unsigned.
 fn label_before(a: i64, b: i64, signed: bool) -> bool
     return signed ? a < b : (a as u64) < (b as u64)
 
-# Checks one label of a match on subject: a constant, or a range lo..hi of constants, which like
-# every range excludes hi. Each label covers values that no earlier one covers; seen holds the
-# single values so far and ranges the ranges. A range is for integers: an enum's cases are named.
+# Whether v is within a label range from lo to last, both included.
+fn label_within(v: i64, lo: i64, last: i64, signed: bool) -> bool
+    return not label_before(v, lo, signed) and not label_before(last, v, signed)
+
+# Checks one label of a match on subject: a constant, or a range of constants, lo..hi without hi
+# or lo..=hi with it. Each label covers values that no earlier one covers; seen holds the single
+# values so far and ranges the ranges. A range is for integers: an enum's cases are named.
 fn check_match_label(label: *Expr, scope: *Scope, subject: *Ty, seen: *Set[i64], ranges: *[..]LabelRange)
     let signed = repr(subject).is_signed()
     if label.kind != ERange
@@ -344,7 +349,7 @@ fn check_match_label(label: *Expr, scope: *Scope, subject: *Ty, seen: *Set[i64],
         require_assignable(label, subject)
         let v = eval_required(label, scope).bits
         for r in ranges
-            if not label_before(v, r.lo, signed) and label_before(v, r.hi, signed)
+            if label_within(v, r.lo, r.last, signed)
                 fail(label.pos, "this case is already covered by a range")
         if not seen.add(v): fail(label.pos, "this case is already covered")
         return
@@ -357,15 +362,21 @@ fn check_match_label(label: *Expr, scope: *Scope, subject: *Ty, seen: *Set[i64],
     require_assignable(range.hi, subject)
     let lo = eval_required(range.lo, scope).bits
     let hi = eval_required(range.hi, scope).bits
-    if not label_before(lo, hi, signed)
-        fail(label.pos, "this range is empty: a range excludes its end, so 1..4 covers 1, 2 and 3")
+    var last = hi
+    if range.inclusive
+        if label_before(hi, lo, signed): fail(label.pos, "this range is empty: its end is below its start")
+    else
+        if not label_before(lo, hi, signed)
+            fail(label.pos, "this range is empty: a range excludes its end, so 1..4 covers 1, 2 and 3; write 1..=4 to include 4")
+        # hi is above lo, so it is above the type's smallest value and one below it is in the type.
+        last = ((hi as u64) - 1) as i64
     for r in ranges
-        if label_before(lo, r.hi, signed) and label_before(r.lo, hi, signed)
+        if not label_before(r.last, lo, signed) and not label_before(last, r.lo, signed)
             fail(label.pos, "this range overlaps a range before it")
     for v in seen.items()
-        if not label_before(v, lo, signed) and label_before(v, hi, signed)
+        if label_within(v, lo, last, signed)
             fail(label.pos, "this range covers a case already covered")
-    ranges.push(LabelRange(lo, hi))
+    ranges.push(LabelRange(lo, last))
     range.ty = subject
 
 fn two(a: *Expr, b: *Expr) -> []*Expr

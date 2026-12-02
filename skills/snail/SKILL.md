@@ -128,6 +128,9 @@ grade mid, kinds 3, Coin
 
 Each of these is a compile error or a wrong value that costs a build cycle.
 
+- **`lo..hi` excludes `hi`.** `0..n` gives the `n` indices of `n` items, and `s[a..b]` holds
+  `b - a` bytes. Where the end itself belongs, write `lo..=hi`, never `hi + 1`: `for i in 1..=n`,
+  `'a'..='z':` as a match label, `t in 0.0..=1.0`.
 - **A kept function parameter takes no capturing lambda.** A function that stores a parameter of
   a function type (`on_click = handler`) makes every caller pass a function's name or a lambda that
   uses only its parameters: `'Box.set' keeps 'g', so it needs a value that reaches no variables`.
@@ -173,10 +176,10 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   comparisons. The words are `and`, `or`, `not`. `as` binds tighter than arithmetic:
   `i as f32 * k` converts `i`, and `a * b as u64` only `b`.
 - **`in` searches what is on its right.** `x in [a, b]` (the items take `x`'s type, so enum
-  members go bare), `x in 0..n` (`0 <= x < n`), `x in items` (an array, slice or list),
-  `c in " \t"` and `"ab" in text`, and `key in m` for any type with a `contains` method, such as
-  base's `Map`, `Set` and `Pool`. `not in` negates. With an integer on the right it tests a bit:
-  `3 in flags`.
+  members go bare), `x in 0..n` (`0 <= x < n`), `x in 1..=n` (`1 <= x <= n`), `x in items`
+  (an array, slice or list), `c in " \t"` and `"ab" in text`, and `key in m` for any type with a
+  `contains` method, such as base's `Map`, `Set` and `Pool`. `not in` negates. With an integer on
+  the right it tests a bit: `3 in flags`.
 - **A loop's item is a copy, and a `let` never changes.** `for e in es: e.hp -= 1` is an error,
   and so is calling a method that changes fields on the copy (`e.hit()`) or on a `let` (even
   `buf.free_all()`). Use `for ref e in es`, `es[i].hit()`, or `var`. To drop items,
@@ -224,13 +227,13 @@ Each of these is a compile error or a wrong value that costs a build cycle.
 - **Enums.** `enum Dir: u8`, members numbered from 0 or given (`East = 4`), written bare where the
   type is clear. `Dir.count`. Printing gives the member's name.
 - **Control.** `if`/`elif`/`else`, `while`, `loop` (forever), `break`, `continue`, `return`.
-  `for i in 0..n`, `for i, x in xs`, `for (k, v) in pairs`, `for d in Dir` (an enum's members),
-  `for bit in mask`, `for c in text` (bytes), `for piece in text.split(',')` or `text.split()`
-  (whitespace), each with `reverse`, `step k` or `where cond`. `match` on integers, enums and
-  str, with `a, b:` and ranges `'a'..'z' + 1:` (ranges exclude their end) and `else:`. As a
-  statement its arms are statements or indented blocks (`North: y -= 1`) and may leave members
-  out; as an expression it must name every member of the enum or have an `else`. One statement
-  may follow a colon: `if done: break`.
+  `for i in 0..n` (to `n - 1`), `for i in 1..=n` (to `n`), `for i, x in xs`, `for (k, v) in pairs`,
+  `for d in Dir` (an enum's members), `for bit in mask`, `for c in text` (bytes),
+  `for piece in text.split(',')` or `text.split()` (whitespace), each with `reverse`, `step k` or
+  `where cond`. `match` on integers, enums and str, with `a, b:`, ranges `'a'..='z':` and
+  `else:`. As a statement its arms are statements or indented blocks (`North: y -= 1`) and may
+  leave members out; as an expression it must name every member of the enum or have an `else`.
+  One statement may follow a colon: `if done: break`.
 - **Clean-up.** `defer stmt` runs when the block is left however it is left. `with r = open(x)`
   calls `r.end()` at the end of its block. `init` blocks run once at startup, to fill tables.
 - **Tests.** A top-level `test "what it checks"` block, beside the code, fails on a failed `assert`,
