@@ -250,8 +250,8 @@ fn emit_program(runtime: str, list_runtime: str, simd_runtime: str) -> str
     var main: *FnSym = null
     var main_instance: *Instance = null
     if em.testing
-        for t in em.tests
-            em.test_instances.push(require(t, none))
+        for test_fn in em.tests
+            em.test_instances.push(require(test_fn, none))
     else
         main = ck.functions.get_or("main", null)
         if main == null: fail(Pos(file_id("<program>"), 1, 1), "the program has no 'fn main'")
@@ -264,14 +264,14 @@ fn emit_program(runtime: str, list_runtime: str, simd_runtime: str) -> str
     require_panic_hook()
     # A running hot build's reset first calls the functions marked @on_reset (emit/hot_types.snail).
     if em.hot
-        for f in ck.all_functions
-            if f.decl != null and (f.decl as *Decl).has_attr("on_reset")
-                em.hot_resetters.push(require(f, none))
-    for g in ck.global_order
-        need_type(g.ty)
-    for c in ck.const_order
-        if c.is_aggregate or c.is_array
-            need_type(c.ty)
+        for function in ck.all_functions
+            if function.decl != null and (function.decl as *Decl).has_attr("on_reset")
+                em.hot_resetters.push(require(function, none))
+    for global_sym in ck.global_order
+        need_type(global_sym.ty)
+    for const_sym in ck.const_order
+        if const_sym.is_aggregate or const_sym.is_array
+            need_type(const_sym.ty)
 
     # A hot build names its struct and array constants after their initializers, so it writes them
     # before the globals' initializers, which may name them.
@@ -289,30 +289,31 @@ fn emit_program(runtime: str, list_runtime: str, simd_runtime: str) -> str
     # initializers.
     var global_inits: Text
     var global_starts: Map[*GlobalSym, str]
-    for g in ck.global_order
-        if g.decl.init != null: continue
+    for global_sym in ck.global_order
+        if global_sym.decl.init != null: continue
         em.fn_sym = null
         em.env = new_env()
-        if g.ty.kind == KArray
-            let fill = default_fill(g.cname, g.ty)
+        if global_sym.ty.kind == KArray
+            let fill = default_fill(global_sym.cname, global_sym.ty)
             if not is_null(fill)
-                if g.is_tuned: fail(g.decl.pos, TunedStart)
-                add_global_init(&global_inits, g, cat3("    ", fill, "\n"))
+                if global_sym.is_tuned: fail(global_sym.decl.pos, TunedStart)
+                add_global_init(&global_inits, global_sym, cat3("    ", fill, "\n"))
                 continue
-        let start = default_init(g.ty)
+        let start = default_init(global_sym.ty)
         if not is_null(start)
-            global_starts.set(g, start)
-    for g in ck.global_order
-        if g.decl.init == null or is_static_init(g.decl.init): continue
-        if g.is_tuned: fail(g.decl.pos, TunedStart)
+            global_starts.set(global_sym, start)
+    for global_sym in ck.global_order
+        if global_sym.decl.init == null or is_static_init(global_sym.decl.init): continue
+        if global_sym.is_tuned: fail(global_sym.decl.pos, TunedStart)
         em.fn_sym = null
         em.env = new_env()
         # C cannot assign an array, so an array computed at startup is copied in with memcpy.
-        if g.ty.kind == KArray
-            add_global_init(&global_inits, g, cat7("    memcpy(", g.cname, ", ", em_expr(g.decl.init, g.ty),
-                ", sizeof(", g.cname, "));\n"))
+        if global_sym.ty.kind == KArray
+            add_global_init(&global_inits, global_sym, cat7("    memcpy(", global_sym.cname, ", ",
+                em_expr(global_sym.decl.init, global_sym.ty), ", sizeof(", global_sym.cname, "));\n"))
             continue
-        add_global_init(&global_inits, g, cat5("    ", g.cname, " = ", em_expr(g.decl.init, g.ty), ";\n"))
+        add_global_init(&global_inits, global_sym, cat5("    ", global_sym.cname, " = ",
+            em_expr(global_sym.decl.init, global_sym.ty), ";\n"))
 
     if not em.hot
         const_inits(&aggregate_inits, &array_inits)
@@ -327,22 +328,22 @@ fn emit_program(runtime: str, list_runtime: str, simd_runtime: str) -> str
     # The C headers come before the runtime, so they are parsed before its short type names (i64,
     # u8, str and others) are defined. Each is included once, in first-seen order.
     var headers: [..]str
-    for f in ck.files
-        for d in f.decls
-            if d.kind != DInclude: continue
-            let h = (d as *ExternIncludeDecl).header
+    for file in ck.files
+        for decl in file.decls
+            if decl.kind != DInclude: continue
+            let header = (decl as *ExternIncludeDecl).header
             var seen = false
-            for x in headers
-                if x == h
+            for listed in headers
+                if listed == header
                     seen = true
             if not seen
-                headers.push(h)
+                headers.push(header)
     if em.split
         return split_program(&headers, runtime, list_runtime, simd_runtime, &global_inits,
             &global_starts, &aggregate_inits, &array_inits, main, main_instance)
-    for h in headers
+    for header in headers
         output.add("#include \"")
-        output.add(h)
+        output.add(header)
         output.add("\"\n")
     if headers.len > 0
         output.ch('\n')
@@ -372,12 +373,13 @@ fn emit_program(runtime: str, list_runtime: str, simd_runtime: str) -> str
     # The sizes that constants took from the Snail declarations of C types (check/eval.snail),
     # checked against C's. The message names the Snail line that used the size, since clang
     # reports the C line.
-    for k, t in ck.extern_sizes
+    for index, t in ck.extern_sizes
         let (size, _) = size_of(t)
-        let c = c_type(t)
-        let message = cat([c, " is ", int_text(size), " bytes as Snail declares it, which ", pos_text(ck.extern_size_at[k]),
-            " relies on, but not as its header defines it"])
-        output.add(cat5("_Static_assert(sizeof(", c, ") == ", int_text(size), cat3(", ", c_string(message), ");\n")))
+        let c_name = c_type(t)
+        let message = cat([c_name, " is ", int_text(size), " bytes as Snail declares it, which ",
+            pos_text(ck.extern_size_at[index]), " relies on, but not as its header defines it"])
+        output.add(cat5("_Static_assert(sizeof(", c_name, ") == ", int_text(size),
+            cat3(", ", c_string(message), ");\n")))
     if em.extern_checks.len > 0
         # The values declared in Snail for C constants, checked against the headers.
         output.ch('\n')
@@ -386,38 +388,39 @@ fn emit_program(runtime: str, list_runtime: str, simd_runtime: str) -> str
                 " does not match its header\");\n"))
 
     output.add("\n// ---- globals ----\n\n")
-    for f in em.early_thunks
-        output.add(em.thunk_prototypes.get(f))
+    for thunk in em.early_thunks
+        output.add(em.thunk_prototypes.get(thunk))
         output.add(";\n")
-    for g in ck.global_order
-        if not global_starts.has(g)
-            write_global(&output, g, &global_starts)
+    for global_sym in ck.global_order
+        if not global_starts.has(global_sym)
+            write_global(&output, global_sym, &global_starts)
     write_tuned(&output)
-    for c in ck.const_order
-        if not c.is_string: continue
-        let text = (c.decl.value as *StrLit).parts[0].text
-        output.add(cat7("static const str ", c.cname, " = {{ (u8 *)", c_string(text), ", ",
+    for const_sym in ck.const_order
+        if not const_sym.is_string: continue
+        let text = (const_sym.decl.value as *StrLit).parts[0].text
+        output.add(cat7("static const str ", const_sym.cname, " = {{ (u8 *)", c_string(text), ", ",
             int_text(text.len), " };\n"))
     # Array constants that a static slice points at are declared before the constants whose
     # initializers name them.
-    for c in ck.const_order
-        if em.sliced.has(c)
-            output.add(cat3("static const ", c_decl(c.ty, c.cname), " __attribute__((aligned(64)));\n"))
-    var k: i64 = 0
-    for c in ck.const_order
-        if not c.is_array: continue
-        output.add(cat5("static const ", c_decl(c.ty, c.cname), " __attribute__((aligned(64))) = ",
-            array_inits[k], ";\n"))
-        k += 1
-    k = 0
-    for c in ck.const_order
-        if not c.is_aggregate: continue
-        output.add(cat5("static const ", c_decl(c.ty, c.cname), " = ", aggregate_inits[k], ";\n"))
-        k += 1
+    for const_sym in ck.const_order
+        if em.sliced.has(const_sym)
+            output.add(cat3("static const ", c_decl(const_sym.ty, const_sym.cname), " __attribute__((aligned(64)));\n"))
+    var init_index: i64 = 0
+    for const_sym in ck.const_order
+        if not const_sym.is_array: continue
+        output.add(cat5("static const ", c_decl(const_sym.ty, const_sym.cname), " __attribute__((aligned(64))) = ",
+            array_inits[init_index], ";\n"))
+        init_index += 1
+    init_index = 0
+    for const_sym in ck.const_order
+        if not const_sym.is_aggregate: continue
+        output.add(cat5("static const ", c_decl(const_sym.ty, const_sym.cname), " = ", aggregate_inits[init_index],
+            ";\n"))
+        init_index += 1
     # Globals that start at field defaults come after the constants those defaults may name.
-    for g in ck.global_order
-        if global_starts.has(g)
-            write_global(&output, g, &global_starts)
+    for global_sym in ck.global_order
+        if global_starts.has(global_sym)
+            write_global(&output, global_sym, &global_starts)
     output.add(em.static_data.view())
 
     output.add("\n// ---- functions ----\n\n")
@@ -467,20 +470,20 @@ fn main_call(main: *FnSym, main_instance: *Instance) -> str
 # Builds the initializers of the struct and array constants before the bodies are emitted, so the
 # functions they name are queued for emission too.
 fn const_inits(aggregate_inits: *[..]str, array_inits: *[..]str)
-    for c in ck.const_order
-        if c.is_aggregate
-            aggregate_inits.push(static_init(c.decl.value, c.ty))
-    for c in ck.const_order
-        if c.is_array
-            array_inits.push(static_init(c.decl.value, c.ty))
+    for const_sym in ck.const_order
+        if const_sym.is_aggregate
+            aggregate_inits.push(static_init(const_sym.decl.value, const_sym.ty))
+    for const_sym in ck.const_order
+        if const_sym.is_array
+            array_inits.push(static_init(const_sym.decl.value, const_sym.ty))
 
-# Adds the line of sn_init that computes the starting value of `g`. A hot build also keeps it by
+# Adds the line of sn_init that computes the starting value of `global_sym`. A hot build also keeps it by
 # name, so a patch can run it for a global the running program does not have yet
 # (driver/hot_patch.snail).
-fn add_global_init(global_inits: *Text, g: *GlobalSym, text: str)
+fn add_global_init(global_inits: *Text, global_sym: *GlobalSym, text: str)
     global_inits.add(text)
     if em.hot
-        em.hot_global_inits.set(g.cname, text)
+        em.hot_global_inits.set(global_sym.cname, text)
 
 # Writes one line of C at the current indentation, after a #line directive if needed.
 fn line(text: str)
