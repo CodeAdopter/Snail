@@ -59,12 +59,12 @@ const DeviceNativeFloat = ["sqrt", "floor", "ceil", "round", "trunc", "fma", "co
 
 # Returns the C of a built-in call in GPU code, or `null_text()` if it is written as on the CPU.
 # Fails for a built-in that needs the operating system.
-fn device_builtin_call(c: *CallExpr, a: []*Expr, name: str) -> str
-    if float_arity(name) > 0: return device_float(c, a, name)
-    if name == "thread_index": return dim3(c, "tid")
-    if name == "block_index": return dim3(c, "ctaid")
-    if name == "block_size": return dim3(c, "ntid")
-    if name == "grid_size": return dim3(c, "nctaid")
+fn device_builtin_call(call: *CallExpr, args: []*Expr, name: str) -> str
+    if float_arity(name) > 0: return device_float(call, args, name)
+    if name == "thread_index": return dim3(call, "tid")
+    if name == "block_index": return dim3(call, "ctaid")
+    if name == "block_size": return dim3(call, "ntid")
+    if name == "grid_size": return dim3(call, "nctaid")
     if name == "lane_index": return "((i32)__nvvm_read_ptx_sreg_laneid())"
     if name == "sync_threads": return "__nvvm_barrier_sync(0)"
     if name == "sync_warp": return "__nvvm_bar_warp_sync(0xFFFFFFFFu)"
@@ -74,65 +74,66 @@ fn device_builtin_call(c: *CallExpr, a: []*Expr, name: str) -> str
     if name == "gpu_arch": return "SN_GPU_ARCH"
     if starts_with(name, "warp_shuffle")
         let kind = name == "warp_shuffle" ? "idx" : name[13..name.len]
-        let value = em_expr(a[0], c.ty)
-        let other = em_expr(a[1], ty_i32)
-        return cat8("sn_gpu_shuffle_", kind, "_", ty_name(c.ty), "(", value, ", ", cat2(other, ")"))
-    if name == "warp_any": return cat3("(__nvvm_vote_any_sync(0xFFFFFFFFu, ", em_cond(a[0]), ") != 0)")
-    if name == "warp_all": return cat3("(__nvvm_vote_all_sync(0xFFFFFFFFu, ", em_cond(a[0]), ") != 0)")
-    if name == "warp_ballot": return cat3("((u32)__nvvm_vote_ballot_sync(0xFFFFFFFFu, ", em_cond(a[0]), "))")
+        let value = em_expr(args[0], call.ty)
+        let other = em_expr(args[1], ty_i32)
+        return cat8("sn_gpu_shuffle_", kind, "_", ty_name(call.ty), "(", value, ", ", cat2(other, ")"))
+    if name == "warp_any": return cat3("(__nvvm_vote_any_sync(0xFFFFFFFFu, ", em_cond(args[0]), ") != 0)")
+    if name == "warp_all": return cat3("(__nvvm_vote_all_sync(0xFFFFFFFFu, ", em_cond(args[0]), ") != 0)")
+    if name == "warp_ballot": return cat3("((u32)__nvvm_vote_ballot_sync(0xFFFFFFFFu, ", em_cond(args[0]), "))")
     if name == "warp_mma"
-        let elem = ((a[1].ty as *PtrTy).elem as *ArrayTy).elem
-        let acc = em_expr(a[0], null)
-        let x = em_expr(a[1], null)
-        let y = em_expr(a[2], null)
+        let elem = ((args[1].ty as *PtrTy).elem as *ArrayTy).elem
+        let acc = em_expr(args[0], null)
+        let x = em_expr(args[1], null)
+        let y = em_expr(args[2], null)
         return cat8("sn_gpu_mma_", half_name(elem), "((f32 *)(", acc, "), (const void *)(", x, "), (const void *)(", cat2(y, "))"))
     if name == "warp_load_matrix" or name == "warp_load_matrix_transposed"
-        let out = em_expr(a[0], null)
-        let row = em_expr(a[1], null)
+        let out = em_expr(args[0], null)
+        let row = em_expr(args[1], null)
         let function = name == "warp_load_matrix" ? "sn_gpu_ldmatrix((void *)(" : "sn_gpu_ldmatrix_trans((void *)("
         return cat5(function, out, "), (const void *)(", row, "))")
     if name == "shared_copy_async"
-        let to = em_expr(a[0], null)
-        let from = em_expr(a[1], null)
-        let valid = em_expr(a[2], ty_i32)
+        let to = em_expr(args[0], null)
+        let from = em_expr(args[1], null)
+        let valid = em_expr(args[2], ty_i32)
         return cat7("sn_gpu_copy_async((void *)(", to, "), (const void *)(", from, "), (u32)(", valid, "))")
     if name == "shared_copy_commit": return "sn_gpu_copy_commit()"
-    if name == "shared_copy_wait": return cat3("sn_gpu_copy_wait(", int_text((a[0] as *IntLit).value), ")")
+    if name == "shared_copy_wait": return cat3("sn_gpu_copy_wait(", int_text((args[0] as *IntLit).value), ")")
     if name == "shared_memory"
-        need_type(c.ty)
-        return cat3("((", c_type(c.ty), ")sn_gpu_dynamic_shared())")
+        need_type(call.ty)
+        return cat3("((", c_type(call.ty), ")sn_gpu_dynamic_shared())")
     # A failed assert or a panic prints its message through the GPU's printf and stops the kernel
     # with a trap. The launch then reports an error at the next synchronization. GPU code has no
     # strings, so a panic's message is a string literal.
     if name == "assert"
-        let message = c_string(cat2(pos_text(c.pos), ": assertion failed"))
-        return cat5("((", em_cond(a[0]), ") ? (void)0 : sn_gpu_fail(", message, "))")
+        let message = c_string(cat2(pos_text(call.pos), ": assertion failed"))
+        return cat5("((", em_cond(args[0]), ") ? (void)0 : sn_gpu_fail(", message, "))")
     if name == "panic"
-        let m = a[0]
-        if m.kind != EStr or (m as *StrLit).is_interpolated()
-            fail(m.pos, "GPU code (a @kernel and the functions it calls) has no strings; a panic there takes a plain string literal")
-        return cat3("sn_gpu_fail(", c_string((m as *StrLit).parts[0].text), ")")
+        let message_arg = args[0]
+        if message_arg.kind != EStr or (message_arg as *StrLit).is_interpolated()
+            fail(message_arg.pos,
+                "GPU code (a @kernel and the functions it calls) has no strings; a panic there takes a plain string literal")
+        return cat3("sn_gpu_fail(", c_string((message_arg as *StrLit).parts[0].text), ")")
     if name == "unreachable"
-        if em.debug: return cat3("sn_gpu_fail(", c_string(cat2(pos_text(c.pos), ": reached unreachable()")), ")")
+        if em.debug: return cat3("sn_gpu_fail(", c_string(cat2(pos_text(call.pos), ": reached unreachable()")), ")")
         return "__builtin_unreachable()"
     # The GPU's cycle counter is per multiprocessor and counts the GPU's clock, not the CPU's.
     if name == "cycles": return "((u64)__nvvm_read_ptx_sreg_clock64())"
     if name == "mul_high"
-        let x = em_expr(a[0], ty_u64)
-        let y = em_expr(a[1], ty_u64)
+        let x = em_expr(args[0], ty_u64)
+        let y = em_expr(args[1], ty_u64)
         return cat5("__nvvm_mulhi_ull((u64)", paren(x), ", (u64)", paren(y), ")")
-    if name == "prefetch": return cat3("((void)(", em_expr(a[0], null), "))")
-    for n in DeviceSameBuiltins
-        if n == name: return null_text()
+    if name == "prefetch": return cat3("((void)(", em_expr(args[0], null), "))")
+    for same_name in DeviceSameBuiltins
+        if same_name == name: return null_text()
     if starts_with(name, "list.")
-        fail(c.pos, "GPU code (a @kernel and the functions it calls) has no lists; use pointers and counts")
-    fail(c.pos, cat(["'", name, "' is not available in GPU code (a @kernel and the functions it calls)"]))
+        fail(call.pos, "GPU code (a @kernel and the functions it calls) has no lists; use pointers and counts")
+    fail(call.pos, cat(["'", name, "' is not available in GPU code (a @kernel and the functions it calls)"]))
     return ""
 
 # Returns the C of a Dim3 built-in (thread_index, block_index, block_size, grid_size) from the
 # NVPTX special registers named `register` with _x, _y and _z.
-fn dim3(c: *CallExpr, register: str) -> str
-    need_type(c.ty)
+fn dim3(call: *CallExpr, register: str) -> str
+    need_type(call.ty)
     return cat7("((Dim3){{ (i32)__nvvm_read_ptx_sreg_", register, "_x(), (i32)__nvvm_read_ptx_sreg_", register,
         "_y(), (i32)__nvvm_read_ptx_sreg_", register, "_z() })")
 
@@ -145,14 +146,14 @@ fn dim3(c: *CallExpr, register: str) -> str
 # instructions. On f64 a fast_ form is the accurate function, as on the CPU, and rsqrt is 1 / sqrt.
 # f16 and bf16 call the f32 function and round its result back, and a vector computes each lane in
 # turn.
-fn device_float(c: *CallExpr, a: []*Expr, name: str) -> str
-    if c.ty.kind == KVec: return float_lanes(c, a, name, device_float_text)
+fn device_float(call: *CallExpr, arg_exprs: []*Expr, name: str) -> str
+    if call.ty.kind == KVec: return float_lanes(call, arg_exprs, name, device_float_text)
     var args: [..]str
-    for x in a
-        args.push(em_expr(x, c.ty))
-    let r = device_float_text(name, c.ty, &args)
+    for x in arg_exprs
+        args.push(em_expr(x, call.ty))
+    let result = device_float_text(name, call.ty, &args)
     args.free()
-    return r
+    return result
 
 # Returns the C of `name` applied to `args`, the C of values of the scalar float type `t`, in GPU
 # code.
@@ -167,8 +168,8 @@ fn device_float_text(name: str, t: *Ty, args: *[..]str) -> str
     let f32 = t == ty_f32
     let list = join_list(", ", args)
     let base = not f32 and is_fast_math(name) ? name[5..name.len] : name
-    for n in DeviceNativeFloat
-        if n == base: return cat5("__builtin_", base, f32 ? "f(" : "(", list, ")")
+    for native in DeviceNativeFloat
+        if native == base: return cat5("__builtin_", base, f32 ? "f(" : "(", list, ")")
     if not f32 and base == "rsqrt": return cat3("(1.0 / __builtin_sqrt(", list, "))")
     return cat5("sn_gpu_", base, f32 ? "f(" : "(", list, ")")
 
@@ -176,27 +177,28 @@ fn device_float_text(name: str, t: *Ty, args: *[..]str) -> str
 # use only @shared globals, and only GPU code can use them. Any other global lives in the CPU's
 # memory. A @shared global is accessed through a generic pointer, so it can be used like any other
 # variable, and its address can be taken and passed on.
-fn device_global(g: *GlobalSym, at: Pos) -> str
+fn device_global(global_sym: *GlobalSym, at: Pos) -> str
     if not em.device
-        fail(at, cat(["'", g.name, "' is @shared: memory each block of a kernel launch has its own copy of, which only GPU code can use"]))
-    if not g.is_shared
-        fail(at, cat(["GPU code (a @kernel and the functions it calls) cannot use the global '", g.name,
+        fail(at, cat(["'", global_sym.name,
+            "' is @shared: memory each block of a kernel launch has its own copy of, which only GPU code can use"]))
+    if not global_sym.is_shared
+        fail(at, cat(["GPU code (a @kernel and the functions it calls) cannot use the global '", global_sym.name,
             "'; pass the value to the kernel, or mark the global @shared for memory a block shares"]))
-    if em.device_shared.add(g)
-        em.device_shared_list.push(g)
-    let p = ptr_of(g.ty)
-    need_type(p)
-    return cat5("(*(", c_type(p), ")&", g.cname, ")")
+    if em.device_shared.add(global_sym)
+        em.device_shared_list.push(global_sym)
+    let ptr_ty = ptr_of(global_sym.ty)
+    need_type(ptr_ty)
+    return cat5("(*(", c_type(ptr_ty), ")&", global_sym.cname, ")")
 
 # Returns the C of a constant named in GPU code. Number constants are folded before they get here,
 # and string and C constants are errors. So this is an array or struct constant, which the GPU C
 # defines too.
-fn device_const(c: *ConstSym, at: Pos) -> str
-    if c.is_string: fail(at, "GPU code (a @kernel and the functions it calls) has no strings")
-    if c.is_extern(): fail(at, cat(["GPU code cannot use the C constant '", c.name, "'"]))
-    if em.device_consts.add(c)
-        em.device_const_list.push(c)
-    return c.cname
+fn device_const(const_sym: *ConstSym, at: Pos) -> str
+    if const_sym.is_string: fail(at, "GPU code (a @kernel and the functions it calls) has no strings")
+    if const_sym.is_extern(): fail(at, cat(["GPU code cannot use the C constant '", const_sym.name, "'"]))
+    if em.device_consts.add(const_sym)
+        em.device_const_list.push(const_sym)
+    return const_sym.cname
 
 # ---- The GPU program -------------------------------------------------------------------------
 
@@ -225,12 +227,12 @@ fn gpu_ptx_path(at: Pos) -> str
     if not is_null(gpu_ptx): return gpu_ptx
     var kernels: [..]*FnSym
     for file in ck.files
-        for d in file.decls
-            if d.kind != DFn or not d.has_attr("kernel"): continue
-            let f = find_named(&ck.functions, d.name, d.pos.file)
-            if f != null and is_kernel(f)
-                check_kernel_signature(f)
-                kernels.push(f)
+        for decl in file.decls
+            if decl.kind != DFn or not decl.has_attr("kernel"): continue
+            let function = find_named(&ck.functions, decl.name, decl.pos.file)
+            if function != null and is_kernel(function)
+                check_kernel_signature(function)
+                kernels.push(function)
     if kernels.len == 0
         fail(at, "gpu_code() gives the program's GPU code, but no function is marked @kernel")
     let text = device_program(&kernels)
@@ -297,8 +299,8 @@ fn gpu_bundle(images: *[..]GpuImage) -> str
         add_u32(&out, offset)
         add_u32(&out, ptx[i].len)
         offset += ptx[i].len
-    for p in ptx
-        out.add(p)
+    for image_ptx in ptx
+        out.add(image_ptx)
     let part = cat4(path, ".", int_text(process_id()), ".part")
     write_file(part, out.view() as []u8)
     publish(part, path)
@@ -306,10 +308,10 @@ fn gpu_bundle(images: *[..]GpuImage) -> str
     ptx.free()
     return path
 
-# Adds `n` to `out` as a little-endian u32.
-fn add_u32(out: *Text, n: i64)
+# Adds `number` to `out` as a little-endian u32.
+fn add_u32(out: *Text, number: i64)
     for shift in [0, 8, 16, 24]
-        out.ch((n >> shift) & 0xFF)
+        out.ch((number >> shift) & 0xFF)
 
 # Returns the GPU C: the prelude, the types and constants the GPU code uses, its @shared memory,
 # and the kernels with every function they call.
@@ -321,8 +323,8 @@ fn device_program(kernels: *[..]*FnSym) -> str
     new_emitter(host.debug, "gpu.c")
     em.device = true
     var none: []Value
-    for k in kernels
-        require(k, none)
+    for kernel in kernels
+        require(kernel, none)
     while em.pending_head < em.pending.len
         let inst = em.pending[em.pending_head]
         em.pending_head += 1
@@ -331,17 +333,17 @@ fn device_program(kernels: *[..]*FnSym) -> str
     # constants an initializer refers to, except that a slice names its array constant and records
     # it in `em.sliced`.
     var inits: Map[*ConstSym, str]  # initializer text
-    var k: i64 = 0
-    while k < em.device_const_list.len
-        let c = em.device_const_list[k]
-        k += 1
+    var kernel: i64 = 0
+    while kernel < em.device_const_list.len
+        let const_sym = em.device_const_list[kernel]
+        kernel += 1
         em.fn_sym = null
         em.env = new_env()
-        need_type(c.ty)
-        let init = static_init(c.decl.value, c.ty)
-        inits.set(c, init)
-    for g in em.device_shared_list
-        need_type(g.ty)
+        need_type(const_sym.ty)
+        let init = static_init(const_sym.decl.value, const_sym.ty)
+        inits.set(const_sym, init)
+    for shared_global in em.device_shared_list
+        need_type(shared_global.ty)
 
     var out: Text
     out.add(gpu_runtime_text())
@@ -349,13 +351,14 @@ fn device_program(kernels: *[..]*FnSym) -> str
     out.add("\n// ---- types ----\n\n")
     emit_types(&out)
     out.add("\n// ---- shared memory and constants ----\n\n")
-    for g in em.device_shared_list
-        out.add(cat4("static __attribute__((address_space(3))) ", c_decl(g.ty, g.cname), global_align(g), ";\n"))
-    for c in ck.const_order
-        let init = inits.find(c)
+    for shared_global in em.device_shared_list
+        out.add(cat4("static __attribute__((address_space(3))) ", c_decl(shared_global.ty, shared_global.cname),
+            global_align(shared_global), ";\n"))
+    for const_sym in ck.const_order
+        let init = inits.find(const_sym)
         if init == null: continue
-        let aligned = c.is_array ? " __attribute__((aligned(64)))" : ""
-        out.add(cat6("static const ", c_decl(c.ty, c.cname), aligned, " = ", *init, ";\n"))
+        let aligned = const_sym.is_array ? " __attribute__((aligned(64)))" : ""
+        out.add(cat6("static const ", c_decl(const_sym.ty, const_sym.cname), aligned, " = ", *init, ";\n"))
     out.add("\n// ---- functions ----\n\n")
     for inst in em.instance_list
         out.add(inst.prototype)
@@ -369,19 +372,19 @@ fn device_program(kernels: *[..]*FnSym) -> str
 # Compiles the GPU C to PTX with clang, unless the cache has it, and returns the PTX file. Each
 # build writes files of its own process and publishes them, so concurrent builds never see a partly
 # written PTX file.
-fn compile_ptx(c: str, arch: str, at: Pos) -> str
+fn compile_ptx(c_source: str, arch: str, at: Pos) -> str
     let clang = find_tool("clang", ck.options.cc)
-    let key = sha_of(["gpu 2", tool_identity(clang), arch, c])
+    let key = sha_of(["gpu 2", tool_identity(clang), arch, c_source])
     let dir = make_dirs(combine3(local_data_dir(), "snailc", "gpu"))
     let ptx = combine(dir, cat2(key[0..32], ".ptx"))
     if not file_exists(ptx)
         let pid = int_text(process_id())
         let part = cat3(".", pid, ".part")
         let source = combine(dir, cat4(key[0..32], ".", pid, ".c"))
-        write_text(source, c)
+        write_text(source, c_source)
         var args: [..]str
-        for w in Warnings
-            args.push(w)
+        for warning in Warnings
+            args.push(warning)
         # -ffp-contract=off rounds each floating-point operation as written, with no fused
         # multiply-adds, as on the CPU (see clang_flags), so arithmetic gives the same results on
         # the GPU as on the CPU.
@@ -465,31 +468,31 @@ fn ptx_feature_of(clang: str, arch: str, source: str, out: str, cancel: str) -> 
 
 # Returns the C of gpu_args(kernel, ...): a GpuArgs holding the kernel's name and each argument's
 # bytes in a 64-bit slot. The arguments are evaluated left to right, each once.
-fn emit_gpu_args(c: *CallExpr) -> str
-    let k = c.fn_sym
-    need_type(c.ty)
-    let t = temp()
-    var b: Text
-    b.add(cat5("({{ ", c_type(c.ty), " ", t, " = {{ 0 }; "))
-    b.add(cat5(t, ".kernel = ", c_string(k.cname), "; ", t))
-    b.add(cat3(".count = ", int_text(k.params.len), "; "))
-    for i, p in k.params
-        let bits = arg_bits(c.ordered[i + 1], p.ty)
-        b.add(cat6(t, ".values[", int_text(i), "] = ", bits, "; "))
-    b.add(cat2(t, "; })"))
-    let r = b.done()
-    b.free_all()
-    return r
+fn emit_gpu_args(call: *CallExpr) -> str
+    let kernel_sym = call.fn_sym
+    need_type(call.ty)
+    let args_temp = temp()
+    var out: Text
+    out.add(cat5("({{ ", c_type(call.ty), " ", args_temp, " = {{ 0 }; "))
+    out.add(cat5(args_temp, ".kernel = ", c_string(kernel_sym.cname), "; ", args_temp))
+    out.add(cat3(".count = ", int_text(kernel_sym.params.len), "; "))
+    for i, param in kernel_sym.params
+        let bits = arg_bits(call.ordered[i + 1], param.ty)
+        out.add(cat6(args_temp, ".values[", int_text(i), "] = ", bits, "; "))
+    out.add(cat2(args_temp, "; })"))
+    let result = out.done()
+    out.free_all()
+    return result
 
-# Returns the 64-bit slot of the launch argument `x` for a parameter of type `p`.
-fn arg_bits(x: *Expr, p: *Ty) -> str
-    if p.kind == KPtr
+# Returns the 64-bit slot of the launch argument `x` for a parameter of type `param_ty`.
+fn arg_bits(x: *Expr, param_ty: *Ty) -> str
+    if param_ty.kind == KPtr
         if x.ty.kind == KStruct: return cat3("((u64)(", em_expr(x, null), ").ptr)")
         if x.ty.kind == KPtr: return cat3("((u64)(uintptr_t)(", em_expr(x, null), "))")
         return cat3("((u64)(", em_expr(x, ty_u64), "))")
-    let v = em_expr(x, p)
-    if is_half(p): return cat3("((u64)(", v, ").bits)")
-    if p == ty_f32: return cat3("((u64)__builtin_bit_cast(u32, (f32)(", v, ")))")
-    if p == ty_f64: return cat3("__builtin_bit_cast(u64, (f64)(", v, "))")
-    if p == ty_bool or repr(p).bits() <= 32: return cat3("((u64)(u32)(", v, "))")
-    return cat3("((u64)(", v, "))")
+    let arg_text = em_expr(x, param_ty)
+    if is_half(param_ty): return cat3("((u64)(", arg_text, ").bits)")
+    if param_ty == ty_f32: return cat3("((u64)__builtin_bit_cast(u32, (f32)(", arg_text, ")))")
+    if param_ty == ty_f64: return cat3("__builtin_bit_cast(u64, (f64)(", arg_text, "))")
+    if param_ty == ty_bool or repr(param_ty).bits() <= 32: return cat3("((u64)(u32)(", arg_text, "))")
+    return cat3("((u64)(", arg_text, "))")
