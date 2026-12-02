@@ -1,10 +1,11 @@
-// The UI's built in materials, each shading a UiPixel by its four values, and the UI's light.
+// The UI's built-in materials, each shading a `UiPixel` by its four values, and the UI's light.
 #ifndef UI_MATERIALS_HLSLI
 #define UI_MATERIALS_HLSLI
 
 #include "ui_shape_core.hlsli"
 #include "ui_mask.hlsli"
 
+// Returns four octaves of value noise at `p`, from 0 to 1.
 float ui_fbm(float2 p)
 {
     float v = 0.0;
@@ -18,8 +19,8 @@ float ui_fbm(float2 p)
     return v / 0.9375;
 }
 
-// The light falling on a surface turned to n, z out of the screen, at a pixel: ambient, the sun
-// across the screen, the pointer's light and the lamps.
+// Returns the light falling at `pixel` on a surface facing `n`, with z out of the screen: the
+// ambient light, the sun across the screen, the pointer's light and the lamps.
 float3 ui_light(float3 n, float2 pixel)
 {
     float3 total = lights.ambient.rgb * lights.ambient.w;
@@ -42,15 +43,17 @@ float3 ui_light(float3 n, float2 pixel)
     return total;
 }
 
-// The surface's normal where it rises from its edge to height over depth units inside.
+// Returns the surface's normal where it rises from its edge to full height over `depth` units
+// inside, as steeply as `steep` says. A negative `steep` carves it in instead.
 float3 ui_bevel(UiPixel q, float depth, float steep)
 {
     float h = smoothstep(0.0, depth, -q.d);
     return normalize(float3(-ddx(h) * steep, -ddy(h) * steep, 1.0));
 }
 
-// Shown or hidden through noise, the cut's edge burning in the stroke colour. Values: amount from
-// 0 shown to 1 gone, the burning edge's width, scale, seed.
+// Returns the color of a shape shown or hidden through noise, with the cut's edge burning in the
+// stroke color. Its values: the amount, from 0 shown to 1 gone; the burning edge's width; the
+// noise's scale; and its seed.
 float4 ui_mat_dissolve(UiPixel q)
 {
     float n = ui_fbm(q.p / (14.0 * max(q.values.z, 0.1)) + q.values.w);
@@ -61,9 +64,10 @@ float4 ui_mat_dissolve(UiPixel q)
     return lerp(c, ui_premultiply(ui_unpack(q.s.stroke)) * q.color.a * keep, burn);
 }
 
-// A health or stamina bar: liquid filling it to value with a wave on its edge, the trail of what
-// was just lost behind in the stroke colour, the empty part in the gradient's second colour, and a
-// beat when low. Values: value, trail, beat, wave.
+// Returns the color of a health or stamina bar: liquid filling it to its value with a wave on its
+// edge, the trail of what was just lost behind it in the stroke color, the empty part in the
+// gradient's second color, and a beat when low. Its values: the value, the trail, the beat and the
+// wave.
 float4 ui_mat_bar(UiPixel q)
 {
     float time = lights.clock.x;
@@ -87,8 +91,8 @@ float4 ui_mat_bar(UiPixel q)
     return c * ui_cover(q.d, q.px);
 }
 
-// The dark sweep of a cooldown over an icon, a bright line at its leading edge. Values: the share
-// of the wait still to go, the line's brightness.
+// Returns the color of a cooldown's dark sweep over an icon, with a bright line at its leading
+// edge. Its values: the share of the wait still to go, and the line's brightness.
 float4 ui_mat_cooldown(UiPixel q)
 {
     float left = saturate(q.values.x);
@@ -102,8 +106,9 @@ float4 ui_mat_cooldown(UiPixel q)
     return c * ui_cover(q.d, q.px);
 }
 
-// A glow round the shape in the stroke colour, falling off over radius, added to what is behind
-// as much as add says, beating when pulse is above zero. Values: radius, strength, add, pulse.
+// Returns the shape's color with a glow around it in the stroke color, falling off over the radius.
+// The glow is added to what is behind as much as `add` says, and beats if `pulse` is above zero.
+// Its values: the radius, the strength, `add` and `pulse`.
 float4 ui_mat_glow(UiPixel q)
 {
     float beat = q.values.w > 0.0 ? 0.75 + 0.25 * sin(lights.clock.x * q.values.w) : 1.0;
@@ -112,8 +117,9 @@ float4 ui_mat_glow(UiPixel q)
     return float4(q.color.rgb + glow.rgb, q.color.a + glow.a * (1.0 - saturate(q.values.z)));
 }
 
-// Raised from its edge and lit by the UI's light, with a glint where it faces the sun, or carved
-// in when the steepness is below zero. Values: depth, steepness, gloss.
+// Returns the color of a shape raised from its edge and lit by the UI's light, with a glint where
+// it faces the sun. A steepness below zero carves it in instead. Its values: the depth, the
+// steepness and the gloss.
 float4 ui_mat_emboss(UiPixel q)
 {
     float steep = q.values.y < 0.0 ? min(q.values.y, -0.1) : max(q.values.y, 0.1);
@@ -125,7 +131,8 @@ float4 ui_mat_emboss(UiPixel q)
     return c;
 }
 
-// A band of light sweeping across now and then. Values: speed, width, strength, angle.
+// Returns the shape's color with a band of light sweeping across it now and then. Its values: the
+// speed, the width, the strength and the angle.
 float4 ui_mat_shine(UiPixel q)
 {
     float2 dir = float2(cos(q.values.w), sin(q.values.w));
@@ -137,8 +144,9 @@ float4 ui_mat_shine(UiPixel q)
     return c;
 }
 
-// Frosted glass: what is behind, blurred and bent by the pane's swell, tinted by its fill, with a
-// bright rim and the box's own border. Values: blur from 0 to 6, bending, rim, colour boost.
+// Returns the color of frosted glass: what is behind, blurred and bent by the pane's swell, tinted
+// by its fill, with a bright rim and the box's own border. Its values: the blur from 0 to 6, the
+// bending, the rim, and the color boost.
 float4 ui_mat_glass(UiPixel q)
 {
     float h = smoothstep(0.0, 20.0, -q.d);
@@ -159,7 +167,8 @@ float4 ui_mat_glass(UiPixel q)
     return float4(col, 1.0) * inner * cover + border * (cover - inner);
 }
 
-// Lit flat by the UI's light, as a HUD panel catches the scene's sun and fires. Values: how much.
+// Returns the shape's color lit flat by the UI's light, as a HUD panel catches the scene's sun and
+// fires. Its value: how much.
 float4 ui_mat_lit(UiPixel q)
 {
     float4 c = q.color;
@@ -167,6 +176,8 @@ float4 ui_mat_lit(UiPixel q)
     return c;
 }
 
+// Returns the pixel's color through the material its shape's kind names, or its plain color if it
+// has none.
 float4 ui_apply_material(UiPixel q)
 {
     uint m = q.s.kind >> 24;
