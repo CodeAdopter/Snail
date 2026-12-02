@@ -15,6 +15,7 @@ fn run_editor_suites()
     unsaved_error()
     language_server()
     settings_change()
+    unfinished_lines()
     many_errors()
 
 # Checks that each function body that fails is reported, by check, by a build and by analyze, and
@@ -288,3 +289,59 @@ fn settings_change()
     if is_null(problem) and code != 0: problem = cat2("snailc lsp exited with ", int_text(code))
     record("editor/lsp settings", problem)
     out.free_all()
+
+# Returns the framed didChange that gives the document at `uri` the text `head` followed by `tail`.
+fn changed_to(uri: str, version: int, head: str, tail: str) -> str
+    return framed(cat(["{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":",
+        uri, ",\"version\":", int_text(version), "}},\"contentChanges\":[{{\"text\":", json_quoted(cat2(head, tail)),
+        "}]}}}}"]))
+
+# Returns the framed request `method` with `id` at `line` and `character` of the document at `uri`.
+fn asked_at(uri: str, id: int, method: str, line: int, character: int) -> str
+    return framed(cat(["{{\"jsonrpc\":\"2.0\",\"id\":", int_text(id), ",\"method\":\"", method,
+        "\",\"params\":{{\"textDocument\":{{\"uri\":", uri, "}},\"position\":{{\"line\":", int_text(line),
+        ",\"character\":", int_text(character), "}}}}}}"]))
+
+# Checks completion and parameter hints on a line still being typed, which does not parse as it
+# stands, so the server finishes it in the copy it analyzes. Each request follows a change to the
+# text after `var clock`, on line 8, with the cursor at the end of line 9:
+# - `while clock.` at the end of the file, a block header without a body;
+# - `if clock.` before a line indented as much, and `elif clock.` before an `else`;
+# - `match clock.` without arms, and `x = match clock.` in an assignment;
+# - `for i in 0..clock.` and `while clock.:` with nothing after the colon;
+# - `print(clock.` and `if abs(clock.`, with brackets left open;
+# - `while clock.ticking(`, for the parameter hints of a call in a header.
+# Each completion offers `Clock`'s fields, `dt` first.
+fn unfinished_lines()
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+    let path = combine(dir, "main.snail")
+    let head = cat(["struct Clock\n    dt: f32\n    running: bool\n\n    fn ticking(limit: f32) -> bool\n",
+        "        return running and dt < limit\n\nfn main()\n    var clock = Clock(0.5, true)\n"])
+    write_text(path, cat2(head, "    print(clock.dt)\n"))
+    let uri = json_quoted(file_uri(path))
+    let lines = [("    while clock.", ""), ("    if clock.", "\n    print(1)\n"),
+        ("    if clock.running\n        print(1)\n    elif clock.", "\n    else\n        print(2)\n"),
+        ("    match clock.", ""), ("    var x = 0\n    x = match clock.", ""), ("    for i in 0..clock.", ""),
+        ("    while clock.", ":\n"), ("    print(clock.", ""), ("    if abs(clock.", "")]
+    var session: Text
+    session.add(framed("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"capabilities\":{{}}}}}}"))
+    session.add(framed(cat(["{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":",
+        uri, ",\"languageId\":\"snail\",\"version\":1,\"text\":", json_quoted(read_text(path)), "}}}}}}"])))
+    var wanted: [..]str
+    for k, (typed, after) in lines
+        let line = count_text(typed, "\n") + 9
+        let last = lines_of(typed)
+        let column = last[last.len - 1].len
+        session.add(changed_to(uri, k + 2, head, cat2(typed, after)))
+        session.add(asked_at(uri, k + 2, "textDocument/completion", line, column as int))
+        wanted.push(cat3("\"id\":", int_text(k + 2), ",\"result\":{{\"isIncomplete\":false,\"items\":[{{\"label\":\"dt\""))
+    let hint_id = lines.len + 2
+    session.add(changed_to(uri, hint_id, head, "    while clock.ticking("))
+    session.add(asked_at(uri, hint_id, "textDocument/signatureHelp", 9, 24))
+    wanted.push(cat3("\"id\":", int_text(hint_id), ",\"result\":{{\"signatures\":[{{\"label\":\"fn Clock.ticking(limit: f32) -> bool\""))
+    session.add(framed("{{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"shutdown\",\"params\":null}}"))
+    session.add(framed("{{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}}"))
+    let result = run_with_input(h.snailc, ["lsp"], session.done(), true)
+    record("editor/lsp unfinished lines", result.code != 0 ? exit_problem(result) : check_contains(result.out,
+        wanted.ptr[0..wanted.len]))

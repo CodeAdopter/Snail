@@ -38,20 +38,123 @@ fn lsp_cursor(params: str, text: str) -> (i64, i64, i64)
     return min(line_start + character, line_end), line_start, line_end
 
 # Analyzes the project with the document's bytes start..end replaced by the completion marker and
-# then `closers`, and the other open documents as they are. The C lines land in `lsp_output`.
+# then `closers`, and the other open documents as they are. The C lines land in `lsp_output`. The
+# marker's line is finished as `lsp_finish_line` describes, so a line still being typed parses.
 fn lsp_analyze_marked(doc: *LspDoc, project: *LspProject, start: i64, end: i64, closers: str = "")
     let text = doc.text.view()
+    var line_start = start
+    while line_start > 0 and text[line_start - 1] != '\n'
+        line_start -= 1
+    var line_end = end
+    while line_end < text.len and text[line_end] != '\n'
+        line_end += 1
     lsp_patched.clear()
     lsp_patched.add(text[0..start])
     lsp_patched.add(CompletionMarker)
     lsp_patched.add(closers)
-    lsp_patched.add(text[end..text.len])
+    lsp_patched.add(text[end..line_end])
+    lsp_finish_line(line_start, text[line_end..text.len])
+    lsp_patched.add(text[line_end..text.len])
     lsp_input.clear()
     lsp_input.add("C\n")
     for other in lsp_docs
         if not other.open: continue
         lsp_add_file(other.path.view(), other == doc ? lsp_patched.view() : other.text.view())
     lsp_run_analysis(project)
+
+# Returns the indentation of the first line in `after` that holds code, skipping blank lines and
+# comments, or -1 if there is none. `after` starts with the line break that ends the line before.
+fn lsp_next_indent(after: str) -> i64
+    var at: i64 = 0
+    while at < after.len
+        if after[at] == '\n'
+            at += 1
+            continue
+        var indent: i64 = 0
+        while at + indent < after.len and (after[at + indent] == ' ' or after[at + indent] == '\t')
+            indent += 1
+        let first = at + indent < after.len ? after[at + indent] : '\n'
+        if first != '\n' and first != '\r' and first != '#': return indent
+        while at < after.len and after[at] != '\n'
+            at += 1
+    return -1
+
+# Finishes the marker's line, the last line of `lsp_patched` from `line_start`, when the lines in
+# `after` do not: the line is being typed, so it may not parse as it stands. Brackets the line
+# leaves open are closed. A block header (if, elif, while, for, with) gets a placeholder body, and
+# a line holding `match` a placeholder arm, as a header typed at the end of a block or of the file
+# has none yet. The checker reaches the marker in the header before the body, so the placeholder is
+# parsed but never checked. A line indented less than the next line of code is left as it is,
+# since that line continues it or holds its body, and so is a line that closes a bracket opened
+# above it. A comment at the end of the line is dropped when something is added.
+fn lsp_finish_line(line_start: i64, after: str)
+    if lsp_patched.len > line_start and lsp_patched.ptr[lsp_patched.len - 1] == '\r'
+        lsp_patched.len -= 1
+    let line = lsp_patched.view()[line_start..lsp_patched.len]
+    var indent: i64 = 0
+    while indent < line.len and (line[indent] == ' ' or line[indent] == '\t')
+        indent += 1
+    if lsp_next_indent(after) > indent: return
+
+    var opens: [HintDepth]u8 = undefined
+    var depth = 0
+    var colon: i64 = -1         # the first ':' outside brackets and strings
+    var match_word = false      # the line holds `match` outside brackets and strings
+    var end = line.len          # where the code ends, before a comment
+    var i = indent
+    while i < line.len
+        let current = line[i]
+        if current == '"' or current == '\''
+            i += 1
+            while i < line.len and line[i] != current
+                if line[i] == '\\': i += 1
+                i += 1
+        elif current == '#'
+            end = i
+            break
+        elif current == '(' or current == '['
+            if depth < HintDepth: opens[depth] = current
+            depth += 1
+        elif current == ')' or current == ']'
+            if depth == 0: return
+            depth -= 1
+        elif current == ':' and depth == 0 and colon < 0
+            colon = i
+        elif lsp_name_byte(current)
+            var word_end = i
+            while word_end < line.len and lsp_name_byte(line[word_end])
+                word_end += 1
+            if depth == 0 and line[i..word_end] == "match": match_word = true
+            i = word_end
+            continue
+        i += 1
+
+    # The tail is built apart, since `line` is a view into `lsp_patched`, which adding to may move.
+    var tail: Text
+    var open = min(depth, HintDepth) - 1
+    while open >= 0
+        tail.ch(opens[open] == '(' ? ')' : ']')
+        open -= 1
+    var word_end = indent
+    while word_end < line.len and lsp_name_byte(line[word_end])
+        word_end += 1
+    let word = line[indent..word_end]
+    let header = word == "if" or word == "elif" or word == "while" or word == "for" or word == "with"
+    var keep_to = line_start + end
+    if colon >= 0
+        # `if cond: statement` has its body; `if cond:` alone gets one after the colon.
+        if header and trim(line[colon + 1..end]).len == 0
+            keep_to = line_start + colon + 1
+            tail.add(" 0")
+    elif header or match_word
+        tail.ch('\n')
+        tail.add(line[0..indent])
+        tail.add(indent > 0 and line[0] == '\t' ? "\t" : "    ")
+        tail.add(match_word ? "else: 0" : "0")
+    if tail.len > 0
+        lsp_patched.len = keep_to
+        lsp_patched.add(tail.view())
+    tail.free_all()
 
 # Answers a completion request at its position. The whole name around the cursor is replaced by
 # the marker.

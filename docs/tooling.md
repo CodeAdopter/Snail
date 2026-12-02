@@ -493,7 +493,9 @@ any editor with an LSP client can use it, and the VS Code extension starts it it
 - For both, the server analyzes the document with one name replaced by a marker the checker
   recognizes: for completion the name at the cursor, for parameter hints the called function,
   with the rest of the call left out. A function body with an error before that point offers
-  nothing.
+  nothing. The marker's line is finished in that copy, since it is still being typed: brackets it
+  leaves open are closed, and a block header with no body yet (`while win.` at the end of a block
+  or of the file, `match win.` without arms) gets a placeholder body.
 
 After each change the server runs `snailc analyze` in a child process, with the editor's unsaved
 text on its stdin, so every analysis starts with fresh memory and the server's own memory stays
