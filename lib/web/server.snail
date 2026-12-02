@@ -1,23 +1,25 @@
-# An HTTP/1.1 server on lib/net's completion port: one worker thread per core takes whatever
+# An HTTP/1.1 server on lib/net's completion port. One worker thread per core takes whatever
 # finished next, so a connection costs a slot and its buffers, never a thread. Each connection is a
-# state machine: reading a head, then a body, answering through the handler, sending, and lingering
-# after an answer to a request it would not read. A timer thread stops connections past Kestrel's
+# state machine: it reads a head, then a body, answers through the handler, sends, and lingers after
+# an answer to a request it would not read. A timer thread stops connections past Kestrel's
 # deadlines and keeps the Date header's text current.
 
 use net/os
 use base/time
 use web/http
 
-const WebOpAccept = 1
-const WebOpConn = 2
-const WebStopKey: u64 = 1
-const WebAccepts = 32
-const WebInfinite = -1
-const WebBufferStart = 16384
-const WebPipelined = 16
+const WebOpAccept = 1               # a finished accept, in a completion
+const WebOpConn = 2                 # a finished receive or send on a connection
+const WebStopKey: u64 = 1           # the key that wakes a worker to stop
+const WebAccepts = 32               # how many accepts wait at once
+const WebInfinite = -1              # a wait with no time limit
+const WebBufferStart = 16384        # the size of a connection's first input buffer
+const WebPipelined = 16             # the most pipelined requests answered before sending
 # A streamed body is read from its files and sent this much at a time.
 const WebChunk: i64 = 262144
 
+# The phases of a connection: free, waiting for a request, reading its head or body, sending the
+# answer, or lingering before it closes.
 const WebFree = 0
 const WebIdle = 1
 const WebHead = 2
@@ -31,8 +33,9 @@ const WebLinger = 5
 const WebLingerMs = 5000
 const WebLingerMost: i64 = 16777216
 
-# A connection, in a slot of the server's table. Slots are never freed while the server runs, so the
-# timer thread can always look at one; guard keeps it from stopping a socket a worker is changing.
+# A connection, in a slot of the server's table. Slots are never freed while the server runs, so
+# the timer thread can always look at one; `guard` keeps it from stopping a socket that a worker is
+# changing.
 struct WebConn
     server: *WebServer
     index: int
@@ -65,6 +68,8 @@ struct WebConn
 
     # ---- Posting work, which only happens while the socket is still open ----
 
+    # Starts receiving more input, growing the buffer up to what a head and the largest body need.
+    # Answers 400 if the buffer is full, and closes the connection if the receive cannot start.
     fn post_recv()
         if in_len == inbuf.len
             let room = server.max_head + server.max_body + 65536
@@ -77,17 +82,20 @@ struct WebConn
         unlock(&guard)
         if not ok: finish()
 
+    # Starts sending the rest of the answer. Closes the connection if the send cannot start.
     fn post_send()
         lock(&guard)
         let ok = not closing and sn_net_send(socket, &out[out_sent], out.len - out_sent, io) != 0
         unlock(&guard)
         if not ok: finish()
 
+    # Moves the connection's deadline to `ms` milliseconds from now.
     fn set_deadline(ms: i64)
         atomic_store(&deadline, web_clock() + ms)
 
     # ---- Completions ----
 
+    # Handles a finished receive or send of `bytes` bytes, by the connection's phase.
     fn done(ok: bool, bytes: i64)
         if not ok or closing
             finish()
@@ -237,8 +245,8 @@ struct WebConn
         else
             post_recv()
 
-    # More of the body is needed: asks for it with 100 Continue when the client waits for that.
-    # True when work was posted.
+    # Asks for more of the body: with 100 Continue if the client waits for that, else by receiving.
+    # Answers 413 if the body cannot fit. Returns true once work is posted.
     fn wait_for_body() -> bool
         if parse.expect_continue and not continued and out.len == 0
             sending_continue = true
@@ -254,6 +262,7 @@ struct WebConn
         post_recv()
         return true
 
+    # Runs the handler on the request and writes its answer into `out`.
     fn answer()
         req.remote = str(remote[0..remote_len])
         req.loopback = loopback
@@ -270,8 +279,9 @@ struct WebConn
         part_done = 0
         atomic_add(&server.requests, 1)
 
-    # Reads the next piece of a streamed body into out: 1 when it did, 0 when the body is all sent,
-    # -1 when a file could not be read (the connection then closes, short of its Content-Length).
+    # Reads the next piece of a streamed body into `out`. Returns 1 if it did, 0 once the body is
+    # all sent, or -1 if a file could not be read; the connection then closes, short of its
+    # Content-Length.
     fn fill() -> int
         while part < res.parts.len
             let p = &res.parts[part]
@@ -301,7 +311,7 @@ struct WebConn
         post_send()
 
     # Ends the sending side once the answer is out, then drops what the client still sends until it
-    # hangs up, or for WebLingerMs or WebLingerMost bytes at most, then closes.
+    # hangs up, for at most `WebLingerMs` or `WebLingerMost` bytes, then closes.
     fn linger()
         lock(&guard)
         let ok = not closing
@@ -316,7 +326,8 @@ struct WebConn
         set_deadline(WebLingerMs)
         post_recv()
 
-    # Closes the socket and gives the slot back. Called when nothing is pending on it.
+    # Closes the socket and gives the slot back. Call it only when nothing is pending on the
+    # socket.
     fn finish()
         lock(&guard)
         closing = true
@@ -334,9 +345,9 @@ struct WebConn
         if inbuf.len > 65536: inbuf.free()
         server.give_slot(index)
 
-# An HTTP/1.1 server on an I/O completion port: one worker thread per core takes whatever finished
-# next, so a connection costs a slot and its buffers, never a thread. Requests are answered by
-# handler on the worker that read them.
+# An HTTP/1.1 server on an I/O completion port. One worker thread per core takes whatever finished
+# next, so a connection costs a slot and its buffers, never a thread. `handler` answers each request
+# on the worker that read it.
 struct WebServer
     address: str = "127.0.0.1"
     port: int = 8090
@@ -369,7 +380,7 @@ struct WebServer
     requests: i64
     error: [..]u8
 
-    # Starts listening and serving. False, with error set, when the address cannot be had.
+    # Starts listening and serving. Returns false, with `error` set, if the address cannot be used.
     fn start() -> bool
         error.clear()
         if sn_net_start() == 0
@@ -408,7 +419,7 @@ struct WebServer
         return true
 
     # Stops gracefully, as Kestrel does: stops accepting, closes connections waiting for a request,
-    # and gives those reading or answering one up to ms milliseconds to finish, then stops.
+    # and gives those reading or answering one up to `ms` milliseconds to finish, then stops.
     fn drain(ms: i64)
         atomic_store(&draining, 1)
         if listener != NetNoSocket
@@ -449,6 +460,7 @@ struct WebServer
         for w in workers: join(w)
         workers.clear()
 
+    # Takes a free connection slot, or returns -1 if none is free.
     fn take_slot() -> int
         lock(&free_lock)
         var slot = -1
@@ -458,12 +470,14 @@ struct WebServer
         unlock(&free_lock)
         return slot
 
+    # Gives a connection slot back.
     fn give_slot(slot: int)
         lock(&free_lock)
         free_list[free_count] = slot
         free_count += 1
         unlock(&free_lock)
 
+    # Takes on an accepted connection, then starts the next accept while the server is open.
     fn accepted(io: *void, ok: bool)
         let s = sn_net_io_accepted(io)
         let open = atomic_load(&stopping) == 0 and atomic_load(&draining) == 0
@@ -493,24 +507,28 @@ struct WebServer
             sn_net_close(s)
         if atomic_load(&stopping) == 0 and atomic_load(&draining) == 0: sn_net_accept(port_handle, listener, io)
 
-    # The Date header's text for this second.
+    # Returns the Date header's text for this second.
     fn date() -> str
         let i = atomic_load(&date_index) & 1
         return str(dates[i][0..29])
 
+    # Writes the current Date text into the buffer not being read, then switches to it.
     fn refresh_date()
         let text = now().http_date()
         let next = (atomic_load(&date_index) + 1) & 1
         copy(&dates[next][0], text.ptr, min(text.len, 32))
         atomic_store(&date_index, next)
 
-    # The port the server listens on: port, or the one the system chose for port 0.
+    # Returns the port the server listens on: `port`, or the one the system chose for port 0.
     fn bound_port() -> int
         return sn_net_local_port(listener)
 
+# Returns the time in milliseconds that the server's deadlines count in.
 fn web_clock() -> i64
     return now_ms() as i64
 
+# Runs on each worker thread: waits for finished operations and handles them until the server
+# stops.
 fn web_worker(s: *WebServer)
     loop
         var key: u64 = 0
@@ -526,7 +544,8 @@ fn web_worker(s: *WebServer)
             let c = sn_net_io_owner(io) as *WebConn
             c.done(r == 1, bytes)
 
-# Every quarter second: stops connections past their deadline, and keeps the Date text current.
+# Stops connections past their deadline and keeps the Date text current, every quarter second
+# until the server stops.
 fn web_timer(s: *WebServer)
     var last_second: i64 = 0
     while atomic_load(&s.stopping) == 0
