@@ -335,9 +335,9 @@ static f64 sn_gpu_exp2(f64 x)
 
 // ---- log ---------------------------------------------------------------------------------------
 
-// The correction y in log(1 + f) ~ f + y (Cephes logf), where a finite x > 0 is split into
-// 2^e * (1 + f) with 1 + f in [sqrt(1/2), sqrt(2)); e and f are stored. A subnormal x is scaled
-// up first.
+// Returns the correction y in log(1 + f) ~ f + y (Cephes logf), where a finite x > 0 is split into
+// 2^e * (1 + f) with 1 + f in [sqrt(1/2), sqrt(2)); e and f are stored. A subnormal x is scaled up
+// first.
 SN_INLINE f32 sn_gpu_log_parts(f32 x, i32 *e, f32 *f)
 {
     i32 k = 0;
@@ -416,9 +416,9 @@ static f32 sn_gpu_log10f(f32 x)
     return __builtin_fmaf(fe, 3.0078125e-1f, z);
 }
 
-// log(m) in f64, where a finite x > 0 is split into 2^e * m with m in [sqrt(1/2), sqrt(2)); e is
-// stored. log(m) = 2 atanh(s) = 2 (s + s^3/3 + s^5/5 + ...) with s = (m - 1) / (m + 1),
-// |s| <= 0.1716, summed to s^23.
+// Returns log(m) in f64, where a finite x > 0 is split into 2^e * m with m in [sqrt(1/2), sqrt(2));
+// e is stored. log(m) = 2 atanh(s) = 2 (s + s^3/3 + s^5/5 + ...) with s = (m - 1) / (m + 1), |s| <=
+// 0.1716, summed to s^23.
 SN_INLINE f64 sn_gpu_log_m(f64 x, i32 *e)
 {
     i32 k = 0;
@@ -484,11 +484,11 @@ static f64 sn_gpu_log10(f64 x)
 
 // ---- pow and hypot, through f64 ----------------------------------------------------------------
 
-// Whether y is an integer, and whether it is an odd one.
+// These return true if `y` is an integer, and if it is an odd one.
 SN_INLINE bool sn_gpu_is_integer(f32 y) { return __builtin_truncf(y) == y; }
 SN_INLINE bool sn_gpu_is_odd(f32 y) { return __builtin_fabsf(y) < 0x1p24f && sn_gpu_is_integer(y) && ((i32)y & 1); }
 
-// The special cases of C's powf (C17 F.10.4.4), then 2^(y log2 |x|) in f64.
+// Computes C's `powf`: its special cases (C17 F.10.4.4), then 2^(y log2 |x|) in f64.
 static f32 sn_gpu_powf(f32 x, f32 y)
 {
     if (y == 0.0f || x == 1.0f) return 1.0f;
@@ -524,7 +524,7 @@ static f32 sn_gpu_hypotf(f32 x, f32 y)
 
 // ---- sin, cos, tan -----------------------------------------------------------------------------
 
-// sin(x) and cos(x) for |x| <= pi / 4 (Cephes sinf and cosf).
+// These return sin(x) and cos(x) for |x| <= pi / 4 (Cephes sinf and cosf).
 SN_INLINE f32 sn_gpu_sin_poly(f32 x)
 {
     f32 z = x * x;
@@ -631,7 +631,8 @@ static f32 sn_gpu_cosf(f32 x)
     return ((q + 1) & 2) ? -c : c;
 }
 
-// tan(r) for |r| <= pi/4 by its own polynomial (Cephes tanf); in an odd quadrant tan is -1/tan(r).
+// Returns tan(r) for |r| <= pi/4 by its own polynomial (Cephes tanf). In an odd quadrant, tan is
+// -1/tan(r).
 static f32 sn_gpu_tanf(f32 x)
 {
     if (x != x || __builtin_fabsf(x) == SN_GPU_INF) return SN_GPU_NAN;
@@ -650,7 +651,7 @@ static f32 sn_gpu_tanf(f32 x)
 
 // ---- asin, acos, atan, atan2 -------------------------------------------------------------------
 
-// asin(a) for 0 <= a <= 1 (Cephes asinf).
+// Returns asin(a) for 0 <= a <= 1 (Cephes asinf).
 SN_INLINE f32 sn_gpu_asin_positive(f32 a)
 {
     bool large = a > 0.5f;
@@ -681,9 +682,9 @@ static f32 sn_gpu_acosf(f32 x)
     return SN_GPU_PIO2 - sn_gpu_asinf(x);
 }
 
-// atan(a) for a >= 0 (Cephes atanf). Above tan(3 pi / 8) it uses atan(a) = pi/2 + atan(-1/a), and
-// above tan(pi / 8) otherwise atan(a) = pi/4 + atan((a - 1) / (a + 1)), so the polynomial's
-// argument stays within tan(pi / 8).
+// Returns atan(a) for a >= 0 (Cephes atanf). Above tan(3 pi / 8) it uses atan(a) = pi/2 +
+// atan(-1/a), and above tan(pi / 8) otherwise atan(a) = pi/4 + atan((a - 1) / (a + 1)), so the
+// polynomial's argument stays within tan(pi / 8).
 SN_INLINE f32 sn_gpu_atan_positive(f32 a)
 {
     f32 base = 0.0f;
@@ -713,7 +714,7 @@ static f32 sn_gpu_atanf(f32 x)
     return x < 0.0f ? -y : y;
 }
 
-// The special cases of C's atan2f (C17 F.10.1.4), signed zeros included.
+// Computes C's `atan2f` with its special cases (C17 F.10.1.4), signed zeros included.
 static f32 sn_gpu_atan2f(f32 y, f32 x)
 {
     if (x != x || y != y) return x + y;
@@ -835,8 +836,8 @@ static f32 sn_gpu_erff(f32 x)
 
 // ---- fmod, exact -------------------------------------------------------------------------------
 
-// The remainder by repeated subtraction of the significands (after musl's fmodf), so the result
-// is exact, as C requires.
+// Returns the remainder of `x / y` by repeated subtraction of the significands (after musl's
+// fmodf), so the result is exact, as C requires.
 static f32 sn_gpu_fmodf(f32 x, f32 y)
 {
     u32 ux = sn_gpu_bits(x), uy = sn_gpu_bits(y);
