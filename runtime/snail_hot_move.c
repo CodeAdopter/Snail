@@ -80,7 +80,7 @@ static void sn_hot_block_put(uintptr_t at, unsigned long long bytes)
     sn_hot_blocks[k].bytes = bytes;
 }
 
-// Whether a checkpoint holds the block at (runtime/snail_hot_save.c).
+// Returns true if a checkpoint holds the block at `at` (runtime/snail_hot_save.c).
 static int sn_hot_is_held(uintptr_t at);
 
 // sn_alloc in a hot build tells the runtime of each block it gives out and takes back.
@@ -160,8 +160,8 @@ static sn_hot_root_entry *sn_hot_root_named(const char *name)
     return 0;
 }
 
-// The length of a root's name without its version: a global's "__v" and hex digits, a local's
-// last "_" and hex digits (emit/hot_main.snail names its storage after its type).
+// Returns the length of a root's name without its version: a global's "__v" and hex digits, a
+// local's last "_" and hex digits (emit/hot_main.snail names its storage after its type).
 static size_t sn_hot_stable_length(const sn_hot_root *r)
 {
     size_t n = strlen(r->name);
@@ -177,7 +177,7 @@ static size_t sn_hot_stable_length(const sn_hot_root *r)
     return k >= 1 && k < n && r->name[k - 1] == '_' ? k - 1 : n;
 }
 
-// The root a new one takes the value of: the newest one of the same kind and name before its
+// Returns the root whose value a new one takes: the newest one of the same kind and name before its
 // version, not retired. A let of main has a hash of its declaration in that name, so one written
 // differently is made again instead.
 static sn_hot_root_entry *sn_hot_root_before(const sn_hot_root *r)
@@ -217,10 +217,11 @@ typedef struct
 // A function a patch defines: its name and where it was placed.
 typedef struct { const char *name; void *at; } sn_hot_function;
 
-// The name the program or a patch gives the function at an address (runtime/snail_hot.c).
+// Returns the name that the program or a patch gives the function at an address
+// (runtime/snail_hot.c).
 static const char *sn_hot_name_at(uintptr_t at);
 
-// Whether two C names are one name but for their versions, each "__v" and eight hex digits.
+// Returns true if two C names are one name but for their versions, each "__v" and eight hex digits.
 static int sn_hot_same_but_versions(const char *a, const char *b)
 {
     for (;;)
@@ -293,7 +294,7 @@ static int sn_hot_same(const sn_hot_type *a, const sn_hot_type *b)
     return a == b || (a->size == b->size && a->kind == b->kind && strcmp(a->name, b->name) == 0);
 }
 
-// The name a type had before its version, for the report: Shot for Shot__v1A2B3C4D.
+// Writes the name a type had before its version, for the report: Shot for Shot__v1A2B3C4D.
 static void sn_hot_shown(const char *name, char *out, size_t size)
 {
     snprintf(out, size, "%s", name);
@@ -341,7 +342,7 @@ static int sn_hot_block_order(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
-// A number as the type t holds it, as a double and, exactly, as an integer.
+// Reads a number as the type `t` holds it, as a double and, exactly, as an integer.
 static void sn_hot_read_number(const unsigned char *p, const sn_hot_type *t, double *f, long long *i)
 {
     *f = 0;
@@ -627,8 +628,9 @@ static long long sn_hot_map_offset(const sn_hot_type *ot, const sn_hot_type *nt,
     return -1;
 }
 
-// The new address of old memory at, which a pointer to a want holds, when it moved; 0 when it did
-// not. Fails when it moved but the part it points into has no place in the new layout.
+// Returns the new address of the old memory at `at`, which a pointer to a `want` holds, if it
+// moved. Returns 0 if it did not move. Fails if it moved but the part it points into has no place
+// in the new layout.
 static void *sn_hot_new_address(sn_hot_mover *m, uintptr_t at, const sn_hot_type *want, int *moved)
 {
     *moved = 0;
@@ -738,7 +740,7 @@ static int sn_hot_seen(sn_hot_mover *m, uintptr_t at, const sn_hot_type *t)
     return 0;
 }
 
-// Whether a value of type t can hold a pointer, which the walk below follows.
+// Returns true if a value of type `t` can hold a pointer, which the walk below follows.
 static int sn_hot_has_pointers(const sn_hot_type *t, int depth)
 {
     if (depth > 32) return 1;
