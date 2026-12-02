@@ -34,11 +34,11 @@ fn hlsl_neighbours(folder: str) -> *[..]str
     let list = take(sizeof([..]str)) as *[..]str
     shader_folders.set(keep(folder), list)
     let entries = list_dir(folder) or return list
-    for k in 0..entries.len
-        let e = &entries[k]
-        if e.is_dir: continue
-        if ends_with_ignore_case(e.name, ".hlsl") or ends_with_ignore_case(e.name, ".hlsli")
-            list.push(combine(folder, e.name))
+    for index in 0..entries.len
+        let entry = &entries[index]
+        if entry.is_dir: continue
+        if ends_with_ignore_case(entry.name, ".hlsl") or ends_with_ignore_case(entry.name, ".hlsli")
+            list.push(combine(folder, entry.name))
     sort_ignore_case(list)
     return list
 
@@ -49,19 +49,19 @@ fn shader_key_parts(dxc: str, path: str, stage: int, entry: str, libraries: *Map
     var parts: [..]str
     let folder = directory_name(path)
     if dxc != stat_dxc
-        let st = file_stat(dxc) ?? FileStamp()
+        let stamp = file_stat(dxc) ?? FileStamp()
         stat_dxc = dxc
-        stat_dxc_size = st.size
-        stat_dxc_ticks = st.ticks
+        stat_dxc_size = stamp.size
+        stat_dxc_ticks = stamp.ticks
     let dxc_size = stat_dxc_size
     let dxc_ticks = stat_dxc_ticks
     parts.push(cat([ShaderProfiles[stage], "|", entry, "|", int_text(dxc_size), "|", int_text(dxc_ticks), "|"]))
     parts.push(shader_text(path))
-    for n in hlsl_neighbours(folder)
+    for neighbour in hlsl_neighbours(folder)
         parts.push("|")
-        parts.push(file_name_of(n))
+        parts.push(file_name_of(neighbour))
         parts.push("|")
-        parts.push(shader_text(n))
+        parts.push(shader_text(neighbour))
     let includes = shader_includes(path, libraries)
     for inc in includes
         parts.push("|")
@@ -75,8 +75,8 @@ fn shader_key_parts(dxc: str, path: str, stage: int, entry: str, libraries: *Map
 fn hash_parts(parts: *[..]str, out: *u8) -> i64
     var key: Sha256
     key.start()
-    for p in parts
-        key.update(p)
+    for part in parts
+        key.update(part)
     let total = key.total as i64
     var digest: [64]u8
     key.hex_into(&digest[0])
@@ -128,17 +128,17 @@ fn key_worker(work: *KeyWork)
 # exists, code.dxil can be stat'ed and listing.txt can be read.
 fn look_in_cache(job: *KeyJob)
     let room = job.room
-    var n = job.root_len
-    copy(&room[n], &job.hash[0], 24)
-    n += 24
-    if snc_kind(room, n as int) != 2: return
+    var length = job.root_len
+    copy(&room[length], &job.hash[0], 24)
+    length += 24
+    if snc_kind(room, length as int) != 2: return
     let dxil = "\\code.dxil"
-    copy(&room[n], dxil.ptr, dxil.len)
+    copy(&room[length], dxil.ptr, dxil.len)
     var ticks: i64 = 0
-    if snc_stat(room, (n + dxil.len) as int, &job.dxil_size, &ticks) != 1: return
+    if snc_stat(room, (length + dxil.len) as int, &job.dxil_size, &ticks) != 1: return
     let listing = "\\listing.txt"
-    copy(&room[n], listing.ptr, listing.len)
-    job.listing = snc_read_file(room, (n + listing.len) as int, &job.listing_size)
+    copy(&room[length], listing.ptr, listing.len)
+    job.listing = snc_read_file(room, (length + listing.len) as int, &job.listing_size)
     job.found = job.listing != null
 
 # Finds every `shader()` call in the program's declarations and computes their keys in parallel,
@@ -147,38 +147,38 @@ fn look_in_cache(job: *KeyJob)
 fn precompute_shader_keys(files: *[..]*SourceFile, dxc: str, libraries: *Map[str, str])
     if is_null(dxc) or not file_exists(dxc): return
     var calls: [..]*CallExpr
-    for sf in files
-        for d in sf.decls
-            match d.kind
+    for source in files
+        for decl in source.decls
+            match decl.kind
                 DFn
-                    let f = d as *FnDecl
-                    for p in f.params
-                        find_shader_calls(p.default, &calls)
-                    find_shader_calls_in_block(f.body, &calls)
-                DInit, DTest: find_shader_calls_in_block((d as *InitDecl).body, &calls)
-                DGlobal: find_shader_calls((d as *GlobalDecl).init, &calls)
+                    let fn_decl = decl as *FnDecl
+                    for param in fn_decl.params
+                        find_shader_calls(param.default, &calls)
+                    find_shader_calls_in_block(fn_decl.body, &calls)
+                DInit, DTest: find_shader_calls_in_block((decl as *InitDecl).body, &calls)
+                DGlobal: find_shader_calls((decl as *GlobalDecl).init, &calls)
                 DStruct, DEnum, DPacked, DDistinct
-                    for m in (d as *TypeDecl).methods
-                        find_shader_calls_in_block(m.body, &calls)
+                    for method in (decl as *TypeDecl).methods
+                        find_shader_calls_in_block(method.body, &calls)
                 DExtend
-                    for m in (d as *ExtendDecl).methods
-                        find_shader_calls_in_block(m.body, &calls)
+                    for method in (decl as *ExtendDecl).methods
+                        find_shader_calls_in_block(method.body, &calls)
                 else: continue
 
     var jobs: [..]*KeyJob
     let local_app_data = local_data_dir()
     let root = cat2(combine(combine(local_app_data, "snailc"), "shaders"), "\\")
-    for c in calls
+    for call in calls
         # Only `shader("file", stage: "entry")` with plain string literals is keyed ahead.
-        let a0 = c.args[0]
-        let a1 = c.args[1]
-        if not is_null(a0.name) or is_null(a1.name) or not is_plain_str(a0.value) or not is_plain_str(a1.value)
-            continue
-        let stage = stage_of(a1.name)
+        let file_arg = call.args[0]
+        let stage_arg = call.args[1]
+        if not is_null(file_arg.name) or is_null(stage_arg.name): continue
+        if not is_plain_str(file_arg.value) or not is_plain_str(stage_arg.value): continue
+        let stage = stage_of(stage_arg.name)
         if stage < 0: continue
-        let path = shader_file(a0.value as *StrLit, c.pos, libraries)
+        let path = shader_file(file_arg.value as *StrLit, call.pos, libraries)
         if is_null(path): continue
-        let entry = (a1.value as *StrLit).parts[0].text
+        let entry = (stage_arg.value as *StrLit).parts[0].text
         let call_key = cat([dxc, "|", path, "|", int_text(stage), "|", entry])
         if shader_keys.has(call_key): continue
         let job = take(sizeof(KeyJob)) as *KeyJob
@@ -207,11 +207,11 @@ fn precompute_shader_keys(files: *[..]*SourceFile, dxc: str, libraries: *Map[str
     var work = KeyWork(jobs: &jobs, next: 0)
     let threads = min(cpu_count() as i64, jobs.len)
     var handles: [..]u64
-    for t in 1..threads
+    for worker in 1..threads
         handles.push(spawn(key_worker, &work))
     key_worker(&work)
-    for h in handles
-        join(h)
+    for handle in handles
+        join(handle)
     handles.free()
     calls.free()
     for job in jobs
