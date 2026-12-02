@@ -69,9 +69,9 @@ fn cuda_check(result: int, what: str)
 
 # Returns a zero-terminated copy of `text` for the driver. Free it with `free`.
 fn cuda_text(text: str) -> *u8
-    let z = alloc[u8](text.len + 1)
-    copy(z, text.ptr, text.len)
-    return z
+    let terminated = alloc[u8](text.len + 1)
+    copy(terminated, text.ptr, text.len)
+    return terminated
 
 # ---- GPUs -------------------------------------------------------------------------------------
 
@@ -99,17 +99,17 @@ struct Gpu
 # Returns the number of NVIDIA GPUs, or 0 if there is no driver.
 fn gpu_count() -> int
     if scu_load() != 0: return 0
-    var n = 0
-    if scu_device_count(&n) != 0: return 0
-    return n
+    var devices = 0
+    if scu_device_count(&devices) != 0: return 0
+    return devices
 
 # Returns the driver's CUDA version as major * 1000 + minor * 10 (12080 is CUDA 12.8), or 0 if
 # there is no driver.
 fn driver_version() -> int
     if scu_load() != 0: return 0
-    var v = 0
-    scu_driver_version(&v)
-    return v
+    var version = 0
+    scu_driver_version(&version)
+    return version
 
 # Opens GPU number `ordinal` (0 is the first) and makes it current on the calling thread. Returns
 # none if there is no such GPU or no NVIDIA driver. Any other thread must call `gpu_use` before it
@@ -117,35 +117,35 @@ fn driver_version() -> int
 #
 #   var gpu = gpu_open(0) or return
 fn gpu_open(ordinal: int) -> Gpu?
-    var g: Gpu
+    var gpu: Gpu
     if ordinal < 0 or ordinal >= gpu_count(): return null
-    g.ordinal = ordinal
-    if scu_device(&g.device, ordinal) != 0: return null
-    if scu_retain_context(&g.context, g.device) != 0: return null
-    cuda_check(scu_set_context(g.context), "making the GPU current")
+    gpu.ordinal = ordinal
+    if scu_device(&gpu.device, ordinal) != 0: return null
+    if scu_retain_context(&gpu.context, gpu.device) != 0: return null
+    cuda_check(scu_set_context(gpu.context), "making the GPU current")
     let name = alloc[u8](256)
-    scu_device_name(name, 256, g.device)
-    var n: i64 = 0
-    while n < 255 and name[n] != 0
-        n += 1
-    g.name = name[0..n] as str
-    scu_attribute(&g.major, CuComputeMajor, g.device)
-    scu_attribute(&g.minor, CuComputeMinor, g.device)
-    scu_attribute(&g.multiprocessors, CuMultiprocessors, g.device)
-    scu_attribute(&g.max_threads, CuMaxThreadsPerBlock, g.device)
-    scu_attribute(&g.max_shared, CuMaxSharedOptIn, g.device)
-    scu_total_memory(&g.memory, g.device)
-    return g
+    scu_device_name(name, 256, gpu.device)
+    var length: i64 = 0
+    while length < 255 and name[length] != 0
+        length += 1
+    gpu.name = name[0..length] as str
+    scu_attribute(&gpu.major, CuComputeMajor, gpu.device)
+    scu_attribute(&gpu.minor, CuComputeMinor, gpu.device)
+    scu_attribute(&gpu.multiprocessors, CuMultiprocessors, gpu.device)
+    scu_attribute(&gpu.max_threads, CuMaxThreadsPerBlock, gpu.device)
+    scu_attribute(&gpu.max_shared, CuMaxSharedOptIn, gpu.device)
+    scu_total_memory(&gpu.memory, gpu.device)
+    return gpu
 
-# Makes `g` current on the calling thread.
-fn gpu_use(g: *Gpu)
-    cuda_check(scu_set_context(g.context), "making the GPU current")
+# Makes `gpu` current on the calling thread.
+fn gpu_use(gpu: *Gpu)
+    cuda_check(scu_set_context(gpu.context), "making the GPU current")
 
 # Releases the primary context that `gpu_open` retained. When its last retain is released, the
 # driver destroys it along with its memory, modules and streams.
-fn gpu_close(g: *Gpu)
-    scu_release_context(g.device)
-    g.context = null
+fn gpu_close(gpu: *Gpu)
+    scu_release_context(gpu.device)
+    gpu.context = null
 
 # Waits until all work queued on the current GPU has finished. Launches are queued, so a kernel
 # fault is reported here rather than at the launch.
@@ -173,18 +173,18 @@ struct DeviceMemory
 
 # Allocates `bytes` bytes of zeroed memory on the current GPU.
 fn device_alloc(bytes: i64) -> DeviceMemory
-    var m = DeviceMemory(ptr: 0, bytes: bytes)
-    cuda_check(scu_alloc(&m.ptr, max(bytes, 1)), "allocating GPU memory")
+    var memory = DeviceMemory(ptr: 0, bytes: bytes)
+    cuda_check(scu_alloc(&memory.ptr, max(bytes, 1)), "allocating GPU memory")
     if bytes > 0
-        cuda_check(scu_fill8(m.ptr, 0, bytes), "zeroing GPU memory")
-    return m
+        cuda_check(scu_fill8(memory.ptr, 0, bytes), "zeroing GPU memory")
+    return memory
 
-# Frees memory from `device_alloc` and leaves `m` empty. Freeing it twice does nothing.
-fn device_free(m: *DeviceMemory)
-    if m.ptr != 0
-        cuda_check(scu_free(m.ptr), "freeing GPU memory")
-    m.ptr = 0
-    m.bytes = 0
+# Frees memory from `device_alloc` and leaves `memory` empty. Freeing it twice does nothing.
+fn device_free(memory: *DeviceMemory)
+    if memory.ptr != 0
+        cuda_check(scu_free(memory.ptr), "freeing GPU memory")
+    memory.ptr = 0
+    memory.bytes = 0
 
 # Copies `bytes` bytes from host memory at `source` to the start of `target`. When it returns,
 # `source` may be reused. From pageable (not pinned) memory, the driver may still be finishing the
@@ -217,30 +217,30 @@ fn device_copy(target: DeviceMemory, source: DeviceMemory, bytes: i64)
     if bytes > target.bytes or bytes > source.bytes: panic("cuda: copy larger than its device memory")
     cuda_check(scu_copy(target.ptr, source.ptr, bytes), "copying on the GPU")
 
-# Sets every byte of `m` to zero.
-fn device_zero(m: DeviceMemory)
-    cuda_check(scu_fill8(m.ptr, 0, m.bytes), "zeroing GPU memory")
+# Sets every byte of `memory` to zero.
+fn device_zero(memory: DeviceMemory)
+    cuda_check(scu_fill8(memory.ptr, 0, memory.bytes), "zeroing GPU memory")
 
-# Queues the zeroing of every byte of `m` on `stream`.
-fn device_zero_async(m: DeviceMemory, stream: Stream)
-    cuda_check(scu_fill8_async(m.ptr, 0, m.bytes, stream.handle), "queueing a zeroing of GPU memory")
+# Queues the zeroing of every byte of `memory` on `stream`.
+fn device_zero_async(memory: DeviceMemory, stream: Stream)
+    cuda_check(scu_fill8_async(memory.ptr, 0, memory.bytes, stream.handle), "queueing a zeroing of GPU memory")
 
-# Sets `count` 32-bit words from the start of `m` to `value` (1.0f is 0x3F800000).
-fn device_fill32(m: DeviceMemory, value: u32, count: i64)
-    if count * 4 > m.bytes: panic("cuda: fill larger than its device memory")
-    cuda_check(scu_fill32(m.ptr, value, count), "filling GPU memory")
+# Sets `count` 32-bit words from the start of `memory` to `value` (1.0f is 0x3F800000).
+fn device_fill32(memory: DeviceMemory, value: u32, count: i64)
+    if count * 4 > memory.bytes: panic("cuda: fill larger than its device memory")
+    cuda_check(scu_fill32(memory.ptr, value, count), "filling GPU memory")
 
 # Allocates host memory locked in RAM ("pinned"), which the GPU copies to and from directly, so
 # asynchronous copies do not wait. Free it with `pinned_free`.
 fn pinned_alloc(bytes: i64) -> *u8
-    var p: *void = null
-    cuda_check(scu_alloc_host(&p, max(bytes, 1)), "allocating pinned memory")
-    return p as *u8
+    var pointer: *void = null
+    cuda_check(scu_alloc_host(&pointer, max(bytes, 1)), "allocating pinned memory")
+    return pointer as *u8
 
 # Frees memory from `pinned_alloc`. A null pointer does nothing.
-fn pinned_free(p: *u8)
-    if p != null
-        cuda_check(scu_free_host(p), "freeing pinned memory")
+fn pinned_free(pointer: *u8)
+    if pointer != null
+        cuda_check(scu_free_host(pointer), "freeing pinned memory")
 
 # ---- Streams and timing -----------------------------------------------------------------------
 
@@ -251,19 +251,19 @@ struct Stream
 
 # Creates a stream that does not synchronize with the default stream (CU_STREAM_NON_BLOCKING).
 fn stream_create() -> Stream
-    var s: Stream
-    cuda_check(scu_stream_create(&s.handle), "creating a stream")
-    return s
+    var stream: Stream
+    cuda_check(scu_stream_create(&stream.handle), "creating a stream")
+    return stream
 
-# Waits until everything queued on `s` has finished.
-fn stream_sync(s: Stream)
-    cuda_check(scu_stream_sync(s.handle), "waiting for a stream")
+# Waits until everything queued on `stream` has finished.
+fn stream_sync(stream: Stream)
+    cuda_check(scu_stream_sync(stream.handle), "waiting for a stream")
 
-# Destroys `s` and leaves its handle null. Destroying it twice does nothing.
-fn stream_destroy(s: *Stream)
-    if s.handle != null
-        cuda_check(scu_stream_destroy(s.handle), "destroying a stream")
-    s.handle = null
+# Destroys `stream` and leaves its handle null. Destroying it twice does nothing.
+fn stream_destroy(stream: *Stream)
+    if stream.handle != null
+        cuda_check(scu_stream_destroy(stream.handle), "destroying a stream")
+    stream.handle = null
 
 # Times GPU work: `start` and `stop` record events on a stream, and the time between them is
 # measured on the GPU. Made by `gpu_timer`.
@@ -271,13 +271,13 @@ struct GpuTimer
     begin: *void
     end: *void
 
-    # Records the start on `s`.
-    fn start(s: Stream)
-        cuda_check(scu_event_record(begin, s.handle), "recording an event")
+    # Records the start on `stream`.
+    fn start(stream: Stream)
+        cuda_check(scu_event_record(begin, stream.handle), "recording an event")
 
-    # Records the end on `s`, waits for it, and returns the milliseconds since `start`.
-    fn stop(s: Stream) -> f32
-        cuda_check(scu_event_record(end, s.handle), "recording an event")
+    # Records the end on `stream`, waits for it, and returns the milliseconds since `start`.
+    fn stop(stream: Stream) -> f32
+        cuda_check(scu_event_record(end, stream.handle), "recording an event")
         cuda_check(scu_event_sync(end), "waiting for an event")
         var ms: f32 = 0.0
         cuda_check(scu_elapsed(&ms, begin, end), "measuring an event")
@@ -292,10 +292,10 @@ struct GpuTimer
 
 # Creates a timer with its two events.
 fn gpu_timer() -> GpuTimer
-    var t: GpuTimer
-    cuda_check(scu_event_create(&t.begin), "creating an event")
-    cuda_check(scu_event_create(&t.end), "creating an event")
-    return t
+    var timer: GpuTimer
+    cuda_check(scu_event_create(&timer.begin), "creating an event")
+    cuda_check(scu_event_create(&timer.end), "creating an event")
+    return timer
 
 # ---- Kernels ----------------------------------------------------------------------------------
 
@@ -327,7 +327,7 @@ struct Kernel
 # GPU code for a newer architecture than the GPU's, and PTX that the driver cannot compile, end the
 # program. `can_load` tells beforehand whether the GPU can run the code.
 fn load_module(image: []u8) -> Module
-    var m: Module
+    var module: Module
     var code = image
     if is_gpu_bundle(image)
         let arch = current_gpu_arch()
@@ -341,23 +341,23 @@ fn load_module(image: []u8) -> Module
             var message: [256]u8
             panic(format(&message, "cuda: the GPU code needs compute {code_needs} or later; this GPU is {gpu_has}"))
         code = chosen
-        m.arch = chosen_arch
+        module.arch = chosen_arch
     else
-        m.arch = ptx_arch(image)
+        module.arch = ptx_arch(image)
     # The driver reads PTX up to a zero byte, and embedded or read files do not end with one.
     let text = alloc[u8](code.len + 1)
     copy(text, code.ptr, code.len)
     let log = alloc[u8](8192)
-    let result = scu_load_module(&m.handle, text, log, 8192)
+    let result = scu_load_module(&module.handle, text, log, 8192)
     free(text)
     if result != 0
-        var n: i64 = 0
-        while n < 8191 and log[n] != 0
-            n += 1
+        var length: i64 = 0
+        while length < 8191 and log[length] != 0
+            length += 1
         var buffer: [9000]u8
-        panic(format(&buffer, "cuda: loading kernels failed: {scu_error_name(result)} ({scu_error_text(result)})\n{log[0..n] as str}"))
+        panic(format(&buffer, "cuda: loading kernels failed: {scu_error_name(result)} ({scu_error_text(result)})\n{log[0..length] as str}"))
     free(log)
-    return m
+    return module
 
 # Returns true if the current GPU can run `image`. Returns false for PTX built for a newer
 # architecture than the GPU's, and for a bundle whose every image is. A program checks this before
@@ -422,70 +422,70 @@ fn ptx_arch(image: []u8) -> int
     var i: i64 = 0
     while i <= end
         if image[i] == '.' and image[i..i + marker.len] as str == marker
-            var n = 0
-            var k = i + marker.len
-            while k < image.len and image[k] >= '0' and image[k] <= '9'
-                n = n * 10 + (image[k] - '0')
-                k += 1
-            return n
+            var arch = 0
+            var at = i + marker.len
+            while at < image.len and image[at] >= '0' and image[at] <= '9'
+                arch = arch * 10 + (image[at] - '0')
+                at += 1
+            return arch
         i += 1
     return 0
 
-# Unloads `m` and leaves it empty. Unloading it twice does nothing.
-fn unload_module(m: *Module)
-    if m.handle != null
-        cuda_check(scu_unload_module(m.handle), "unloading kernels")
-    m.handle = null
-    m.count = 0
+# Unloads `module` and leaves it empty. Unloading it twice does nothing.
+fn unload_module(module: *Module)
+    if module.handle != null
+        cuda_check(scu_unload_module(module.handle), "unloading kernels")
+    module.handle = null
+    module.count = 0
 
-# Returns the kernel called `name` in `m`. Ends the program if `m` has none.
-fn kernel(m: *Module, name: str) -> Kernel
-    var k: Kernel
-    k.function = module_function(m, name)
-    return k
+# Returns the kernel called `name` in `module`. Ends the program if `module` has none.
+fn kernel(module: *Module, name: str) -> Kernel
+    var found: Kernel
+    found.function = module_function(module, name)
+    return found
 
 # Returns the function of the kernel called `name`. A function looked up from the driver is cached
-# in `m` while `m` has room for it. Ends the program if `m` has no such kernel.
-fn module_function(m: *Module, name: str) -> *void
-    for i in 0..m.count
-        if str(m.names[i]) == name: return m.functions[i]
-    var f: *void = null
-    let z = cuda_text(name)
-    let result = scu_function(&f, m.handle, z)
+# in `module` while `module` has room for it. Ends the program if `module` has no such kernel.
+fn module_function(module: *Module, name: str) -> *void
+    for i in 0..module.count
+        if str(module.names[i]) == name: return module.functions[i]
+    var function: *void = null
+    let terminated = cuda_text(name)
+    let result = scu_function(&function, module.handle, terminated)
     if result != 0
         var buffer: [512]u8
         panic(format(&buffer, "cuda: no kernel '{name}' in the module ({scu_error_name(result)})"))
-    if m.count < 64
-        m.names[m.count] = z as cstr
-        m.functions[m.count] = f
-        m.count += 1
+    if module.count < 64
+        module.names[module.count] = terminated as cstr
+        module.functions[module.count] = function
+        module.count += 1
     else
-        free(z)
-    return f
+        free(terminated)
+    return function
 
 # Lets launches of the @kernel called `name` use up to `bytes` bytes of dynamic shared memory. A
 # kernel needs this to use more than 48 KB. `name` is the kernel's Snail name. Its PTX entry is
 # that name with the snl_ prefix that every Snail global has in C. For a kernel written in C, use
 # `kernel(m, "name").allow_shared(bytes)`.
-fn allow_shared(m: *Module, name: str, bytes: int)
+fn allow_shared(module: *Module, name: str, bytes: int)
     var buffer: [512]u8
-    kernel(m, format(&buffer, "snl_{name}")).allow_shared(bytes)
+    kernel(module, format(&buffer, "snl_{name}")).allow_shared(bytes)
 
 # Queues the @kernel that `args` names (`args = gpu_args(kernel, ...)`) on the default stream, as
 # `blocks` blocks of `threads` threads with `shared` bytes of dynamic shared memory per block.
 # `gpu_sync`, or a copy from the GPU, waits for it to finish.
-fn launch(m: *Module, blocks: int, threads: int, shared: int, args: GpuArgs)
-    launch_on(m, Stream(handle: null), blocks, 1, 1, threads, 1, 1, shared, args)
+fn launch(module: *Module, blocks: int, threads: int, shared: int, args: GpuArgs)
+    launch_on(module, Stream(handle: null), blocks, 1, 1, threads, 1, 1, shared, args)
 
 # Queues the @kernel that `args` names on `stream`, as a grid of `grid_x * grid_y * grid_z` blocks
 # of `block_x * block_y * block_z` threads. This is the general form of `launch`.
-fn launch_on(m: *Module, stream: Stream, grid_x: int, grid_y: int, grid_z: int, block_x: int, block_y: int, block_z: int, shared: int, args: GpuArgs)
-    let f = module_function(m, str(args.kernel))
+fn launch_on(module: *Module, stream: Stream, grid_x: int, grid_y: int, grid_z: int, block_x: int, block_y: int, block_z: int, shared: int, args: GpuArgs)
+    let function = module_function(module, str(args.kernel))
     var held = args
     var slots: [32]*void
     for i in 0..held.count
         slots[i] = &held.values[i]
-    cuda_check(scu_launch(f, grid_x, grid_y, grid_z, block_x, block_y, block_z, shared, stream.handle, &slots[0]), "launching a kernel")
+    cuda_check(scu_launch(function, grid_x, grid_y, grid_z, block_x, block_y, block_z, shared, stream.handle, &slots[0]), "launching a kernel")
 
 # The arguments of a C kernel's launch (`launch_kernel`), in the kernel's parameter order. Each
 # value sits in a 64-bit slot, and the driver reads from it as many bytes as the parameter takes.
@@ -496,29 +496,29 @@ struct Args
     slots: [32]*void
     count: int
 
-    # Adds the device address of `m`, for a pointer parameter.
-    fn memory(m: DeviceMemory)
-        add_bits(m.ptr)
+    # Adds the device address of `buffer`, for a pointer parameter.
+    fn memory(buffer: DeviceMemory)
+        add_bits(buffer.ptr)
 
-    # Adds `v` for an `int` (32-bit) parameter.
-    fn i32(v: int)
-        add_bits((v as i32) as u32 as u64)
+    # Adds `value` for an `int` (32-bit) parameter.
+    fn i32(value: int)
+        add_bits((value as i32) as u32 as u64)
 
-    # Adds `v` for an unsigned 32-bit parameter.
-    fn u32(v: u32)
-        add_bits(v as u64)
+    # Adds `value` for an unsigned 32-bit parameter.
+    fn u32(value: u32)
+        add_bits(value as u64)
 
-    # Adds `v` for a 64-bit parameter.
-    fn i64(v: i64)
-        add_bits(v as u64)
+    # Adds `value` for a 64-bit parameter.
+    fn i64(value: i64)
+        add_bits(value as u64)
 
-    # Adds `v` for an unsigned 64-bit parameter.
-    fn u64(v: u64)
-        add_bits(v)
+    # Adds `value` for an unsigned 64-bit parameter.
+    fn u64(value: u64)
+        add_bits(value)
 
-    # Adds `v` for a `float` parameter.
-    fn f32(v: f32)
-        add_bits(v.bits as u64)
+    # Adds `value` for a `float` parameter.
+    fn f32(value: f32)
+        add_bits(value.bits as u64)
 
     # Adds the raw 64-bit slot `bits`. Ends the program after 32 arguments.
     fn add_bits(bits: u64)
@@ -528,14 +528,14 @@ struct Args
 
 # Queues the C kernel k on the default stream, as `blocks` blocks of `threads` threads with
 # `shared` bytes of dynamic shared memory per block.
-fn launch_kernel(k: Kernel, blocks: int, threads: int, shared: int, args: *Args)
-    launch_kernel_on(k, Stream(handle: null), blocks, 1, 1, threads, 1, 1, shared, args)
+fn launch_kernel(kernel: Kernel, blocks: int, threads: int, shared: int, args: *Args)
+    launch_kernel_on(kernel, Stream(handle: null), blocks, 1, 1, threads, 1, 1, shared, args)
 
-# Queues the C kernel `k` on `stream`, as a grid of `grid_x * grid_y * grid_z` blocks of
+# Queues the C kernel `kernel` on `stream`, as a grid of `grid_x * grid_y * grid_z` blocks of
 # `block_x * block_y * block_z` threads. This is the general form of `launch_kernel`.
-fn launch_kernel_on(k: Kernel, stream: Stream, grid_x: int, grid_y: int, grid_z: int, block_x: int, block_y: int, block_z: int, shared: int, args: *Args)
+fn launch_kernel_on(kernel: Kernel, stream: Stream, grid_x: int, grid_y: int, grid_z: int, block_x: int, block_y: int, block_z: int, shared: int, args: *Args)
     # The slots point at the values in their final place, so an Args moved since it was filled
     # still passes the right values.
     for i in 0..args.count
         args.slots[i] = &args.values[i]
-    cuda_check(scu_launch(k.function, grid_x, grid_y, grid_z, block_x, block_y, block_z, shared, stream.handle, &args.slots[0]), "launching a kernel")
+    cuda_check(scu_launch(kernel.function, grid_x, grid_y, grid_z, block_x, block_y, block_z, shared, stream.handle, &args.slots[0]), "launching a kernel")
