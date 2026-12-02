@@ -70,12 +70,12 @@ fn fast_take(paths: []str) -> int
     var kept_writes: [..]u8
     var before: [..]KeptText
     for path in paths
-        var sf: *SourceFile = null
-        for f in ck.files
-            if same_path(f.path, path)
-                sf = f
+        var source: *SourceFile = null
+        for candidate in ck.files
+            if same_path(candidate.path, path)
+                source = candidate
                 break
-        if sf == null
+        if source == null
             fast_reason = cat2(file_name_of(path), " is not one of the program's Snail files")
             return FastFull
         let (data, ok) = read_file(path)
@@ -83,17 +83,17 @@ fn fast_take(paths: []str) -> int
             fast_reason = cat2(file_name_of(path), " cannot be read")
             return FastFull
         let text = normalize_newlines(data)
-        if text as str == sf.text as str: continue
+        if text as str == source.text as str: continue
         # A file that does not lex or parse is reported as a full compile reports it, before any
         # of its functions changed.
-        var job = SwapJob(sf, text, &swapped, &kept_writes, false)
+        var job = SwapJob(source, text, &swapped, &kept_writes, false)
         if not try_call(swap_job, &job)
             report_error()
             clear_recorded_errors()
             return roll_back(&before)
         if not job.ok: return FastFull
-        before.push(KeptText(sf, sf.text))
-        sf.text = text
+        before.push(KeptText(source, source.text))
+        source.text = text
     phase_end("fast: take the new bodies")
     if swapped.len == 0: return FastTaken
     let instances = ck.struct_instances.len
@@ -120,10 +120,10 @@ fn fast_take(paths: []str) -> int
         return FastFull
     # Whether a method changes its struct decides errors in the calls of it, which were checked
     # with what it did before.
-    for i, f in swapped
+    for i, function in swapped
         let before = kept_writes[i]
-        if (before == WritesSelf or before == WritesNot) and writes_self(f) != (before == WritesSelf)
-            fast_reason = cat3("whether ", f.display(), " changes its struct changed")
+        if (before == WritesSelf or before == WritesNot) and writes_self(function) != (before == WritesSelf)
+            fast_reason = cat3("whether ", function.display(), " changes its struct changed")
             return FastFull
     write_again(&swapped)
     phase_end("fast: write their functions")
@@ -156,9 +156,9 @@ fn swap_job(env: *void)
 fn roll_back(before: *[..]KeptText) -> int
     var back: [..]*FnSym
     var back_writes: [..]u8
-    for k in before
-        if not swap_bodies(k.sf, k.text, &back, &back_writes): return FastErrorsEnd
-        k.sf.text = k.text
+    for kept in before
+        if not swap_bodies(kept.sf, kept.text, &back, &back_writes): return FastErrorsEnd
+        kept.sf.text = kept.text
     if back.len > 0 and not try_call(check_job, null): return FastErrorsEnd
     return FastErrors
 
@@ -167,82 +167,86 @@ fn roll_back(before: *[..]KeptText) -> int
 fn made_instances(instances: i64, functions: i64) -> bool
     if ck.struct_instances.len != instances: return true
     for i in functions..ck.all_functions.len
-        let f = ck.all_functions[i]
-        if f.template != null and f.expansion_of == null: return true
+        let function = ck.all_functions[i]
+        if function.template != null and function.expansion_of == null: return true
     return false
 
-# Gives the functions of `sf` the bodies that `text` has, and adds each one changed to `swapped`,
+# Gives the functions of `source` the bodies that `text` has, and adds each one changed to `swapped`,
 # with whether it changed its struct before. Returns false if the change needs a full compile.
-# `sf.text` stays the text its functions had before.
-fn swap_bodies(sf: *SourceFile, text: []u8, swapped: *[..]*FnSym, kept_writes: *[..]u8) -> bool
-    let path = sf.path
+# `source.text` stays the text its functions had before.
+fn swap_bodies(source: *SourceFile, text: []u8, swapped: *[..]*FnSym, kept_writes: *[..]u8) -> bool
+    let path = source.path
     var old_tokens: [..]Token
     var new_tokens: [..]Token
-    lex(sf.file, sf.text, &old_tokens)
-    lex(sf.file, text, &new_tokens)
-    let a = old_tokens.ptr[0..old_tokens.len]
-    let b = new_tokens.ptr[0..new_tokens.len]
-    var old_spans = body_spans(a)
-    var new_spans = body_spans(b)
-    if not same_outside(a, &old_spans, b, &new_spans)
+    lex(source.file, source.text, &old_tokens)
+    lex(source.file, text, &new_tokens)
+    let old_toks = old_tokens.ptr[0..old_tokens.len]
+    let new_toks = new_tokens.ptr[0..new_tokens.len]
+    var old_spans = body_spans(old_toks)
+    var new_spans = body_spans(new_toks)
+    if not same_outside(old_toks, &old_spans, new_toks, &new_spans)
         fast_reason = cat2(file_name_of(path), " changed outside its functions' bodies")
         return false
     let fresh = take(sizeof(SourceFile)) as *SourceFile
-    fresh.path = sf.path
-    fresh.file = sf.file
-    fresh.module_name = sf.module_name
-    fresh.root = sf.root
-    fresh.library = sf.library
+    fresh.path = source.path
+    fresh.file = source.file
+    fresh.module_name = source.module_name
+    fresh.root = source.root
+    fresh.library = source.library
     parse_file(fresh, text)
-    var old_decls = body_decls(sf)
+    var old_decls = body_decls(source)
     var new_decls = body_decls(fresh)
     if old_decls.len != old_spans.len or new_decls.len != new_spans.len or old_decls.len != new_decls.len
         fast_reason = cat2(file_name_of(path), "'s functions could not be paired")
         return false
     for i in 0..old_decls.len
-        let o = &old_spans[i]
-        let n = &new_spans[i]
-        if old_decls[i].pos.line != a[o.head].line or new_decls[i].pos.line != b[n.head].line
+        let old_span = &old_spans[i]
+        let new_span = &new_spans[i]
+        let old_line = old_toks[old_span.head].line
+        if old_decls[i].pos.line != old_line or new_decls[i].pos.line != new_toks[new_span.head].line
             fast_reason = cat2(file_name_of(path), "'s functions could not be paired")
             return false
-        let body_same = same_tokens(a[o.start..o.end], b[n.start..n.end], false)
-        let placed_same = body_same and same_tokens(a[o.head..o.end], b[n.head..n.end], true)
+        let body_same = same_tokens(old_toks[old_span.start..old_span.end], new_toks[new_span.start..new_span.end],
+            false)
+        let placed_same = (body_same and
+            same_tokens(old_toks[old_span.head..old_span.end], new_toks[new_span.head..new_span.end], true))
         if placed_same: continue
-        let f = decl_sym(old_decls[i])
-        let why = cannot_swap(old_decls[i], f)
+        let function = decl_sym(old_decls[i])
+        let why = cannot_swap(old_decls[i], function)
         if not is_null(why)
             fast_reason = why
             return false
         swap_body(old_decls[i], new_decls[i])
-        kept_writes.push(f.self_writes)
-        f.body = body_of(old_decls[i])
-        f.checked = false
-        f.hidden_names = 0
-        f.self_writes = WritesUnknown
-        swapped.push(f)
+        kept_writes.push(function.self_writes)
+        function.body = body_of(old_decls[i])
+        function.checked = false
+        function.hidden_names = 0
+        function.self_writes = WritesUnknown
+        swapped.push(function)
     return true
 
 # Returns why the function of `decl` cannot take a new body in place, or null if it can.
-fn cannot_swap(decl: *Decl, f: *FnSym) -> str
-    let name = f != null ? f.display() : decl.name
+fn cannot_swap(decl: *Decl, function: *FnSym) -> str
+    let name = function != null ? function.display() : decl.name
     if decl.kind == DFn
-        let d = decl as *FnDecl
-        if d.tparams.len > 0 or d.tokens.len > 0 or d.is_inline or f == null or f.generic != null
+        let fn_decl = decl as *FnDecl
+        if (fn_decl.tparams.len > 0 or fn_decl.tokens.len > 0 or fn_decl.is_inline or function == null or
+                function.generic != null)
             return cat2(name, " is generic or written out where it is called")
-    if f == null: return cat2(name, " has no function to change")
-    if f.ret.kind == KFn: return cat2(name, " returns a function value")
-    if ck.folded.has(f): return cat2(name, " was run at compile time where it is called")
+    if function == null: return cat2(name, " has no function to change")
+    if function.ret.kind == KFn: return cat2(name, " returns a function value")
+    if ck.folded.has(function): return cat2(name, " was run at compile time where it is called")
     return null_text()
 
 # Returns the function symbol of a function, init block or test.
-fn decl_sym(d: *Decl) -> *FnSym
-    if d.kind == DInit or d.kind == DTest: return (d as *InitDecl).sym
-    return (d as *FnDecl).sym
+fn decl_sym(decl: *Decl) -> *FnSym
+    if decl.kind == DInit or decl.kind == DTest: return (decl as *InitDecl).sym
+    return (decl as *FnDecl).sym
 
 # Returns the body of a function, init block or test.
-fn body_of(d: *Decl) -> *Block
-    if d.kind == DInit or d.kind == DTest: return (d as *InitDecl).body
-    return (d as *FnDecl).body
+fn body_of(decl: *Decl) -> *Block
+    if decl.kind == DInit or decl.kind == DTest: return (decl as *InitDecl).body
+    return (decl as *FnDecl).body
 
 # Gives the declaration `old` the body and the position of `now`, which is the same declaration
 # parsed from the file as it is now.
@@ -255,17 +259,17 @@ fn swap_body(old: *Decl, now: *Decl)
 
 # Returns the declarations with bodies that a file has, in the order their bodies come in it:
 # functions, the methods of each type and extend in turn, init blocks and tests.
-fn body_decls(sf: *SourceFile) -> [..]*Decl
+fn body_decls(source: *SourceFile) -> [..]*Decl
     var out: [..]*Decl
-    for d in sf.decls
-        match d.kind
+    for decl in source.decls
+        match decl.kind
             DFn
-                if (d as *FnDecl).body != null: out.push(d)
+                if (decl as *FnDecl).body != null: out.push(decl)
             DStruct, DEnum, DPacked, DDistinct, DExtend
                 # A type's and an extend's methods are at the same place in each of their structs.
-                for m in (d as *TypeDecl).methods
-                    if m.body != null: out.push(m as *Decl)
-            DInit, DTest: out.push(d)
+                for method in (decl as *TypeDecl).methods
+                    if method.body != null: out.push(method as *Decl)
+            DInit, DTest: out.push(decl)
             else: continue
     return out
 
@@ -273,10 +277,10 @@ fn body_decls(sf: *SourceFile) -> [..]*Decl
 # code needs.
 fn write_again(swapped: *[..]*FnSym)
     var set: Set[*FnSym]
-    for f in swapped
-        set.add(f)
-    let n = em.instance_list.len
-    for i in 0..n
+    for function in swapped
+        set.add(function)
+    let count = em.instance_list.len
+    for i in 0..count
         let inst = em.instance_list[i]
         if not set.has(inst.fn_sym): continue
         # A hot main keeps its locals outside its frame, which writing it collects again.
@@ -304,70 +308,70 @@ fn write_again(swapped: *[..]*FnSym)
 # header's line.
 fn body_spans(tokens: []Token) -> [..]BodySpan
     var spans: [..]BodySpan
-    var k: i64 = 0
+    var at: i64 = 0
     # The indentation outside bodies: init blocks and tests are at the top level, where a field
     # named init is not.
     var depth = 0
-    while k < tokens.len and tokens[k].kind != Eof
-        let kind = tokens[k].kind
+    while at < tokens.len and tokens[at].kind != Eof
+        let kind = tokens[at].kind
         if kind == Indent: depth += 1
         elif kind == Dedent: depth -= 1
-        if is_layout(kind) or k > 0 and not is_layout(tokens[k - 1].kind)
-            k += 1
+        if is_layout(kind) or at > 0 and not is_layout(tokens[at - 1].kind)
+            at += 1
             continue
-        var h = k
+        var head = at
         loop
-            if tokens[h].kind == At and h + 2 < tokens.len
-                h = after_attribute(tokens, h)
-            elif (tokens[h].kind == Static or tokens[h].kind == Extern or
-                    tokens[h].kind == Ident and tokens[h].text == "private")
-                h += 1
+            if tokens[head].kind == At and head + 2 < tokens.len
+                head = after_attribute(tokens, head)
+            elif (tokens[head].kind == Static or tokens[head].kind == Extern or
+                    tokens[head].kind == Ident and tokens[head].text == "private")
+                head += 1
             else
                 break
-        let t = tokens[h]
+        let first = tokens[head]
         # fn: int is a field named fn.
-        let is_fn = t.kind == Fn and h + 1 < tokens.len and tokens[h + 1].kind != Colon
-        let is_init = t.kind == Init and depth == 0
-        let is_test = (depth == 0 and t.kind == Ident and (t.text == "test" or t.text == "fuzz") and h + 1 < tokens.len and
-            tokens[h + 1].kind == String)
+        let is_fn = first.kind == Fn and head + 1 < tokens.len and tokens[head + 1].kind != Colon
+        let is_init = first.kind == Init and depth == 0
+        let is_test = (depth == 0 and first.kind == Ident and (first.text == "test" or first.text == "fuzz") and
+            head + 1 < tokens.len and tokens[head + 1].kind == String)
         if not is_fn and not is_init and not is_test
-            k += 1
+            at += 1
             continue
-        var e = h + 1
+        var head_end = head + 1
         var depth = 0
-        while e < tokens.len
-            let kind = tokens[e].kind
+        while head_end < tokens.len
+            let kind = tokens[head_end].kind
             if kind == LParen or kind == LBracket: depth += 1
             elif kind == RParen or kind == RBracket: depth -= 1
             elif kind == Eof or depth <= 0 and (kind == Colon or kind == Newline): break
-            e += 1
-        if e >= tokens.len or tokens[e].kind == Eof: break
+            head_end += 1
+        if head_end >= tokens.len or tokens[head_end].kind == Eof: break
         var end: i64 = 0
-        if tokens[e].kind == Colon
-            end = line_end(tokens, e + 1)
+        if tokens[head_end].kind == Colon
+            end = line_end(tokens, head_end + 1)
             if end + 1 < tokens.len and tokens[end].kind == Newline and tokens[end + 1].kind == Indent
                 end = block_end(tokens, end + 1)
         else
-            var i = e + 1
+            var i = head_end + 1
             while i < tokens.len and tokens[i].kind == Newline
                 i += 1
             if i >= tokens.len or tokens[i].kind != Indent
                 # No body: an extern function.
-                k = e
+                at = head_end
                 continue
             end = block_end(tokens, i)
-        spans.push(BodySpan(h, e + 1, end))
-        k = end
+        spans.push(BodySpan(head, head_end + 1, end))
+        at = end
     return spans
 
 # Returns true if `kind` is a token of the layout: a line end, an indent or a dedent.
 fn is_layout(kind: Tok) -> bool
     return kind == Newline or kind == Indent or kind == Dedent
 
-# Returns the token after the attribute at `h`: @name, and its arguments in brackets if any. Never
+# Returns the token after the attribute at `start`: @name, and its arguments in brackets if any. Never
 # returns a token past the Eof that ends the tokens.
-fn after_attribute(tokens: []Token, h: i64) -> i64
-    var i = h + 2
+fn after_attribute(tokens: []Token, start: i64) -> i64
+    var i = start + 2
     if tokens[i].kind == LParen
         var depth = 0
         while tokens[i].kind != Eof
@@ -394,34 +398,34 @@ fn line_end(tokens: []Token, from: i64) -> i64
 # Returns the index one past the Dedent that closes the Indent at `i`.
 fn block_end(tokens: []Token, i: i64) -> i64
     var depth = 0
-    var k = i
-    while k < tokens.len and tokens[k].kind != Eof
-        if tokens[k].kind == Indent: depth += 1
-        elif tokens[k].kind == Dedent
+    var at = i
+    while at < tokens.len and tokens[at].kind != Eof
+        if tokens[at].kind == Indent: depth += 1
+        elif tokens[at].kind == Dedent
             depth -= 1
-            if depth == 0: return k + 1
-        k += 1
-    return k
+            if depth == 0: return at + 1
+        at += 1
+    return at
 
 # Returns true if two files' tokens are the same outside their bodies.
-fn same_outside(a: []Token, sa: *[..]BodySpan, b: []Token, sb: *[..]BodySpan) -> bool
-    if sa.len != sb.len: return false
+fn same_outside(first: []Token, first_spans: *[..]BodySpan, second: []Token, second_spans: *[..]BodySpan) -> bool
+    if first_spans.len != second_spans.len: return false
     var at_a: i64 = 0
     var at_b: i64 = 0
-    for i in 0..sa.len + 1
-        let end_a = i < sa.len ? sa.ptr[i].start : a.len
-        let end_b = i < sb.len ? sb.ptr[i].start : b.len
-        if not same_tokens(a[at_a..end_a], b[at_b..end_b], false): return false
-        if i < sa.len
-            at_a = sa.ptr[i].end
-            at_b = sb.ptr[i].end
+    for i in 0..first_spans.len + 1
+        let end_a = i < first_spans.len ? first_spans.ptr[i].start : first.len
+        let end_b = i < second_spans.len ? second_spans.ptr[i].start : second.len
+        if not same_tokens(first[at_a..end_a], second[at_b..end_b], false): return false
+        if i < first_spans.len
+            at_a = first_spans.ptr[i].end
+            at_b = second_spans.ptr[i].end
     return true
 
 # Returns true if two runs of tokens are the same tokens, and, with `placed`, at the same lines and
 # columns.
-fn same_tokens(a: []Token, b: []Token, placed: bool) -> bool
-    if a.len != b.len: return false
-    for i in 0..a.len
-        if a[i].kind != b[i].kind or a[i].text != b[i].text: return false
-        if placed and (a[i].line != b[i].line or a[i].col != b[i].col): return false
+fn same_tokens(first: []Token, second: []Token, placed: bool) -> bool
+    if first.len != second.len: return false
+    for i in 0..first.len
+        if first[i].kind != second[i].kind or first[i].text != second[i].text: return false
+        if placed and (first[i].line != second[i].line or first[i].col != second[i].col): return false
     return true
