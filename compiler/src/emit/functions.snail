@@ -11,30 +11,30 @@ use emit/emitter
 use emit/hot_main
 use emit/hot_names
 
-# Returns the instance of `f` for the compile-time argument values `cargs`. It is created and
+# Returns the instance of `function` for the compile-time argument values `cargs`. It is created and
 # queued for emission on first use. Also records that the instance being written calls it. Fails if
 # a program makes more than 20,000 instances.
-fn require(f: *FnSym, cargs: []Value) -> *Instance
+fn require(function: *FnSym, cargs: []Value) -> *Instance
     var key: Text
-    key.add(f.cname)
+    key.add(function.cname)
     key.ch('|')
-    for i, v in cargs
+    for i, carg in cargs
         if i > 0
             key.ch(',')
-        key.add_int(v.bits)
+        key.add_int(carg.bits)
     var inst = em.instances.get_or(key.view(), null)
     if inst == null
-        var cname = f.cname
-        for i, v in cargs
-            cname = cat3(cname, "__", value_name(v, f.cparams[i].ty))
+        var cname = function.cname
+        for i, carg in cargs
+            cname = cat3(cname, "__", value_name(carg, function.cparams[i].ty))
         # A hot build names a function after its signature too (emit/hot_names.snail).
         if hot_versioned_fn(cname)
-            cname = cat2(cname, hot_fn_suffix(f))
+            cname = cat2(cname, hot_fn_suffix(function))
         inst = take(sizeof(Instance)) as *Instance
-        inst.fn_sym = f
+        inst.fn_sym = function
         let held = take(cargs.len * sizeof(Value) + 8) as *Value
-        for i, v in cargs
-            held[i] = v
+        for i, carg in cargs
+            held[i] = carg
         inst.cargs = held[0..cargs.len]
         inst.cname = cname
         em.instances.set(key.done(), inst)
@@ -42,8 +42,8 @@ fn require(f: *FnSym, cargs: []Value) -> *Instance
         em.pending.push(inst)
         if em.instance_list.len > 20000
             var at = Pos(file_id("?"), 0, 0)
-            if f.decl != null
-                at = f.decl.pos
+            if function.decl != null
+                at = function.decl.pos
             fail(at, "too many function instances; is a compile-time argument growing without end?")
     key.free_all()
     if em.current != null
@@ -57,21 +57,21 @@ fn require(f: *FnSym, cargs: []Value) -> *Instance
 
 # Returns a compile-time value as part of an instance's C name: an enum member's name, true or
 # false, or the integer, with m for a minus sign.
-fn value_name(v: Value, t: *Ty) -> str
+fn value_name(carg: Value, t: *Ty) -> str
     if t.kind == KEnum
-        for m in (t as *EnumTy).members
-            if m.value == v.bits: return m.name
-    if t == ty_bool: return v.bits != 0 ? "true" : "false"
-    return v.bits < 0 ? cat2("m", int_text(0 - v.bits)) : int_text(v.bits)
+        for member in (t as *EnumTy).members
+            if member.value == carg.bits: return member.name
+    if t == ty_bool: return carg.bits != 0 ? "true" : "false"
+    return carg.bits < 0 ? cat2("m", int_text(0 - carg.bits)) : int_text(carg.bits)
 
 # Emits the C of the instance `inst`: its prototype with its attributes, then its body.
 fn emit_instance(inst: *Instance)
     em.current = inst
-    let f = inst.fn_sym
-    em.fn_sym = f
+    let function = inst.fn_sym
+    em.fn_sym = function
     em.env = new_env()
-    for i, v in inst.cargs
-        em.env.set(f.cparams[i], v)
+    for i, carg in inst.cargs
+        em.env.set(function.cparams[i], carg)
     em.temp = 0
     em.indent = 1
     let body_text = take(sizeof(Text)) as *Text
@@ -80,25 +80,25 @@ fn emit_instance(inst: *Instance)
     var parameters: [..]str
     # A function returning a function value takes the storage for the copies its returned lambdas
     # keep, which the caller provides (check/returned_fns.snail).
-    if f.ret.kind == KFn
+    if function.ret.kind == KFn
         parameters.push("void *sn_ret_env")
-    if f.self != null
-        need_type(f.self.ty)
-        parameters.push(c_decl(f.self.ty, "self"))
-    for p in f.params
-        need_type(p.ty)
-        parameters.push(p.is_ref ? c_decl(ptr_of(p.ty), p.cname) : c_decl(p.ty, p.cname))
-    need_type(f.ret)
+    if function.self != null
+        need_type(function.self.ty)
+        parameters.push(c_decl(function.self.ty, "self"))
+    for param in function.params
+        need_type(param.ty)
+        parameters.push(param.is_ref ? c_decl(ptr_of(param.ty), param.cname) : c_decl(param.ty, param.cname))
+    need_type(function.ret)
 
     var attrs: [..]str
-    let d = f.decl
+    let fn_decl = function.decl
     # A split build's functions are called from other C files, so they are not static, and
     # @inline is dropped: a function cannot be inlined into another file, and a split build is a
     # debug build, which inlines nothing anyway.
-    if d != null
-        let decl = d as *Decl
+    if fn_decl != null
+        let decl = fn_decl as *Decl
         # A kernel is an entry point of the GPU code, found by its name, so it is not static.
-        if em.device and is_kernel(f)
+        if em.device and is_kernel(function)
             attrs.push("__attribute__((nvptx_kernel))")
         elif em.split
             if decl.has_attr("noinline")
@@ -126,16 +126,16 @@ fn emit_instance(inst: *Instance)
     let call = cat4(inst.cname, "(", parameters.len == 0 ? "void" : join_list(", ", &parameters), ")")
     let lead = attrs.len == 0 ? "" : cat2(join_list(" ", &attrs), " ")
     # A function returning a pointer to an array needs C's inside-out declarator, T (*name(...))[N].
-    if f.ret.kind == KPtr and (f.ret as *PtrTy).elem.kind == KArray
-        inst.prototype = cat2(lead, c_decl(f.ret, call))
+    if function.ret.kind == KPtr and (function.ret as *PtrTy).elem.kind == KArray
+        inst.prototype = cat2(lead, c_decl(function.ret, call))
     else
-        inst.prototype = cat4(lead, result_type(f.ret), " ", call)
+        inst.prototype = cat4(lead, result_type(function.ret), " ", call)
     parameters.free()
     attrs.free()
     # The prototype and the closing brace map to the declaration, or to the init block.
     var fn_pos: Pos
-    if d != null: fn_pos = d.pos
-    elif f.init != null: fn_pos = f.init.pos
+    if fn_decl != null: fn_pos = fn_decl.pos
+    elif function.init != null: fn_pos = function.init.pos
     em.snail_pos = fn_pos
     em.presumed_line = -1
     em.indent = 0
@@ -146,12 +146,12 @@ fn emit_instance(inst: *Instance)
     em.defer_scopes = take(sizeof([..]*DeferScope)) as *[..]*DeferScope
     em.next_is_loop_body = false
     em.writing = inst
-    let hot_main = em.hot and resumes_main(f)
+    let hot_main = em.hot and resumes_main(function)
     if hot_main
         em.hot_main_resumes = true
-        emit_hot_main_body(f.body)
+        emit_hot_main_body(function.body)
     else
-        emit_block_body(f.body)
+        emit_block_body(function.body)
     em.writing = null
     em.defer_scopes = outer_defers
     em.snail_pos = fn_pos
