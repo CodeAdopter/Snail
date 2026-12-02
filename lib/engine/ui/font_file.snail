@@ -3,14 +3,15 @@ use platform/files
 use ui/font_vertical
 use ui/font_forms
 
-# One piece of a glyph's outline in font units, y up, a line from p0 to p2 or a quadratic curve
-# bent toward p1.
+# One piece of a glyph's outline in font units, with y up: a line from `p0` to `p2`, or a quadratic
+# curve bent toward `p1`.
 struct GlyphEdge
     p0: Vec2
     p1: Vec2
     p2: Vec2
     curved: bool
 
+# One closed contour of a `GlyphOutline`: `count` edges from edge `first`.
 struct GlyphContour
     first: int
     count: int
@@ -24,16 +25,18 @@ struct GlyphOutline
     x1: f32
     y1: f32
 
+    # Empties the outline and keeps its memory.
     fn clear()
         edges.clear()
         contours.clear()
 
+    # Frees the edges and contours.
     fn free_all()
         edges.free()
         contours.free()
 
-# A TrueType font read straight from its file's bytes, as fonts with glyf outlines keep them:
-# the glyphs for characters, their advances and outlines, and the kerning GPOS pairs give.
+# A TrueType font read straight from its file's bytes, as fonts with glyf outlines keep them: the
+# glyphs for characters, their advances and outlines, and the kerning that GPOS pairs give.
 struct TrueTypeFont
     data: []u8
     owned: bool
@@ -65,15 +68,16 @@ struct TrueTypeFont
     ascii: [128]u16
     ascii_kern: *i16
 
-    # Its lines laid as Chrome lays them on Windows, the typographic ascent and descent only where the
-    # font asks for them and the Windows ones where it does not.
+    # Lays out lines as Chrome does on Windows: with the typographic ascent and descent only if the
+    # font asks for them, and with the Windows ones otherwise.
     fn chrome_lines()
         if typo_wanted or win_ascent + win_descent <= 0.0: return
         ascent = win_ascent
         descent = win_descent
         line_gap = 0.0
 
-    # Reads a font found among the data files, such as assets/fonts/x.ttf. Gives whether it could.
+    # Reads the font `name` from the data files, such as assets/fonts/x.ttf. Returns false if it is
+    # missing or not a TrueType font this reader handles.
     fn load(name: str) -> bool
         var buffer: [512]u8
         let path = find_data(name, &buffer)
@@ -86,7 +90,8 @@ struct TrueTypeFont
         free_file(bytes)
         return false
 
-    # Reads a font from bytes it keeps, which must last as long as the font, such as embedded ones.
+    # Reads a font from `bytes` and keeps them, so they must last as long as the font, as embedded
+    # bytes do. Returns false if they are not a TrueType font this reader handles.
     fn open(bytes: []u8) -> bool
         data = bytes
         if data.len < 12: return false
@@ -151,7 +156,7 @@ struct TrueTypeFont
         keep_ascii()
         return true
 
-    # The ASCII glyphs and the kerning between them kept for the commonest text.
+    # Builds the tables of the ASCII glyphs and the kerning between them, for the commonest text.
     fn keep_ascii()
         let kern = ascii_kern
         ascii_kern = null
@@ -160,6 +165,7 @@ struct TrueTypeFont
         for a in 32..128
             for b in 32..128: ascii_kern[(a - 32) * 96 + b - 32] = pair_kerning(ascii[a], ascii[b]) as i16
 
+    # Frees the font's tables, and its bytes if `load` read them from a file.
     fn free_all()
         if owned: free_file(data)
         pair_tables.free()
@@ -169,13 +175,13 @@ struct TrueTypeFont
         local_lookup.free()
         if ascii_kern: free(ascii_kern)
 
-    # The glyph for a character, 0 when the font has none, in the form Latin text takes.
+    # Returns the glyph for character `c` in the form Latin text takes, or 0 if the font has none.
     fn glyph(c: u32) -> int
         if c < 128 and ascii_kern: return ascii[c]
         let g = cmap_glyph(c)
         return g == 0 or not local_on ? g : local_form(g)
 
-    # The glyph the character map gives a character, 0 when the font has none.
+    # Returns the glyph that the character map gives character `c`, or 0 if the font has none.
     fn cmap_glyph(c: u32) -> int
         if cmap_format == 4
             if c > 0xFFFF: return 0
@@ -208,24 +214,29 @@ struct TrueTypeFont
             else: return (u32_at(at + 8) + (c - u32_at(at))) as int
         return 0
 
+    # Returns how far glyph `g` moves the pen, in font units.
     fn advance(g: int) -> f32
         return u16_at(hmtx + 4 * min(g, hmetrics - 1)) as f32
 
+    # Returns the space from the pen to the left of glyph `g`'s box, in font units.
     fn left_bearing(g: int) -> f32
         if g < hmetrics: return i16_at(hmtx + 4 * g + 2) as f32
         return i16_at(hmtx + 4 * hmetrics + 2 * (g - hmetrics)) as f32
 
-    # How far down the next glyph goes in vertical text, an em when the font gives no vertical metrics.
+    # Returns how far down the next glyph goes after `g` in vertical text, in font units. Returns an
+    # em if the font gives no vertical metrics.
     fn vertical_advance(g: int) -> f32
         if vmetrics == 0: return units
         return u16_at(vmtx + 4 * min(g, vmetrics - 1)) as f32
 
-    # How much closer glyph gb sits after ga, in font units, below zero to tuck in. Their
-    # characters find ASCII pairs in a table made when the font was read.
+    # Returns the advance added between glyph `ga` and the glyph `gb` after it, in font units. Below
+    # zero tucks `gb` in. If both characters `ca` and `cb` are ASCII, it comes from a table made
+    # when the font was read.
     fn kerning(ga: int, gb: int, ca: u32, cb: u32) -> f32
         if ca >= 32 and ca < 128 and cb >= 32 and cb < 128 and ascii_kern: return ascii_kern[(ca - 32) * 96 + cb - 32] as f32
         return pair_kerning(ga, gb) as f32
 
+    # Writes glyph `g`'s outline and box to `out`. A glyph without an outline leaves `out` empty.
     fn outline(g: int, out: *GlyphOutline)
         out.clear()
         out.x0 = 0.0
@@ -241,11 +252,12 @@ struct TrueTypeFont
         out.y1 = i16_at(at + 8) as f32
         add_glyph(g, out, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0)
 
+    # Returns the byte where glyph `g`'s data starts in the glyf table.
     fn glyph_at(g: int) -> int
         return glyf + (long_loca ? u32_at(loca + 4 * g) as int : u16_at(loca + 2 * g) * 2)
 
-    # Adds glyph g's contours through the 2 by 2 matrix a b c d and the move dx dy, following the
-    # parts a composite glyph is made of.
+    # Adds glyph `g`'s contours to `out` through the 2 by 2 matrix `a` `b` `c` `d` and the move
+    # `dx`, `dy`. It follows the parts a composite glyph is made of, at most 8 levels deep.
     fn add_glyph(g: int, out: *GlyphOutline, a: f32, b: f32, c: f32, d: f32, dx: f32, dy: f32, depth: int)
         if depth > 8: return
         let at = glyph_at(g)
@@ -298,6 +310,8 @@ struct TrueTypeFont
             add_glyph(part, out, na, nb, nc, nd, a * ox + c * oy + dx, b * ox + d * oy + dy, depth + 1)
             if flags & 0x20 == 0: break
 
+    # Adds the `contours` contours of the simple glyph at byte `at` to `out`, through the matrix and
+    # move that `add_glyph` takes.
     fn add_simple(at: int, contours: int, out: *GlyphOutline, a: f32, b: f32, c: f32, d: f32, dx: f32, dy: f32)
         if contours == 0: return
         let ends = at + 10
@@ -349,8 +363,9 @@ struct TrueTypeFont
         xs.free()
         ys.free()
 
-    # Turns TrueType's points on and off the curve into edges. Two points off the curve in a row
-    # have an unwritten one on the curve halfway between them.
+    # Adds the contour of points `start` to `end` to `out`, turning TrueType's points on and off the
+    # curve into edges. Two points off the curve in a row have an unwritten one on the curve halfway
+    # between them.
     fn add_contour(out: *GlyphOutline, flags: []u8, xs: []f32, ys: []f32, start: int, end: int, a: f32, b: f32, c: f32, d: f32, dx: f32, dy: f32)
         let n = end - start + 1
         if n < 2: return
@@ -395,7 +410,8 @@ struct TrueTypeFont
             edge.p2 = Vec2(a * edge.p2.x + c * edge.p2.y + dx, b * edge.p2.x + d * edge.p2.y + dy)
         out.contours.push(GlyphContour(first_edge, count))
 
-    # Prefers the full Unicode table, then the one for the basic plane.
+    # Picks a character map from the cmap table at byte `table`: the full Unicode one if there is
+    # one, else the one for the basic plane. Returns false if the font has neither.
     fn pick_cmap(table: int) -> bool
         let count = u16_at(table + 2)
         var best = 0
@@ -418,18 +434,23 @@ struct TrueTypeFont
         cmap_format = u16_at(best)
         return true
 
+    # Returns the big-endian u16 at byte `at`.
     fn u16_at(at: int) -> int
         return (data[at] as int) << 8 | data[at + 1] as int
 
+    # Returns the big-endian signed 16-bit number at byte `at`.
     fn i16_at(at: int) -> int
         let v = u16_at(at)
         return v >= 32768 ? v - 65536 : v
 
+    # Returns the big-endian u32 at byte `at`.
     fn u32_at(at: int) -> u32
         return (data[at] as u32) << 24 | (data[at + 1] as u32) << 16 | (data[at + 2] as u32) << 8 | data[at + 3] as u32
 
+    # Returns the four-byte tag at byte `at`, such as 0x676C7966 for "glyf".
     fn tag_at(at: int) -> u32
         return u32_at(at)
 
+    # Returns the 2.14 fixed-point number at byte `at`.
     fn f2dot14(at: int) -> f32
         return i16_at(at) as f32 / 16384.0
