@@ -75,14 +75,15 @@ static void sn_hot_held_add(uintptr_t at, int by)
     sn_hot_held_used++;
 }
 
-// Whether a checkpoint holds the block at, which a free then keeps. Called under the blocks' lock.
+// Returns true if a checkpoint holds the block at `at`, which a free then keeps. Called under the
+// blocks' lock.
 static int sn_hot_is_held(uintptr_t at)
 {
     sn_hot_held_block *b = sn_hot_held_find(at);
     return b && b->count > 0;
 }
 
-// Whether the program has the block at now: given out and not freed.
+// Returns true if the program has the block at `at` now: given out and not freed.
 static int sn_hot_block_live(uintptr_t at)
 {
     if (!sn_hot_block_cap) return 0;
@@ -207,8 +208,8 @@ static int sn_hot_save(const char *name, char *text, size_t size)
     return 1;
 }
 
-// The root that holds now what a retired one held: the newest of the same kind and the same name
-// before its version.
+// Returns the root that now holds what a retired one held: the newest of the same kind and the same
+// name before its version.
 static sn_hot_root_entry *sn_hot_successor(const sn_hot_root *o)
 {
     size_t n = sn_hot_stable_length(o);
@@ -335,7 +336,7 @@ static void sn_hot_mark_kept(sn_hot_mover *m, sn_hot_marks *marks, unsigned char
             sn_hot_mark_kept(m, marks, p + i * t->elem->size, t->elem, depth + 1);
 }
 
-// The blocks that what @keep marks reaches now, sorted: a global marked @keep and the @keep
+// Returns the blocks that what @keep marks reaches now, sorted: a global marked @keep and the @keep
 // structs in the others. A restore leaves them as they are, as it leaves what reaches them.
 static sn_hot_marks sn_hot_kept_blocks(void)
 {
