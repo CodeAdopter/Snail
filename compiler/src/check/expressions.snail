@@ -56,11 +56,13 @@ fn check_expr(e: *Expr, scope: *Scope, expected: *Ty)
                     part.expr = displayed(part.expr, scope)
                 # A struct or tuple prints its fields (emit/printing.snail). A union's fields share
                 # its bytes, so it is printed through the one in use.
-                let k = part.expr.ty.kind
+                let kind = part.expr.ty.kind
                 require_printable_value(part.expr)
-                if k == KStruct and struct_is_union(part.expr.ty as *StructTy)
-                    fail(part.expr.pos, cat(["cannot print the union ", ty_name(part.expr.ty), "; print the field in use"]))
-                if k == KMeta or k == KArray or k == KSlice or k == KList or k == KVec or k == KFn or k == KCFn or k == KSeq or part.expr.ty == ty_void
+                if kind == KStruct and struct_is_union(part.expr.ty as *StructTy)
+                    fail(part.expr.pos, cat(["cannot print the union ", ty_name(part.expr.ty),
+                        "; print the field in use"]))
+                if (kind == KMeta or kind == KArray or kind == KSlice or kind == KList or kind == KVec or kind == KFn
+                    or kind == KCFn or kind == KSeq or part.expr.ty == ty_void)
                     fail(part.expr.pos, cat(["cannot print a ", ty_name(part.expr.ty)]))
             let lit = e as *StrLit
             # Text wanted as a `[..]u8` is a new list holding it, which lasts until the program
@@ -114,24 +116,27 @@ fn check_expr(e: *Expr, scope: *Scope, expected: *Ty)
             check_chain(e as *ChainExpr, scope)
             return
         ETernary
-            let t = e as *TernaryExpr
-            check_condition(t.cond, scope)
-            check_expr(t.then, scope, expected)
-            check_expr(t.otherwise, scope, expected != null ? expected : t.then.ty == ty_untyped_int ? null : t.then.ty)
+            let ternary = e as *TernaryExpr
+            check_condition(ternary.cond, scope)
+            check_expr(ternary.then, scope, expected)
+            check_expr(ternary.otherwise, scope,
+                expected != null ? expected : ternary.then.ty == ty_untyped_int ? null : ternary.then.ty)
             # Where a cstr is expected and both branches convert to one, as string literals do,
             # the ternary is a cstr. This is tested before `unify`, which would make two string
             # literals a str.
-            if expected == ty_cstr and assignable(t.then.ty, expected, t.then) and assignable(t.otherwise.ty, expected, t.otherwise)
+            if (expected == ty_cstr and assignable(ternary.then.ty, expected, ternary.then)
+                and assignable(ternary.otherwise.ty, expected, ternary.otherwise))
                 e.ty = expected
                 return
             # `unify` runs under `try_call` so that its failure can fall back to the expected type.
-            var job = UnifyJob(a: t.then, b: t.otherwise, pos: t.pos)
+            var job = UnifyJob(a: ternary.then, b: ternary.otherwise, pos: ternary.pos)
             if try_call(unify_job, &job)
                 e.ty = job.result
                 return
             # Branches with no common type may still both convert to the expected type, as a
             # string literal and null do for a cstr. Otherwise the error of `unify` is reported.
-            if expected != null and assignable(t.then.ty, expected, t.then) and assignable(t.otherwise.ty, expected, t.otherwise)
+            if (expected != null and assignable(ternary.then.ty, expected, ternary.then)
+                and assignable(ternary.otherwise.ty, expected, ternary.otherwise))
                 e.ty = expected
                 return
             fail_again()
@@ -140,19 +145,24 @@ fn check_expr(e: *Expr, scope: *Scope, expected: *Ty)
             let target = resolve_type(cast.type)
             check_expr(cast.value, scope, target)
             let from = cast.value.ty
-            let numeric_from = is_integer_like(from) or is_prim_float(from) or distinct_over_float(from) or from == ty_bool
-            let numeric_to = is_integer_like(target) or is_prim_float(target) or distinct_over_float(target) or target == ty_bool
+            let numeric_from = (is_integer_like(from) or is_prim_float(from) or distinct_over_float(from)
+                or from == ty_bool)
+            let numeric_to = (is_integer_like(target) or is_prim_float(target) or distinct_over_float(target)
+                or target == ty_bool)
             # A byte pointer and a cstr convert to each other, and so do `[]u8` and str, which
             # share a layout (pointer and length).
             let bytes = is_byte_ptr(from) and target == ty_cstr or from == ty_cstr and is_byte_ptr(target)
             let text = is_u8_slice(from) and target == ty_str or from == ty_str and is_u8_slice(target)
             # A distinct type over a pointer casts as that pointer does, so a C function pointer
             # converts to a callback type bound as `extern type SDL_HitTest = *void`.
-            let f = from.kind == KDistinct and (from as *DistinctTy).base.kind == KPtr ? (from as *DistinctTy).base : from
-            let to = target.kind == KDistinct and (target as *DistinctTy).base.kind == KPtr ? (target as *DistinctTy).base : target
+            let source = (from.kind == KDistinct
+                and (from as *DistinctTy).base.kind == KPtr ? (from as *DistinctTy).base : from)
+            let to = (target.kind == KDistinct
+                and (target as *DistinctTy).base.kind == KPtr ? (target as *DistinctTy).base : target)
             # A C function pointer is an address: it converts to and from pointers, u64 and i64,
             # as when its value is read from a COM method table.
-            let cfn = (f.kind == KPtr or f.kind == KCFn or f == ty_u64 or f == ty_i64) and to.kind == KCFn or f.kind == KCFn and (to.kind == KPtr or to == ty_u64 or to == ty_i64)
+            let cfn = ((source.kind == KPtr or source.kind == KCFn or source == ty_u64 or source == ty_i64)
+                and to.kind == KCFn or source.kind == KCFn and (to.kind == KPtr or to == ty_u64 or to == ty_i64))
             # Vectors with the same lane count convert lane by lane (`i8x32 as i16x32` widens).
             # Otherwise vectors of the same total width reinterpret the bits (`u8x32 as i32x8`).
             var vec = false
@@ -160,7 +170,8 @@ fn check_expr(e: *Expr, scope: *Scope, expected: *Ty)
                 let fv = from as *VecTy
                 let tv = target as *VecTy
                 vec = fv.lanes == tv.lanes or fv.lanes * fv.elem.bits() == tv.lanes * tv.elem.bits()
-            let ok = numeric_from and numeric_to or f.kind == KPtr and to.kind == KPtr or f.kind == KPtr and (to == ty_u64 or to == ty_i64) or bytes or text or cfn or vec or from == target
+            let ok = (numeric_from and numeric_to or source.kind == KPtr and to.kind == KPtr or source.kind == KPtr
+                and (to == ty_u64 or to == ty_i64) or bytes or text or cfn or vec or from == target)
             if not ok
                 fail(cast.pos, cat(["cannot convert ", ty_name(from), " to ", ty_name(target)]))
             e.ty = target
@@ -210,9 +221,9 @@ fn check_expr(e: *Expr, scope: *Scope, expected: *Ty)
                         var has_u64 = false
                         var has_i64 = false
                         for item in arr.items
-                            let l = landed(item)
-                            if l == ty_u64: has_u64 = true
-                            if l == ty_i64: has_i64 = true
+                            let landed_type = landed(item)
+                            if landed_type == ty_u64: has_u64 = true
+                            if landed_type == ty_i64: has_i64 = true
                         elem = has_u64 ? ty_u64 : has_i64 ? ty_i64 : ty_i32
             for item in arr.items
                 check_expr(item, scope, elem)
@@ -243,11 +254,11 @@ fn check_expr(e: *Expr, scope: *Scope, expected: *Ty)
             e.ty = ptr_of(operand_expr.operand.ty)
             return
         EDeref
-            let d = e as *OperandExpr
-            check_expr(d.operand, scope, null)
-            if d.operand.ty.kind != KPtr
-                fail(d.pos, cat(["cannot dereference ", ty_name(d.operand.ty)]))
-            e.ty = (d.operand.ty as *PtrTy).elem
+            let deref = e as *OperandExpr
+            check_expr(deref.operand, scope, null)
+            if deref.operand.ty.kind != KPtr
+                fail(deref.pos, cat(["cannot dereference ", ty_name(deref.operand.ty)]))
+            e.ty = (deref.operand.ty as *PtrTy).elem
             return
         ESizeOf
             let type_op = e as *TypeOpExpr
@@ -326,28 +337,31 @@ fn into_temporary(e: *Expr) -> bool
 # f64, and two integer types follow C's usual arithmetic conversions. An enum unifies only with
 # itself. Reports an error if there is no common type.
 fn unify(a: *Expr, b: *Expr, pos: Pos) -> *Ty
-    let x = a.ty
-    let y = b.ty
-    if x == y: return x
-    if x == ty_null and is_pointer_like(y): return y
-    if y == ty_null and is_pointer_like(x): return x
-    if x == ty_untyped_int and is_integer_like(y) or x == ty_untyped_int and is_prim_float(y)
-        return y
-    if y == ty_untyped_int and is_integer_like(x) or y == ty_untyped_int and is_prim_float(x)
-        return x
-    if x == ty_untyped_float and is_prim_float(y): return y
-    if y == ty_untyped_float and is_prim_float(x): return x
-    if is_prim_float(x) and is_prim_float(y): return ty_f64
-    if is_integer_like(x) and is_integer_like(y) and x.kind != KEnum and y.kind != KEnum
-        return integer_union(x, y, pos)
-    fail(pos, cat(["the two branches have different types: ", ty_name(x), " and ", ty_name(y)]))
+    let left_type = a.ty
+    let right_type = b.ty
+    if left_type == right_type: return left_type
+    if left_type == ty_null and is_pointer_like(right_type): return right_type
+    if right_type == ty_null and is_pointer_like(left_type): return left_type
+    if (left_type == ty_untyped_int and is_integer_like(right_type) or left_type == ty_untyped_int
+        and is_prim_float(right_type))
+        return right_type
+    if (right_type == ty_untyped_int and is_integer_like(left_type) or right_type == ty_untyped_int
+        and is_prim_float(left_type))
+        return left_type
+    if left_type == ty_untyped_float and is_prim_float(right_type): return right_type
+    if right_type == ty_untyped_float and is_prim_float(left_type): return left_type
+    if is_prim_float(left_type) and is_prim_float(right_type): return ty_f64
+    if (is_integer_like(left_type) and is_integer_like(right_type) and left_type.kind != KEnum
+        and right_type.kind != KEnum)
+        return integer_union(left_type, right_type, pos)
+    fail(pos, cat(["the two branches have different types: ", ty_name(left_type), " and ", ty_name(right_type)]))
     return null
 
 # Returns the struct whose method is being checked in `scope`, or null.
 fn owner_struct(scope: *Scope) -> *StructTy
-    let f = scope.fn_sym
-    if f == null or f.owner == null or f.owner.kind != KStruct: return null
-    return f.owner as *StructTy
+    let current = scope.fn_sym
+    if current == null or current.owner == null or current.owner.kind != KStruct: return null
+    return current.owner as *StructTy
 
 # Checks the match `m` used as a value. Every arm's value has the expected type or, with none
 # expected, the first arm's landed type. Labels are distinct compile-time constants. Without an
@@ -355,7 +369,8 @@ fn owner_struct(scope: *Scope) -> *StructTy
 fn check_match_expr(m: *MatchExpr, scope: *Scope, expected: *Ty)
     check_expr(m.subject, scope, null)
     let subject = m.subject.ty
-    if not is_integer_like(subject) and subject != ty_str: fail(m.subject.pos, "match needs an integer, enum or str value")
+    if not is_integer_like(subject) and subject != ty_str: fail(m.subject.pos,
+        "match needs an integer, enum or str value")
     var seen: Set[i64]
     var texts: Set[str]
     var ranges: [..]LabelRange
@@ -395,8 +410,8 @@ fn check_match_expr(m: *MatchExpr, scope: *Scope, expected: *Ty)
 # no expected type, and its result type is then its body's landed type. A lambda whose body is an
 # assignment returns void.
 fn check_lambda(lam: *LambdaExpr, scope: *Scope, expected: *Ty)
-    let n = lam.param_types.len
-    let typed = take(n * 8) as **Ty
+    let param_count = lam.param_types.len
+    let typed = take(param_count * 8) as **Ty
     var self_typed = true
     for i, t in lam.param_types
         typed[i] = t == null ? null : resolve_type(t)
@@ -406,12 +421,13 @@ fn check_lambda(lam: *LambdaExpr, scope: *Scope, expected: *Ty)
     # A generic call may know the parameter types but leave the result to the body.
     let infer_ret = want_fn and (expected as *FnTy).ret == ty_infer
     if not want_fn and not self_typed
-        fail(lam.pos, "a lambda goes where a function type is wanted, such as a parameter fn(f64) -> bool or let f: fn(f64) -> bool, or names its parameters' types as in |x: f64| x * 2.0")
-    let parms = want_fn ? (expected as *FnTy).params : typed[0..n]
+        fail(lam.pos,
+            "a lambda goes where a function type is wanted, such as a parameter fn(f64) -> bool or let f: fn(f64) -> bool, or names its parameters' types as in |x: f64| x * 2.0")
+    let parms = want_fn ? (expected as *FnTy).params : typed[0..param_count]
     if lam.params.len != parms.len
         fail(lam.pos, cat(["a ", expected == null ? "" : ty_name(expected), " takes ", int_text(parms.len),
             " parameter(s), this lambda has ", int_text(lam.params.len)]))
-    for i in 0..n
+    for i in 0..param_count
         if typed[i] != null and typed[i] != parms[i]
             fail(lam.param_types[i].pos, cat(["lambda parameter ", lam.params[i], " must be ", ty_name(parms[i]),
                 " here, not ", ty_name(typed[i])]))
@@ -463,11 +479,12 @@ fn check_index(ix: *IndexExpr, scope: *Scope)
             return
         # A generic function given its type arguments, `dispatch[Shop]`, is that instance as a
         # function value, which the emitter writes for the index expression.
-        let f = find_named(&ck.functions, ident.name, ident.pos.file)
-        if f != null and f.generic != null and f.decl.cparams.len == 0 and ix.indices.len == f.decl.tparams.len
-            let inst = instantiate(f, carg_types(ix.indices), ix.pos)
-            if ck.body_of == null or ck.body_of.template != f
-                f.referenced = true
+        let named = find_named(&ck.functions, ident.name, ident.pos.file)
+        if (named != null and named.generic != null and named.decl.cparams.len == 0
+            and ix.indices.len == named.decl.tparams.len)
+            let inst = instantiate(named, carg_types(ix.indices), ix.pos)
+            if ck.body_of == null or ck.body_of.template != named
+                named.referenced = true
             if inst.is_extern() or has_ref_param(inst)
                 fail(ix.pos, cat(["'", ident.name, "' cannot be a function value"]))
             let params = take(inst.params.len * sizeof(*Ty) + 8) as **Ty
@@ -482,7 +499,8 @@ fn check_index(ix: *IndexExpr, scope: *Scope)
             return
     check_expr(ix.target, scope, null)
     var t = ix.target.ty
-    if t.kind == KMeta or ix.target.kind == EName and ((ix.target as *NameExpr).name_kind == NFunction or (ix.target as *NameExpr).name_kind == NBuiltin)
+    if (t.kind == KMeta or ix.target.kind == EName and ((ix.target as *NameExpr).name_kind == NFunction
+        or (ix.target as *NameExpr).name_kind == NBuiltin))
         fail(ix.pos, "compile-time arguments must be followed by a call")
     if ix.indices.len != 1: fail(ix.pos, "expected one index")
     if t.kind == KPtr
@@ -500,7 +518,8 @@ fn check_index(ix: *IndexExpr, scope: *Scope)
         if not is_integer_like(range.lo.ty) or not is_integer_like(range.hi.ty)
             fail(range.pos, "slice bounds must be integers")
         if is_temporary_array(ix.target)
-            fail(ix.pos, "a slice of an array a call gives, or of a literal of rows copied in, would point at it after its statement; keep the array in a let first")
+            fail(ix.pos,
+                "a slice of an array a call gives, or of a literal of rows copied in, would point at it after its statement; keep the array in a let first")
         match t.kind
             KArray: ix.ty = slice_of((t as *ArrayTy).elem)
             KSlice: ix.ty = t
@@ -556,7 +575,8 @@ fn check_binary(b: *BinaryExpr, scope: *Scope, expected: *Ty)
             check_optional_coalesce(b, scope)
             return
         if not (is_pointer_like(t) or t.kind == KFn)
-            fail(b.left.pos, cat(["?? gives its left side unless it is null, so that side must be a T? or able to be null, such as a pointer, a cstr or a function value; ", ty_name(t), " cannot be null"]))
+            fail(b.left.pos,
+                cat(["?? gives its left side unless it is null, so that side must be a T? or able to be null, such as a pointer, a cstr or a function value; ", ty_name(t), " cannot be null"]))
         check_expr(b.right, scope, t)
         require_assignable(b.right, t)
         b.ty = t
@@ -597,7 +617,8 @@ fn check_binary(b: *BinaryExpr, scope: *Scope, expected: *Ty)
     soften_result(b as *Expr, expected)
     # A right shift of untyped constants takes an expected unsigned type, so `~0 >> 8` as a u64
     # shifts in zeros. Evaluated as a signed -1 it would keep every bit set.
-    if op == Shr and b.ty == ty_untyped_int and expected != null and is_integer_like(expected) and expected.kind != KEnum and not repr(expected).is_signed()
+    if (op == Shr and b.ty == ty_untyped_int and expected != null and is_integer_like(expected)
+        and expected.kind != KEnum and not repr(expected).is_signed())
         b.ty = expected
 
 # Returns true if `t` is str or cstr.
@@ -617,10 +638,10 @@ fn joined_text(left: *Expr, right: *Expr, pos: Pos) -> *StrLit
     let lit = new_expr(EStr, sizeof(StrLit), pos) as *StrLit
     let parts = take(pieces.len * sizeof(*StrPart) + 8) as **StrPart
     for i, piece in pieces
-        let p = take(sizeof(StrPart)) as *StrPart
-        p.is_interp = true
-        p.expr = piece
-        parts[i] = p
+        let part = take(sizeof(StrPart)) as *StrPart
+        part.is_interp = true
+        part.expr = piece
+        parts[i] = part
     lit.parts = parts[0..pieces.len]
     lit.raw = ""
     lit.ty = ty_str
@@ -652,16 +673,17 @@ fn compare_checked(b: *BinaryExpr)
     let op = b.op
     if b.left.ty == ty_untyped_int and b.right.ty.kind == KEnum
         fail(b.pos, "compare an enum with its members, not numbers")
-    let l = b.left.ty
-    let r = b.right.ty
-    if l.kind == KStruct or r.kind == KStruct
+    let left_type = b.left.ty
+    let right_type = b.right.ty
+    if left_type.kind == KStruct or right_type.kind == KStruct
         let both = two(b.left, b.right)
         # Without == or != of its own, a struct compares field by field.
         let declared = find_operator("==", both, b.pos) != null or find_operator("!=", both, b.pos) != null
-        if (op == EqEq or op == NotEq) and l == r and not declared
-            let why = fieldwise_problem(l, 0)
+        if (op == EqEq or op == NotEq) and left_type == right_type and not declared
+            let why = fieldwise_problem(left_type, 0)
             if not is_null(why)
-                fail(b.pos, cat(["no operator ", op_text(op), " for ", ty_name(l), ": ", why, "; declare fn ==(a: ", ty_name(l), ", b: ", ty_name(l), ") -> bool"]))
+                fail(b.pos, cat(["no operator ", op_text(op), " for ", ty_name(left_type), ": ", why,
+                    "; declare fn ==(a: ", ty_name(left_type), ", b: ", ty_name(left_type), ") -> bool"]))
             b.fieldwise = true
             b.ty = ty_bool
             return
@@ -673,23 +695,32 @@ fn compare_checked(b: *BinaryExpr)
             b.op_call = operator_call(op_text(op), both, b.pos)
         b.ty = b.op_call.ty
         return
-    if l.kind == KVec or r.kind == KVec
+    if left_type.kind == KVec or right_type.kind == KVec
         b.ty = binary_result(op, b.left, b.right, b.pos)
         return
     let eq = op == EqEq or op == NotEq
     # A `T?` compares with null only: `== null` says it has no value.
-    if is_optional(l) or is_optional(r)
-        if not (eq and (r == ty_null or l == ty_null))
-            fail(b.pos, cat2(ty_name(is_optional(l) ? l : r), " compares with null only; take its value first with or, ?? or let (value, ok) = ..."))
+    if is_optional(left_type) or is_optional(right_type)
+        if not (eq and (right_type == ty_null or left_type == ty_null))
+            fail(b.pos, cat2(ty_name(is_optional(left_type) ? left_type : right_type),
+                " compares with null only; take its value first with or, ?? or let (value, ok) = ..."))
         b.ty = ty_bool
         return
-    let ok = is_integer_like(l) and is_integer_like(r) and (l.kind != KPacked or l == r or r == ty_untyped_int) and (r.kind != KPacked or l == r or l == ty_untyped_int) or (is_prim_float(l) or distinct_over_float(l) or is_integer_like(l)) and (is_prim_float(r) or distinct_over_float(r) or is_integer_like(r)) or l == ty_bool and r == ty_bool and eq or l == ty_str and r == ty_str or (is_pointer_like(l) or l == ty_null) and (is_pointer_like(r) or r == ty_null) or eq and (l.kind == KFn and r == ty_null or r.kind == KFn and l == ty_null)
-    if not ok: fail(b.pos, cat(["cannot compare ", ty_name(l), " with ", ty_name(r)]))
-    if l.kind == KEnum and r.kind == KEnum and l != r
-        fail(b.pos, cat(["cannot compare ", ty_name(l), " with ", ty_name(r)]))
+    let ok = (is_integer_like(left_type) and is_integer_like(right_type) and (left_type.kind != KPacked
+        or left_type == right_type or right_type == ty_untyped_int) and (right_type.kind != KPacked
+        or left_type == right_type or left_type == ty_untyped_int) or (is_prim_float(left_type)
+        or distinct_over_float(left_type) or is_integer_like(left_type)) and (is_prim_float(right_type)
+        or distinct_over_float(right_type) or is_integer_like(right_type)) or left_type == ty_bool
+        and right_type == ty_bool and eq or left_type == ty_str and right_type == ty_str
+        or (is_pointer_like(left_type) or left_type == ty_null) and (is_pointer_like(right_type)
+        or right_type == ty_null) or eq and (left_type.kind == KFn and right_type == ty_null or right_type.kind == KFn
+        and left_type == ty_null))
+    if not ok: fail(b.pos, cat(["cannot compare ", ty_name(left_type), " with ", ty_name(right_type)]))
+    if left_type.kind == KEnum and right_type.kind == KEnum and left_type != right_type
+        fail(b.pos, cat(["cannot compare ", ty_name(left_type), " with ", ty_name(right_type)]))
     # An integer constant is compared as the other side's type, so it must fit it.
-    if l == ty_untyped_int: require_fits(b.left, r, true)
-    if r == ty_untyped_int: require_fits(b.right, l, true)
+    if left_type == ty_untyped_int: require_fits(b.left, right_type, true)
+    if right_type == ty_untyped_int: require_fits(b.right, left_type, true)
     b.ty = ty_bool
 
 # Checks the chain of comparisons `c`: each operand is checked once, left to right, then each two
