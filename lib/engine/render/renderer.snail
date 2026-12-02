@@ -1,3 +1,5 @@
+# The 3D renderer: meshes drawn instanced with materials, lit by the sun, the sky and lamps, with
+# fog, shadow maps, post passes, bloom, upscaling and frame generation, and the UI over the top.
 use render/draw_list
 use render/scene_look
 use render/sun_shadow
@@ -11,49 +13,59 @@ use gpu/coarse_shading
 use mesh/dynamic_mesh
 use ui/overlay_gpu
 
-const MaxInstances = 131072
-const MaxLineVertices = 131072
-# A game with every world's foe looks and a run world built keeps over eight thousand, and the
-# draw's sort key has room for sixty five thousand.
+const MaxInstances = 131072         # the draws a frame holds by default
+const MaxLineVertices = 131072      # the line vertices a frame holds
+# The most meshes. A game with every world's foe looks and a run's world built keeps over eight
+# thousand, and the draw sort key has room for 65,536.
 const MaxMeshes = 16384
-# A game with many rooms and places built at once keeps well over a thousand, and the draw's sort
-# key has room for four thousand. They live on the heap so a renderer held on the stack stays small.
+# The most materials. A game with many rooms and places built at once keeps well over a thousand,
+# and the draw sort key has room for 4,096. They live on the heap, so a renderer held on the stack
+# stays small.
 const MaxMaterials = 2048
-const MaxPostPasses = 8
-const MaxScreenPosts = 4
-const MaxVertexTextures = 4
-const MaxExtraTextures = 3
-# Images a material's pixels may read past the last shadow map, from t8 space2 up.
+const MaxPostPasses = 8             # post passes over the scene
+const MaxScreenPosts = 4            # screen passes over the finished frame
+const MaxVertexTextures = 4         # images a material's vertex shader reads
+const MaxExtraTextures = 3          # extra images a material's fragment shader reads
+# The most images a material's pixels may read past the last shadow map, from t8 space2 up.
 const MaxMoreTextures = 4
-const MaxRowUploads = 8
-const MaxRangeUploads = 16
+const MaxRowUploads = 8             # texture row uploads queued in one frame
+const MaxRangeUploads = 16          # buffer range uploads queued in one frame
+# The scene's target formats when it is lit linear: half floats, or three small floats a pixel
+# when it is compact.
 const HdrFormat = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT
 const CompactHdrFormat = SDL_GPU_TEXTUREFORMAT_R11G11B10_UFLOAT
 
-# One drawn copy of a mesh, with where it is and the sRGB colour it is tinted with.
+# One drawn copy of a mesh: where it is, and the sRGB color it is tinted with.
 struct Instance
     model: Mat4
     color: Vec4
 
+# One end of a line: its place and its color.
 struct LineVertex
     position: Vec3
     color: u32
 
-# How a surface is shaded, as a fragment shader over the scene's vertices, four values it reads at
-# b1 space3, and an image it may sample at t0 space2. Material 0 is the plain lit one, and
-# two_sided is the same drawn from both sides. Stride is how far apart its meshes' vertices are
-# and cull which faces it leaves out, for its shadows, which a material makes the first time one
-# of its meshes casts. With no_fog it is drawn unfogged. A block of its own, which must outlive
-# the frames it is drawn in, goes to its fragment shader at b2 space3, and to its vertex shader at
-# b2 space1 when that reads one. A block shared by many materials goes to b3 space3. Its order puts
-# its draws after those of every material of a lower order, as three draws its transparent things
-# after the opaque ones and by their renderOrder. A glass one lets light through into a soft
-# shadow map, which keeps how much of what covers a texel is solid. Images its vertex shader reads
-# go from t0 space0 up, as many as it has before the first left empty, and its extra images go to its
-# fragment shader after the first BoundShadowMaps shadow maps. Cast whole, its meshes cast whole
-# into a shadow map with a hole, as a game's ground into every bake. A material wanting more images than
-# its own and its three extra ones gives them in more, which go after the last shadow map from t8
-# space2 up, white where it has none.
+# How a surface is shaded: a fragment shader over the scene's vertices, four `values` it reads at
+# b1 space3, and an image, `texture`, that it may sample at t0 space2. Material 0 is the plain lit
+# one, and `two_sided` is the same drawn from both sides.
+# - `stride` is how far apart its meshes' vertices are, and `cull` says which faces it leaves out.
+#   Its shadows need both, and a material makes its shadow pipelines the first time one of its
+#   meshes casts.
+# - With `no_fog`, it is drawn unfogged.
+# - A `block` of its own, which must outlive the frames it is drawn in, goes to its fragment shader
+#   at b2 space3, and to its vertex shader at b2 space1 if that reads one. A `shared` block, shared
+#   by many materials, goes to b3 space3.
+# - Its `order` puts its draws after those of every material of a lower order, as three.js draws
+#   its transparent things after the opaque ones and by their renderOrder.
+# - A `glass` one lets light through into a soft shadow map, which keeps how much of what covers a
+#   texel is solid.
+# - The images its vertex shader reads, `vertex_textures`, go from t0 space0 up, as many as it has
+#   before the first empty one. Its `extras` go to its fragment shader after the first
+#   `BoundShadowMaps` shadow maps. A material that wants more images than its own and its three
+#   extras gives them in `more`, which go after the last shadow map from t8 space2 up, white where
+#   it has none.
+# - With `cast_whole`, its meshes cast whole into a shadow map with a hole, as a game's ground
+#   casts into every bake.
 struct Material
     pipeline: *Pipeline
     values: [4]Vec4
@@ -79,31 +91,30 @@ struct Material
     depth_alone: *Pipeline
     holed_shadow: *Pipeline
     cast_whole: bool
-    borrowed: bool
-    # How coarsely its pixels are shaded, one run of its pixel shader for a block of pixels where the
-    # GPU can (gpu/coarse_shading), as soft things such as mist and glow lose nothing by it. Its
+    borrowed: bool      # draws with another material's pipeline, which it does not free
+    # How coarsely its pixels are shaded: one run of its pixel shader for a block of pixels where
+    # the GPU can (gpu/coarse_shading), as soft things such as mist and glow lose nothing by it. Its
     # edges and depth stay as sharp as the target's.
     rate: ShadingRate
 
-# Bytes of a buffer to send up with the next frame, from data holding them, which must last until
-# then.
+# Bytes of a buffer to send with the next frame, from `data`, which must last until then.
 struct RangeUpload
     buffer: *Buffer
     data: *void
     offset: u32
     bytes: u32
 
-# Rows of a texture to send up with the next frame, from pixels holding the whole of it.
+# Rows of a texture to send with the next frame, from `pixels`, which hold the whole texture.
 struct RowUpload
     texture: *DynamicTexture
     pixels: *void
     from: int
     to: int
 
-# How many sets of targets a renderer keeps for use_targets
+# How many sets of targets a renderer keeps for `use_targets`.
 const KeptSizes = 4
 
-# The scene's targets at one size, as use_targets keeps them
+# The scene's targets at one size, as `use_targets` keeps them.
 struct SceneTargets
     hdr: Texture
     hdr_other: Texture
@@ -116,11 +127,13 @@ struct SceneTargets
 
 # Draws the frame's meshes and lines in linear light into a half float target, then tonemaps it
 # to the window. Every draw of the same mesh goes out in one instanced draw call, whatever order
-# the draws came in. Colours, fog and the sun's shadow maps follow colors, fog and shadows, and a
-# mesh casts into the shadow maps whose bits casts holds for it. With samples above 1 the scene is
-# drawn multisampled, its edges smoothed as WebGL's antialias smooths them, and resolved into the
-# target the posts and the tonemap read. With upscale asking for a smaller scene, the scene is drawn at
-# that size and brought up to the frame before the UI goes over it.
+# the draws came in.
+# - Colors, fog and the sun's shadow maps follow `colors`, `fog` and `shadows`. A mesh casts into
+#   the shadow maps whose bits `casts` holds for it.
+# - With `samples` above 1, the scene is drawn multisampled, its edges smoothed as WebGL's
+#   antialias smooths them, and resolved into the target that the posts and the tonemap read.
+# - With `upscale` asking for a smaller scene, the scene is drawn at that size and brought up to
+#   the frame before the UI goes over it.
 struct Renderer
     gpu: *Gpu
     materials: *Material
@@ -159,16 +172,17 @@ struct Renderer
     depth_ms: Texture
     capture: Texture
     blank: Texture
-    # With behind_order above 0 the scene is drawn in two parts, what is of a lower order first, then
-    # it is kept in behind for what is of that order or higher to read, as glass shows what lies
-    # through it. With behind_layers above 1 each order up to that many past behind_order is kept
-    # again before it is drawn, so glass drawn later shows the glass drawn before it.
+    # With `behind_order` above 0, the scene is drawn in two parts. What is of a lower order is
+    # drawn first, then kept in `behind` for what is of that order or higher to read, as glass shows
+    # what lies through it. With `behind_layers` above 1, each order up to that many past
+    # `behind_order` is kept again before it is drawn, so glass drawn later shows the glass drawn
+    # before it.
     behind: Texture
     behind_order: u8
     behind_layers: u8
     behind_spare: Texture
-    # The targets render_aside_into draws with, swapped in for it, so a frame drawn at two sizes
-    # never makes its targets again
+    # The targets that `render_aside_into` draws with, swapped in for it, so a frame drawn at two
+    # sizes never makes its targets again.
     aside_hdr: Texture
     aside_other: Texture
     aside_depth: Texture
@@ -176,13 +190,14 @@ struct Renderer
     aside_depth_ms: Texture
     aside_behind: Texture
     aside_behind_spare: Texture
-    # The sets of targets use_targets keeps, the one in use empty here
+    # The sets of targets that `use_targets` keeps. The slot of the set in use is empty.
     kept_sets: [KeptSizes]SceneTargets
     set_in_use: int
     keeping: bool
     again: bool
-    # While render_parts_into draws, the parts of the scene's pixels it draws, x0 y0 x1 y1, each wiped
-    # by wipe to the sky and the far depth the rest of the scene's depth is nearer than
+    # While `render_parts_into` draws, the parts of the scene's pixels it draws, as x0, y0, x1, y1.
+    # `wipe` wipes each to the sky and to the far depth, which the rest of the scene's depth is
+    # nearer than.
     part_rects: []Vec4
     wipe: *Pipeline
     wipe_depth: *Pipeline
@@ -220,23 +235,28 @@ struct Renderer
     draw_calls: int
     triangles: i64
     upscale: Upscale
-    # With bloom_levels above 0 the scene's light past bloom_threshold is blurred that many levels
-    # deep, each wider blur bloom_spread times the last (render/bloom), for a finish to read.
+    # With `bloom_levels` above 0, the scene's light above `bloom_threshold` is blurred that many
+    # levels deep, each wider blur `bloom_spread` times the last (render/bloom), for a finish to
+    # read.
     bloom: Bloom
     bloom_levels: int
     bloom_threshold: f32
     bloom_spread: f32
-    # A game's own last pass in place of the tonemap (set_finish), into the window and into captures.
+    # A game's own last pass in place of the tonemap (`set_finish`), into the window and into
+    # captures.
     finish_window: *Pipeline
     finish_capture: *Pipeline
     finish_block: *void
     finish_bytes: i64
 
-    # Colours are chosen here, as the targets' format follows them. Colours lit as written are drawn
-    # into eight bits a channel, as WebGL draws them, so blending and rounding come out the same. Lit
-    # linear and compact, the scene is drawn into three small floats a pixel (CompactHdrFormat), half
-    # the bytes of half floats, which tells most where it is multisampled: light keeps about two
-    # decimal digits, no alpha and nothing below nought, enough for a scene a finish dithers.
+    # Starts the renderer on `device`, with `msaa` samples a pixel and room for `instances` draws a
+    # frame. The colors are chosen here with `scene_colors`, since the targets' format follows them:
+    # - Colors lit as written are drawn into eight bits a channel, as WebGL draws them, so blending
+    #   and rounding come out the same.
+    # - Lit linear and `compact`, the scene is drawn into three small floats a pixel
+    #   (`CompactHdrFormat`), half the bytes of half floats, which matters most where it is
+    #   multisampled. Light keeps about two decimal digits, with no alpha and nothing below zero,
+    #   enough for a scene that a finish dithers.
     fn init(device: *Gpu, scene_colors: SceneColors = LinearAces, msaa: int = 1, instances: int = MaxInstances, compact: bool = false)
         gpu = device
         colors = scene_colors
@@ -307,6 +327,7 @@ struct Renderer
         overlay_gpu.init(gpu, CaptureFormat)
         upscale.make(gpu, target_format, CaptureFormat)
 
+    # Frees everything the renderer made: its targets, pipelines, buffers and samplers.
     fn release()
         gpu.wait()
         clip.release(gpu)
@@ -372,50 +393,53 @@ struct Renderer
         overlay.free_all()
         upscale.release(gpu)
 
-    # Meshes are drawn by the number this gives.
+    # Adds `m` to the meshes drawn, and returns the number it is drawn by. Ends the program after
+    # `MaxMeshes` meshes.
     fn add_mesh(m: *GpuMesh) -> int
         if mesh_count == MaxMeshes: fatal("too many meshes")
         meshes[mesh_count] = m
         mesh_count += 1
         return mesh_count - 1
 
-    # A mesh whose vertices change, drawn by the number this gives like any other. Its vertices go
-    # up with each frame after its refresh.
-    # Rows from to before to of a texture refilled from the CPU, sent up with the next frame drawn,
-    # from pixels holding the whole texture, which must last until then.
+    # Sends the rows from `from` up to `to` of a texture refilled from the CPU with the next frame
+    # drawn, out of `pixels`, which hold the whole texture and must last until then.
     fn upload_rows(d: *DynamicTexture, pixels: *void, from: int, to: int)
         if to <= from: return
         if row_count == MaxRowUploads: fatal("too many texture uploads in a frame")
         row_uploads[row_count] = RowUpload(d, pixels, from, to)
         row_count += 1
 
-    # Bytes from offset on of a buffer refilled from the CPU, sent up with the next frame drawn, the
-    # rest of the buffer kept, from data holding them, which must last until then.
+    # Sends `bytes` bytes at byte `offset` of a buffer refilled from the CPU with the next frame
+    # drawn, keeping the rest of the buffer, out of `data`, which must last until then.
     fn upload_range(buffer: *Buffer, data: *void, offset: u32, bytes: u32)
         if bytes == 0: return
         if range_count == MaxRangeUploads: fatal("too many buffer uploads in a frame")
         range_uploads[range_count] = RangeUpload(buffer, data, offset, bytes)
         range_count += 1
 
+    # Adds a mesh whose vertices change, drawn by the number this returns like any other. Its
+    # vertices are sent with each frame after its `refresh`.
     fn add_dynamic_mesh(d: *DynamicMesh) -> int
         if dynamic_count == MaxDynamicMeshes: fatal("too many dynamic meshes")
         dynamics[dynamic_count] = d
         dynamic_count += 1
         return add_mesh(&d.drawn)
 
-    # A material from a fragment shader written against scene.hlsl's SceneOut, lit like the plain one.
+    # Adds a material from a fragment shader written against scene.hlsl's SceneOut, lit like the
+    # plain one, and returns its number.
     fn add_material(fragment: ShaderCode) -> int
         var d = MaterialDesc.of(fragment)
         return add_material_desc(&d)
 
-    # The same, drawn from both sides. The shader gets SV_IsFrontFace to turn the normal of a back face.
+    # Adds a material as `add_material` does, drawn from both sides. The shader gets SV_IsFrontFace
+    # to turn the normal of a back face.
     fn add_two_sided_material(fragment: ShaderCode) -> int
         var d = MaterialDesc.of(fragment)
         d.cull = CullNone
         return add_material_desc(&d)
 
-    # A material drawn as its description says, with a vertex shader and vertex layout of its own if
-    # it gives them.
+    # Adds a material drawn as `d` describes, with a vertex shader and vertex layout of its own if
+    # it gives them, and returns its number. Ends the program after `MaxMaterials` materials.
     fn add_material_desc(d: *MaterialDesc) -> int
         if material_count == MaxMaterials: fatal("too many materials")
         var desc = scene_desc(d.fragment)
@@ -433,8 +457,9 @@ struct Renderer
         material_count += 1
         return material_count - 1
 
-    # A copy of material m drawing with its pipeline, for many materials that differ only in their
-    # textures or values without building a pipeline for each. Its shadow pipelines are its own.
+    # Adds a copy of material `m` that draws with its pipeline, for many materials that differ only
+    # in their textures or values, without building a pipeline for each. Its shadow pipelines are
+    # its own.
     fn add_material_like(m: int) -> int
         if material_count == MaxMaterials: fatal("too many materials")
         let c = &materials[material_count]
@@ -447,9 +472,10 @@ struct Renderer
         material_count += 1
         return material_count - 1
 
-    # A full screen pass run on the scene before the tonemap, in the order added, giving its number.
-    # It reads the scene at t0 space2, post_settings at b0 space3 and its own block, when it has
-    # one, at b1 space3. A pass switched off in post_off is skipped, leaving the scene as it was.
+    # Adds a full-screen pass run on the scene before the tonemap, in the order added, and returns
+    # its number. It reads the scene at t0 space2, `post_settings` at b0 space3, and its own block,
+    # if it has one, at b1 space3. A pass switched off in `post_off` is skipped, leaving the scene
+    # as it was.
     fn add_post(fragment: ShaderCode, block: *void = null, bytes: i64 = 0) -> int
         if post_count == MaxPostPasses: fatal("too many post passes")
         var desc: PipelineDesc
@@ -462,11 +488,11 @@ struct Renderer
         post_count += 1
         return post_count - 1
 
-    # The game's own last pass over the scene in place of the tonemap, its grading and the tonemap in
-    # one, so the scene is read once more rather than twice. Its fragment shader reads the scene at t0
-    # space2, the bloom at t1 when bloom_levels is above 0 (white when it is not), the exposure and
-    # post_settings at b0 space3 as tonemap_ps does and its own block, when it has one, at b1 space3,
-    # and writes the frame as the window shows it.
+    # Sets the game's own last pass over the scene in place of the tonemap: its grading and the
+    # tonemap in one, so the scene is read once more rather than twice. Its fragment shader reads
+    # the scene at t0 space2, the bloom at t1 if `bloom_levels` is above 0 (white if not), the
+    # exposure and `post_settings` at b0 space3 as tonemap_ps does, and its own block, if it has
+    # one, at b1 space3. It writes the frame as the window shows it.
     fn set_finish(fragment: ShaderCode, block: *void = null, bytes: i64 = 0)
         var desc: PipelineDesc
         desc.vertex = shader("../shaders/post.hlsl", vertex: "fullscreen_vs")
@@ -477,10 +503,10 @@ struct Renderer
         finish_block = block
         finish_bytes = bytes
 
-    # A full screen pass over the finished frame, the scene with the UI drawn over it, run in the
-    # order added just before the frame is shown or saved, giving its number. It reads the frame in
-    # eight bits a channel at t0 space2, post_settings at b0 space3 and its own block at b1 space3,
-    # as a post pass does. One switched off in screen_off is skipped.
+    # Adds a full-screen pass over the finished frame, the scene with the UI drawn over it, run in
+    # the order added just before the frame is shown or saved, and returns its number. It reads the
+    # frame in eight bits a channel at t0 space2, `post_settings` at b0 space3, and its own block at
+    # b1 space3, as a post pass does. One switched off in `screen_off` is skipped.
     fn add_screen_post(fragment: ShaderCode, block: *void = null, bytes: i64 = 0) -> int
         if screen_count == MaxScreenPosts: fatal("too many screen posts")
         var desc: PipelineDesc
@@ -495,12 +521,14 @@ struct Renderer
         screen_count += 1
         return screen_count - 1
 
+    # Returns true if any screen pass is switched on.
     fn screen_posts_on() -> bool
         for i in 0..screen_count
             if not screen_off[i]: return true
         return false
 
-    # The scene put into an eight bit texture with the UI over it, as the window would show them.
+    # Puts the scene into the eight-bit texture `t` with the UI over it, as the window would show
+    # them.
     fn compose_into(frame: *Frame, t: *Texture)
         fit(t, width, height, CaptureFormat)
         var pass = frame.pass_to(t, Color.rgb(0.0, 0.0, 0.0), null)
@@ -508,8 +536,9 @@ struct Renderer
         if ui and ui.canvas.wants_backdrop and not ui.backdrop_ready: ui.take_backdrop(frame, t)
         if ui: ui.draw(frame, t.handle, true, width, height)
 
-    # The screen posts over the frame composed in t, each reading the last one's picture. The last
-    # draws into the window's image when to_window, else the result ends up in t.
+    # Runs the screen passes over the frame composed in `t`, each reading the last one's picture.
+    # The last one draws into the window's image if `to_window`, and otherwise the result ends up
+    # in `t`.
     fn run_screen_posts(frame: *Frame, t: *Texture, to_window: bool)
         var last = -1
         for i in 0..screen_count
@@ -530,21 +559,24 @@ struct Renderer
             *t = screen_other
             screen_other = held
 
+    # Draws `mesh` with the plain material at `model`, tinted `color`.
     fn draw(mesh: int, model: Mat4, color: Color)
         draw_with(0, mesh, model, color)
 
+    # Draws `mesh` with `material` at `model`, tinted `color`.
     fn draw_with(material: int, mesh: int, model: Mat4, color: Color)
         var instance = Instance(model, Vec4(color.r, color.g, color.b, color.a))
         list.add_ordered(materials[material].order, material, mesh, &instance)
 
-    # As draw_with, layer orders past the material's own, for glass in behind_layers
+    # Draws as `draw_with` does, `layer` orders past the material's own, for glass in
+    # `behind_layers`.
     fn draw_layered(material: int, mesh: int, model: Mat4, color: Color, layer: int)
         var instance = Instance(model, Vec4(color.r, color.g, color.b, color.a))
         list.add_ordered(min(materials[material].order as int + layer, 255), material, mesh, &instance)
 
-    # Draws everything asked for this frame, presents it, saves a screenshot when one is asked for and
-    # copies out a clip's frame when one is.
-    # Headless, it draws at the size set with output_size.
+    # Draws everything asked for this frame and presents it, saves a screenshot if one is asked for,
+    # and copies out a clip's frame if one is. Headless, it draws at the size set with
+    # `output_size`.
     fn finish(frame: *Frame, camera: *Camera)
         if frame.ok
             width = frame.width
@@ -566,8 +598,8 @@ struct Renderer
                 bloom.run(gpu, frame, &hdr, linear, bloom_levels, bloom_threshold, bloom_spread)
             bring_up(frame)
             frame.lap(bloom_levels > 0 ? "bloom" : "scene")
-            # World UI hides behind what the scene drew in front of it, which a multisampled depth
-            # or one drawn smaller than the frame cannot be read for.
+            # World UI hides behind what the scene drew in front of it, which a multisampled depth,
+            # or one drawn smaller than the frame, cannot be read for.
             if ui: ui.scene_depth = samples > 1 or upscale.on ? null : &depth
             let screen = screen_posts_on()
             if frame.ok and screen
@@ -604,7 +636,8 @@ struct Renderer
                 if ui and ui.canvas.wants_backdrop and not ui.backdrop_ready: ui.take_backdrop(frame, &capture)
                 if ui: ui.draw(frame, capture.handle, true, width, height)
                 overlay_gpu.draw(frame, capture.handle, overlay_gpu.capture_pipeline, &overlay, width, height)
-            # a clip's frame is the world as the screen shows it, its screen passes and all, without the UI
+            # A clip's frame is the world as the screen shows it, with its screen passes but without
+            # the UI.
             if clip.want and frame.ok
                 fit(&clip.texture, width, height, CaptureFormat)
                 var cp = frame.pass_to(&clip.texture, Color.rgb(0.0, 0.0, 0.0), null)
@@ -625,7 +658,8 @@ struct Renderer
         upscale.mover_count = 0
         if ui: ui.finish_frame()
 
-    # How the scene's meshes draw, instanced with their transforms and colours, through fragment.
+    # Returns how the scene's meshes draw, instanced with their transforms and colors, through
+    # `fragment`.
     fn scene_desc(fragment: ShaderCode) -> PipelineDesc
         var desc: PipelineDesc
         desc.vertex = shader("../shaders/scene.hlsl", vertex: "scene_vs")
@@ -639,16 +673,19 @@ struct Renderer
         desc.cull = CullBack
         desc.color_format = target_format
         desc.samples = samples
-        # what is nearer than the near plane is cut away, as WebGL cuts it, rather than squashed onto it, so
-        # a camera's oblique near plane cuts too, and the shadow maps keep squashing their casters onto theirs
+        # What is nearer than the near plane is cut away, as WebGL cuts it, rather than squashed
+        # onto it. So a camera's oblique near plane cuts too, while the shadow maps keep squashing
+        # their casters onto theirs.
         desc.depth_clip = true
         return desc
 
+    # Sets the size a headless renderer draws at.
     fn output_size(w: int, h: int)
         width = w
         height = h
 
-    # The scene's targets at the size it is drawn at, its multisampled ones when it has samples.
+    # Makes the scene's targets fit the size it is drawn at, with multisampled ones if it has
+    # samples.
     fn fit_targets()
         let (w, h) = scene_size()
         fit(&hdr, w, h, target_format)
@@ -660,15 +697,16 @@ struct Renderer
         scene_ms = gpu.multisample_target(w, h, target_format, samples)
         depth_ms = gpu.depth_target(w, h, samples)
 
-    # Draws with the n'th of KeptSizes sets of the scene's targets from here on. Each set is fitted
-    # to the size it draws at and kept while the others draw, so a renderer drawing at a few sizes in
-    # turn, such as a board and the stills of a settings page, makes each set once.
+    # Draws with set number `n` of the `KeptSizes` sets of the scene's targets from here on. Each
+    # set is fitted to the size it draws at and kept while the others draw. So a renderer drawing at
+    # a few sizes in turn, such as a board and the stills of a settings page, makes each set once.
     fn use_targets(n: int)
         if n == set_in_use: return
         swap_set(&kept_sets[set_in_use])
         swap_set(&kept_sets[n])
         set_in_use = n
 
+    # Swaps the targets in use with the set `t`.
     fn swap_set(t: *SceneTargets)
         swap_textures(&hdr, &t.hdr)
         swap_textures(&hdr_other, &t.hdr_other)
@@ -679,7 +717,7 @@ struct Renderer
         swap_textures(&behind_spare, &t.behind_spare)
         swap_textures(&capture, &t.capture)
 
-    # Releases the set of targets in use
+    # Frees the set of targets in use.
     fn drop_targets()
         if hdr.handle: gpu.release_texture(&hdr)
         if hdr_other.handle: gpu.release_texture(&hdr_other)
@@ -690,7 +728,7 @@ struct Renderer
         if behind_spare.handle: gpu.release_texture(&behind_spare)
         if capture.handle: gpu.release_texture(&capture)
 
-    # Swaps the targets the scene is drawn with for render_aside_into's
+    # Swaps the targets the scene is drawn with for those of `render_aside_into`.
     fn swap_aside()
         swap_textures(&hdr, &aside_hdr)
         swap_textures(&hdr_other, &aside_other)
@@ -700,16 +738,20 @@ struct Renderer
         swap_textures(&behind, &aside_behind)
         swap_textures(&behind_spare, &aside_behind_spare)
 
-    # The size the scene is drawn at, upscale's while this frame is upscaled, else the frame's.
+    # Returns the size the scene is drawn at: upscale's while this frame is upscaled, and the
+    # frame's otherwise.
     fn scene_size() -> (int, int)
         if upscale.on: return (upscale.width, upscale.height)
         return (width, height)
 
+    # Makes `t` again as a `w` by `h` render target of `format` if its size differs.
     fn fit(t: *Texture, w: int, h: int, format: SDL_GPUTextureFormat)
         if t.handle and t.width == w and t.height == h: return
         if t.handle: gpu.release_texture(t)
         *t = gpu.render_target(w, h, format)
 
+    # Sends this frame's draws, lines, dynamic meshes, queued uploads, overlay and UI to the GPU as
+    # part of `frame`.
     fn upload(frame: *Frame)
         list.upload(gpu, frame)
         gpu.update(frame, &line_buffer, line_vertices, (line_count * sizeof(LineVertex)) as u32)
@@ -725,6 +767,8 @@ struct Renderer
         overlay_gpu.upload(gpu, frame, &overlay)
         if ui: ui.upload(frame)
 
+    # Draws the scene from `camera` into the scene's target: every draw in the list, in runs of one
+    # material and mesh, then the lines.
     fn draw_scene(frame: *Frame, camera: *Camera)
         let view_projection = camera.projection(width as f32 / height as f32) * camera.view
         var seen = frame_values(view_projection, camera)
@@ -735,11 +779,11 @@ struct Renderer
         if parted
             let (w, h) = scene_size()
             fit(&behind, w, h, target_format)
-        # one pass begun, never a second over it, as a pass left open breaks the command buffer
+        # Only one pass is begun at a time, since a pass left open breaks the command buffer.
         var pass: Pass
         if masked
-            # the depth nearest everywhere, then each part wiped back to the far depth a whole frame
-            # clears to, and only what is drawn in a part passes the depth test
+            # The depth starts nearest everywhere. Each part is then wiped back to the far depth
+            # that a whole frame clears to, so only what is drawn in a part passes the depth test.
             pass = samples > 1 ? frame.pass_resolve(&scene_ms, &hdr, sky, &depth_ms, 1.0) : frame.pass_to(&hdr, sky, &depth, 1.0)
             let clear = Vec4(sky.r, sky.g, sky.b, sky.a)
             pass.bind(wipe)
@@ -764,21 +808,23 @@ struct Renderer
             pass.instances(&list.buffer.buffer)
             var bound = -1
             var start = 0
-            # the order the next part starts at, and whether the part drawing resolves into the spare
+            # The order the next part starts at, and whether the part being drawn resolves into the
+            # spare.
             var split = parted ? behind_order as int : 256
             var spared = false
             # The blocks last pushed in this pass. The GPU keeps what was pushed to a slot for every
-            # draw after it, whatever pipeline is bound, so a block many materials share goes up once.
+            # draw after it, whatever pipeline is bound, so a block many materials share goes up
+            # once.
             var sent = UniformsSent()
-            # the shading rate set, put back to one run a pixel before any pass ends, as the command
-            # list keeps it for every pass after
+            # The shading rate set. It is put back to one run a pixel before any pass ends, since
+            # the command list keeps it for every pass after.
             var rate = Shade1x1
             while start < list.count
                 let run = list.run(start)
                 let order = (list.keys[start] >> 56) as int
                 if order >= split
-                    # what is drawn so far is kept for the rest to read, then drawing goes on over it,
-                    # kept again before each further layer
+                    # What is drawn so far is kept for the rest to read, then drawing goes on over
+                    # it, and it is kept again before each further layer.
                     if rate != Shade1x1
                         pass.shade(Shade1x1)
                         rate = Shade1x1
@@ -839,7 +885,8 @@ struct Renderer
             draw_calls += 1
         pass.end()
 
-    # Each pass reads the scene so far and writes the other half float target, then they swap.
+    # Runs the post passes that are on. Each pass reads the scene so far and writes the other half
+    # float target, then the two swap.
     fn run_posts(frame: *Frame)
         if post_count == 0: return
         let (w, h) = scene_size()
@@ -857,6 +904,8 @@ struct Renderer
             hdr = hdr_other
             hdr_other = held
 
+    # Returns what the scene's vertex shaders read this frame: `view_projection`, the eye of
+    # `camera`, and the shadow maps' matrices.
     fn frame_values(view_projection: Mat4, camera: *Camera) -> SceneFrame
         var f: SceneFrame
         f.view_projection = view_projection
@@ -869,8 +918,8 @@ struct Renderer
             f.shadow_push[k] = Vec4(s.normal_bias, 0.0, 0.0, 1.0)
         return f
 
-    # The lighting with this frame's eye, fog and shadow maps in it, the fog's colour turned linear
-    # where the scene is lit linear.
+    # Returns the lighting with this frame's eye, fog and shadow maps in it. The fogs' colors are
+    # turned linear where the scene is lit linear.
     fn lighting_values(camera: *Camera) -> Lighting
         var l = lighting
         l.eye = Vec4.of(camera.position, 1.0)
@@ -893,13 +942,14 @@ struct Renderer
             l.last_shadow_push = Vec4(last.normal_bias, 0.0, 0.0, 1.0)
         return l
 
-    # A shader that samples one image gets the material's. One that samples more gets the
-    # material's image or a white one at t0, then the first BoundShadowMaps shadow maps from t1 up,
-    # then the material's extra images after them, white where it has none, then the last shadow map.
+    # Binds the images of `mat` to its fragment shader. A shader that samples one image gets the
+    # material's. One that samples more gets the material's image, or a white one, at t0, then the
+    # first `BoundShadowMaps` shadow maps from t1 up, then the material's extra images after them,
+    # white where it has none, then the last shadow map and the material's `more` images.
     fn bind_textures(pass: *Pass, mat: *Material)
         let count = mat.pipeline.desc.fragment.samplers
         if count == 0: return
-        # an image given without a sampler is read smoothly, as SDL crashes on a missing one
+        # An image given without a sampler is read smoothly, since SDL crashes on a missing one.
         let own = mat.sampler ? mat.sampler : linear
         if count == 1
             if mat.texture: pass.fragment_texture(0, mat.texture, own)
@@ -920,8 +970,8 @@ struct Renderer
             let s = at < MaxShadowMaps ? &shadows[at] : null
             pass.fragment_texture(k as u32, s and s.on and s.map.handle ? &s.map : &blank, s and s.soft ? linear : nearest)
 
-    # A vertex shader that samples gets the material's own images from t0 space0 up, then the
-    # shadow maps, as points lit by the sun in the air read them.
+    # Binds the images of `mat` to its vertex shader: the material's own from t0 space0 up, then the
+    # shadow maps, as points in the air lit by the sun read them.
     fn bind_vertex_textures(pass: *Pass, mat: *Material)
         let count = mat.pipeline.desc.vertex.samplers
         var own = 0
@@ -933,8 +983,8 @@ struct Renderer
             let s = k - own < MaxShadowMaps ? &shadows[k - own] : null
             pass.vertex_texture(k as u32, s and s.on and s.map.handle ? &s.map : &blank, nearest)
 
-    # The scene brought up to the frame while it is upscaled, tonemapped first where it is lit linear,
-    # then stretched by EASU, which the tonemap's place sharpens.
+    # Brings the scene up to the frame's size while it is upscaled: tonemapped first where it is lit
+    # linear, then stretched by EASU, which the tonemap's place sharpens.
     fn bring_up(frame: *Frame)
         if not upscale.on: return
         var src = &hdr
@@ -946,7 +996,8 @@ struct Renderer
         upscale.stretch(gpu, frame, src, nearest, hdr.width, hdr.height, width, height, CaptureFormat)
         frame.lap("upscale")
 
-    # A frame made from the last real one, frame gen's, in the scene's target as if it were drawn.
+    # Makes this frame from the last real one, by frame generation, into the scene's target as if it
+    # were drawn.
     fn make_frame(frame: *Frame, camera: *Camera)
         let view_projection = camera.projection(width as f32 / height as f32) * camera.view
         upscale.make_frame(gpu, frame, &hdr, samples > 1 ? &upscale.depth : &depth, view_projection, linear, nearest)
@@ -955,8 +1006,8 @@ struct Renderer
         upscale.made_target = held
         frame.lap("made")
 
-    # What a frame made after this one needs, the view this one was drawn from and its size, and its
-    # depth drawn again alone where the scene's is multisampled and cannot be read.
+    # Keeps what a frame made after this one needs: the view this one was drawn from and its size,
+    # and its depth drawn again alone where the scene's depth is multisampled and cannot be read.
     fn keep_frame(frame: *Frame, camera: *Camera)
         let view_projection = camera.projection(width as f32 / height as f32) * camera.view
         let (w, h) = scene_size()
@@ -966,8 +1017,8 @@ struct Renderer
         upscale.kept_width = w
         upscale.kept_height = h
 
-    # The depth of everything the scene drew that writes depth, through each material's own vertex
-    # shader, into upscale's depth.
+    # Draws the depth of everything the scene drew that writes depth, through each material's own
+    # vertex shader, into upscale's depth.
     fn draw_depth_alone(frame: *Frame, camera: *Camera, view_projection: Mat4, w: int, h: int)
         gpu.fit_depth(&upscale.depth, w, h)
         var seen = frame_values(view_projection, camera)
@@ -995,7 +1046,8 @@ struct Renderer
         pass.end()
         frame.lap("depth alone")
 
-    # A material's draws into a depth target alone, its own vertex shader and culling, no colour.
+    # Returns the pipeline that draws a material's meshes into a depth target alone, with its own
+    # vertex shader and culling and no color. Makes it on first use.
     fn depth_pipeline(material: int) -> *Pipeline
         let mat = &materials[material]
         if mat.depth_alone: return mat.depth_alone
@@ -1009,11 +1061,11 @@ struct Renderer
         mat.depth_alone = gpu.pipeline(&desc)
         return mat.depth_alone
 
-    # Draws each shadow map due this frame from what casts into it, the meshes whose casts hold its
-    # bit or the bits it takes casters by, and none of what lies in its hole, a disc round x and y
-    # on the ground z wide when w is 1, or of what lies outside it when w is minus 1, but for the
-    # materials that cast whole and, in a map taking other maps' casters, the meshes holding its own
-    # bit.
+    # Draws each shadow map due this frame from what casts into it: the meshes whose `casts` hold
+    # its bit, or the bits it takes casters by. It leaves out what lies in its hole, a disc around x
+    # and y on the ground z wide if w is 1, or what lies outside it if w is -1. Never left out are
+    # the materials that cast whole and, in a map that takes other maps' casters, the meshes that
+    # hold its own bit.
     fn draw_shadows(frame: *Frame)
         for k in 0..MaxShadowMaps
             let s = &shadows[k]
@@ -1029,15 +1081,15 @@ struct Renderer
                 continue
             let own = (1 << k) as u8
             let bits = s.casters != 0 ? s.casters : own
-            # a map made again this frame is drawn whole whatever parts were asked for
+            # A map made again this frame is drawn whole, whatever parts were asked for.
             let part = s.part_count > 0 and not s.dirty
             let rounds = part ? min(s.part_count, MaxShadowParts) : 1
             s.part_count = 0
             var pass = part ? frame.depth_pass_over(&s.map) : frame.depth_pass(&s.map)
-            # each part wiped, then the casters drawn once over all of them: outside the parts every
-            # caster asked for writes the depth already there, so only the parts change. The wipes
-            # come before any buffer is bound, as SDL reads each vertex buffer slot below the highest
-            # bound at a draw.
+            # Each part is wiped, then the casters are drawn once over all of them. Outside the
+            # parts, every caster asked for writes the depth already there, so only the parts
+            # change. The wipes come before any buffer is bound, since SDL reads each vertex buffer
+            # slot below the highest bound at a draw.
             if part
                 var all = [s.parts[0][0], s.parts[0][1], s.parts[0][0] + s.parts[0][2], s.parts[0][1] + s.parts[0][3]]
                 pass.bind(wipe_depth)
@@ -1063,7 +1115,8 @@ struct Renderer
                 if not part or m.radius < 0.0
                     pass.draw_indexed_range(m.index_count, run.count as u32, run.first as u32)
                     continue
-                # drawing parts again, only the draws whose ball reaches one, in runs of neighbours
+                # When parts are drawn again, only the draws whose ball reaches one are drawn, in
+                # runs of neighbors.
                 var from = -1
                 for i in run.first..run.first + run.count + 1
                     let reaches = i < run.first + run.count and shadow_reaches(s, &to_map, m, i, rounds)
@@ -1075,9 +1128,9 @@ struct Renderer
             s.dirty = false
         frame.lap("shadows")
 
-    # Whether draw i of mesh m, once the list is uploaded, can cast into any of the first count
-    # parts of map s: its ball round the mesh, carried by the draw's place and grown by its largest
-    # scale, against each part, in the map's texels.
+    # Returns true if draw `i` of mesh `m`, once the list is uploaded, can cast into any of the
+    # first `count` parts of map `s`. It tests the ball around the mesh, carried by the draw's place
+    # and grown by its largest scale, against each part, in the map's texels.
     fn shadow_reaches(s: *SunShadow, to_map: *Mat4, m: *GpuMesh, i: int, count: int) -> bool
         let inst = &list.ordered[i * list.stride] as *Instance
         let at = to_map.project_point(inst.model.transform_point(m.middle))
@@ -1090,9 +1143,10 @@ struct Renderer
             if x + reach >= p[0] as f32 and x - reach <= (p[0] + p[2]) as f32 and y + reach >= p[1] as f32 and y - reach <= (p[1] + p[3]) as f32: return true
         return false
 
-    # A soft map from what casts into it, each texel covered or not, how deep the back of what
-    # covers it lies split over two channels, and whether that is solid, then its smaller levels
-    # made, which average them so a coarser level reads as a wider blur.
+    # Draws the soft map `s`, shadow map number `k`, from what casts into it, then makes its smaller
+    # levels, which average it, so a coarser level reads as a wider blur. Each texel holds whether
+    # it is covered, how deep the back of what covers it lies, split over two channels, and whether
+    # that is solid.
     fn draw_soft_shadow(frame: *Frame, s: *SunShadow, k: int, seen: *SceneFrame)
         var pass = frame.pass_to(&s.map, Color(0.0, 0.0, 0.0, 0.0), &s.soft_depth)
         pass.vertex_uniforms(0, seen, sizeof(SceneFrame))
@@ -1111,7 +1165,8 @@ struct Renderer
         SDL_GenerateMipmapsForGPUTexture(frame.cmd, s.map.handle)
         s.dirty = false
 
-    # How a material's meshes draw into a soft map, their back faces as for a depth map.
+    # Returns the pipeline that draws a material's meshes into a soft map, their back faces as for a
+    # depth map. Makes it on first use.
     fn soft_shadow_pipeline(material: int) -> *Pipeline
         let mat = &materials[material]
         if mat.soft_shadow: return mat.soft_shadow
@@ -1128,8 +1183,9 @@ struct Renderer
         mat.soft_shadow = gpu.pipeline(&desc)
         return mat.soft_shadow
 
-    # The depth of a material's meshes as three draws its casters, the faces turned away from the
-    # light for a material that culls its back ones, so a lit face never shadows itself.
+    # Returns the pipeline that draws a material's meshes into a depth map, as three.js draws its
+    # casters: the faces turned away from the light, for a material that culls its back ones, so a
+    # lit face never shadows itself. Makes it on first use.
     fn shadow_pipeline(material: int) -> *Pipeline
         let mat = &materials[material]
         if mat.shadow: return mat.shadow
@@ -1146,7 +1202,8 @@ struct Renderer
         mat.shadow = gpu.pipeline(&desc)
         return mat.shadow
 
-    # The same leaving out whatever falls in the map's hole.
+    # Returns the pipeline that draws as `shadow_pipeline` does, leaving out whatever falls in the
+    # map's hole.
     fn holed_shadow_pipeline(material: int) -> *Pipeline
         let mat = &materials[material]
         if mat.holed_shadow: return mat.holed_shadow
@@ -1156,21 +1213,24 @@ struct Renderer
         mat.holed_shadow = gpu.pipeline(&desc)
         return mat.holed_shadow
 
-    # The pass that puts the scene into an RGBA8 texture, for a screenshot or what the UI shows.
+    # Returns the pipeline that puts the scene into an RGBA8 texture, for a screenshot or what the
+    # UI shows.
     fn capture_output() -> *Pipeline
         return colors == AsWritten ? plain_capture : tonemap_capture
 
-    # The scene through pipeline into the pass, or, upscaled, its stretched picture sharpened into it,
-    # the window's when pipeline draws into the window.
+    # Draws the scene through `pipeline` into `pass`. While upscaled, it sharpens the stretched
+    # picture into the pass instead, the window's if `pipeline` draws into the window.
     fn tonemap_into(pass: *Pass, pipeline: *Pipeline)
         if upscale.on
             upscale.sharpen(pass, pipeline == tonemap or pipeline == plain, nearest)
             return
         tonemap_from(pass, pipeline)
 
+    # Draws the scene's target through `pipeline` into `pass`, or through the game's finish in its
+    # place, and ends the pass.
     fn tonemap_from(pass: *Pass, pipeline: *Pipeline)
         let settings = Vec4(exposure, post_settings.y, post_settings.z, post_settings.w)
-        # a game's finish takes the tonemap's place, into the window and into captures alike
+        # A game's finish takes the tonemap's place, into the window and into captures alike.
         var p = pipeline
         if pipeline == tonemap and finish_window: p = finish_window
         elif pipeline == tonemap_capture and finish_capture: p = finish_capture
@@ -1195,6 +1255,7 @@ struct UniformsSent
     vertex_block: *void
     vertex_bytes: i64
 
+# Swaps the textures `a` and `b`.
 fn swap_textures(a: *Texture, b: *Texture)
     let held = *a
     *a = *b
