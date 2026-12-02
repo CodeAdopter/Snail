@@ -1,7 +1,7 @@
 # Recursive-descent parser: token access, list building and the entry point.
 #
 # The grammar is split by topic across parse_decls, parse_types, parse_stmts, parse_exprs and
-# parse_strings, each extending Parser.
+# parse_strings, each extending `Parser`.
 #
 # Lists under construction are pushed onto one shared pointer stack as parsing nests, and moved
 # into arena slices when complete. A nested list is always completed before its parent.
@@ -20,17 +20,20 @@ use syntax/parse_stmts
 use syntax/parse_exprs
 use syntax/parse_strings
 
+# The stack of the lists under construction, shared by nested parses.
 struct PtrStack
     items: [..]*void
 
+    # Returns the stack's height, where a new list starts.
     fn mark() -> i64
         return items.len
 
+    # Pushes `p` onto the stack.
     fn push(p: *void)
         items.push(p)
 
-    # Moves the items above mark into a new arena array and removes them from the stack. The
-    # pointer is null when there are none.
+    # Moves the items above `mark` into a new arena array, removes them from the stack, and returns
+    # the array and its length. The pointer is null if there are none.
     fn pop_to(mark: i64) -> (**void, i64)
         let n = items.len - mark
         if n == 0: return null, 0
@@ -39,23 +42,25 @@ struct PtrStack
         items.resize(mark)
         return p, n
 
+# Returns true if `k` is `=` or a compound assignment operator.
 fn is_assign_op(k: Tok) -> bool
     return k == Assign or k == PlusEq or k == MinusEq or k == StarEq or k == SlashEq or k == PercentEq or k == AmpEq or k == PipeEq or k == CaretEq or k == ShlEq or k == ShrEq
 
-# Tokens that may name an operator function, as in fn +(a: Vec3, b: Vec3).
+# Returns true if `k` may name an operator function, as in `fn +(a: Vec3, b: Vec3)`.
 fn is_operator_token(k: Tok) -> bool
     return k == Plus or k == Minus or k == Star or k == Slash or k == Percent or k == Amp or k == Pipe or k == Caret or k == Shl or k == Shr or k == EqEq or k == NotEq or k == Lt or k == Le or k == Gt or k == Ge or k == Tilde
 
-# Keywords that never begin an expression or a statement inside a body, so they may also name
-# parameters, locals and fields there: type, init, struct and the like.
+# Returns true if `k` is a keyword that never begins an expression or a statement inside a body, so
+# it may also name parameters, locals and fields there: `type`, `init`, `struct` and the like.
 fn is_soft_keyword(k: Tok) -> bool
     return k == Type or k == Packed or k == Init or k == Use or k == Static or k == Extern or k == Extend or k == Struct or k == Enum
 
+# Returns true if the character at byte `i` of `s` may start a name: a letter or '_'.
 fn is_word_start(s: []u8, i: i64) -> bool
     return s[i] == '_' or is_letter_at(s, i)
 
-# Whether every character of s is a letter, an ASCII digit or '_'. Letters beyond ASCII are those
-# is_letter_code accepts.
+# Returns true if every character of `s` is a letter, an ASCII digit or '_'. Letters beyond ASCII
+# are those that `is_letter_code` accepts.
 fn is_word(s: str) -> bool
     var i: i64 = 0
     let b = s as []u8
@@ -70,11 +75,12 @@ fn is_word(s: str) -> bool
             i += size
     return true
 
-# Whether t can be a field or member name. Keywords qualify, since C fields are often named type
-# and the like. A String token does not: its text is the unquoted contents.
+# Returns true if `t` can be a field or member name. Keywords qualify, since C fields are often
+# named `type` and the like. A `String` token does not, since its text is the unquoted contents.
 fn is_name(t: *Token) -> bool
     return t.text.len > 0 and is_word_start(t.text as []u8, 0) and t.kind != String and is_word(t.text)
 
+# The kind of declaration whose indented body is being parsed.
 enum BodyKind: u8
     BodyStruct
     BodyEnum
@@ -82,78 +88,92 @@ enum BodyKind: u8
     BodyDistinct
     BodyExtend
 
+# The parser of one file's tokens, or of tokens the checker made. `p` is the next token's index.
 struct Parser
     tokens: []Token
     file: i32
     p: i64
-    # Set after a match expression: its arms end at a Dedent, which also ends the statement
-    # holding it, so end_simple must not expect a Newline.
+    # Set after a match expression: its arms end at a `Dedent`, which also ends the statement
+    # holding it, so `end_simple` must not expect a `Newline`.
     closed_by_arms: bool
-    # Attributes written on the lines before a field, for parse_member to attach.
+    # Attributes written on the lines before a field, for `parse_member` to attach.
     pending_field_attrs: []*Attr
     has_pending_attrs: bool
     stack: *PtrStack
     reparsing: bool     # parsing a declaration again from its kept tokens, which it keeps already
     # Parsing a struct's fields, whose attributes may also be tags of the program's own, such as
-    # @json("hp"), which fields(T) reads (check/fields_loops.snail).
+    # `@json("hp")`, which `fields(T)` reads (check/fields_loops.snail).
     tags_allowed: bool
     extending_seq: bool # parsing the methods of an extend seq[T] block, which take a seq
     extending_items: bool   # parsing the methods of an extend []T block, which are generic over T
 
+    # Returns the next token without taking it.
     fn peek() -> *Token
         return &tokens[p]
 
-    # The token offset positions ahead, or the final Eof if that is past the end.
+    # Returns the token `offset` positions ahead, or the final `Eof` if that is past the end.
     fn peek_at(offset: i64) -> *Token
         return &tokens[min(p + offset, tokens.len - 1)]
 
+    # Returns true if the next token is of the kind `kind`.
     fn at(kind: Tok) -> bool
         return tokens[p].kind == kind
 
+    # Takes the next token and returns it.
     fn next() -> *Token
         let t = &tokens[p]
         p += 1
         return t
 
+    # Returns the position of the next token.
     fn here() -> Pos
         return tokens[p].pos(file)
 
+    # Takes the next token if it is of the kind `kind`, and returns true if it was.
     fn accept(kind: Tok) -> bool
         if tokens[p].kind != kind: return false
         p += 1
         return true
 
+    # Takes the next token, which must be of the kind `kind`, and returns it. Reports an error
+    # naming `what` if it is not.
     fn expect(kind: Tok, what: str) -> *Token
         if tokens[p].kind != kind
             fail(here(), cat(["expected ", what, ", found ", token_display(peek())]))
         return next()
 
+    # Takes an identifier and returns its text. Reports an error naming `what` if the next token
+    # is not one.
     fn expect_ident(what: str) -> str
         return expect(Ident, what).text
 
-    # An identifier, or a soft keyword used as a name.
+    # Takes an identifier, or a soft keyword used as a name, and returns its text.
     fn expect_local_name(what: str) -> str
         if is_soft_keyword(peek().kind): return next().text
         return expect_ident(what)
 
+    # Skips any `Newline` tokens.
     fn skip_newlines()
         while tokens[p].kind == Newline
             p += 1
 
-    # The expressions pushed since mark, as an arena slice.
+    # Returns the expressions pushed since `mark`, as an arena slice, and removes them from the
+    # stack.
     fn exprs(mark: i64) -> []*Expr
         let (q, n) = stack.pop_to(mark)
         return (q as **Expr)[0..n]
 
+# Returns a string literal part holding the text `s`.
 fn text_part(s: str) -> *StrPart
     let part = take(sizeof(StrPart)) as *StrPart
     part.text = s
     return part
 
-# An empty str with a non-null pointer, as opposed to an absent (null) one.
+# Returns an empty str with a non-null pointer, as opposed to an absent (null) one.
 fn empty_str() -> str
     return ""
 
+# Returns the declaration of an enum member called `name`, with its value or null.
 fn enum_member(name: str, value: *Expr, pos: Pos) -> *EnumMemberDecl
     let m = take(sizeof(EnumMemberDecl)) as *EnumMemberDecl
     m.name = name
@@ -161,6 +181,7 @@ fn enum_member(name: str, value: *Expr, pos: Pos) -> *EnumMemberDecl
     m.pos = pos
     return m
 
+# Returns the attributes of `a` followed by those of `b`.
 fn join_attrs(a: []*Attr, b: []*Attr) -> []*Attr
     if b.len == 0: return a
     if a.len == 0: return b
@@ -169,7 +190,7 @@ fn join_attrs(a: []*Attr, b: []*Attr) -> []*Attr
     copy(q + a.len, b.ptr, b.len)
     return q[0..a.len + b.len]
 
-# Copies a list's items into a new arena array; null when the list is empty.
+# Copies the items of `list` into a new arena array and returns it, or null if the list is empty.
 fn arena_copy(list: *[..]*void) -> **void
     let n = list.len
     if n == 0: return null
@@ -184,21 +205,21 @@ var parse_stack: PtrStack
 # file's parse, so the buffer grows once to the largest file instead of regrowing for each.
 var file_tokens: [..]Token
 
-# Lexes and parses one source file, storing its declarations in sf.
+# Lexes and parses one source file, storing its declarations in `sf`.
 fn parse_file(sf: *SourceFile, src: []u8)
     file_tokens.clear()
     lex(sf.file, src, &file_tokens)
     var parser = Parser(tokens: file_tokens[0..file_tokens.len], file: sf.file, stack: &parse_stack)
     parser.parse_source_file(sf)
 
-# Parses one statement from tokens the checker made, such as the loop it writes out for fields(T)
-# (check/fields_loops.snail).
+# Parses one statement from tokens that the checker made, such as the loop it writes out for
+# `fields(T)` (check/fields_loops.snail).
 fn parse_made_stmt(tokens: []Token, file: i32) -> *Stmt
     var parser = Parser(tokens: tokens, file: file, stack: &parse_stack, reparsing: true)
     return parser.parse_stmt()
 
-# Parses a function again from the tokens its declaration kept, so that the copy has a syntax tree
-# of its own. It keeps the declaration's position, attributes, file and tokens.
+# Parses the function `f` again from the tokens its declaration kept, so that the copy has a syntax
+# tree of its own. The copy keeps the declaration's position, attributes, file and tokens.
 fn reparse_fn(f: *FnDecl) -> *FnDecl
     var parser = Parser(tokens: f.tokens, file: f.pos.file, stack: &parse_stack, reparsing: true)
     let g = parser.parse_fn(f.owner, f.is_static, f.is_method)
