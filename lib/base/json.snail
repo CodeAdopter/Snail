@@ -32,87 +32,89 @@ use base/text
 # a million [ cannot overflow the stack.
 const JsonMaxDepth = 256
 
-# Returns `x` as JSON text in a new list that the caller frees. `pretty` breaks it into indented
+# Returns `value` as JSON text in a new list that the caller frees. `pretty` breaks it into indented
 # lines.
-fn to_json[T](x: T, pretty: bool = false) -> [..]u8
+fn to_json[T](value: T, pretty: bool = false) -> [..]u8
     var out: [..]u8
-    write_json(&out, x, pretty)
+    write_json(&out, value, pretty)
     return out
 
-# Appends `x` to `out` as JSON text.
-fn write_json[T](out: *[..]u8, x: T, pretty: bool = false)
-    var w = JsonWriter(out: out, pretty: pretty)
-    w.value(x)
+# Appends `value` to `out` as JSON text.
+fn write_json[T](out: *[..]u8, value: T, pretty: bool = false)
+    var writer = JsonWriter(out: out, pretty: pretty)
+    writer.value(value)
 
 # Parses `text` as JSON into a `T`. Returns none if it is not JSON of that shape. Strings with
 # escapes, such as \n or é, are decoded into memory kept for the rest of the run, which suits
 # configs and saves. A server should read with a `JsonReader`, which also says what was wrong and
 # frees its memory.
 fn from_json[T](text: str) -> T?
-    var r = JsonReader(text: text)
-    return r.read[T]()
+    var reader = JsonReader(text: text)
+    return reader.read[T]()
 
-# Frees the lists that a JSON read made in the value at `p`, in its fields and items at any depth,
-# and leaves them empty. Its str fields point into the text or a reader's memory, so they are not
+# Frees the lists that a JSON read made in `*value`, in its fields and items at any depth, and
+# leaves them empty. Its str fields point into the text or a reader's memory, so they are not
 # freed.
-fn free_json[T](p: *T)
+fn free_json[T](value: *T)
     if T is list
-        free_json_items(p)
+        free_json_items(value)
     elif T is array
-        free_json_slots(*p)
+        free_json_slots(*value)
     elif T is optional
-        free_json_some(p)
+        free_json_some(value)
     elif T is struct
-        for f in fields(T)
-            if not f.has("skip"): free_json(&p.(f))
+        for field in fields(T)
+            if not field.has("skip"): free_json(&value.(field))
 
-private fn free_json_items[U](p: *[..]U)
-    for i in 0..p.len
-        free_json(&p[i])
-    p.free()
+private fn free_json_items[U](list: *[..]U)
+    for i in 0..list.len
+        free_json(&list[i])
+    list.free()
 
 private fn free_json_slots[U](items: []U)
     for i in 0..items.len
         free_json(&items[i])
 
-private fn free_json_some[U](p: *(U?))
+private fn free_json_some[U](optional: *(U?))
     # A T? holds its value first.
-    free_json(p as *U)
+    free_json(optional as *U)
 
-# Appends `s` to `out` as a quoted JSON string, escaped as System.Text.Json's relaxed encoder
+# Appends `text` to `out` as a quoted JSON string, escaped as System.Text.Json's relaxed encoder
 # escapes it. Quotes, backslashes, control characters (C1 ones too) and DEL are escaped, and a lone
 # UTF-16 surrogate kept in WTF-8 becomes U+FFFD. Everything else stays UTF-8.
-fn write_json_string(out: *[..]u8, s: str)
+fn write_json_string(out: *[..]u8, text: str)
     out.push('"')
     var i: i64 = 0
     var plain = i
-    while i < s.len
-        let c = s[i]
-        if c >= 0x20 and c != '"' and c != '\\' and c != 0x7F and c < 0xC2
+    while i < text.len
+        let byte = text[i]
+        if byte >= 0x20 and byte != '"' and byte != '\\' and byte != 0x7F and byte < 0xC2
             i += 1
             continue
-        if c >= 0xC2 and not (c == 0xC2 and i + 1 < s.len and s[i + 1] < 0xA0) and not (c == 0xED and i + 1 < s.len and s[i + 1] >= 0xA0)
+        let c1_control = byte == 0xC2 and i + 1 < text.len and text[i + 1] < 0xA0
+        let surrogate = byte == 0xED and i + 1 < text.len and text[i + 1] >= 0xA0
+        if byte >= 0xC2 and not c1_control and not surrogate
             i += 1
             continue
-        if i > plain: *out += s[plain..i]
-        if c == '"': *out += "\\\""
-        elif c == '\\': *out += "\\\\"
-        elif c == '\n': *out += "\\n"
-        elif c == '\r': *out += "\\r"
-        elif c == '\t': *out += "\\t"
-        elif c == 8: *out += "\\b"
-        elif c == 12: *out += "\\f"
-        elif c == 0xC2
-            json_escape_unit(out, s[i + 1])
+        if i > plain: *out += text[plain..i]
+        if byte == '"': *out += "\\\""
+        elif byte == '\\': *out += "\\\\"
+        elif byte == '\n': *out += "\\n"
+        elif byte == '\r': *out += "\\r"
+        elif byte == '\t': *out += "\\t"
+        elif byte == 8: *out += "\\b"
+        elif byte == 12: *out += "\\f"
+        elif byte == 0xC2
+            json_escape_unit(out, text[i + 1])
             i += 1
-        elif c == 0xED
+        elif byte == 0xED
             *out += "�"
             i += 2
         else
-            json_escape_unit(out, c)
+            json_escape_unit(out, byte)
         i += 1
         plain = i
-    if s.len > plain: *out += s[plain..s.len]
+    if text.len > plain: *out += text[plain..text.len]
     out.push('"')
 
 # Appends the byte `code` as a \u00XX escape.
@@ -183,9 +185,9 @@ struct JsonWriter
         *out += x - x == 0.0 ? "{x}" : "null"
 
     # Writes true or false.
-    fn boolean(b: bool)
+    fn boolean(flag: bool)
         start()
-        *out += b ? "true" : "false"
+        *out += flag ? "true" : "false"
 
     # Writes null.
     fn null()
@@ -216,8 +218,8 @@ struct JsonWriter
             *out += "{x:d}"
         elif T is f32
             start()
-            let v = x as f32
-            *out += v - v == 0.0 ? "{v}" : "null"
+            let single = x as f32
+            *out += single - single == 0.0 ? "{single}" : "null"
         elif T is float
             number(x as f64)
         elif T is str
@@ -227,8 +229,8 @@ struct JsonWriter
         elif T is enum
             string("{x}")
         elif T is optional
-            let (v, ok) = x
-            if ok: value(v)
+            let (inner, ok) = x
+            if ok: value(inner)
             else: raw("null")
         elif T is list or T is slice or T is array
             items(x)
@@ -247,11 +249,11 @@ struct JsonWriter
     # Writes the struct `x` as an object of its fields.
     fn object[T](x: T)
         begin_object()
-        for f in fields(T)
-            if f.has("skip"): continue
-            if f.tag("json").len > 0: key(f.tag("json"))
-            else: key(f.name)
-            value(x.(f))
+        for field in fields(T)
+            if field.has("skip"): continue
+            if field.tag("json").len > 0: key(field.tag("json"))
+            else: key(field.name)
+            value(x.(field))
         end_object()
 
     # Writes what goes before a value: a comma after the value before it, and in pretty output a
@@ -271,12 +273,12 @@ struct JsonWriter
         if depth > JsonMaxDepth: panic("JSON written deeper than {JsonMaxDepth} levels")
         first[depth] = true
 
-    # Goes back one level and writes the closing bracket `c`.
-    fn close(c: u8)
+    # Goes back one level and writes `bracket`, the closing bracket.
+    fn close(bracket: u8)
         let empty = first[depth]
         depth -= 1
         if not empty: line()
-        out.push(c)
+        out.push(bracket)
 
     # In pretty output, writes a line break and the indent of the current depth.
     fn line()
@@ -304,8 +306,8 @@ struct JsonReader
     # Parses the text into a `T`. Returns none, with nothing left allocated, if it is not JSON of
     # that shape.
     fn read[T]() -> T?
-        var x: T
-        if read_into(&x): return x
+        var result: T
+        if read_into(&result): return result
         return null
 
     # Reads the text into the value at `p`. Fields the text leaves out keep what they hold. If the
@@ -330,73 +332,73 @@ struct JsonReader
             blocks[i].free()
         blocks.free()
 
-    # Reads one value into `*p`. Returns false and sets `error` if it fails.
-    fn value[T](p: *T) -> bool
+    # Reads one value into `*out`. Returns false and sets `error` if it fails.
+    fn value[T](out: *T) -> bool
         skip_white()
         if T is bool
-            if word("true"): *p = true
-            elif word("false"): *p = false
+            if word("true"): *out = true
+            elif word("false"): *out = false
             else: return failed("expected true or false")
             return true
         elif T is integer
-            return integer(p)
+            return integer(out)
         elif T is float
-            let n = number_text() or return false
-            *p = parse_float(n)
+            let digits = number_text() or return false
+            *out = parse_float(digits)
             # A number beyond the field's range would be infinite, which JSON cannot hold.
-            let v = *p as f64
-            if v - v != 0.0: return failed("the number is too large for its field")
+            let widened = *out as f64
+            if widened - widened != 0.0: return failed("the number is too large for its field")
             return true
         elif T is str
-            *p = string() or return false
+            *out = string() or return false
             return true
         elif T is [..]u8
-            let s = string() or return false
-            p.clear()
-            *p += s
+            let bytes = string() or return false
+            out.clear()
+            *out += bytes
             return true
         elif T is enum
             let name = string() or return false
-            for m in T
-                if "{m}" == name
-                    *p = m
+            for member in T
+                if "{member}" == name
+                    *out = member
                     return true
             return failed("no member has that name")
         elif T is optional
             if word("null")
-                *p = null
+                *out = null
                 return true
-            return some(p)
+            return some(out)
         elif T is list
-            free_json(p)
-            return items(p)
+            free_json(out)
+            return items(out)
         elif T is array
-            return slots(*p)
+            return slots(*out)
         elif T is struct
-            return object(p)
+            return object(out)
         else
             static_assert(false, "JSON holds booleans, numbers, text, enums, lists, arrays, T? and structs of them")
             return false
 
-    # Reads a value into the optional `*p`.
-    fn some[U](p: *(U?)) -> bool
-        var u: U
-        if not value(&u)
-            free_json(&u)
+    # Reads a value into the optional `*out`.
+    fn some[U](out: *(U?)) -> bool
+        var item: U
+        if not value(&item)
+            free_json(&item)
             return false
-        *p = u
+        *out = item
         return true
 
-    # Reads an array into the list `*p`.
-    fn items[U](p: *[..]U) -> bool
+    # Reads an array into the list `*out`.
+    fn items[U](out: *[..]U) -> bool
         open('[') or return false
         if close(']'): return true
         loop
-            var u: U
-            if not value(&u)
-                free_json(&u)
+            var item: U
+            if not value(&item)
+                free_json(&item)
                 return false
-            p.push(u)
+            out.push(item)
             if close(']'): return true
             comma(']') or return false
 
@@ -404,16 +406,16 @@ struct JsonReader
     fn slots[U](items: []U) -> bool
         open('[') or return false
         if close(']'): return true
-        var n: i64 = 0
+        var count: i64 = 0
         loop
-            if n == items.len: return failed("the array has more items than it holds")
-            value(&items[n]) or return false
-            n += 1
+            if count == items.len: return failed("the array has more items than it holds")
+            value(&items[count]) or return false
+            count += 1
             if close(']'): return true
             comma(']') or return false
 
-    # Reads an object into the struct `*p`, skipping keys that no field has.
-    fn object[T](p: *T) -> bool
+    # Reads an object into the struct `*out`, skipping keys that no field has.
+    fn object[T](out: *T) -> bool
         open('{') or return false
         if close('}'): return true
         loop
@@ -423,72 +425,72 @@ struct JsonReader
             if at >= text.len or text[at] != ':': return failed("expected : after the key")
             at += 1
             var known = false
-            for f in fields(T)
-                if not f.has("skip") and not known
-                    if key == (f.tag("json").len > 0 ? f.tag("json") : f.name)
+            for field in fields(T)
+                if not field.has("skip") and not known
+                    if key == (field.tag("json").len > 0 ? field.tag("json") : field.name)
                         known = true
-                        value(&p.(f)) or return false
+                        value(&out.(field)) or return false
             if not known
                 skip_value() or return false
             if close('}'): return true
             comma('}') or return false
 
-    # Reads a whole number into `*p`. Fails if it does not fit `T`.
-    fn integer[T](p: *T) -> bool
+    # Reads a whole number into `*out`. Fails if it does not fit `T`.
+    fn integer[T](out: *T) -> bool
         var negative = false
         if at < text.len and text[at] == '-'
             negative = true
             at += 1
         if at >= text.len or not is_digit(text[at]): return failed("expected a number")
         if text[at] == '0' and at + 1 < text.len and is_digit(text[at + 1]): return failed("a number cannot start with 0")
-        var n: u64 = 0
+        var magnitude: u64 = 0
         while at < text.len and is_digit(text[at])
-            let d = (text[at] - '0') as u64
-            if n > (0xFFFFFFFFFFFFFFFF - d) / 10: return failed("the number is too large")
-            n = n * 10 + d
+            let digit = (text[at] - '0') as u64
+            if magnitude > (0xFFFFFFFFFFFFFFFF - digit) / 10: return failed("the number is too large")
+            magnitude = magnitude * 10 + digit
             at += 1
         if at < text.len and (text[at] == '.' or text[at] == 'e' or text[at] == 'E')
             return failed("expected a whole number")
         let minus_one: i64 = -1
         let signed = minus_one as T < 0 as T
         if negative
-            if not signed or n > 0x8000000000000000: return failed("the number does not fit")
-            let v = n == 0x8000000000000000 ? -9223372036854775807 - 1 : -(n as i64)
-            let x = v as T
-            if x as i64 != v: return failed("the number does not fit")
-            *p = x
+            if not signed or magnitude > 0x8000000000000000: return failed("the number does not fit")
+            let signed_value = magnitude == 0x8000000000000000 ? -9223372036854775807 - 1 : -(magnitude as i64)
+            let result = signed_value as T
+            if result as i64 != signed_value: return failed("the number does not fit")
+            *out = result
         else
-            if signed and n > 0x7FFFFFFFFFFFFFFF: return failed("the number does not fit")
-            let x = n as T
-            if x as u64 != n: return failed("the number does not fit")
-            *p = x
+            if signed and magnitude > 0x7FFFFFFFFFFFFFFF: return failed("the number does not fit")
+            let result = magnitude as T
+            if result as u64 != magnitude: return failed("the number does not fit")
+            *out = result
         return true
 
-    # Reads the opening bracket `c` of an array or object, one level deeper.
-    fn open(c: u8) -> bool
+    # Reads `bracket`, the opening bracket of an array or object, and goes one level deeper.
+    fn open(bracket: u8) -> bool
         skip_white()
-        if at >= text.len or text[at] != c: return failed(c == '[' ? "expected [" : "expected {{")
+        if at >= text.len or text[at] != bracket: return failed(bracket == '[' ? "expected [" : "expected {{")
         at += 1
         depth += 1
         if depth > JsonMaxDepth: return failed("the value nests too deep")
         return true
 
-    # Returns true and reads past `c` if the array or object ends here.
-    fn close(c: u8) -> bool
+    # Returns true and reads past `bracket` if the array or object ends here.
+    fn close(bracket: u8) -> bool
         skip_white()
-        if at < text.len and text[at] == c
+        if at < text.len and text[at] == bracket
             at += 1
             depth -= 1
             return true
         return false
 
-    # Reads the comma between items. Fails if there is none, naming the closing bracket `c` as
-    # the other choice.
-    fn comma(c: u8) -> bool
+    # Reads the comma between items. Fails if there is none, naming `bracket`, the closing bracket,
+    # as the other choice.
+    fn comma(bracket: u8) -> bool
         if at < text.len and text[at] == ','
             at += 1
             return true
-        return failed(c == ']' ? "expected , or ]" : "expected , or }")
+        return failed(bracket == ']' ? "expected , or ]" : "expected , or }")
 
     # Records why reading stopped, keeping the first reason, and returns false.
     fn failed(what: str) -> bool
@@ -502,10 +504,10 @@ struct JsonReader
         while at < text.len and (text[at] == ' ' or text[at] == '\n' or text[at] == '\r' or text[at] == '\t')
             at += 1
 
-    # Returns true and reads past the literal `w` if it comes next as a whole word.
-    fn word(w: str) -> bool
-        let end = at + w.len
-        if end > text.len or text[at..end] != w: return false
+    # Returns true and reads past the literal `expected` if it comes next as a whole word.
+    fn word(expected: str) -> bool
+        let end = at + expected.len
+        if end > text.len or text[at..end] != expected: return false
         if end < text.len and (is_ascii_letter(text[end]) or is_digit(text[end])): return false
         at = end
         return true
@@ -565,23 +567,23 @@ struct JsonReader
         let first = out.len
         *out += text[start..at]
         while at < end
-            let c = text[at]
-            if c < 0x20
+            let byte = text[at]
+            if byte < 0x20
                 failed("a control character in a string must be escaped")
                 return null
             at += 1
-            if c != '\\'
-                out.push(c)
+            if byte != '\\'
+                out.push(byte)
                 continue
-            let e = text[at]
+            let escaped_char = text[at]
             at += 1
-            if e == '"' or e == '\\' or e == '/': out.push(e)
-            elif e == 'n': out.push('\n')
-            elif e == 't': out.push('\t')
-            elif e == 'r': out.push('\r')
-            elif e == 'b': out.push(8)
-            elif e == 'f': out.push(12)
-            elif e == 'u'
+            if escaped_char == '"' or escaped_char == '\\' or escaped_char == '/': out.push(escaped_char)
+            elif escaped_char == 'n': out.push('\n')
+            elif escaped_char == 't': out.push('\t')
+            elif escaped_char == 'r': out.push('\r')
+            elif escaped_char == 'b': out.push(8)
+            elif escaped_char == 'f': out.push(12)
+            elif escaped_char == 'u'
                 var code = hex4()
                 if code < 0
                     failed("a \\u escape needs four hex digits")
@@ -605,41 +607,41 @@ struct JsonReader
     # Reads four hex digits and returns their value, or -1 if they are not hex.
     fn hex4() -> int
         if at + 4 > text.len: return -1
-        var v = 0
+        var result = 0
         for k in 0..4
-            let c = text[at + k]
-            var d = 0
-            if c >= '0' and c <= '9': d = (c - '0') as int
-            elif c >= 'a' and c <= 'f': d = (c - 'a') as int + 10
-            elif c >= 'A' and c <= 'F': d = (c - 'A') as int + 10
+            let digit_char = text[at + k]
+            var digit = 0
+            if digit_char >= '0' and digit_char <= '9': digit = (digit_char - '0') as int
+            elif digit_char >= 'a' and digit_char <= 'f': digit = (digit_char - 'a') as int + 10
+            elif digit_char >= 'A' and digit_char <= 'F': digit = (digit_char - 'A') as int + 10
             else: return -1
-            v = v * 16 + d
+            result = result * 16 + digit
         at += 4
-        return v
+        return result
 
     # Returns a block with room for `bytes` more bytes. Text already in a block never moves.
     fn room(bytes: i64) -> *[..]u8
         if blocks.len > 0
             let last = &blocks[blocks.len - 1]
             if last.cap - last.len >= bytes: return last
-        let b = blocks.add()
-        b.reserve(max(bytes, 4096))
-        return b
+        let block = blocks.add()
+        block.reserve(max(bytes, 4096))
+        return block
 
     # Reads past one value of any kind, for a key that no field has.
     fn skip_value() -> bool
         skip_white()
         if at >= text.len: return failed("expected a value")
-        let c = text[at]
-        if c == '"'
-            let s = string()
-            return s != null
-        if c == '[' or c == '{'
-            let end = c == '[' ? ']' : '}'
-            open(c) or return false
+        let first = text[at]
+        if first == '"'
+            let skipped = string()
+            return skipped != null
+        if first == '[' or first == '{'
+            let end = first == '[' ? ']' : '}'
+            open(first) or return false
             if close(end): return true
             loop
-                if c == '{'
+                if first == '{'
                     skip_white()
                     let key = string()
                     if key == null: return false
@@ -650,8 +652,8 @@ struct JsonReader
                 if close(end): return true
                 comma(end) or return false
         if word("true") or word("false") or word("null"): return true
-        let n = number_text()
-        return n != null
+        let digits = number_text()
+        return digits != null
 
 # Appends the code point `code` to `out` as UTF-8.
 fn push_utf8(out: *[..]u8, code: int)
@@ -739,34 +741,34 @@ struct JsonDoc
     fn node(i: int) -> *JsonNode
         return &nodes[i]
 
-    # Returns the member of the object node `o` named `name`, or null if there is none.
-    fn member(o: *JsonNode, name: str) -> *JsonNode
-        if o.kind != JsonObject: return null
-        var n = o.first
-        while n >= 0
-            let item = &nodes[n]
+    # Returns the member of the object node `object` named `name`, or null if there is none.
+    fn member(object: *JsonNode, name: str) -> *JsonNode
+        if object.kind != JsonObject: return null
+        var index = object.first
+        while index >= 0
+            let item = &nodes[index]
             if key_of(item, &scratch) == name: return item
-            n = item.next
+            index = item.next
         return null
 
     # Skips whitespace.
     fn skip_ws()
         while at < text.len
-            let c = text[at]
-            if c != ' ' and c != '\n' and c != '\r' and c != '\t': return
+            let byte = text[at]
+            if byte != ' ' and byte != '\n' and byte != '\r' and byte != '\t': return
             at += 1
 
     # Reads one value into a new node and returns its index, or -1 if the text is not valid.
     fn value(depth: int) -> int
         skip_ws()
         if at >= text.len: return -1
-        let c = text[at]
-        let me = nodes.len as int
+        let first = text[at]
+        let current = nodes.len as int
         nodes.push(JsonNode(start: at))
-        if c == '{' or c == '['
+        if first == '{' or first == '['
             if depth >= max_depth: return -1
-            let object = c == '{'
-            nodes[me].kind = object ? JsonObject : JsonArray
+            let object = first == '{'
+            nodes[current].kind = object ? JsonObject : JsonArray
             at += 1
             skip_ws()
             let close = object ? '}' : ']'
@@ -775,8 +777,8 @@ struct JsonDoc
             let path_len = path.len
             if at < text.len and text[at] == close
                 at += 1
-                nodes[me].end = at
-                return me
+                nodes[current].end = at
+                return current
             loop
                 var key_start: i64 = 0
                 var key_end: i64 = 0
@@ -807,10 +809,10 @@ struct JsonDoc
                     nodes[child].key_start = key_start
                     nodes[child].key_end = key_end
                     nodes[child].key_escaped = key_escaped
-                if last < 0: nodes[me].first = child
+                if last < 0: nodes[current].first = child
                 else: nodes[last].next = child
                 last = child
-                nodes[me].count += 1
+                nodes[current].count += 1
                 index += 1
                 skip_ws()
                 if at < text.len and text[at] == ','
@@ -819,41 +821,41 @@ struct JsonDoc
                 if at < text.len and text[at] == close
                     at += 1
                     path.resize(path_len)
-                    nodes[me].end = at
-                    return me
+                    nodes[current].end = at
+                    return current
                 return -1
-        if c == '"'
-            nodes[me].kind = JsonString
+        if first == '"'
+            nodes[current].kind = JsonString
             at += 1
-            nodes[me].start = at
+            nodes[current].start = at
             var escaped = false
             if not string_body(ref escaped): return -1
-            nodes[me].escaped = escaped
-            nodes[me].end = at - 1
-            return me
-        if c == 't' and doc_word("true")
-            nodes[me].kind = JsonTrue
-            nodes[me].end = at
-            return me
-        if c == 'f' and doc_word("false")
-            nodes[me].kind = JsonFalse
-            nodes[me].end = at
-            return me
-        if c == 'n' and doc_word("null")
-            nodes[me].kind = JsonNull
-            nodes[me].end = at
-            return me
-        if c == '-' or c >= '0' and c <= '9'
+            nodes[current].escaped = escaped
+            nodes[current].end = at - 1
+            return current
+        if first == 't' and doc_word("true")
+            nodes[current].kind = JsonTrue
+            nodes[current].end = at
+            return current
+        if first == 'f' and doc_word("false")
+            nodes[current].kind = JsonFalse
+            nodes[current].end = at
+            return current
+        if first == 'n' and doc_word("null")
+            nodes[current].kind = JsonNull
+            nodes[current].end = at
+            return current
+        if first == '-' or first >= '0' and first <= '9'
             if not doc_number(): return -1
-            nodes[me].kind = JsonNumber
-            nodes[me].end = at
-            return me
+            nodes[current].kind = JsonNumber
+            nodes[current].end = at
+            return current
         return -1
 
-    # Reads past the literal `w` and returns true if it comes next.
-    fn doc_word(w: str) -> bool
-        if at + w.len > text.len or text[at..at + w.len] != w: return false
-        at += w.len
+    # Reads past the literal `expected` and returns true if it comes next.
+    fn doc_word(expected: str) -> bool
+        if at + expected.len > text.len or text[at..at + expected.len] != expected: return false
+        at += expected.len
         return true
 
     # Reads a string after its opening quote, through its closing one, and sets `escaped` if it
@@ -861,16 +863,16 @@ struct JsonDoc
     fn string_body(ref escaped: bool) -> bool
         escaped = false
         while at < text.len
-            let c = text[at]
-            if c == '"'
+            let byte = text[at]
+            if byte == '"'
                 at += 1
                 return true
-            if c < 0x20: return false
-            if c == '\\'
+            if byte < 0x20: return false
+            if byte == '\\'
                 escaped = true
                 if at + 1 >= text.len: return false
-                let e = text[at + 1]
-                if e == 'u'
+                let escaped_char = text[at + 1]
+                if escaped_char == 'u'
                     let unit = json_unit(text, at)
                     if unit < 0: return false
                     at += 6
@@ -881,17 +883,17 @@ struct JsonDoc
                         let low = json_unit(text, at)
                         if low < 0xDC00 or low > 0xDFFF: return false
                         at += 6
-                elif e == '"' or e == '\\' or e == '/' or e == 'b' or e == 'f' or e == 'n' or e == 'r' or e == 't'
+                elif escaped_char in "\"\\/bfnrt"
                     at += 2
                 else
                     return false
                 continue
-            if c < 0x80
+            if byte < 0x80
                 at += 1
                 continue
-            let n = utf8_char_length(text, at)
-            if n == 0: return false
-            at += n
+            let length = utf8_char_length(text, at)
+            if length == 0: return false
+            at += length
         return false
 
     # Reads past a JSON number. Returns false if there is none.
@@ -915,24 +917,24 @@ struct JsonDoc
         return true
 
     # Returns a string node's text with its escapes undone, decoded into `out` if it has any.
-    fn string_of(n: *JsonNode, out: *[..]u8) -> str
+    fn string_of(item: *JsonNode, out: *[..]u8) -> str
         out.clear()
-        let raw = text[n.start..n.end]
-        if not n.escaped: return raw
+        let raw = text[item.start..item.end]
+        if not item.escaped: return raw
         json_unescape(raw, out)
         return str(*out)
 
     # Returns an object member's name with its escapes undone, decoded into `out` if it has any.
-    fn key_of(n: *JsonNode, out: *[..]u8) -> str
+    fn key_of(item: *JsonNode, out: *[..]u8) -> str
         out.clear()
-        let raw = text[n.key_start..n.key_end]
-        if not n.key_escaped: return raw
+        let raw = text[item.key_start..item.key_end]
+        if not item.key_escaped: return raw
         json_unescape(raw, out)
         return str(*out)
 
     # Returns a number node's text.
-    fn raw(n: *JsonNode) -> str
-        return text[n.start..n.end]
+    fn raw(item: *JsonNode) -> str
+        return text[item.start..item.end]
 
     # Frees the nodes and buffers.
     fn free()
@@ -940,33 +942,33 @@ struct JsonDoc
         path.free()
         scratch.free()
 
-# Appends the contents of the JSON string `s` to `out` with escapes undone, as UTF-8. A lone
+# Appends the contents of the JSON string `text` to `out` with escapes undone, as UTF-8. A lone
 # surrogate stays as its WTF-8 bytes.
-fn json_unescape(s: str, out: *[..]u8)
+fn json_unescape(text: str, out: *[..]u8)
     var i: i64 = 0
-    while i < s.len
-        let c = s[i]
-        if c != '\\'
-            out.push(c)
+    while i < text.len
+        let byte = text[i]
+        if byte != '\\'
+            out.push(byte)
             i += 1
             continue
-        let e = s[i + 1]
-        if e == 'u'
-            var cp = json_unit(s, i)
+        let escaped_char = text[i + 1]
+        if escaped_char == 'u'
+            var code = json_unit(text, i)
             i += 6
-            if cp >= 0xD800 and cp <= 0xDBFF and i + 6 <= s.len
-                let low = json_unit(s, i)
+            if code >= 0xD800 and code <= 0xDBFF and i + 6 <= text.len
+                let low = json_unit(text, i)
                 if low >= 0xDC00 and low <= 0xDFFF
-                    cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00)
+                    code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
                     i += 6
-            push_utf8(out, cp)
+            push_utf8(out, code)
             continue
-        if e == 'b': out.push(8)
-        elif e == 'f': out.push(12)
-        elif e == 'n': out.push(10)
-        elif e == 'r': out.push(13)
-        elif e == 't': out.push(9)
-        else: out.push(e)
+        if escaped_char == 'b': out.push(8)
+        elif escaped_char == 'f': out.push(12)
+        elif escaped_char == 'n': out.push(10)
+        elif escaped_char == 'r': out.push(13)
+        elif escaped_char == 't': out.push(9)
+        else: out.push(escaped_char)
         i += 2
 
 # Returns the UTF-16 unit that the \u escape at `text[at]` names, or -1 if there is no escape of
@@ -975,34 +977,34 @@ fn json_unit(text: str, at: i64) -> int
     if at + 6 > text.len or text[at] != '\\' or text[at + 1] != 'u': return -1
     var unit = 0
     for k in 2..6
-        let c = text[at + k]
-        var h = -1
-        if c >= '0' and c <= '9': h = (c - '0') as int
-        elif c >= 'a' and c <= 'f': h = (c - 'a') as int + 10
-        elif c >= 'A' and c <= 'F': h = (c - 'A') as int + 10
-        if h < 0: return -1
-        unit = unit << 4 | h
+        let digit_char = text[at + k]
+        var digit = -1
+        if digit_char >= '0' and digit_char <= '9': digit = (digit_char - '0') as int
+        elif digit_char >= 'a' and digit_char <= 'f': digit = (digit_char - 'a') as int + 10
+        elif digit_char >= 'A' and digit_char <= 'F': digit = (digit_char - 'A') as int + 10
+        if digit < 0: return -1
+        unit = unit << 4 | digit
     return unit
 
-# Parses the JSON number `s` as a whole number from `lo` to `hi`, both included, as TryGetInt32 and
-# its kin read one: no fraction and no exponent. Returns none otherwise.
-fn json_whole(s: str, lo: i64, hi: i64) -> i64?
+# Parses the JSON number `text` as a whole number from `lo` to `hi`, both included, as TryGetInt32
+# and its kin read one: no fraction and no exponent. Returns none otherwise.
+fn json_whole(text: str, lo: i64, hi: i64) -> i64?
     var i: i64 = 0
     var negative = false
-    if s.len > 0 and s[0] == '-'
+    if text.len > 0 and text[0] == '-'
         negative = true
         i = 1
-    if i == s.len: return null
+    if i == text.len: return null
     # Counted in a u64, which holds every 19-digit number, so the largest i64 and one past it
     # (the magnitude of the smallest) need no overflow.
-    var u: u64 = 0
-    while i < s.len
-        let c = s[i]
-        if c < '0' or c > '9': return null
-        if u > 922337203685477580: return null
-        u = u * 10 + (c - '0') as u64
+    var magnitude: u64 = 0
+    while i < text.len
+        let byte = text[i]
+        if byte < '0' or byte > '9': return null
+        if magnitude > 922337203685477580: return null
+        magnitude = magnitude * 10 + (byte - '0') as u64
         i += 1
-    if u > 9223372036854775807 + (negative ? 1 : 0) as u64: return null
-    let v = negative ? (0 - u) as i64 : u as i64
-    if v < lo or v > hi: return null
-    return v
+    if magnitude > 9223372036854775807 + (negative ? 1 : 0) as u64: return null
+    let result = negative ? (0 - magnitude) as i64 : magnitude as i64
+    if result < lo or result > hi: return null
+    return result
