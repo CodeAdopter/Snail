@@ -29,61 +29,61 @@ struct Tarjan
 fn callees_of(inst: *Instance) -> *CallSet
     return em.calls.get_or(inst, null)
 
-# Visits `v` in Tarjan's search. If `v` closes a strongly connected component that is a cycle (more
+# Visits `instance` in Tarjan's search. If `instance` closes a strongly connected component that is a cycle (more
 # than one member, or a single member that calls itself), each member is recorded as running under
 # itself.
-fn visit(t: *Tarjan, v: *Instance)
-    let n = t.index.len
-    t.index.set(v, n)
-    t.low.set(v, n)
-    t.stack.push(v)
-    t.on_stack.add(v)
-    let callees = callees_of(v)
+fn visit(tarjan: *Tarjan, instance: *Instance)
+    let order = tarjan.index.len
+    tarjan.index.set(instance, order)
+    tarjan.low.set(instance, order)
+    tarjan.stack.push(instance)
+    tarjan.on_stack.add(instance)
+    let callees = callees_of(instance)
     if callees != null
-        for w in callees.list
-            if not t.index.has(w)
-                visit(t, w)
-                t.low.set(v, min(t.low.get(v), t.low.get(w)))
-            elif t.on_stack.has(w)
-                t.low.set(v, min(t.low.get(v), t.index.get(w)))
-    if t.low.get(v) != t.index.get(v): return
+        for callee in callees.list
+            if not tarjan.index.has(callee)
+                visit(tarjan, callee)
+                tarjan.low.set(instance, min(tarjan.low.get(instance), tarjan.low.get(callee)))
+            elif tarjan.on_stack.has(callee)
+                tarjan.low.set(instance, min(tarjan.low.get(instance), tarjan.index.get(callee)))
+    if tarjan.low.get(instance) != tarjan.index.get(instance): return
     var component: [..]*Instance
     loop
-        let member = t.stack.pop()
-        t.on_stack.remove(member)
+        let member = tarjan.stack.pop()
+        tarjan.on_stack.remove(member)
         component.push(member)
-        if member == v: break
-    let cycle = component.len > 1 or callees != null and callees.set.has(v)
+        if member == instance: break
+    let cycle = component.len > 1 or callees != null and callees.set.has(instance)
     if cycle
-        for m in component
-            let (s, added) = t.under.put(m)
-            *s = m
+        for member_inst in component
+            let (slot, added) = tarjan.under.put(member_inst)
+            *slot = member_inst
             if added
-                t.under_order.push(m)
+                tarjan.under_order.push(member_inst)
     component.free()
 
-# Records in `t.under` the instances on a call cycle (Tarjan's strongly connected components).
+# Records in `tarjan.under` the instances on a call cycle (Tarjan's strongly connected components).
 # Then it adds, breadth first, everything they reach, each mapped to the cycle member it was first
 # reached from.
-fn recursion_roots(t: *Tarjan)
+fn recursion_roots(tarjan: *Tarjan)
     for inst in em.instance_list
-        if not t.index.has(inst)
-            visit(t, inst)
+        if not tarjan.index.has(inst)
+            visit(tarjan, inst)
     var head: i64 = 0
-    while head < t.under_order.len
-        let v = t.under_order[head]
+    while head < tarjan.under_order.len
+        let instance = tarjan.under_order[head]
         head += 1
-        let callees = callees_of(v)
+        let callees = callees_of(instance)
         if callees == null: continue
-        let root = t.under.get(v)
-        for w in callees.list
-            if t.under.has(w): continue
-            t.under.set(w, root)
-            t.under_order.push(w)
+        let root = tarjan.under.get(instance)
+        for callee in callees.list
+            if tarjan.under.has(callee): continue
+            tarjan.under.set(callee, root)
+            tarjan.under_order.push(callee)
 
-# Returns the name of `f` as a note shows it, with its type's name before a method's.
-fn function_name(f: *FnSym) -> str
-    return f.owner == null ? f.name : cat3(f.owner.type_name, ".", f.name)
+# Returns the name of `function` as a note shows it, with its type's name before a method's.
+fn function_name(function: *FnSym) -> str
+    return function.owner == null ? function.name : cat3(function.owner.type_name, ".", function.name)
 
 # A note about one large local that a recursive function zeroes on every call.
 struct ZeroNote
@@ -98,35 +98,35 @@ struct ZeroNote
 # Prints a note for each large local that is zeroed on every call of a recursive function, or of a
 # function that runs inside a recursion, sorted by file and line.
 fn print_zeroing_notes()
-    var t: Tarjan
-    recursion_roots(&t)
+    var tarjan: Tarjan
+    recursion_roots(&tarjan)
     # One note per let, in the order the lets were first met.
     var notes: [..]*ZeroNote
     var by_let: Map[*LetStmt, *ZeroNote]
-    for z in em.zeroed
-        if not t.under.has(z.owner): continue
-        var note = by_let.get_or(z.let_stmt, null)
+    for zeroing in em.zeroed
+        if not tarjan.under.has(zeroing.owner): continue
+        var note = by_let.get_or(zeroing.let_stmt, null)
         if note == null
             note = take(sizeof(ZeroNote)) as *ZeroNote
-            note.pos = z.let_stmt.pos
-            note.name = z.let_stmt.names[0]
-            note.ty = z.ty
-            note.bytes = z.bytes
-            note.function = function_name(z.owner.fn_sym)
-            note.under = function_name(t.under.get(z.owner).fn_sym)
-            by_let.set(z.let_stmt, note)
+            note.pos = zeroing.let_stmt.pos
+            note.name = zeroing.let_stmt.names[0]
+            note.ty = zeroing.ty
+            note.bytes = zeroing.bytes
+            note.function = function_name(zeroing.owner.fn_sym)
+            note.under = function_name(tarjan.under.get(zeroing.owner).fn_sym)
+            by_let.set(zeroing.let_stmt, note)
             notes.push(note)
         var copy: Text
-        for k, v in z.owner.cargs
-            if k > 0
+        for index, arg_value in zeroing.owner.cargs
+            if index > 0
                 copy.ch('/')
-            copy.add(value_name(v, z.owner.fn_sym.cparams[k].ty))
+            copy.add(value_name(arg_value, zeroing.owner.fn_sym.cparams[index].ty))
         let text = copy.done()
         copy.free_all()
         if text.len == 0: continue
         var seen = false
-        for c in note.copies
-            if c == text
+        for listed in note.copies
+            if listed == text
                 seen = true
         if not seen
             note.copies.push(text)
@@ -135,15 +135,16 @@ fn print_zeroing_notes()
         let item = notes[i]
         var j = i - 1
         while j >= 0
-            let c = compare_ordinal(file_name(notes[j].pos.file), file_name(item.pos.file))
-            if c < 0 or c == 0 and notes[j].pos.line <= item.pos.line: break
+            let order = compare_ordinal(file_name(notes[j].pos.file), file_name(item.pos.file))
+            if order < 0 or order == 0 and notes[j].pos.line <= item.pos.line: break
             notes[j + 1] = notes[j]
             j -= 1
         notes[j + 1] = item
-    for z in notes
-        let copies = z.copies.len > 0 ? cat3(" (", join_list(", ", &z.copies), ")") : ""
-        let where = z.function == z.under ? "which is recursive" : cat2("which runs inside the recursion of ",
-            z.under)
-        write_stdout(cat([pos_text(z.pos), ": note: '", z.name, ": ", ty_name(z.ty), "' (", thousands(z.bytes),
-            " B) is zeroed on every call of ", z.function, copies, ", ", where, "; write 'var ", z.name, ": ",
-            ty_name(z.ty), " = undefined' if it is scratch that is filled before use\n"]))
+    for note in notes
+        let copies = note.copies.len > 0 ? cat3(" (", join_list(", ", &note.copies), ")") : ""
+        let where = note.function == note.under ? "which is recursive" : cat2("which runs inside the recursion of ",
+            note.under)
+        write_stdout(cat([pos_text(note.pos), ": note: '", note.name, ": ", ty_name(note.ty), "' (",
+            thousands(note.bytes), " B) is zeroed on every call of ", note.function, copies, ", ", where,
+            "; write 'var ", note.name, ": ", ty_name(note.ty),
+            " = undefined' if it is scratch that is filled before use\n"]))
