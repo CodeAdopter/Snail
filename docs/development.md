@@ -30,8 +30,6 @@ The state of work on `main` that is not in a release yet. Released versions list
 
 - `hot_replay/` and `hot_checkpoint/` in `tools/test` depend on timing and can fail on a busy
   machine; run alone, they pass.
-- `tools/test` runs `snailc test lib/base` but not `lib/web`'s tests; run `snailc test lib/web`
-  after changing `lib/net`, `lib/web` or `lib/app`.
 
 ## Not done yet
 
