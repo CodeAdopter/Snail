@@ -4,14 +4,17 @@ use core/text
 use core/knobs
 
 # Commands from outside a running program, so a chat or a script can drive it and look at it.
-# With --remote the program keeps a remote folder beside itself. A writer renames commands.txt into
-# place whole, the program takes it and runs its lines in order, and once the last has run it puts
-# everything it had to say into replies.txt the same way, ending with done and the batch's number.
-# What act did with a command.
+# With `--remote`, the program keeps a remote folder beside itself. A writer renames commands.txt
+# into place whole. The program takes it and runs its lines in order. Once the last line has run,
+# the program puts everything it had to say into replies.txt the same way, ending with "done" and
+# the batch's number.
+
+# What `act` did with a command.
 const RemoteDone = 0           # a command of the remote's own, done
 const RemoteEndsFrame = 1      # done, and the frame's commands end with it
 const RemoteForGame = 2        # a command the game acts on
 
+# The remote folder's commands, the replies to them, and the knobs they can read and set.
 struct Remote
     on: bool
     queue: [..]u8
@@ -24,6 +27,8 @@ struct Remote
     replies: [..]u8
     knobs: Knobs
 
+    # Starts the remote: makes the remote folder and its shots folder, drops any old commands, and
+    # says "ready".
     fn open()
         on = true
         var p: [512]u8
@@ -33,20 +38,24 @@ struct Remote
         say("ready")
         finished = true
 
+    # Frees the queue, the replies and the knobs.
     fn free_all()
         queue.free()
         replies.free()
         knobs.free_all()
 
+    # Writes the path of `name` in the remote folder into `buffer`, and returns it.
     fn path(name: str, buffer: *[512]u8) -> cstr
         return format(buffer, "{SDL_GetBasePath()}remote/{name}").ptr as cstr
 
+    # Adds `text` to the replies as a line.
     fn say(text: str)
         push_text(&replies, text)
         replies.push('\n')
 
-    # Takes commands that have arrived and sends the replies of a batch that has run to its end. The
-    # App calls it at the top of each frame, so a picture asked for last frame is on disk before done.
+    # Takes commands that have arrived, and sends the replies of a batch that has run to its end.
+    # `App` calls it at the top of each frame, so a picture asked for in the last frame is on disk
+    # before "done".
     fn poll()
         if not on: return
         if finished: send()
@@ -54,15 +63,17 @@ struct Remote
         let name = path("commands.txt", &p)
         if not is_file(name): return
         let text = load_file(name)
-        # a file another program holds open reads as nothing, and is read again next frame rather than lost
+        # A file another program holds open reads as nothing, and is read again next frame rather
+        # than lost.
         if text.len == 0: return
         push_text(&queue, str(text))
         queue.push('\n')
         free_file(text)
         SDL_RemovePath(name)
 
-    # Windows refuses the rename while anything holds the old replies open, so it is tried again
-    # next frame rather than lost.
+    # Writes the replies, ending with "done" and the batch number, by renaming a whole file into
+    # place as replies.txt. Windows refuses the rename while anything holds the old replies open, so
+    # then it is tried again next frame rather than lost.
     fn send()
         let said = replies.len as int
         var line: [32]u8
@@ -76,9 +87,9 @@ struct Remote
         replies.clear()
         finished = false
 
-    # The next command for the program to act on, after the remote has run its own. Gives false when
-    # none is due this frame, which ends the frame's commands. A wait counts simulated time, or real
-    # time while the clock is paused.
+    # Runs the remote's own commands, and returns the next command for the program to act on and
+    # true. Returns false if none is due this frame, which ends the frame's commands. A wait counts
+    # simulated time, or real time while the clock is paused.
     fn next(clock: *Clock) -> (str, bool)
         if not on and queue.len == 0: return "", false
         if (hold_real ? clock.now : clock.time) < hold_until: return "", false
@@ -99,8 +110,8 @@ struct Remote
             if acted == RemoteEndsFrame: return "", false
             if acted == RemoteForGame: return line, true
 
-    # Runs line if it is one of the remote's own commands, and gives RemoteDone, RemoteEndsFrame
-    # when the frame's commands end with it, or RemoteForGame for a command the game acts on.
+    # Runs `line` if it is one of the remote's own commands. Returns `RemoteDone`, `RemoteEndsFrame`
+    # if the frame's commands end with it, or `RemoteForGame` for a command the game acts on.
     fn act(line: str, clock: *Clock) -> int
         var words: [6]str
         let count = min(split_words(line, words[0..6]), 6)
@@ -131,9 +142,9 @@ struct Remote
         else: return RemoteForGame
         return RemoteDone
 
-    # A command a hot session sent (snailc hot send, docs/hot.md), answered with hot_reply: one of
-    # the remote's own runs now, and what it says is the answer; any other waits for the game, which
-    # takes it from next as it takes the remote folder's.
+    # Answers a command that a hot session sent (snailc hot send, docs/hot.md) with `hot_reply`.
+    # One of the remote's own commands runs now, and what it says is the answer. Any other command
+    # waits for the game, which takes it from `next` as it takes the remote folder's commands.
     fn command(line: str, clock: *Clock)
         let said = replies.len as int
         let t = trim(line)
@@ -146,6 +157,7 @@ struct Remote
         hot_reply(text.len > 0 ? text : "ok")
         replies.resize(said)
 
+    # Sets the knob called `name` from `word`, and says its new value.
     fn set_knob(name: str, word: str)
         let i = knobs.named(name)
         if i < 0
@@ -154,6 +166,7 @@ struct Remote
         knobs.set(i, word)
         tell_knob(name)
 
+    # Says the value of the knob called `name`, and its first value if it has changed.
     fn tell_knob(name: str)
         let i = knobs.named(name)
         if i < 0
@@ -165,16 +178,18 @@ struct Remote
         if knobs.changed(i): say(format(&line, "{name} {knobs.show(i, &v)}, was {knobs.show_first(i, &was)}"))
         else: say(format(&line, "{name} {knobs.show(i, &v)}"))
 
+    # Says that there is no knob called `name`.
     fn no_knob(name: str)
         var line: [160]u8
         say(format(&line, "no knob {name}, knobs lists them"))
 
-    # Every knob whose name holds part, all of them for an empty part.
+    # Says every knob whose name contains `part`, or every knob if `part` is empty.
     fn list_knobs(part: str)
         for i in 0..knobs.list.len
             if find(knobs.list[i].name, part) >= 0: tell_knob(knobs.list[i].name)
 
-    # Lines that set every knob changed since it was named, for state to give back after a restart.
+    # Says a line that sets each knob changed since it was added, so a restart can restore the
+    # state.
     fn keep_knobs()
         var line: [160]u8
         var v: [64]u8
