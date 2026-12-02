@@ -21,11 +21,11 @@ use syntax/ast_stmts
 # for a scope that a statement opens before checking its body, such as a loop's variables. Returns
 # null inside a lambda's body, which runs apart from the blocks around it, and outside any function.
 fn enclosing_block(scope: *Scope) -> *Block
-    var s = scope
-    while s != null
-        if s.block != null: return s.block
-        if s.lambda != null: return null
-        s = s.parent
+    var current = scope
+    while current != null
+        if current.block != null: return current.block
+        if current.lambda != null: return null
+        current = current.parent
     return null
 
 # Records that interpolated text is made as a value at `pos`, so the block or lambda it is made in
@@ -33,15 +33,15 @@ fn enclosing_block(scope: *Scope) -> *Block
 fn note_temp_text(pos: Pos, scope: *Scope)
     if ck.loop_header
         fail(pos, "interpolated text in a loop's condition would take new memory on every pass; make the text in the loop's body")
-    var s = scope
-    while s != null
-        if s.lambda != null
-            s.lambda.temp_text = true
+    var current = scope
+    while current != null
+        if current.lambda != null
+            current.lambda.temp_text = true
             return
-        if s.block != null
-            s.block.temp_text = true
+        if current.block != null
+            current.block.temp_text = true
             return
-        s = s.parent
+        current = current.parent
     fail(pos, "interpolated text is made while a block runs and lasts until the block ends, so it cannot be a default or the value of a constant or global")
 
 # Returns true if the value of `e` is, or may be, interpolated text that lasts only until the end
@@ -50,20 +50,21 @@ fn makes_temp_text(e: *Expr) -> bool
     if e == null: return false
     match e.kind
         EStr
-            let s = e as *StrLit
-            return not s.printed and not s.owned and s.is_interpolated()
+            let lit = e as *StrLit
+            return not lit.printed and not lit.owned and lit.is_interpolated()
         ETernary
-            let t = e as *TernaryExpr
-            return makes_temp_text(t.then) or makes_temp_text(t.otherwise)
+            let ternary = e as *TernaryExpr
+            return makes_temp_text(ternary.then) or makes_temp_text(ternary.otherwise)
         EBinary
-            let b = e as *BinaryExpr
-            if b.joined != null: return not b.joined.owned
-            return b.tests_value() and (makes_temp_text(b.left) or b.tail == null and makes_temp_text(b.right))
+            let binary = e as *BinaryExpr
+            if binary.joined != null: return not binary.joined.owned
+            return (binary.tests_value() and
+                (makes_temp_text(binary.left) or binary.tail == null and makes_temp_text(binary.right)))
         EMatch
-            let m = e as *MatchExpr
-            for a in m.arms
-                if makes_temp_text(a.value): return true
-            return makes_temp_text(m.else_value)
+            let match_expr = e as *MatchExpr
+            for arm in match_expr.arms
+                if makes_temp_text(arm.value): return true
+            return makes_temp_text(match_expr.else_value)
         ETuple, EArray
             for item in (e as *ListExpr).items
                 if makes_temp_text(item): return true
@@ -85,8 +86,9 @@ fn require_lasting(e: *Expr, how: str,
 fn require_lasting_assign(target: *Expr, value: *Expr, scope: *Scope)
     if not makes_temp_text(value): return
     if target.kind == EName and (target as *NameExpr).name_kind == NLocal
-        let l = (target as *NameExpr).target as *LocalSym
-        if not l.is_ref and l.block != null and l.block == enclosing_block(scope): return
-        require_lasting(value, cat3("assigned to '", l.name, "', which outlives that block"),
-            cat3("declare '", l.name, "' in the block that makes the text, or build text that must last in a [..]u8 with +="))
+        let local = (target as *NameExpr).target as *LocalSym
+        if not local.is_ref and local.block != null and local.block == enclosing_block(scope): return
+        require_lasting(value, cat3("assigned to '", local.name, "', which outlives that block"),
+            cat3("declare '", local.name,
+                "' in the block that makes the text, or build text that must last in a [..]u8 with +="))
     require_lasting(value, "stored outside that block")
