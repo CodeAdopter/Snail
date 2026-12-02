@@ -170,24 +170,25 @@ struct UiTextLayout
                             face_stack[face_depth] = clamp(parse_int(value) as int, 0, faces.len as int - 1)
                         elif name == "/face": face_depth = max(face_depth - 1, 0)
                         elif name == "icon"
-                            let n = parse_int(value) as int
-                            if n >= 0 and n < icons.len
+                            let icon_index = parse_int(value) as int
+                            if icon_index >= 0 and icon_index < icons.len
                                 let size = sizes[size_depth]
-                                let img = icons[n]
-                                let adv = size * img.width as f32 / max(img.height, 1) as f32
-                                if limit > 0.0 and placed.len > open_first() and pen + adv > limit
+                                let icon = icons[icon_index]
+                                let advance = size * icon.width as f32 / max(icon.height, 1) as f32
+                                if limit > 0.0 and placed.len > open_first() and pen + advance > limit
                                     wrap_line(break_at > open_first() ? break_at : placed.len as int, break_at > open_first() ? break_pen : pen, ref pen)
                                     break_at = -1
-                                placed.push(UiPlaced(0, -1 - n, 0, pen, 0.0, size, adv, colors[color_depth], 0.0, 0.0, 0))
-                                pen += adv + style.tracking
+                                placed.push(UiPlaced(0, -1 - icon_index, 0, pen, 0.0, size, advance,
+                                    colors[color_depth], 0.0, 0.0, 0))
+                                pen += advance + style.tracking
                                 break_at = placed.len as int
                                 break_pen = pen
                                 previous = 0x4E00
                                 previous_glyph = -1
                         continue
-            let (c, next) = utf8_decode(text, at)
+            let (code, next) = utf8_decode(text, at)
             at = next
-            if c == 10
+            if code == 10
                 end_line(true)
                 pen = 0.0
                 break_at = -1
@@ -195,43 +196,48 @@ struct UiTextLayout
                 previous_glyph = -1
                 continue
             let size = sizes[size_depth]
-            var f = face_stack[face_depth]
-            if bold > 0 and faces[f].bold >= 0: f = faces[f].bold
-            var g = faces[f].file.glyph(c)
-            var other = faces[f].fallback
+            var face = face_stack[face_depth]
+            if bold > 0 and faces[face].bold >= 0: face = faces[face].bold
+            var glyph = faces[face].file.glyph(code)
+            var other = faces[face].fallback
             var hops = 0
-            while g == 0 and other >= 0 and hops < 4
-                let og = faces[other].file.glyph(c)
-                if og != 0
-                    f = other
-                    g = og
+            while glyph == 0 and other >= 0 and hops < 4
+                let other_glyph = faces[other].file.glyph(code)
+                if other_glyph != 0
+                    face = other
+                    glyph = other_glyph
                 other = faces[other].fallback
                 hops += 1
-            if style.vertical: g = faces[f].file.vertical_form(g)
-            let file = &faces[f].file
+            if style.vertical: glyph = faces[face].file.vertical_form(glyph)
+            let file = &faces[face].file
             let scale = size / file.units
-            var adv = (style.vertical ? file.vertical_advance(g) : file.advance(g)) * scale + style.tracking
-            let figure = faces[f].figures > 0.0 and not style.vertical and c >= 48 and c <= 57
+            var advance = (style.vertical ? file.vertical_advance(glyph) : file.advance(glyph)) * scale + style.tracking
+            let figure = faces[face].figures > 0.0 and not style.vertical and code >= 48 and code <= 57
             var inset: f32 = 0.0
             if figure
-                let cell = faces[f].figures * scale + style.tracking
-                inset = (cell - adv) * 0.5
-                adv = cell
-            if not style.vertical and previous_glyph >= 0 and previous_face == f and not figure and not previous_figure: pen += file.kerning(previous_glyph, g, previous, c) * scale
-            let space = c == 32 or c == 0x3000
-            if placed.len > open_first() and breaks_between(previous, c)
+                let cell = faces[face].figures * scale + style.tracking
+                inset = (cell - advance) * 0.5
+                advance = cell
+            let kerned = not style.vertical and previous_glyph >= 0 and previous_face == face
+            if kerned and not figure and not previous_figure
+                pen += file.kerning(previous_glyph, glyph, previous, code) * scale
+            let space = code == 32 or code == 0x3000
+            if placed.len > open_first() and breaks_between(previous, code)
                 break_at = placed.len as int
                 break_pen = pen
-            if limit > 0.0 and not space and placed.len > open_first() and pen + adv - style.tracking > limit + 0.01
+            if limit > 0.0 and not space and placed.len > open_first() and pen + advance - style.tracking > limit + 0.01
                 if break_at > open_first(): wrap_line(break_at, break_pen, ref pen)
                 else: wrap_line(placed.len as int, pen, ref pen)
                 break_at = -1
             let synthetic = bold > 0 and faces[face_stack[face_depth]].bold < 0
-            placed.push(UiPlaced(f, g, c, pen + inset, 0.0, size, adv - inset, colors[color_depth], synthetic ? size * 0.035 : 0.0, lean > 0 ? 0.21 : 0.0, wave > 0 ? 1 : (shake > 0 ? 2 : 0)))
-            pen += adv
-            previous = c
-            previous_glyph = g
-            previous_face = f
+            let weight = synthetic ? size * 0.035 : 0.0
+            let motion = wave > 0 ? 1 : (shake > 0 ? 2 : 0)
+            placed.push(UiPlaced(face, glyph, code, pen + inset, 0.0, size, advance - inset, colors[color_depth],
+                weight, lean > 0 ? 0.21 : 0.0, motion))
+            pen += advance
+            previous = code
+            previous_glyph = glyph
+            previous_face = face
             previous_figure = figure
         lines[lines.len - 1].count = placed.len as int - lines[lines.len - 1].first
         var dropped = false
@@ -274,19 +280,20 @@ struct UiTextLayout
         let end_glyph = placed[line.first + line.count - 1]
         if not dropped and end_glyph.x + end_glyph.advance <= width + 0.01: return
         let file = &faces[end_glyph.face].file
-        var g = file.glyph(0x2026)
+        var glyph = file.glyph(0x2026)
         var code: u32 = 0x2026
-        if g == 0
-            g = file.glyph(46)
+        if glyph == 0
+            glyph = file.glyph(46)
             code = 46
-        let dot = file.advance(g) * end_glyph.size / file.units
+        let dot = file.advance(glyph) * end_glyph.size / file.units
         let dots = code == 46 ? 3 : 1
         var end = line.first + line.count
         while end > line.first and (placed[end - 1].x + placed[end - 1].advance + dot * dots as f32 > width or placed[end - 1].code == 32): end -= 1
         placed.resize(end)
         var pen = end > line.first ? placed[end - 1].x + placed[end - 1].advance : 0.0
         for k in 0..dots
-            placed.push(UiPlaced(end_glyph.face, g, code, pen, 0.0, end_glyph.size, dot, end_glyph.color, end_glyph.weight, end_glyph.slant, 0))
+            placed.push(UiPlaced(end_glyph.face, glyph, code, pen, 0.0, end_glyph.size, dot, end_glyph.color,
+                end_glyph.weight, end_glyph.slant, 0))
             pen += dot
         line.count = placed.len as int - line.first
 
@@ -301,33 +308,34 @@ struct UiTextLayout
         let full = end_glyph.x + end_glyph.advance
         if full <= width + 0.01: return
         let file = &faces[end_glyph.face].file
-        var g = file.glyph(0x2026)
+        var glyph = file.glyph(0x2026)
         var code: u32 = 0x2026
-        if g == 0
-            g = file.glyph(46)
+        if glyph == 0
+            glyph = file.glyph(46)
             code = 46
-        let dot = file.advance(g) * end_glyph.size / file.units
+        let dot = file.advance(glyph) * end_glyph.size / file.units
         let dots = code == 46 ? 3 : 1
         let room = width - dot * dots as f32
         var tail = last
         while tail > line.first and full - placed[tail - 1].x <= room * 0.6: tail -= 1
         while tail < last and placed[tail].code == 32: tail += 1
-        let tail_w = tail < last ? full - placed[tail].x : 0.0
+        let tail_width = tail < last ? full - placed[tail].x : 0.0
         var head = line.first
-        while head < tail and placed[head].x + placed[head].advance + tail_w <= room: head += 1
+        while head < tail and placed[head].x + placed[head].advance + tail_width <= room: head += 1
         while head > line.first and placed[head - 1].code == 32: head -= 1
         var kept: [..]UiPlaced
         for i in tail..last: kept.push(placed[i])
         placed.resize(head)
         var pen = head > line.first ? placed[head - 1].x + placed[head - 1].advance : 0.0
         for k in 0..dots
-            placed.push(UiPlaced(end_glyph.face, g, code, pen, 0.0, end_glyph.size, dot, end_glyph.color, end_glyph.weight, end_glyph.slant, 0))
+            placed.push(UiPlaced(end_glyph.face, glyph, code, pen, 0.0, end_glyph.size, dot, end_glyph.color,
+                end_glyph.weight, end_glyph.slant, 0))
             pen += dot
         let shift = kept.len > 0 ? pen - kept[0].x : 0.0
-        for p in kept
-            var q = p
-            q.x += shift
-            placed.push(q)
+        for kept_glyph in kept
+            var moved = kept_glyph
+            moved.x += shift
+            placed.push(moved)
         kept.free()
         line.count = placed.len as int - line.first
 
@@ -341,24 +349,25 @@ struct UiTextLayout
             var tallest = base_size
             var ascent: f32 = 0.0
             var descent: f32 = 0.0
-            var w: f32 = 0.0
+            var line_width: f32 = 0.0
             for i in line.first..line.first + line.count
-                let p = placed[i]
-                tallest = max(tallest, p.size)
-                let file = &faces[p.face].file
-                ascent = max(ascent, file.ascent / file.units * p.size)
-                descent = max(descent, file.descent / file.units * p.size)
-                if p.code != 32 and p.code != 0x3000: w = max(w, p.x + p.advance - style.tracking)
+                let glyph = placed[i]
+                tallest = max(tallest, glyph.size)
+                let file = &faces[glyph.face].file
+                ascent = max(ascent, file.ascent / file.units * glyph.size)
+                descent = max(descent, file.descent / file.units * glyph.size)
+                if glyph.code != 32 and glyph.code != 0x3000
+                    line_width = max(line_width, glyph.x + glyph.advance - style.tracking)
             if line.count == 0
                 let file = &faces[clamp(style.face, 0, faces.len as int - 1)].file
                 ascent = file.ascent / file.units * base_size
                 descent = file.descent / file.units * base_size
             let step = tallest * spacing
-            line.width = w
+            line.width = line_width
             line.tallest = step
             line.baseline = top + (step - ascent - descent) * 0.5 + ascent
             top += step
-            widest = max(widest, w)
+            widest = max(widest, line_width)
         if style.vertical
             columns(faces, style, spacing)
             return
@@ -395,17 +404,19 @@ struct UiTextLayout
             let line = lines[li]
             let middle = x - line.tallest * 0.5
             for i in line.first..line.first + line.count
-                let p = &placed[i]
-                let file = &faces[p.face].file
-                let across = file.advance(p.glyph) / file.units * p.size
-                let down = p.x
-                p.x = middle - across * 0.5
-                p.y = down + file.ascent / file.units * p.size
+                let glyph = &placed[i]
+                let file = &faces[glyph.face].file
+                let across = file.advance(glyph.glyph) / file.units * glyph.size
+                let down = glyph.x
+                glyph.x = middle - across * 0.5
+                glyph.y = down + file.ascent / file.units * glyph.size
                 # Without a vertical form, small punctuation moves to the top right of its cell.
-                if file.vertical_form(file.glyph(p.code)) == file.glyph(p.code) and (p.code == 0x3001 or p.code == 0x3002 or p.code == 0xFF0C or p.code == 0xFF0E)
-                    p.x += p.size * 0.6
-                    p.y -= p.size * 0.6
-                tallest = max(tallest, down + p.advance)
+                let code = glyph.code
+                let small = code == 0x3001 or code == 0x3002 or code == 0xFF0C or code == 0xFF0E
+                if small and file.vertical_form(file.glyph(code)) == file.glyph(code)
+                    glyph.x += glyph.size * 0.6
+                    glyph.y -= glyph.size * 0.6
+                tallest = max(tallest, down + glyph.advance)
             x -= line.tallest
         width = right
         height = tallest
@@ -440,6 +451,6 @@ fn opens(c: u32) -> bool
 # one.
 fn parse_color(s: str, otherwise: u32) -> u32
     if s.len != 7 and s.len != 9 or s[0] != '#': return otherwise
-    let v = parse_hex(s[1..s.len]) as u32
-    if s.len == 7: return pack_color(Color.hex(v))
-    return pack_color(Color.hex(v >> 8).with_alpha((v & 255) as f32 / 255.0))
+    let bits = parse_hex(s[1..s.len]) as u32
+    if s.len == 7: return pack_color(Color.hex(bits))
+    return pack_color(Color.hex(bits >> 8).with_alpha((bits & 255) as f32 / 255.0))
