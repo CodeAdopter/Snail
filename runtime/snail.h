@@ -58,18 +58,19 @@ void __asan_poison_memory_region(void const volatile *addr, size_t size);
 #define sn_poison(p, n) ((void)0)
 #endif
 
-// A str from a string literal, without its terminating zero. The length comes from sizeof, so
-// lit must be an array, not a pointer.
+// Makes a `str` from a string literal, without its terminating zero. The length comes from
+// `sizeof`, so `lit` must be an array, not a pointer.
 #define sn_str(lit) ((str){ (u8 *)(lit), (i64)sizeof(lit) - 1 })
 
-// cpu_variant(): the CPU variant a universal build compiled this copy for ("v4icl" through "v2"),
-// passed by the driver with -DSN_VARIANT; empty in any other build.
+// `cpu_variant()`: the CPU variant a universal build compiled this copy for ("v4icl" through
+// "v2"), which the driver passes with -DSN_VARIANT. It is empty in any other build.
 #ifndef SN_VARIANT
 #define SN_VARIANT ""
 #endif
 
-// build_date(): the date the C was compiled, in ISO 8601 form ("2026-10-29"), converted from
-// __DATE__ ("Oct 29 2026", day padded with a space). Computed on first use into a static buffer.
+// Returns the date the C was compiled, for `build_date()`, in ISO 8601 form ("2026-10-29"). It is
+// converted from `__DATE__` ("Oct 29 2026", day padded with a space) on first use, into a static
+// buffer.
 static __attribute__((unused)) str sn_build_date(void)
 {
     static char iso[11];
@@ -107,11 +108,11 @@ SN_INLINE int sn_ctz(u64 x) { return (int)__builtin_ctzg(x, 64); }
 SN_INLINE int sn_clz(u64 x) { return (int)__builtin_clzg(x, 64); }
 SN_INLINE int sn_popcount(u64 x) { return (int)__builtin_popcountll(x); }
 
-// True when more than one bit is set.
+// Returns true if more than one bit of `x` is set.
 SN_INLINE bool sn_many(u64 x) { return (x & (x - 1)) != 0; }
 
-// sn_pop(p): the index of the lowest set bit of *p, which it clears. The macros below are
-// statement expressions so that each argument is evaluated once.
+// Clears the lowest set bit of `*p` and yields its index. The macros below are statement
+// expressions so that each argument is evaluated once.
 #define sn_pop(p) ({ __typeof__(*(p)) *sn_p_ = (p); int sn_s_ = sn_ctz(*sn_p_); *sn_p_ &= *sn_p_ - 1; sn_s_; })
 #define sn_min(a, b) ({ __auto_type sn_a_ = (a); __auto_type sn_b_ = (b); sn_a_ < sn_b_ ? sn_a_ : sn_b_; })
 #define sn_max(a, b) ({ __auto_type sn_a_ = (a); __auto_type sn_b_ = (b); sn_a_ > sn_b_ ? sn_a_ : sn_b_; })
@@ -172,13 +173,13 @@ static u64 sn_pdep(u64 x, u64 mask)
 
 // ---- Output and failure ------------------------------------------------------------------------
 
-// flush(); also called when main returns.
+// Flushes stdout, for `flush()` and when main returns.
 static void sn_flush(void) { fflush(stdout); }
 
-// print() and write(). Every call ends with a flush, so output is never left waiting in the
-// buffer; because stdout is fully buffered (see sn_start), a call that fits the buffer reaches the
-// OS as one write. The format attribute lets clang check each generated format string against
-// its arguments.
+// Prints formatted text, for `print()` and `write()`. Every call ends with a flush, so output is
+// never left waiting in the buffer. Because stdout is fully buffered (see `sn_start`), a call that
+// fits the buffer reaches the OS as one write. The format attribute lets clang check each
+// generated format string against its arguments.
 __attribute__((format(printf, 1, 2))) static void sn_print(const char *format, ...)
 {
     va_list args;
@@ -231,7 +232,8 @@ __attribute__((noreturn, cold)) static void sn_panic(str message)
     exit(1);
 }
 
-// panic(message): where is the Snail place of the call, "file:line:col", so the report names it.
+// Panics with `message`, for `panic(message)`. `where` is the Snail place of the call,
+// "file:line:col", so the report names it.
 __attribute__((noreturn, cold)) static void sn_panic_at(str where, str message)
 {
     fflush(stdout);
@@ -241,8 +243,8 @@ __attribute__((noreturn, cold)) static void sn_panic_at(str where, str message)
     exit(1);
 }
 
-// assert(cond, where): where is the "file:line: assertion failed" message. The failure call is
-// cold and out of line, and the condition is marked unlikely.
+// Panics for a failed `assert(cond)`. `where` is the "file:line: assertion failed" message. The
+// failure call is cold and out of line, and `sn_assert` marks the condition unlikely.
 __attribute__((cold)) static void sn_assert_failed(str where)
 {
     sn_panic(where);
@@ -250,8 +252,9 @@ __attribute__((cold)) static void sn_assert_failed(str where)
 
 #define sn_assert(cond, where) do { if (__builtin_expect(!(cond), 0)) sn_assert_failed(where); } while (0)
 
-// A failed assert of a comparison: where is its place, and the format and values show what was
-// compared, as "4 == 5". The text goes through sn_panic like any other panic, cut at 4 KB.
+// Panics for a failed assert of a comparison. `where` is its place, and the format and values show
+// what was compared, as "4 == 5". The text goes through `sn_panic` like any other panic, cut at
+// 4 KB.
 __attribute__((noreturn, cold, format(printf, 2, 3))) static void sn_assert_failed_values(str where, const char *format, ...)
 {
     static char text[4096];
@@ -266,7 +269,8 @@ __attribute__((noreturn, cold, format(printf, 2, 3))) static void sn_assert_fail
     sn_panic((str){ (u8 *)text, (i64)strlen(text) });
 }
 
-// Never returns; its i64 result type gives both arms of sn_check's conditional the same type.
+// Panics for an index out of range. Never returns. Its `i64` result type gives both arms of
+// `sn_check`'s conditional the same type.
 static i64 sn_check_failed(i64 index, i64 length)
 {
     fflush(stdout);
@@ -275,23 +279,25 @@ static i64 sn_check_failed(i64 index, i64 length)
     exit(1);
 }
 
-// Bounds check: debug builds apply it to array, slice and list indices, and list.remove uses it in
-// every build. It evaluates i and n once and yields i, so it can stand in for the index
-// expression. One unsigned comparison rejects both negative and too-large indices. Debug builds
-// redefine it to report the Snail line (DebugCheck in compiler/src/emit/emitter.snail).
+// Checks that `i` is an index below `n`, and yields `i`. Debug builds apply it to array, slice and
+// list indices, and `list.remove` uses it in every build. It evaluates `i` and `n` once, so it can
+// stand in for the index expression. One unsigned comparison rejects both negative and too-large
+// indices. Debug builds redefine it to report the Snail line (`DebugCheck` in
+// compiler/src/emit/emitter.snail).
 #define sn_check(i, n) ({ i64 sn_i_ = (i64)(i); i64 sn_n_ = (i64)(n); (u64)sn_i_ < (u64)sn_n_ ? sn_i_ : sn_check_failed(sn_i_, sn_n_); })
 
 // ---- Strings -----------------------------------------------------------------------------------
 
-// An empty str may have a null pointer, as a zeroed list read as text does, and memcmp's arguments
-// must not be null even for no bytes, so an empty one is never passed to it.
+// Returns true if `a` and `b` hold the same bytes. An empty `str` may have a null pointer, as a
+// zeroed list read as text does. `memcmp`'s arguments must not be null even for no bytes, so an
+// empty one is never passed to it.
 static bool sn_str_eq(str a, str b)
 {
     return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, (size_t)a.len) == 0);
 }
 
-// The byte order of two str, as memcmp gives it: below 0 when a comes first, a str that begins
-// the other first.
+// Compares two `str` by bytes, as `memcmp` does. Returns below 0 if `a` comes first, where a `str`
+// that begins the other comes first.
 static int sn_str_cmp(str a, str b)
 {
     size_t n = (size_t)(a.len < b.len ? a.len : b.len);
@@ -299,10 +305,11 @@ static int sn_str_cmp(str a, str b)
     return c != 0 ? c : a.len < b.len ? -1 : a.len > b.len;
 }
 
-// The shortest text that reads back as d, as Python writes a float: 0.1, 3.5, 100.0, 1e-05, nan,
-// inf. single reads it back as an f32, which needs at most 9 digits; a double needs at most 17. Any
-// decimal of at most 15 digits (6 for an f32) that reads back equals the value rounded to that many,
-// and %g drops trailing zeros, so the first precision tried that reads back is the shortest.
+// Returns the shortest text that reads back as `d`, as Python writes a float: 0.1, 3.5, 100.0,
+// 1e-05, nan, inf. `single` reads it back as an `f32`, which needs at most 9 digits. A double
+// needs at most 17. Any decimal of at most 15 digits (6 for an `f32`) that reads back equals the
+// value rounded to that many, and %g drops trailing zeros, so the first precision tried that reads
+// back is the shortest.
 //
 // Most values printed have few digits, and those take a path ten times as fast that gives the same
 // text: a value between 1e-4 and 1e15 (1e6 for an f32), which %g writes without an exponent, that
@@ -363,15 +370,16 @@ static const char *sn_float_text(char *buf, double d, int single)
     return buf;
 }
 
-// Bytes lo to hi, exclusive; not bounds-checked.
+// Returns bytes `lo` to `hi` of `s`, excluding `hi`. It is not bounds-checked.
 SN_INLINE str sn_str_slice(str s, i64 lo, i64 hi) { return (str){ s.ptr + lo, hi - lo }; }
 
 // ---- split: the piece bounds a `for piece in text.split(...)` loop finds as it runs -------------
 // A loop holds the start and end of the current piece and asks for the next pair, so the pieces
 // are views into the text and nothing is allocated.
 
-// The end of the piece that starts at from: the index of the next sep at or after from, or s.len.
-// A one-byte separator is found with memchr. sep is not empty; the loop checks it first.
+// Returns the end of the piece that starts at `from`: the index of the next `sep` at or after
+// `from`, or `s.len`. A one-byte separator is found with `memchr`. `sep` is not empty, since the
+// loop checks it first.
 SN_INLINE i64 sn_split_end(str s, str sep, i64 from)
 {
     if (from >= s.len) return s.len;
@@ -385,8 +393,8 @@ SN_INLINE i64 sn_split_end(str s, str sep, i64 from)
     return s.len;
 }
 
-// Reversed, at a one-byte separator: the start of the piece that ends at to, one past the last
-// sep before to, or 0.
+// Returns the start of the piece that ends at `to`, for a reversed split at a one-byte separator.
+// It is one past the last `sep` before `to`, or 0.
 SN_INLINE i64 sn_split_start(str s, u8 sep, i64 to)
 {
     for (i64 i = to - 1; i >= 0; i--)
@@ -394,7 +402,8 @@ SN_INLINE i64 sn_split_start(str s, u8 sep, i64 to)
     return 0;
 }
 
-// The number of pieces a split at a one-byte separator gives: one more than the separators.
+// Returns the number of pieces that a split at a one-byte separator gives: one more than the
+// separators.
 SN_INLINE i64 sn_split_count(str s, u8 sep)
 {
     i64 n = 1;
@@ -402,19 +411,19 @@ SN_INLINE i64 sn_split_count(str s, u8 sep)
     return n;
 }
 
-// split() with no separator: runs of spaces, tabs, line breaks, vertical tabs and form feeds
+// `split()` with no separator: runs of spaces, tabs, line breaks, vertical tabs and form feeds
 // separate the pieces, and no piece is empty.
 SN_INLINE bool sn_is_space(u8 c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
 
-// The first index at or after i that is not whitespace, and the first that is.
+// These return the first index at or after `i` that is not whitespace, and the first that is.
 SN_INLINE i64 sn_space_end(str s, i64 i) { while (i < s.len && sn_is_space(s.ptr[i])) i++; return i; }
 SN_INLINE i64 sn_word_end(str s, i64 i) { while (i < s.len && !sn_is_space(s.ptr[i])) i++; return i; }
 
-// Reversed: the start of the run of whitespace, or of a word, that ends at i.
+// These return the start of the run of whitespace, or of a word, that ends at `i`.
 SN_INLINE i64 sn_space_start(str s, i64 i) { while (i > 0 && sn_is_space(s.ptr[i - 1])) i--; return i; }
 SN_INLINE i64 sn_word_start(str s, i64 i) { while (i > 0 && !sn_is_space(s.ptr[i - 1])) i--; return i; }
 
-// The number of words split() gives.
+// Returns the number of words that `split()` gives.
 SN_INLINE i64 sn_word_count(str s)
 {
     i64 n = 0;
@@ -424,15 +433,15 @@ SN_INLINE i64 sn_word_count(str s)
 
 // ---- in: a byte among bytes, and a piece of text in a str (compiler/src/emit/membership) --------
 
-// Whether byte c is among the n bytes at p, as c in text and c in bytes ask. memchr compares many
-// bytes at a time.
+// Returns true if byte `c` is among the `n` bytes at `p`, for `c in text` and `c in bytes`.
+// `memchr` compares many bytes at a time.
 SN_INLINE bool sn_has_byte(const void *p, i64 n, u8 c)
 {
     return n > 0 && memchr(p, c, (size_t)n) != NULL;
 }
 
-// Whether piece occurs in s, as piece in s asks; an empty piece occurs in every str. Each place
-// memchr finds piece's first byte is compared in full.
+// Returns true if `piece` occurs in `s`, for `piece in s`. An empty piece occurs in every `str`.
+// Each place where `memchr` finds the piece's first byte is compared in full.
 SN_INLINE bool sn_str_has(str s, str piece)
 {
     if (piece.len == 0) return true;
@@ -448,8 +457,8 @@ SN_INLINE bool sn_str_has(str s, str piece)
     return false;
 }
 
-// An optionally signed decimal integer after leading spaces and tabs. Parsing stops at the first
-// non-digit; no digits gives 0. Overflow is not detected.
+// Parses an optionally signed decimal integer after leading spaces and tabs. Parsing stops at the
+// first non-digit, and no digits gives 0. Overflow is not detected.
 static i64 sn_parse_int(str s)
 {
     i64 i = 0, value = 0;
@@ -460,8 +469,8 @@ static i64 sn_parse_int(str s)
     return negative ? -value : value;
 }
 
-// A decimal number such as -1.5, 2e3 or .25 after leading white space; 0 when there is none.
-// strtod needs a zero-terminated string, so only the first 63 bytes are considered.
+// Parses a decimal number such as -1.5, 2e3 or .25 after leading white space. Returns 0 if there
+// is none. `strtod` needs a zero-terminated string, so only the first 63 bytes are considered.
 static f64 sn_parse_float(str s)
 {
     char buffer[64];
@@ -471,10 +480,10 @@ static f64 sn_parse_float(str s)
     return strtod(buffer, NULL);
 }
 
-// read_line(): one line of stdin without its "\n" or "\r\n". The line lives in a buffer shared by
-// every call, so it is valid only until the next call, and the function is not thread-safe.
-// Returns false at end of input when nothing was read; a last line without a line break is still
-// returned.
+// Reads one line of stdin into `*line` for `read_line()`, without its "\n" or "\r\n". The line
+// lives in a buffer shared by every call, so it is valid only until the next call, and the
+// function is not thread-safe. Returns false at end of input if nothing was read. A last line
+// without a line break is still returned.
 static bool sn_read_line_into(str *line)
 {
     static char *buffer;
@@ -514,15 +523,15 @@ static bool sn_read_line_into(str *line)
 static int sn_argc;
 static char **sn_argv;
 
-// Argument i, or an empty string when i is out of range.
+// Returns argument `i`, or an empty string if `i` is out of range.
 static str sn_arg(int i)
 {
     if (i < 0 || i >= sn_argc) return (str){ (u8 *)"", 0 };
     return (str){ (u8 *)sn_argv[i], (i64)strlen(sn_argv[i]) };
 }
 
-// The items of fn main(args: []str): the arguments after the program's name, sn_arg_total() of
-// them. Made once, since a hot build calls main again after a patch replaced it.
+// Returns the items of `fn main(args: []str)`: the `sn_arg_total()` arguments after the program's
+// name. The list is made once, since a hot build calls main again after a patch replaced it.
 static str *sn_args(void)
 {
     static str *list;
@@ -558,8 +567,8 @@ __declspec(dllimport) int __stdcall QueryPerformanceFrequency(long long *frequen
 __declspec(dllimport) void __stdcall Sleep(unsigned long milliseconds);
 #endif
 
-// now_ns(): a monotonic clock. The conversion uses double arithmetic because count * 1e9
-// overflows 64-bit integers within minutes of boot.
+// Returns a monotonic clock in nanoseconds, for `now_ns()`. The conversion uses double arithmetic
+// because `count * 1e9` overflows 64-bit integers within minutes of boot.
 static i64 sn_now_ns(void)
 {
     static long long frequency;
@@ -593,9 +602,10 @@ void sn_hot_note_alloc(void *p, unsigned long long bytes);
 int sn_hot_note_free(void *p);
 #endif
 
-// alloc(): zeroed memory aligned to a 64-byte cache line. The size is rounded up to a multiple of
-// 64, at least 64, because aligned_alloc requires a multiple of the alignment. Panics when out of
-// memory. Release with sn_free, since Windows memory from _aligned_malloc needs _aligned_free.
+// Allocates zeroed memory aligned to a 64-byte cache line, for `alloc()`. The size is rounded up
+// to a multiple of 64, at least 64, because `aligned_alloc` requires a multiple of the alignment.
+// Panics if out of memory. Release it with `sn_free`, since Windows memory from `_aligned_malloc`
+// needs `_aligned_free`.
 static void *sn_alloc(u64 bytes)
 {
     u64 size = (bytes + 63) & ~(u64)63;
@@ -631,10 +641,10 @@ static void sn_free(void *p)
 #endif
 }
 
-// alloc_large(): memory for large tables, on 2 MB pages instead of 4 KB ones when the OS allows
-// it, so random accesses miss the TLB far less often. Falls back to ordinary pages; the memory is
-// always zeroed. large_pages() reads sn_large_pages_active, set by the most recent call. Release
-// with sn_free_large. See sn_argc before changing the declaration below.
+// `alloc_large()`: memory for large tables, on 2 MB pages instead of 4 KB ones when the OS allows
+// it, so random accesses miss the TLB far less often. It falls back to ordinary pages, and the
+// memory is always zeroed. `large_pages()` reads `sn_large_pages_active`, set by the most recent
+// call. Release it with `sn_free_large`. See `sn_argc` before changing the declaration below.
 static bool sn_large_pages_active;
 
 #ifdef _WIN32
@@ -712,8 +722,9 @@ static void sn_free_large(void *p)
 #else
 #include <sys/mman.h>
 
-// Whether transparent huge pages are enabled at all: /sys/kernel/mm/transparent_hugepage/enabled
-// reads "always [madvise] never" with the active mode in brackets.
+// Returns true if transparent huge pages are enabled at all.
+// /sys/kernel/mm/transparent_hugepage/enabled reads "always [madvise] never", with the active mode
+// in brackets.
 static bool sn_huge_pages_enabled(void)
 {
     FILE *f = fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r");
@@ -725,10 +736,11 @@ static bool sn_huge_pages_enabled(void)
     return strstr(mode, "[never]") == NULL;
 }
 
-// Linux: an anonymous mapping, which is zeroed, aligned to 2 MB and advised MADV_HUGEPAGE, so the
-// kernel backs it with transparent huge pages as far as it can. large_pages() is true when huge
-// pages are enabled and the advice was taken; the kernel does not promise every page. The mapping's
-// start and length are kept just before the returned pointer, for sn_free_large.
+// Allocates on Linux an anonymous mapping, which is zeroed, aligned to 2 MB and advised
+// MADV_HUGEPAGE, so the kernel backs it with transparent huge pages as far as it can.
+// `large_pages()` is true if huge pages are enabled and the advice was taken. The kernel does not
+// promise every page. The mapping's start and length are kept just before the returned pointer,
+// for `sn_free_large`.
 static void *sn_alloc_large(u64 bytes)
 {
     size_t huge = (size_t)2 << 20;
@@ -808,7 +820,8 @@ static void sn_join(u64 thread)
     CloseHandle((void *)thread);
 }
 
-// cpu_count(): logical processors in every processor group; 0xFFFF is ALL_PROCESSOR_GROUPS.
+// Returns the logical processors in every processor group, for `cpu_count()`. 0xFFFF is
+// ALL_PROCESSOR_GROUPS.
 static int sn_cpu_count(void) { return (int)GetActiveProcessorCount(0xFFFF); }
 #else
 #include <pthread.h>
@@ -936,8 +949,8 @@ static void sn_pin_cpus(const i32 *cpus, i64 count)
 }
 #endif
 
-// parse_hex(): hexadecimal digits after an optional 0x or 0X prefix, up to the first other
-// character. Wraps modulo 2^64 on overflow.
+// Parses hexadecimal digits after an optional 0x or 0X prefix, up to the first other character,
+// for `parse_hex()`. Wraps modulo 2^64 on overflow.
 static u64 sn_parse_hex(str s)
 {
     u64 value = 0;
@@ -1014,9 +1027,10 @@ __attribute__((format(printf, 1, 2))) static void sn_crash_add(const char *forma
     if (sn_crash_len > (int)sizeof sn_crash_text - 1) sn_crash_len = (int)sizeof sn_crash_text - 1;
 }
 
-// The report's file name, "crash-20261130-151202-4242", from the time in seconds (UTC), computed by
-// hand since the C library's time functions are not safe in a signal handler, and the process id, so
-// programs that crash in the same second, as tests may, keep a report each.
+// Writes the report's file name, "crash-20261130-151202-4242", from the time in seconds (UTC) and
+// the process id. The date is computed by hand, since the C library's time functions are not safe
+// in a signal handler. The process id lets programs that crash in the same second, as tests may,
+// keep a report each.
 static void sn_crash_name(char *out, size_t size, long long seconds, long long process)
 {
     long long days = seconds / 86400 + 719468, rest = seconds % 86400;
@@ -1029,7 +1043,7 @@ static void sn_crash_name(char *out, size_t size, long long seconds, long long p
         rest / 60 % 60, rest % 60, process);
 }
 
-// The report's path without its extension: beside the executable, whose path is exe.
+// Writes the report's path without its extension: beside the executable, whose path is `exe`.
 static void sn_crash_base(char *out, size_t size, const char *exe)
 {
     const char *end = exe;
@@ -1347,12 +1361,12 @@ static void sn_crash_install(void) {}
 #endif
 
 #ifdef SN_HOT
-// hot_point(): where a hot build loads the patches that have arrived (runtime/snail_hot.c).
+// Loads the patches that have arrived, for `hot_point()` (runtime/snail_hot.c).
 void sn_hot_point(void);
-// Called by the C main between two calls of main, when no Snail code runs: puts in the patches
-// that waited for such a moment.
+// Puts in the patches that waited for a moment when no Snail code runs. The C main calls it
+// between two calls of main.
 void sn_hot_settle(void);
-// Counts the patches that replaced main; the loop of main's top level that main returned from to
+// The count of patches that replaced main; the loop of main's top level that main returned from to
 // be called again as its new copy, or 0 (emit/hot_main.snail); and the loop main is in.
 extern int sn_hot_main_gen;
 extern int sn_hot_main_loop;
@@ -1365,7 +1379,7 @@ extern jmp_buf sn_hot_crash_point;
 extern volatile int sn_hot_guarded;
 void sn_hot_begin(void (*reinit)(void));
 void sn_hot_crashed(void);
-// hot_message() and hot_reply(text): a message snailc hot sent the program, such as "shot
+// `hot_message()` and `hot_reply(text)`: a message `snailc hot` sent the program, such as "shot
 // file.png", and the program's answer to the message it took last.
 str sn_hot_message(void);
 void sn_hot_reply(str text);
