@@ -1,18 +1,22 @@
+# Upscaling with AMD FSR 1 (EASU and RCAS), and frame generation, which makes a frame from the last
+# real one.
 use render/upscale_block
 use gpu/frame
 
 # RCAS's sharpening at its default, a quarter stop down from the sharpest.
 const UpscaleSharp: f32 = 0.8408964
 
-# A scene drawn at a share of the frame and brought up to it, as boost.js draws the world into a
-# smaller target and upscales it with AMD FSR 1, and frame gen's frames made from the last real
-# one. A game sets width and height to draw the scene at, nought for the frame's own size, and sharp
-# for how hard RCAS sharpens. With keep set, each real frame keeps what frame gen needs, and a frame
-# with made set is made from the last one kept instead of drawn, its movers carried by their own
-# motion. On is whether this frame is upscaled, from the renderer's finish until it ends. Small holds
-# the scene tonemapped at its own size where it is lit linear, wide EASU's picture at the frame's
-# size, made the made frame and depth the last real frame's depth drawn alone where the scene's is
-# multisampled.
+# A scene drawn at a share of the frame's size and brought up to it, as boost.js draws the world
+# into a smaller target and upscales it with AMD FSR 1, and frames that frame generation makes from
+# the last real one.
+# - A game sets `width` and `height` to draw the scene at, 0 for the frame's own size, and `sharp`
+#   for how hard RCAS sharpens.
+# - With `keep` set, each real frame keeps what frame generation needs. A frame with `made` set is
+#   made from the last one kept instead of drawn, its movers carried by their own motion.
+# - `on` says whether this frame is upscaled, from the renderer's finish until the frame ends.
+# - `small` holds the scene tonemapped at its own size, where it is lit linear. `wide` holds EASU's
+#   picture at the frame's size, `made_target` the made frame, and `depth` the last real frame's
+#   depth drawn alone, where the scene's depth is multisampled.
 struct Upscale
     width: int
     height: int
@@ -39,7 +43,8 @@ struct Upscale
     block: UpscaleBlock
     warp_block: WarpBlock
 
-    # The passes, built with the renderer so the frame a game first asks for them never waits.
+    # Builds the passes along with the renderer, so the frame a game first asks for them never
+    # waits.
     fn make(gpu: *Gpu, scene_format: SDL_GPUTextureFormat, capture_format: SDL_GPUTextureFormat)
         var desc: PipelineDesc
         desc.vertex = shader("../shaders/post.hlsl", vertex: "fullscreen_vs")
@@ -55,6 +60,7 @@ struct Upscale
         desc.color_format = scene_format
         warp = gpu.pipeline(&desc)
 
+    # Frees the passes and the textures.
     fn release(gpu: *Gpu)
         if not easu: return
         gpu.release_pipeline(easu)
@@ -64,16 +70,18 @@ struct Upscale
         for t in [&small, &wide, &made_target, &depth]
             if t.handle: gpu.release_texture(t)
 
-    # Whether the frame width by height is upscaled, from the size asked for.
+    # Sets `on` for a frame of `frame_width` by `frame_height`, from the size asked for.
     fn begin(frame_width: int, frame_height: int)
         on = width > 0 and height > 0 and (width != frame_width or height != frame_height)
 
-    # A frame may be made only from a real one kept at the scene's size.
+    # Returns true if this frame can be made rather than drawn. A frame may be made only from a
+    # real one kept at the scene's size.
     fn can_make(scene_width: int, scene_height: int) -> bool
         return made and kept and kept_width == scene_width and kept_height == scene_height
 
-    # A thing a made frame carries, its middle or a blade's base at c reaching r round, the blade's
-    # tip at b when cap, moved by d since the frame kept.
+    # Adds a thing that a made frame carries by its own motion: its middle, or a blade's base, at
+    # `c`, reaching `r` around; the blade's tip at `b` if `cap`; moved by `d` since the frame kept.
+    # Does nothing once there are `WarpMovers` of them.
     fn mover(c: Vec3, r: f32, b: Vec3, cap: bool, d: Vec3)
         if mover_count == WarpMovers: return
         movers_c[mover_count] = Vec4.of(c, r)
@@ -81,7 +89,8 @@ struct Upscale
         movers_d[mover_count] = Vec4.of(d, 0.0)
         mover_count += 1
 
-    # EASU's picture of src, a scene width by height, at the frame's size.
+    # Draws EASU's picture of `src`, a scene `scene_width` by `scene_height`, into `wide` at the
+    # frame's size.
     fn stretch(gpu: *Gpu, frame: *Frame, src: *Texture, sampler: *SDL_GPUSampler, scene_width: int, scene_height: int, frame_width: int, frame_height: int, capture_format: SDL_GPUTextureFormat)
         fit(gpu, &wide, frame_width, frame_height, capture_format)
         let iw = scene_width as f32
@@ -97,7 +106,8 @@ struct Upscale
         pass.draw(3)
         pass.end()
 
-    # RCAS over the stretched picture into the pass, the window's or a capture's.
+    # Draws RCAS over the stretched picture into `pass`, the window's if `window` and a capture's
+    # otherwise, and ends the pass.
     fn sharpen(pass: *Pass, window: bool, sampler: *SDL_GPUSampler)
         pass.bind(window ? rcas_window : rcas_capture)
         pass.fragment_texture(0, &wide, sampler)
@@ -105,8 +115,8 @@ struct Upscale
         pass.draw(3)
         pass.end()
 
-    # The frame made from the last real one in picture, through its depth, onto the camera's view
-    # now, view_projection, into made.
+    # Makes a frame from the last real one in `picture`, through its depth `depth_kept`, onto the
+    # camera's view now (`view_projection`), into `made_target`.
     fn make_frame(gpu: *Gpu, frame: *Frame, picture: *Texture, depth_kept: *Texture, view_projection: Mat4, linear: *SDL_GPUSampler, nearest: *SDL_GPUSampler)
         fit(gpu, &made_target, picture.width, picture.height, picture.format)
         warp_block.inv = kept_inv
@@ -125,6 +135,7 @@ struct Upscale
         pass.end()
         mover_count = 0
 
+    # Makes `t` again as a `w` by `h` render target of `format` if its size differs.
     fn fit(gpu: *Gpu, t: *Texture, w: int, h: int, format: SDL_GPUTextureFormat)
         if t.handle and t.width == w and t.height == h: return
         if t.handle: gpu.release_texture(t)
