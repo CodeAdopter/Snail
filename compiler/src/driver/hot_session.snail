@@ -54,10 +54,10 @@ fn watched_files(manifest: str) -> [..]WatchedFile
     if not ok: return files
     for line in text_lines(data as str)
         if line.len < 2 or line[0] != 'F': continue
-        let f = manifest_fields(line)
-        if f.len != 4: continue
-        let st = file_stat(f[3]) ?? FileStamp()
-        files.push(WatchedFile(f[3], st.size, st.ticks))
+        let fields = manifest_fields(line)
+        if fields.len != 4: continue
+        let info = file_stat(fields[3]) ?? FileStamp()
+        files.push(WatchedFile(fields[3], info.size, info.ticks))
     return files
 
 # Returns true if any watched file changed since it was last looked at. Each file is looked at
@@ -65,23 +65,23 @@ fn watched_files(manifest: str) -> [..]WatchedFile
 fn files_changed(files: *[..]WatchedFile, saved: *[..]str) -> bool
     var changed = false
     for i in 0..files.len
-        let w = &files.ptr[i]
-        let st = file_stat(w.path) ?? FileStamp()
-        if st.size != w.size or st.ticks != w.ticks
+        let watched_file = &files.ptr[i]
+        let info = file_stat(watched_file.path) ?? FileStamp()
+        if info.size != watched_file.size or info.ticks != watched_file.ticks
             changed = true
-            w.size = st.size
-            w.ticks = st.ticks
+            watched_file.size = info.size
+            watched_file.ticks = info.ticks
             var listed = false
-            for p in saved
-                if p == w.path: listed = true
-            if not listed: saved.push(w.path)
+            for path in saved
+                if path == watched_file.path: listed = true
+            if not listed: saved.push(watched_file.path)
     return changed
 
 # Returns the newest write time among the files.
 fn newest_ticks(files: *[..]WatchedFile) -> i64
     var newest: i64 = 0
-    for w in files
-        newest = max(newest, w.ticks)
+    for watched_file in files
+        newest = max(newest, watched_file.ticks)
     return newest
 
 # A running hot session: the program, its files, its requests and its compile server.
@@ -130,8 +130,8 @@ struct HotSession
         paused = false
         files = watched_files(manifest)
         var watched: Text
-        for w in files
-            watched.add(w.path)
+        for file in files
+            watched.add(file.path)
             watched.ch('\n')
         write_text(combine(folder, "watched.txt"), watched.view())
         watched.free_all()
@@ -148,9 +148,9 @@ struct HotSession
             say("Loop", "the program started again in a new process, without its checkpoints", -1.0)
 
     # Prints a status line and keeps it in the log, under the change being taken.
-    fn say(step: str, text: str, ms: f64)
-        status(step, text, ms)
-        log.add(cat(["", int_text(change), "\t", step, "\t", text, "\t", int_text(ms as i64), "\n"]))
+    fn say(step: str, text: str, elapsed_ms: f64)
+        status(step, text, elapsed_ms)
+        log.add(cat(["", int_text(change), "\t", step, "\t", text, "\t", int_text(elapsed_ms as i64), "\n"]))
         write_text(combine(folder, "log.txt"), log.view())
 
     # Writes the session's state.txt (driver/hot_files.snail).
@@ -165,29 +165,29 @@ struct HotSession
     # Runs a snailc of its own for a build, as the compiler keeps what it reads for good.
     fn snailc(extra: []str) -> RunResult
         var args: [..]str
-        for a in ["build", entry, "--hot", "-q"]
-            args.push(a)
-        for a in passed
-            args.push(a)
-        for a in extra
-            args.push(a)
+        for piece in ["build", entry, "--hot", "-q"]
+            args.push(piece)
+        for piece in passed
+            args.push(piece)
+        for piece in extra
+            args.push(piece)
         return run_command(command_line(self_path(), args.ptr[0..args.len]), 1, "", false)
 
-    # Returns the program's answer for request `n`, waiting up to `ms` for it while the program
+    # Returns the program's answer for request `serial`, waiting up to `wait_ms` for it while the program
     # runs. A program can take a patch and exit at once, so its answers are read once more after it
     # has ended.
-    fn answer(n: int, ms: f64) -> str
-        let until = now_ms() + ms
+    fn answer(serial: int, wait_ms: f64) -> str
+        let until = now_ms() + wait_ms
         while now_ms() < until
-            let found = answer_now(n)
+            let found = answer_now(serial)
             if found.len > 0: return found
             let (ended, _) = program.ended(2)
-            if ended: return answer_now(n)
+            if ended: return answer_now(serial)
         return ""
 
-    # Returns the program's answer for request `n` in applied.txt, or "" if it has not answered.
-    fn answer_now(n: int) -> str
-        let want = cat2(int_text(n), " ")
+    # Returns the program's answer for request `serial` in applied.txt, or "" if it has not answered.
+    fn answer_now(serial: int) -> str
+        let want = cat2(int_text(serial), " ")
         let (data, ok) = read_file(combine(folder, "applied.txt"))
         if not ok: return ""
         let text = data as str
@@ -203,11 +203,11 @@ struct HotSession
 
     # Lists a request for the program and returns its number.
     fn request(flags: str, path: str) -> int
-        let n = next
+        let serial = next
         next += 1
-        listed.add(cat6(int_text(n), " ", flags, " ", path, "\n"))
+        listed.add(cat6(int_text(serial), " ", flags, " ", path, "\n"))
         write_text(combine(folder, "patches.txt"), listed.view())
-        return n
+        return serial
 
     # Builds the program again and starts it over in a new process, if the change needs a new build
     # or the program ended in a crash.
@@ -218,10 +218,10 @@ struct HotSession
             program.stop()
             running = false
         let clock = now_ms()
-        let r = snailc(["-o", exe])
-        if r.out.len > 0: write_stderr(r.out)
-        if r.err.len > 0: write_stderr(r.err)
-        if r.code != 0
+        let built = snailc(["-o", exe])
+        if built.out.len > 0: write_stderr(built.out)
+        if built.err.len > 0: write_stderr(built.err)
+        if built.code != 0
             say("Waiting", "the program starts again once it builds", -1.0)
             return
         say("Built", shown, now_ms() - clock)
@@ -236,25 +236,25 @@ struct HotSession
             restart("the last build failed")
             set_idle()
             return
-        let r = compile_change(clock)
-        if r.said.len > 0
-            write_stderr(r.said)
-            log_errors(r.said)
-        let info = (read_file(cat2(r.base, ".txt")) or []) as str
-        if r.code == PatchErrors
+        let result = compile_change(clock)
+        if result.said.len > 0
+            write_stderr(result.said)
+            log_errors(result.said)
+        let info = (read_file(cat2(result.base, ".txt")) or []) as str
+        if result.code == PatchErrors
             say("Error", "the program goes on with its last good code", -1.0)
-        elif r.code == PatchNothing
-            if not r.taken: say("Unchanged", "the running program has this code already", now_ms() - clock)
+        elif result.code == PatchNothing
+            if not result.taken: say("Unchanged", "the running program has this code already", now_ms() - clock)
             show_notes(info)
-        elif r.code == PatchRestart
+        elif result.code == PatchRestart
             restart(info_field(info, "restart"))
-        elif r.code != PatchReady
-            say("Error", cat2("the patch's compile ended with code ", int_text(r.code)), -1.0)
+        elif result.code != PatchReady
+            say("Error", cat2("the patch's compile ended with code ", int_text(result.code)), -1.0)
         else
-            hand_over(r.base, info, clock, false)
+            hand_over(result.base, info, clock, false)
             # The whole program is compiled again to check the fast patch, and waits for the next
             # change.
-            if r.fast: start_server(true)
+            if result.fast: start_server(true)
         set_idle()
 
     # Returns a new name for a patch's files, which the compile of a change writes.
@@ -270,12 +270,12 @@ struct HotSession
         server_checks = checks
         server_base = new_base()
         var args: [..]str
-        for a in ["build", entry, "--hot", "-q", "--hot-patch", server_base, "--hot-serve"]
-            args.push(a)
-        for a in passed
-            args.push(a)
-        let (p, ok) = start_piped(self_path(), args.ptr[0..args.len])
-        server = p
+        for piece in ["build", entry, "--hot", "-q", "--hot-patch", server_base, "--hot-serve"]
+            args.push(piece)
+        for piece in passed
+            args.push(piece)
+        let (started, ok) = start_piped(self_path(), args.ptr[0..args.len])
+        server = started
         server_text.clear()
         server_state = ok ? ServerBusy : ServerNone
         return ok
@@ -356,16 +356,16 @@ struct HotSession
                     return answer, said
             let ready = server.output.waiting()
             if ready == 0 and not wait: return "", ""
-            var n: i64 = -1
-            if ready > 0: n = server.output.read(buffer[0..min(ready, 4096)])
-            elif ready == 0: n = server.output.read(buffer[0..1])
-            if n <= 0
+            var read_count: i64 = -1
+            if ready > 0: read_count = server.output.read(buffer[0..min(ready, 4096)])
+            elif ready == 0: read_count = server.output.read(buffer[0..1])
+            if read_count <= 0
                 let code = server.wait()
                 server_state = ServerNone
                 let said = keep(server_text.view())
                 server_text.clear()
                 return cat2("ended ", int_text(code)), said
-            server_text.add(buffer[0..n] as str)
+            server_text.add(buffer[0..read_count] as str)
 
     # Takes a busy server's answer for its own patch: the program compiled in full. After a fast
     # patch it checks that patch, and as the session begins it takes what was saved while the
@@ -400,8 +400,8 @@ struct HotSession
     fn hand_over(base: str, info: str, clock: f64, checked: bool)
         # A patch that changes what data looks like waits for the moment between frames (q).
         let obj = cat2(base, ".obj")
-        let n = request(info_has(info, "quiet") ? "q" : "-", obj)
-        let reply = answer(n, 3000.0)
+        let serial = request(info_has(info, "quiet") ? "q" : "-", obj)
+        let reply = answer(serial, 3000.0)
         # A crash while the patch waited, such as a loop that did not end, came first.
         look_for_crashes()
         if starts_with(reply, "ok")
@@ -444,8 +444,8 @@ struct HotSession
     # Puts the checkpoint `name` back (runtime/snail_hot_save.c) and returns the program's answer.
     # `replay` asks for the input since the checkpoint to be played again.
     fn restore(name: str, replay: bool) -> str
-        let n = request(replay ? "lp" : "l", name)
-        let reply = answer(n, 10000.0)
+        let serial = request(replay ? "lp" : "l", name)
+        let reply = answer(serial, 10000.0)
         if starts_with(reply, "ok ")
             paused = false
             say("Restored", reply[3..reply.len], -1.0)
@@ -492,32 +492,32 @@ struct HotSession
         if size == requests_size: return
         requests_size = size
         let data = read_file(path) or return
-        var k = 0
+        var line_number = 0
         for line in text_lines(data as str)
-            k += 1
-            if k <= requests: continue
-            requests = k
+            line_number += 1
+            if line_number <= requests: continue
+            requests = line_number
             let space = index_of(line, ' ')
             if space < 0: continue
             change += 1
             let what = line[space + 1..line.len]
             var reply = ""
             if what == "reset"
-                let n = request("r", "-")
-                reply = answer(n, 3000.0)
+                let serial = request("r", "-")
+                reply = answer(serial, 3000.0)
                 if starts_with(reply, "ok")
                     paused = false
                     say("Reset", "the program started over in its window", -1.0)
             elif what == "resume"
-                let n = request("c", "-")
-                reply = answer(n, 3000.0)
+                let serial = request("c", "-")
+                reply = answer(serial, 3000.0)
                 if starts_with(reply, "ok") and paused
                     paused = false
                     say("Resumed", "the program goes on with the code it has", -1.0)
             elif starts_with(what, "save ")
                 let name = what[5..what.len]
-                let n = request("s", name)
-                reply = answer(n, 10000.0)
+                let serial = request("s", name)
+                reply = answer(serial, 10000.0)
                 if starts_with(reply, "ok "): say("Saved", reply[3..reply.len], -1.0)
             elif starts_with(what, "restore ")
                 reply = restore(what[8..what.len], false)
@@ -529,8 +529,8 @@ struct HotSession
                 # A loop starts at a checkpoint saved now, or at the one named, put back now.
                 let name = what[5..what.len]
                 if name == "loop"
-                    let n = request("s", name)
-                    reply = answer(n, 10000.0)
+                    let serial = request("s", name)
+                    reply = answer(serial, 10000.0)
                     if starts_with(reply, "ok "): say("Saved", reply[3..reply.len], -1.0)
                 else
                     reply = restore(name, false)
@@ -539,8 +539,8 @@ struct HotSession
                     say("Loop", cat3("each change starts at checkpoint ", name, "; snailc hot loop off ends it"), -1.0)
             elif starts_with(what, "send ")
                 # A message for the program's own code, which hot_message() gives it.
-                let n = request("m", what[5..what.len])
-                reply = answer(n, 3000.0)
+                let serial = request("m", what[5..what.len])
+                reply = answer(serial, 3000.0)
                 if reply.len == 0
                     reply = "no answer: the program takes messages in its frame loop, as lib/game and lib/engine do"
             else
@@ -605,12 +605,12 @@ struct Compiled
 fn answer_code(answer: str) -> int
     let space = index_of(answer, ' ')
     if space < 0: return PatchErrors
-    var n = 0
+    var number = 0
     for i in space + 1..answer.len
-        let c = answer[i]
-        if c < '0' or c > '9': break
-        n = n * 10 + (c - '0') as int
-    return n
+        let digit = answer[i]
+        if digit < '0' or digit > '9': break
+        number = number * 10 + (digit - '0') as int
+    return number
 
 # Returns true if `code` is a crash's exit code. On Windows it is an exception's, as an unhandled
 # crash leaves. On Linux it is 128 and the number of the signal that ended it, as base/process
@@ -618,21 +618,21 @@ fn answer_code(answer: str) -> int
 # or an abort. A program stopped from outside, as Task Manager or kill does, ends with another
 # code.
 fn crashed(code: int) -> bool
-    let c = code as u32
-    if on_windows(): return c >= 0xC0000000 and c <= 0xCFFFFFFF
+    let unsigned_code = code as u32
+    if on_windows(): return unsigned_code >= 0xC0000000 and unsigned_code <= 0xCFFFFFFF
     return code == 128 + 11 or code == 128 + 7 or code == 128 + 8 or code == 128 + 4 or code == 128 + 6
 
 # Returns `code` as 8 hex digits after "0x", as Windows writes an exception's code.
 fn hex_code(code: int) -> str
     let digits = "0123456789ABCDEF"
-    var t: Text
-    t.add("0x")
-    let v = code as u32
+    var out: Text
+    out.add("0x")
+    let bits = code as u32
     for i in 0..8
-        t.ch(digits[((v >> ((7 - i) * 4)) & 15) as i64])
-    let r = t.done()
-    t.free_all()
-    return r
+        out.ch(digits[((bits >> ((7 - i) * 4)) & 15) as i64])
+    let text = out.done()
+    out.free_all()
+    return text
 
 # Returns the text after the first line with `tag` in a patch's .txt, or "" if there is none.
 fn info_field(info: str, tag: str) -> str
@@ -649,7 +649,7 @@ fn info_has(info: str, tag: str) -> bool
 
 # Returns the functions a patch holds, as "name (file:line)": the first three and how many more.
 fn patched_names(info: str) -> str
-    var t: Text
+    var out: Text
     var count = 0
     for line in text_lines(info)
         if not starts_with(line, "fn\t"): continue
@@ -657,31 +657,31 @@ fn patched_names(info: str) -> str
         let tab = index_of(rest, '\t')
         count += 1
         if count > 3: continue
-        if count > 1: t.add(", ")
-        t.add(tab < 0 ? rest : cat4(rest[0..tab], " (", rest[tab + 1..rest.len], ")"))
-    if count > 3: t.add(cat3(" and ", int_text(count - 3), " more"))
-    let r = t.done()
-    t.free_all()
-    return r
+        if count > 1: out.add(", ")
+        out.add(tab < 0 ? rest : cat4(rest[0..tab], " (", rest[tab + 1..rest.len], ")"))
+    if count > 3: out.add(cat3(" and ", int_text(count - 3), " more"))
+    let names = out.done()
+    out.free_all()
+    return names
 
 # Runs the session for the hot build just made at `exe`, whose manifest lists what it read, and
 # returns the program's exit code. `passed` holds the options of its command line that its compiles
 # need too.
 fn hot_session(entry: str, exe: str, dir: str, manifest: str, shown: str, run_args: []str, passed: [..]str) -> int
     watching = false
-    var s: HotSession
-    s.entry = entry
-    s.exe = exe
-    s.dir = dir
-    s.folder = combine(dir, "session")
-    s.shown = shown
-    s.run_args = run_args
-    s.passed = passed
-    s.next = 1
-    make_dirs_for(s.folder)
-    for f in ["log.txt", "requests.txt", "replies.txt"]
-        write_text(combine(s.folder, f), "")
-    set_env_var("SNAIL_HOT", s.folder)
-    s.begin(manifest)
-    if not s.running: return 1
-    return s.run()
+    var session: HotSession
+    session.entry = entry
+    session.exe = exe
+    session.dir = dir
+    session.folder = combine(dir, "session")
+    session.shown = shown
+    session.run_args = run_args
+    session.passed = passed
+    session.next = 1
+    make_dirs_for(session.folder)
+    for name in ["log.txt", "requests.txt", "replies.txt"]
+        write_text(combine(session.folder, name), "")
+    set_env_var("SNAIL_HOT", session.folder)
+    session.begin(manifest)
+    if not session.running: return 1
+    return session.run()
