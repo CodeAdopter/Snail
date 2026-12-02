@@ -1,8 +1,8 @@
 # C for vectors of f16 and bf16 lanes (runtime/snail_half.h). Like the scalar types, each is a
-# struct in C, here holding a clang vector of the lanes' u16 bits, so no lane converts implicitly
-# and every operation is written out. Arithmetic widens the lanes to f32 with sn_f16x8_f32 and
-# the like, computes there and rounds each lane back once with sn_f32_f16x8, so a lane gets the
-# bits the scalar operation gives. A scalar operand is converted to f32 and used in every lane.
+# struct in C, here holding a clang vector of the lanes' u16 bits. So no lane converts implicitly,
+# and every operation is written out. Arithmetic widens the lanes to f32 with `sn_f16x8_f32` and
+# the like, computes there, and rounds each lane back once with `sn_f32_f16x8`. So a lane gets the
+# bits that the scalar operation gives. A scalar operand is converted to f32 and used in every lane.
 
 use base/mem
 use base/text
@@ -16,43 +16,46 @@ use emit/emitter
 use emit/c_types
 use emit/halves
 
-# The C of lane i of v, a vector variable of f16 or bf16 lanes.
+# Returns the C of lane `i` of `v`, a vector variable of f16 or bf16 lanes.
 fn half_lane_read(vt: *VecTy, v: str, i: str) -> str
     return cat7("((", half_name(vt.elem as *Ty), "){{ ", v, ".bits[", i, "] })")
 
-# The C that sets lane i of the half vector variable v to value.
+# Returns the C that sets lane `i` of the half vector variable `v` to `value`.
 fn half_lane_write(vt: *VecTy, v: str, i: str, value: str) -> str
     return cat7(v, ".bits[", i, "] = (", value, ").bits", "")
 
-# text, a vector of type vt, with every lane widened to f32, and an f32 vector rounded back.
+# Returns `text`, a vector of type `vt`, with every lane widened to f32.
 fn half_widen(vt: *VecTy, text: str) -> str
     return cat5("sn_", ty_name(vt as *Ty), "_f32(", text, ")")
 
+# Returns `text`, an f32 vector, with every lane rounded back to the lane type of `vt`.
 fn half_narrow(vt: *VecTy, text: str) -> str
     return cat5("sn_f32_", ty_name(vt as *Ty), "(", text, ")")
 
-# The f32 vector type of vt's conversions, which is the same C type as the Snail vector f32xN.
+# Returns the f32 vector type of the conversions of `vt`, which is the same C type as the Snail
+# vector f32xN.
 fn half_wide_type(vt: *VecTy) -> str
     return cat2(ty_name(vt as *Ty), "_sn_f32")
 
-# A scalar used with a half vector, as an f32: a constant takes the lane type first, as it would
-# beside a scalar f16 or bf16, and any other number converts to f32.
+# Returns a scalar used with a half vector, as an f32. A constant takes the lane type first, as it
+# would beside a scalar f16 or bf16. Any other number converts to f32.
 fn half_scalar_f32(e: *Expr, vt: *VecTy) -> str
     let h = vt.elem as *Ty
     if e.ty == ty_untyped_float or e.ty == ty_untyped_int
         return convert_half(em_expr(e, h), h, ty_f32)
     return half_operand(em_expr(e, null), e.ty, ty_f32)
 
-# The C declaring the temporary t that holds the operand e of an operation on the half vector
-# type vt, evaluated once: the vector itself, or a scalar operand as an f32.
+# Returns the C declaring the temporary `t` that holds the operand `e` of an operation on the half
+# vector type `vt`, evaluated once. It holds the vector itself, or a scalar operand as an f32.
 fn half_operand_decl(e: *Expr, vt: *VecTy, t: str) -> str
     if e.ty.kind == KVec: return cat6(ty_name(vt as *Ty), " ", t, " = ", em_expr(e, vt as *Ty), "; ")
     return cat5("f32 ", t, " = ", half_scalar_f32(e, vt), "; ")
 
-# The operation op (as in a + b, or a += b) on x and y, temporaries holding operands of types xt
-# and yt, one of them the half vector type vt. Arithmetic computes in f32 and rounds back; a
-# comparison gives the lanes all ones where it holds, as for other vectors; &, | and ^ combine the
-# bits of two vectors.
+# Returns the C of the operation `op` (as in a + b, or a += b) on `x` and `y`, temporaries holding
+# operands of types `xt` and `yt`, one of them the half vector type `vt`:
+# - Arithmetic computes in f32 and rounds back.
+# - A comparison gives the lanes all ones where it holds, as for other vectors.
+# - &, | and ^ combine the bits of two vectors.
 fn half_vector_op(op: Tok, vt: *VecTy, x: str, xt: *Ty, y: str, yt: *Ty) -> str
     let vn = ty_name(vt as *Ty)
     let o = op_c(op)
@@ -65,8 +68,8 @@ fn half_vector_op(op: Tok, vt: *VecTy, x: str, xt: *Ty, y: str, yt: *Ty) -> str
         return cat7("((", vn, "){{ __builtin_convertvector(", value, ", ", vn, "_sn_bits) })")
     return half_narrow(vt, value)
 
-# A binary operator with an operand of an f16 or bf16 vector type. Each operand is evaluated
-# once, the left first.
+# Returns the C of a binary operator with an operand of an f16 or bf16 vector type. Each operand is
+# evaluated once, the left first.
 fn half_vector_binary(b: *BinaryExpr) -> str
     let vt = (is_half_vec(b.left.ty) ? b.left.ty : b.right.ty) as *VecTy
     need_type(vt as *Ty)
@@ -75,16 +78,16 @@ fn half_vector_binary(b: *BinaryExpr) -> str
     let decls = cat2(half_operand_decl(b.left, vt, x), half_operand_decl(b.right, vt, y))
     return cat4("({{ ", decls, half_vector_op(b.op, vt, x, b.left.ty, y, b.right.ty), "; })")
 
-# -v flips the sign bit of every lane, which is exact, as for scalars.
+# Returns the C of -v, which flips the sign bit of every lane. That is exact, as for scalars.
 fn half_vector_negate(vt: *VecTy, text: str) -> str
     return cat5("((", ty_name(vt as *Ty), "){{ (", text, ").bits ^ 0x8000 })")
 
-# Lane i of a half vector value that is not a variable, such as a call's result.
+# Returns lane `index` of a half vector value that is not a variable, such as a call's result.
 fn half_vector_lane(vt: *VecTy, text: str, index: str) -> str
     return cat7("((", half_name(vt.elem as *Ty), "){{ (", text, ").bits[", index, "] })")
 
-# .sum, .min and .max of a half vector. The sum adds the lanes in order in f32 and rounds once;
-# min and max reduce the widened lanes, whose results are exact.
+# Returns the C of .sum, .min and .max of a half vector. The sum adds the lanes in order in f32 and
+# rounds once. min and max reduce the widened lanes, whose results are exact.
 fn half_vector_reduce(vt: *VecTy, name: str, text: str) -> str
     let h = vt.elem as *Ty
     let w = half_widen(vt, text)
@@ -94,11 +97,13 @@ fn half_vector_reduce(vt: *VecTy, name: str, text: str) -> str
         return convert_half(value, ty_f32, h)
     return convert_half(cat5("__builtin_reduce_", name, "(", w, ")"), ty_f32, h)
 
-# x as the vector type to, where x or to has f16 or bf16 lanes. With equal lane counts each lane
-# converts as the scalar would: to and from f32 and between f16 and bf16 with the vector
-# conversions, from f16 and bf16 to integers and f64 through f32 (which holds every value), and
-# from integers and f64, which round directly, lane by lane. Vectors of equal size with different
-# lane counts reinterpret the bits.
+# Returns the C of `x` as the vector type `to`, where `x` or `to` has f16 or bf16 lanes. With equal
+# lane counts, each lane converts as the scalar would:
+# - to and from f32, and between f16 and bf16, with the vector conversions;
+# - from f16 and bf16 to integers and f64 through f32, which holds every value;
+# - from integers and f64, which round directly, lane by lane.
+#
+# Vectors of equal size with different lane counts reinterpret the bits.
 fn half_vector_cast(x: *Expr, to: *VecTy) -> str
     let from = x.ty as *VecTy
     need_type(from as *Ty)
@@ -123,14 +128,15 @@ fn half_vector_cast(x: *Expr, to: *VecTy) -> str
     return cat([ "({{ ", ty_name(from as *Ty), " ", v, " = ", text, "; ", tn, " ", r, "; for (int ", i, " = 0; ", i, " < ",
         int_text(to.lanes), "; ", i, "++) ", half_lane_write(to, r, i, lane), "; ", r, "; })"])
 
-# T.splat(x) for a half vector type T: every lane holds x's bits.
+# Returns the C of T.splat(x) for a half vector type T, in which every lane holds the bits of x.
 fn half_vector_splat(vt: *VecTy, value: str) -> str
     let vn = ty_name(vt as *Ty)
     return cat7("((", vn, "){{ (", vn, "_sn_bits)((", value, ").bits) })")
 
-# abs clears each lane's sign bit; min, max and clamp compare the widened lanes as the minnum and
-# maxnum of other float vectors do (emit/builtins.snail vector_min_max), and the lane they choose
-# is exact in the lane type. A scalar argument is the same in every lane.
+# Returns the C of abs, min, max or clamp on a half vector. abs clears each lane's sign bit. min,
+# max and clamp compare the widened lanes as the minnum and maxnum of other float vectors do
+# (`vector_min_max` in emit/builtins.snail), and the lane they choose is exact in the lane type. A
+# scalar argument is the same in every lane.
 fn half_vector_builtin(name: str, vt: *VecTy, a: []*Expr) -> str
     need_type(vt as *Ty)
     let vn = ty_name(vt as *Ty)
