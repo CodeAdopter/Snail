@@ -489,7 +489,7 @@ any editor with an LSP client can use it, and the VS Code extension starts it it
   came with snailc and those `snail.toml` mounts: the `use` line that brings in its file, after
   the file's other `use` lines, and the library added to `libs` in `snail.toml` when it is not
   there yet (`use math/vec2` for `Vec2`). For `use game` in a project that does not mount `game`,
-  the library added to `libs`.
+  the library added to `libs`. VS Code shows them on the error's light bulb (Ctrl+.).
 - **Hover**: the declaration of the name under the cursor, its comment, and for types, fields and
   structs their size, alignment and offset. A field, enum member, global or constant with no
   comment above it shows the comment at the end of its line (`dt: f32  # seconds since the

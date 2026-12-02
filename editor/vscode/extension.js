@@ -8,9 +8,9 @@
 // The language server: `snailc lsp`, reached through a client of the Language Server Protocol
 // written here, so the extension needs no packages. It reports errors and hints as code is typed
 // and answers hover, go to definition, the outline, inlay hints, completion (the fields and
-// methods after a dot, and the names in scope) and parameter hints while a call is typed. A
-// snail.toml or library.toml that is saved or changed on disk is reported to it, so it analyzes
-// the open files again with the new settings.
+// methods after a dot, and the names in scope), parameter hints while a call is typed and quick
+// fixes. A snail.toml or library.toml that is saved or changed on disk is reported to it, so it
+// analyzes the open files again with the new settings.
 //
 // Paste: Snail code pasted into a .snail file is re-indented to where it lands (reindent.js), on
 // VS Code versions with the paste edit API. snail.formatOnPaste turns it off.
@@ -374,6 +374,8 @@ function startServer(context) {
         vscode.languages.registerInlayHintsProvider(SnailFiles, { provideInlayHints: hintsOf }),
         vscode.languages.registerCompletionItemProvider(SnailFiles, { provideCompletionItems: completionsAt }, '.'),
         vscode.languages.registerSignatureHelpProvider(SnailFiles, { provideSignatureHelp: signatureAt }, '(', ','),
+        vscode.languages.registerCodeActionsProvider(SnailFiles, { provideCodeActions: codeActionsAt },
+            { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }),
         { dispose: stopServer },
     );
     // Changes to the files that say how a program is built, made in the editor or on disk, go to
@@ -508,13 +510,42 @@ function toRange(r) {
     return new vscode.Range(r.start.line, r.start.character, r.end.line, r.end.character);
 }
 
+// The server's diagnostics as it sent them, by the Problems panel entry made from each, since a code
+// action request sends them back with the fixes they carry.
+const sentDiagnostics = new WeakMap();
+
 function published(params) {
     const list = params.diagnostics.map((p) => {
         const d = new vscode.Diagnostic(toRange(p.range), p.message, Severities[p.severity] ?? vscode.DiagnosticSeverity.Error);
         d.source = p.source;
+        sentDiagnostics.set(d, p);
         return d;
     });
     diagnostics.set(vscode.Uri.parse(params.uri), list);
+}
+
+// Asks the server for the quick fixes of the server's diagnostics in `range`: the fixes errors
+// carry, the use line of an unknown name a library declares, and the library added to libs in
+// snail.toml.
+async function codeActionsAt(d, range, context) {
+    const sent = context.diagnostics.filter((x) => sentDiagnostics.has(x));
+    if (sent.length === 0) return [];
+    flush(d);
+    const r = await request('textDocument/codeAction', {
+        textDocument: { uri: d.uri.toString() },
+        range: { start: range.start, end: range.end },
+        context: { diagnostics: sent.map((x) => sentDiagnostics.get(x)) },
+    });
+    return (r ?? []).map((a) => {
+        const action = new vscode.CodeAction(a.title, vscode.CodeActionKind.QuickFix);
+        action.isPreferred = a.isPreferred;
+        action.diagnostics = sent.filter((x) => (a.diagnostics ?? []).some((y) => y.message === x.message));
+        action.edit = new vscode.WorkspaceEdit();
+        for (const [uri, edits] of Object.entries(a.edit?.changes ?? {})) {
+            for (const e of edits) action.edit.replace(vscode.Uri.parse(uri), toRange(e.range), e.newText);
+        }
+        return action;
+    });
 }
 
 function position(d, p) {
