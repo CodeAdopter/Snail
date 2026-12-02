@@ -9,26 +9,26 @@ use syntax/ast_decls
 use syntax/ast_exprs
 
 extend Parser
-    # Parses the whole file into `sf`: its use lines and declarations. A use line may name several
-    # paths separated by commas, and may appear between declarations.
-    fn parse_source_file(sf: *SourceFile)
+    # Parses the whole file into `source`: its use lines and declarations. A use line may name
+    # several paths separated by commas, and may appear between declarations.
+    fn parse_source_file(source: *SourceFile)
         skip_newlines()
         let mark = stack.mark()
         while not at(Eof)
             if at(Use)
                 next()
                 loop
-                    sf.use_positions.push(here())
-                    sf.uses.push(parse_use_path())
+                    source.use_positions.push(here())
+                    source.uses.push(parse_use_path())
                     if not accept(Comma): break
                 expect(Newline, "end of line")
             else
                 let decl = parse_decl()
-                decl.file = sf
+                decl.file = source
                 stack.push(decl)
             skip_newlines()
-        let (q, n) = stack.pop_to(mark)
-        sf.decls = (q as **Decl)[0..n]
+        let (items, count) = stack.pop_to(mark)
+        source.decls = (items as **Decl)[0..count]
 
     # Parses a use path: a name or a '/'-separated path of names, such as graphics/gpu/device.
     # Keywords are accepted as folder and file names, and `..` names the parent folder, so a test,
@@ -41,19 +41,20 @@ extend Parser
         while accept(Slash)
             path.ch('/')
             path.add(use_segment())
-        let r = path.done()
+        let joined = path.done()
         path.free_all()
-        return r
+        return joined
 
     # Parses one segment of a use path: a name, or `..`. Reports an error for a quoted path.
     fn use_segment() -> str
-        let t = next()
-        if t.kind == DotDot: return ".."
-        if t.kind == String
-            fail_fix(t.pos(file), cat(["write the path without quotes: use ", t.text]), Fix(t.pos(file), (t.text.len + 2) as int, t.text))
-        if t.text.len == 0 or not is_word_start(t.text as []u8, 0) or not is_word(t.text)
-            fail(t.pos(file), cat(["expected a file name in 'use', found ", token_display(t)]))
-        return t.text
+        let token = next()
+        if token.kind == DotDot: return ".."
+        if token.kind == String
+            fail_fix(token.pos(file), cat(["write the path without quotes: use ", token.text]),
+                Fix(token.pos(file), (token.text.len + 2) as int, token.text))
+        if token.text.len == 0 or not is_word_start(token.text as []u8, 0) or not is_word(token.text)
+            fail(token.pos(file), cat(["expected a file name in 'use', found ", token_display(token)]))
+        return token.text
 
     # Parses `@name` and `@name(args)` attributes. With `skip`, line breaks may follow each one, as
     # for attributes on their own lines before a declaration.
@@ -61,11 +62,11 @@ extend Parser
         let mark = stack.mark()
         while at(At)
             next()
-            let a = take(sizeof(Attr)) as *Attr
+            let attr = take(sizeof(Attr)) as *Attr
             let name = next()
             if not is_known_attr(name.text) and not tags_allowed
                 fail(name.pos(file), cat(["unknown attribute '@", name.text, "'; the attributes are ", known_attr_list()]))
-            a.name = name.text
+            attr.name = name.text
             if accept(LParen)
                 let args = stack.mark()
                 if not at(RParen)
@@ -73,19 +74,19 @@ extend Parser
                         stack.push(parse_expr())
                         if not accept(Comma): break
                 expect(RParen, "')'")
-                a.args = exprs(args)
-            stack.push(a)
+                attr.args = exprs(args)
+            stack.push(attr)
             if skip
                 skip_newlines()
-        let (q, n) = stack.pop_to(mark)
-        return (q as **Attr)[0..n]
+        let (items, count) = stack.pop_to(mark)
+        return (items as **Attr)[0..count]
 
     # Parses one top-level declaration. Its position is that of its first token after the
     # attributes.
     fn parse_decl() -> *Decl
         let attrs = parse_attrs(true)
-        for a in attrs
-            if a.name == "unroll": fail(here(), "@unroll goes before a for loop, not a declaration")
+        for attr in attrs
+            if attr.name == "unroll": fail(here(), "@unroll goes before a for loop, not a declaration")
         let pos = here()
         var decl: *Decl = null
         # `private`, which is not a keyword, keeps the declaration to its file.
@@ -93,12 +94,13 @@ extend Parser
         if peek().kind == Ident and peek().text == "private"
             next()
             is_private = true
-            let k = peek().kind
-            let named = k == Fn or k == Struct or k == Enum or k == Packed or k == Type or k == Const or k == Var
-            if not named and not (k == Ident and peek().text == "union")
+            let kind = peek().kind
+            let named = (kind == Fn or kind == Struct or kind == Enum or kind == Packed or kind == Type or
+                kind == Const or kind == Var)
+            if not named and not (kind == Ident and peek().text == "union")
                 fail(here(), "private goes before fn, struct, union, enum, packed, type, const or var")
-        let t = peek()
-        match t.kind
+        let token = peek()
+        match token.kind
             Fn: decl = parse_fn(null, false, false) as *Decl
             Extern: decl = parse_extern()
             Struct: decl = parse_struct() as *Decl
@@ -111,14 +113,15 @@ extend Parser
             Init: decl = parse_init() as *Decl
             else
                 # `union` and `static_assert` are not keywords, so they arrive as identifiers.
-                if t.kind == Ident and t.text == "union"
+                if token.kind == Ident and token.text == "union"
                     decl = parse_union() as *Decl
-                elif t.kind == Ident and t.text == "static_assert"
+                elif token.kind == Ident and token.text == "static_assert"
                     decl = parse_assert() as *Decl
-                elif t.kind == Ident and (t.text == "test" or t.text == "fuzz") and peek_at(1).kind == String
+                elif (token.kind == Ident and (token.text == "test" or token.text == "fuzz") and
+                        peek_at(1).kind == String)
                     decl = parse_test() as *Decl
                 else
-                    fail(here(), cat(["expected a declaration, found ", token_display(t)]))
+                    fail(here(), cat(["expected a declaration, found ", token_display(token)]))
         decl.attrs = join_attrs(decl.attrs, attrs)
         decl.pos = pos
         decl.is_private = is_private
@@ -129,33 +132,33 @@ extend Parser
     fn parse_fn(owner: *TypeDecl, is_static: bool, is_method: bool) -> *FnDecl
         let start = p
         expect(Fn, "'fn'")
-        let f = new_decl(DFn, sizeof(FnDecl)) as *FnDecl
-        f.pos = here()
-        f.owner = owner
-        f.is_static = is_static
-        f.is_method = is_method
+        let fn_decl = new_decl(DFn, sizeof(FnDecl)) as *FnDecl
+        fn_decl.pos = here()
+        fn_decl.owner = owner
+        fn_decl.is_static = is_static
+        fn_decl.is_method = is_method
         if is_operator_token(peek().kind)
             if owner != null
                 fail(here(), "an operator is a free function that takes both sides: fn +(a: Vec3, b: Vec3) -> Vec3")
-            f.name = next().text
-            f.is_operator = true
-            parse_params(f)
-            f.body = parse_block()
-            return f
+            fn_decl.name = next().text
+            fn_decl.is_operator = true
+            parse_params(fn_decl)
+            fn_decl.body = parse_block()
+            return fn_decl
         # A method name may be a keyword, as a field name may: `arena.init`.
-        f.name = is_method ? expect_name("method name") : expect_ident("function name")
+        fn_decl.name = is_method ? expect_name("method name") : expect_ident("function name")
         if accept(LBracket)
             # A bare name is a type parameter, and `name: T` is a compile-time value. Type
             # parameters come first, so explicit arguments give the types before the values.
             let types = stack.mark()
             while at(Ident) and (peek_at(1).kind == Comma or peek_at(1).kind == RBracket)
-                let tp = take(sizeof(Param)) as *Param
-                tp.pos = here()
-                tp.name = next().text
-                stack.push(tp)
+                let tparam = take(sizeof(Param)) as *Param
+                tparam.pos = here()
+                tparam.name = next().text
+                stack.push(tparam)
                 if not accept(Comma): break
-            let (tq, tn) = stack.pop_to(types)
-            f.tparams = (tq as **Param)[0..tn]
+            let (tparam_items, tparam_count) = stack.pop_to(types)
+            fn_decl.tparams = (tparam_items as **Param)[0..tparam_count]
             if not at(RBracket)
                 let mark = stack.mark()
                 loop
@@ -163,19 +166,19 @@ extend Parser
                         fail(here(), "type parameters come before compile-time values: fn name[T, n: int]")
                     stack.push(parse_param(false))
                     if not accept(Comma): break
-                let (q, n) = stack.pop_to(mark)
-                f.cparams = (q as **Param)[0..n]
+                let (items, count) = stack.pop_to(mark)
+                fn_decl.cparams = (items as **Param)[0..count]
             expect(RBracket, "']'")
-        parse_params(f)
-        f.body = parse_block()
-        f.is_inline = is_seq_type(f.ret) or extending_seq
-        for pa in f.params
-            if is_seq_type(pa.type)
-                f.is_inline = true
+        parse_params(fn_decl)
+        fn_decl.body = parse_block()
+        fn_decl.is_inline = is_seq_type(fn_decl.ret) or extending_seq
+        for param in fn_decl.params
+            if is_seq_type(param.type)
+                fn_decl.is_inline = true
         let in_generic = owner != null and owner.kind == DStruct and (owner as *StructDecl).tparams.len > 0
-        if (f.tparams.len > 0 or in_generic or f.is_inline or extending_items) and not reparsing
-            f.tokens = saved_tokens(start, p)
-        return f
+        if (fn_decl.tparams.len > 0 or in_generic or fn_decl.is_inline or extending_items) and not reparsing
+            fn_decl.tokens = saved_tokens(start, p)
+        return fn_decl
 
     # Returns true if `te` is written `seq[T]`.
     fn is_seq_type(te: *TypeExpr) -> bool
@@ -184,16 +187,16 @@ extend Parser
     # Returns the tokens from `start` up to `end`, followed by an `Eof`, copied out of the file's
     # token buffer, which the next file reuses.
     fn saved_tokens(start: i64, end: i64) -> []Token
-        let n = end - start
-        let q = take((n + 1) * sizeof(Token)) as *Token
-        copy(q, &tokens[start], n)
-        q[n] = tokens[end - 1]
-        q[n].kind = Eof
-        q[n].text = ""
-        return q[0..n + 1]
+        let count = end - start
+        let copied = take((count + 1) * sizeof(Token)) as *Token
+        copy(copied, &tokens[start], count)
+        copied[count] = tokens[end - 1]
+        copied[count].kind = Eof
+        copied[count].text = ""
+        return copied[0..count + 1]
 
-    # Parses the parameter list of `f` and its result type, if any.
-    fn parse_params(f: *FnDecl)
+    # Parses the parameter list of `fn_decl` and its result type, if any.
+    fn parse_params(fn_decl: *FnDecl)
         expect(LParen, "'('")
         let mark = stack.mark()
         if not at(RParen)
@@ -201,10 +204,10 @@ extend Parser
                 stack.push(parse_param(true))
                 if not accept(Comma): break
         expect(RParen, "')'")
-        let (q, n) = stack.pop_to(mark)
-        f.params = (q as **Param)[0..n]
+        let (items, count) = stack.pop_to(mark)
+        fn_decl.params = (items as **Param)[0..count]
         if accept(Arrow)
-            f.ret = parse_type()
+            fn_decl.ret = parse_type()
 
     # Parses a declaration of a C entity defined elsewhere: a header to include, or a type,
     # constant or function it provides.
@@ -221,43 +224,43 @@ extend Parser
         if accept(Type)
             let name = expect_ident("type name")
             if accept(Assign)
-                let d = new_decl(DDistinct, sizeof(DistinctDecl)) as *DistinctDecl
-                d.name = name
-                d.base = parse_type()
-                d.is_extern = true
+                let distinct_decl = new_decl(DDistinct, sizeof(DistinctDecl)) as *DistinctDecl
+                distinct_decl.name = name
+                distinct_decl.base = parse_type()
+                distinct_decl.is_extern = true
                 expect(Newline, "end of line")
-                return d as *Decl
+                return distinct_decl as *Decl
             expect(Newline,
                 "'=' and the integer type, or the end of the line for a type only used through pointers")
-            let s = new_decl(DStruct, sizeof(StructDecl)) as *StructDecl
-            s.name = name
-            s.is_extern = true
-            s.is_opaque = true
-            return s as *Decl
+            let struct_decl = new_decl(DStruct, sizeof(StructDecl)) as *StructDecl
+            struct_decl.name = name
+            struct_decl.is_extern = true
+            struct_decl.is_opaque = true
+            return struct_decl as *Decl
         if accept(Struct)
-            let s = parse_struct_rest()
-            s.is_extern = true
-            return s as *Decl
+            let struct_decl = parse_struct_rest()
+            struct_decl.is_extern = true
+            return struct_decl as *Decl
         if at(Ident) and peek().text == "union"
             next()
-            let u = parse_struct_rest()
-            u.is_extern = true
-            u.is_union = true
-            return u as *Decl
+            let union_decl = parse_struct_rest()
+            union_decl.is_extern = true
+            union_decl.is_union = true
+            return union_decl as *Decl
         if at(Enum)
-            let e = parse_enum()
-            e.is_extern = true
-            return e as *Decl
+            let enum_decl = parse_enum()
+            enum_decl.is_extern = true
+            return enum_decl as *Decl
         if accept(Const)
-            let c = new_decl(DConst, sizeof(ConstDecl)) as *ConstDecl
-            c.name = expect_ident("constant name")
-            c.is_extern = true
+            let const_decl = new_decl(DConst, sizeof(ConstDecl)) as *ConstDecl
+            const_decl.name = expect_ident("constant name")
+            const_decl.is_extern = true
             expect(Colon, "':' and the constant's type")
-            c.type = parse_type()
+            const_decl.type = parse_type()
             if accept(Assign)
-                c.value = parse_expr()
+                const_decl.value = parse_expr()
             expect(Newline, "end of line")
-            return c as *Decl
+            return const_decl as *Decl
 
         # `extern "c_name" fn name(...)`: the string gives the C name if it differs.
         var cname = ""
@@ -266,14 +269,14 @@ extend Parser
             cname = next().text
             has_cname = true
         expect(Fn, "'fn', 'type', 'struct', 'union', 'enum', 'const' or 'include'")
-        let f = new_decl(DFn, sizeof(FnDecl)) as *FnDecl
-        f.pos = here()
-        f.is_extern = true
-        f.name = expect_ident("function name")
-        f.extern_name = has_cname ? cname : f.name
-        parse_params(f)
+        let fn_decl = new_decl(DFn, sizeof(FnDecl)) as *FnDecl
+        fn_decl.pos = here()
+        fn_decl.is_extern = true
+        fn_decl.name = expect_ident("function name")
+        fn_decl.extern_name = has_cname ? cname : fn_decl.name
+        parse_params(fn_decl)
         expect(Newline, "end of line")
-        return f as *Decl
+        return fn_decl as *Decl
 
     # Takes a name, which may be a keyword, and returns its text. Reports an error naming `what` if
     # the next token is not one.
@@ -309,9 +312,10 @@ extend Parser
             let attrs = parse_attrs(true)
             tags_allowed = false
             if at(Fn) or at(Static)
-                for a in attrs
-                    if not is_known_attr(a.name)
-                        fail(here(), cat(["unknown attribute '@", a.name, "' on a method; the attributes are ", known_attr_list()]))
+                for attr in attrs
+                    if not is_known_attr(attr.name)
+                        fail(here(), cat(["unknown attribute '@", attr.name, "' on a method; the attributes are ",
+                            known_attr_list()]))
             if at(Ident) and peek().text == "private" and (peek_at(1).kind == Fn or peek_at(1).kind == Static)
                 fail(here(), "private keeps a top-level declaration to its file; a method is reached through its type, so the type is what may be private")
             if at(Fn) or at(Static)
@@ -392,11 +396,11 @@ extend Parser
         var methods: [..]*FnDecl
         parse_type_body(owner, body, &members, &methods)
         owner.methods = (arena_copy(&methods as *[..]*void) as **FnDecl)[0..methods.len]
-        let r = arena_copy(&members)
-        let n = members.len
+        let items = arena_copy(&members)
+        let count = members.len
         members.free()
         methods.free()
-        return r, n
+        return items, count
 
     # Parses a struct declaration.
     fn parse_struct() -> *StructDecl
@@ -407,175 +411,175 @@ extend Parser
     # field and holds one field at a time.
     fn parse_union() -> *StructDecl
         next()
-        let u = parse_struct_rest()
-        u.is_union = true
-        return u
+        let union_decl = parse_struct_rest()
+        union_decl.is_union = true
+        return union_decl
 
     # Parses a struct or union after its keyword: the name, any type parameters, and the body.
     fn parse_struct_rest() -> *StructDecl
-        let d = new_decl(DStruct, sizeof(StructDecl)) as *StructDecl
-        d.name = expect_ident("struct name")
+        let struct_decl = new_decl(DStruct, sizeof(StructDecl)) as *StructDecl
+        struct_decl.name = expect_ident("struct name")
         if accept(LBracket)
             let mark = stack.mark()
             loop
-                let tp = take(sizeof(Param)) as *Param
-                tp.pos = here()
-                tp.name = expect_ident("type parameter")
-                stack.push(tp)
+                let tparam = take(sizeof(Param)) as *Param
+                tparam.pos = here()
+                tparam.name = expect_ident("type parameter")
+                stack.push(tparam)
                 if not accept(Comma): break
             expect(RBracket, "']'")
-            let (tq, tn) = stack.pop_to(mark)
-            d.tparams = (tq as **Param)[0..tn]
-        let (q, n) = type_body(d as *TypeDecl, BodyStruct)
-        d.fields = (q as **FieldDecl)[0..n]
-        return d
+            let (tparam_items, tparam_count) = stack.pop_to(mark)
+            struct_decl.tparams = (tparam_items as **Param)[0..tparam_count]
+        let (items, count) = type_body(struct_decl as *TypeDecl, BodyStruct)
+        struct_decl.fields = (items as **FieldDecl)[0..count]
+        return struct_decl
 
     # Parses an enum declaration, with its base type after ':' if one is written.
     fn parse_enum() -> *EnumDecl
         expect(Enum, "'enum'")
-        let d = new_decl(DEnum, sizeof(EnumDecl)) as *EnumDecl
-        d.name = expect_ident("enum name")
+        let enum_decl = new_decl(DEnum, sizeof(EnumDecl)) as *EnumDecl
+        enum_decl.name = expect_ident("enum name")
         if accept(Colon)
-            d.base = parse_type()
-        let (q, n) = type_body(d as *TypeDecl, BodyEnum)
-        d.members = (q as **EnumMemberDecl)[0..n]
-        return d
+            enum_decl.base = parse_type()
+        let (items, count) = type_body(enum_decl as *TypeDecl, BodyEnum)
+        enum_decl.members = (items as **EnumMemberDecl)[0..count]
+        return enum_decl
 
     # Parses a packed type declaration: `packed Name: Base` and its fields.
     fn parse_packed() -> *PackedDecl
         expect(Packed, "'packed'")
-        let d = new_decl(DPacked, sizeof(PackedDecl)) as *PackedDecl
-        d.name = expect_ident("packed type name")
+        let packed_decl = new_decl(DPacked, sizeof(PackedDecl)) as *PackedDecl
+        packed_decl.name = expect_ident("packed type name")
         expect(Colon, "':' and the integer type it packs into")
-        d.base = parse_type()
-        let (q, n) = type_body(d as *TypeDecl, BodyPacked)
-        d.fields = (q as **FieldDecl)[0..n]
-        return d
+        packed_decl.base = parse_type()
+        let (items, count) = type_body(packed_decl as *TypeDecl, BodyPacked)
+        packed_decl.fields = (items as **FieldDecl)[0..count]
+        return packed_decl
 
     # Parses `type Name = Base`: a distinct type over Base, whose body may hold only methods.
     fn parse_distinct() -> *DistinctDecl
         expect(Type, "'type'")
-        let d = new_decl(DDistinct, sizeof(DistinctDecl)) as *DistinctDecl
-        d.name = expect_ident("type name")
+        let distinct_decl = new_decl(DDistinct, sizeof(DistinctDecl)) as *DistinctDecl
+        distinct_decl.name = expect_ident("type name")
         expect(Assign, "'='")
-        d.base = parse_type()
-        type_body(d as *TypeDecl, BodyDistinct)
-        return d
+        distinct_decl.base = parse_type()
+        type_body(distinct_decl as *TypeDecl, BodyDistinct)
+        return distinct_decl
 
     # Parses an `extend` block and its methods.
     fn parse_extend() -> *ExtendDecl
         expect(Extend, "'extend'")
-        let d = new_decl(DExtend, sizeof(ExtendDecl)) as *ExtendDecl
+        let extend_decl = new_decl(DExtend, sizeof(ExtendDecl)) as *ExtendDecl
         # `extend []T` adds methods to every array, slice and list, which name the items' type T.
         if at(LBracket) and peek_at(1).kind == RBracket
             next()
             next()
-            d.name = "[]"
-            let tp = take(sizeof(Param)) as *Param
-            tp.pos = here()
-            tp.name = expect_ident("the items' type parameter, as in extend []T")
+            extend_decl.name = "[]"
+            let tparam = take(sizeof(Param)) as *Param
+            tparam.pos = here()
+            tparam.name = expect_ident("the items' type parameter, as in extend []T")
             let one = take(sizeof(*Param)) as **Param
-            one[0] = tp
-            d.tparams = one[0..1]
+            one[0] = tparam
+            extend_decl.tparams = one[0..1]
             var members: [..]*void
             var methods: [..]*FnDecl
             let outer = extending_items
             extending_items = true
             parse_type_body(null, BodyExtend, &members, &methods)
             extending_items = outer
-            d.methods = (arena_copy(&methods as *[..]*void) as **FnDecl)[0..methods.len]
+            extend_decl.methods = (arena_copy(&methods as *[..]*void) as **FnDecl)[0..methods.len]
             members.free()
             methods.free()
-            return d
-        d.name = expect_ident("the name of the type to extend")
+            return extend_decl
+        extend_decl.name = expect_ident("the name of the type to extend")
         # `extend seq[T]` adds methods to every sequence, which name the items' type T.
         if accept(LBracket)
             let mark = stack.mark()
             loop
-                let tp = take(sizeof(Param)) as *Param
-                tp.pos = here()
-                tp.name = expect_ident("type parameter")
-                stack.push(tp)
+                let tparam = take(sizeof(Param)) as *Param
+                tparam.pos = here()
+                tparam.name = expect_ident("type parameter")
+                stack.push(tparam)
                 if not accept(Comma): break
             expect(RBracket, "']'")
-            let (tq, tn) = stack.pop_to(mark)
-            d.tparams = (tq as **Param)[0..tn]
+            let (tparam_items, tparam_count) = stack.pop_to(mark)
+            extend_decl.tparams = (tparam_items as **Param)[0..tparam_count]
         var members: [..]*void
         var methods: [..]*FnDecl
         let outer = extending_seq
-        extending_seq = d.name == "seq"
+        extending_seq = extend_decl.name == "seq"
         parse_type_body(null, BodyExtend, &members, &methods)
         extending_seq = outer
-        d.methods = (arena_copy(&methods as *[..]*void) as **FnDecl)[0..methods.len]
+        extend_decl.methods = (arena_copy(&methods as *[..]*void) as **FnDecl)[0..methods.len]
         members.free()
         methods.free()
-        return d
+        return extend_decl
 
     # Parses a top-level `const`.
     fn parse_const_decl() -> *ConstDecl
         expect(Const, "'const'")
-        let d = new_decl(DConst, sizeof(ConstDecl)) as *ConstDecl
-        d.name = expect_ident("constant name")
+        let const_decl = new_decl(DConst, sizeof(ConstDecl)) as *ConstDecl
+        const_decl.name = expect_ident("constant name")
         if accept(Colon)
-            d.type = parse_type()
+            const_decl.type = parse_type()
         expect(Assign, "'='")
-        d.value = parse_expr()
+        const_decl.value = parse_expr()
         expect(Newline, "end of line")
-        return d
+        return const_decl
 
     # Parses a top-level `var`, with attributes allowed after it.
     fn parse_global() -> *GlobalDecl
         expect(Var, "'var'")
-        let d = new_decl(DGlobal, sizeof(GlobalDecl)) as *GlobalDecl
-        d.name = expect_local_name("variable name")
+        let global_decl = new_decl(DGlobal, sizeof(GlobalDecl)) as *GlobalDecl
+        global_decl.name = expect_local_name("variable name")
         if accept(Colon)
-            d.type = parse_type()
+            global_decl.type = parse_type()
         if accept(Assign)
-            d.init = parse_expr()
-        d.attrs = join_attrs(d.attrs, parse_attrs(false))
+            global_decl.init = parse_expr()
+        global_decl.attrs = join_attrs(global_decl.attrs, parse_attrs(false))
         if not at(Eof)
             expect(Newline, "end of line")
-        return d
+        return global_decl
 
     # Parses a top-level `static_assert(...)`: the call, which the checker checks as it checks one
     # inside a function body.
     fn parse_assert() -> *AssertDecl
-        let d = new_decl(DAssert, sizeof(AssertDecl)) as *AssertDecl
-        d.name = "static_assert"
-        d.call = parse_expr()
-        if d.call.kind != ECall
-            fail(d.call.pos, "write static_assert(condition) or static_assert(condition, \"message\")")
+        let assert_decl = new_decl(DAssert, sizeof(AssertDecl)) as *AssertDecl
+        assert_decl.name = "static_assert"
+        assert_decl.call = parse_expr()
+        if assert_decl.call.kind != ECall
+            fail(assert_decl.call.pos, "write static_assert(condition) or static_assert(condition, \"message\")")
         if not at(Eof)
             expect(Newline, "end of line")
-        return d
+        return assert_decl
 
     # Parses an `init` block.
     fn parse_init() -> *InitDecl
         expect(Init, "'init'")
-        let d = new_decl(DInit, sizeof(InitDecl)) as *InitDecl
-        d.name = "init"
-        d.body = parse_block()
-        return d
+        let init_decl = new_decl(DInit, sizeof(InitDecl)) as *InitDecl
+        init_decl.name = "init"
+        init_decl.body = parse_block()
+        return init_decl
 
     # Parses a test or fuzz block. `test` and `fuzz` are not keywords: only a top-level `test` or
     # `fuzz` followed by a string starts such a block, so functions and variables may still have
     # those names.
     fn parse_test() -> *InitDecl
         let word = next().text
-        let d = new_decl(DTest, sizeof(InitDecl)) as *InitDecl
-        d.name = word
-        d.is_fuzz = word == "fuzz"
+        let test_decl = new_decl(DTest, sizeof(InitDecl)) as *InitDecl
+        test_decl.name = word
+        test_decl.is_fuzz = word == "fuzz"
         let title = parse_string_literal(next()) as *StrLit
         if title.is_interpolated()
             fail(title.pos, "a test's title is plain text; write {{{{ for a brace")
         var t: Text
         for part in title.parts
             t.add(part.text)
-        d.title = t.done()
+        test_decl.title = t.done()
         t.free_all()
-        if d.title.len == 0: fail(title.pos, "give the test a title that says what it checks")
-        d.body = parse_block()
-        return d
+        if test_decl.title.len == 0: fail(title.pos, "give the test a title that says what it checks")
+        test_decl.body = parse_block()
+        return test_decl
 
 # Every attribute the compiler reads (docs/language.md, Attributes). Any other name is an error, so
 # a misspelled attribute does not go unnoticed.
@@ -584,17 +588,17 @@ const KnownAttrs = ["align", "bits", "cold", "display", "flatten", "hlsl", "hot"
 
 # Returns true if `name` is an attribute that the compiler reads.
 fn is_known_attr(name: str) -> bool
-    for n in KnownAttrs
-        if n == name: return true
+    for known in KnownAttrs
+        if known == name: return true
     return false
 
 # Returns the names of the attributes that the compiler reads, separated by ", ".
 fn known_attr_list() -> str
-    var b: Text
-    for i, n in KnownAttrs
+    var out: Text
+    for i, name in KnownAttrs
         if i > 0
-            b.add(", ")
-        b.add(n)
-    let r = b.done()
-    b.free_all()
-    return r
+            out.add(", ")
+        out.add(name)
+    let result = out.done()
+    out.free_all()
+    return result
