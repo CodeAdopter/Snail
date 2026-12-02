@@ -79,7 +79,8 @@ async function updateContext() {
     await vscode.commands.executeCommand('setContext', 'snail.hasProject', found.length > 0);
 }
 
-// The folder at or above dir holding a snail.toml, as snailc looks for it.
+// Returns the folder at or above `dir` that holds a snail.toml, as snailc looks for it, or
+// undefined if there is none.
 function projectAbove(dir) {
     for (;;) {
         if (fs.existsSync(path.join(dir, 'snail.toml'))) return dir;
@@ -89,7 +90,8 @@ function projectAbove(dir) {
     }
 }
 
-// What to run: { dir, file? }. snailc runs in dir; file is a lone .snail file to run by itself.
+// Returns what to run, as `{ dir, file? }`. snailc runs in `dir`, and `file` is a lone .snail file
+// to run by itself.
 async function chooseTarget(uri) {
     // The title bar passes the tab's file; the command palette passes nothing.
     if (!(uri instanceof vscode.Uri)) uri = vscode.window.activeTextEditor?.document.uri;
@@ -185,7 +187,8 @@ async function stopRuns(key) {
 
 // ---- Check on save -------------------------------------------------------------------------------
 
-// The language server's diagnostics take the place of check on save while it runs.
+// Returns true if check on save is in use: it is turned on and the language server is not running,
+// since the server's diagnostics take its place.
 function checkOnSave() {
     return !server.running && vscode.workspace.getConfiguration('snail').get('checkOnSave', true);
 }
@@ -194,8 +197,8 @@ function isSnailDocument(d) {
     return d.uri.scheme === 'file' && (d.languageId === 'snail' || /\.snail$|(^|[\\/])snail\.toml$/i.test(d.fileName));
 }
 
-// What snailc check covers for a file: its project, or the file by itself when no snail.toml is
-// above it.
+// Returns what `snailc check` covers for a file: its project, or the file by itself if no
+// snail.toml is above it.
 function checkTarget(uri) {
     const dir = projectAbove(path.dirname(uri.fsPath));
     if (dir) return { dir };
@@ -275,8 +278,8 @@ function publish(key, dir, output) {
     reported.set(key, uris);
 }
 
-// The range of the name or number that starts at the column, as the carets under an error cover
-// it; one character otherwise. snailc counts columns in UTF-16 units, as VS Code does.
+// Returns the range of the name or number that starts at the column, as the carets under an error
+// cover it, or one character otherwise. snailc counts columns in UTF-16 units, as VS Code does.
 function wordRange(file, line, column) {
     let text = vscode.workspace.textDocuments.find((d) => d.uri.fsPath.toLowerCase() === file.toLowerCase())?.getText();
     if (text === undefined) {
@@ -361,7 +364,7 @@ function startServer(context) {
     );
 }
 
-// A server that exits unexpectedly is restarted, up to three times; after that, check on save takes
+// Restarts a server that exits unexpectedly, up to three times. After that, check on save takes
 // over.
 function serverStopped(context, child) {
     if (server.process !== child) return;
@@ -434,7 +437,7 @@ function opened(d) {
     });
 }
 
-// Typing sends the document's text once it has paused for 300 ms, so the server analyzes once per
+// Sends the document's text once typing has paused for 300 ms, so the server analyzes once per
 // pause rather than once per keystroke.
 function changed(d) {
     const key = d.uri.toString();
@@ -481,10 +484,11 @@ async function hoverAt(d, p) {
     return new vscode.Hover(new vscode.MarkdownString(r.contents.value), r.range ? toRange(r.range) : undefined);
 }
 
-// LSP numbers completion kinds from 1, VS Code from 0. A function or method that takes arguments is
-// inserted with a placeholder for each, named as its parameter, which Tab moves between, and the
-// parameter hints are shown; one that takes none is inserted by name, as Snail reads a method
-// without arguments like a field. Nothing is added when a '(' already follows the name.
+// Asks the server for the completions at `p` and converts them for VS Code. LSP numbers completion
+// kinds from 1, and VS Code from 0. A function or method that takes arguments is inserted with a
+// placeholder for each, named as its parameter, which Tab moves between, and the parameter hints
+// are shown. One that takes none is inserted by name, as Snail reads a method without arguments
+// like a field. Nothing is added when a '(' already follows the name.
 async function completionsAt(d, p) {
     flush(d);
     const r = await request('textDocument/completion', position(d, p));
@@ -507,9 +511,9 @@ async function completionsAt(d, p) {
     });
 }
 
-// The parameter names of a signature such as "fn Window.square(center: Vec2, size: f32)": the
-// parameter list is the first '(' outside the compile-time parameters' brackets, to its match. A
-// parameter's own type may hold parentheses and arrows, as extern fn(u64) -> *void does.
+// Returns the parameter names of a signature such as "fn Window.square(center: Vec2, size: f32)".
+// The parameter list is the first '(' outside the compile-time parameters' brackets, to its match.
+// A parameter's own type may hold parentheses and arrows, as extern fn(u64) -> *void does.
 function parameterNames(signature) {
     if (!signature) return [];
     let open = -1;
@@ -583,8 +587,8 @@ async function highlightsAt(d, p) {
     return (r ?? []).map((h) => new vscode.DocumentHighlight(toRange(h.range)));
 }
 
-// The server searches every file of the open documents' programs, so each document's unsent
-// change goes first.
+// Asks the server for the symbols named like `query`. The server searches every file of the open
+// documents' programs, so each document's unsent change goes first.
 async function workspaceSymbols(query) {
     for (const d of vscode.workspace.textDocuments) {
         if (isServerDocument(d)) flush(d);
@@ -634,11 +638,11 @@ function onPath(exe) {
     return (process.env.PATH || '').split(path.delimiter).some((d) => d && fs.existsSync(path.join(d, exe)));
 }
 
-// The snailc to run: a path, or 'snailc' to take it from PATH. A setting other than the default is
-// resolved as snailc itself, the folder holding it, or a release folder with bin/snailc in it.
-// The default takes the snailc on PATH, else the one `snailc setup` installed this extension with
-// (snailc-path.txt beside it), which works before a PATH it changed reaches VS Code, else the one
-// tools/install puts in its default location.
+// Returns the snailc to run: a path, or 'snailc' to take it from PATH. A setting other than the
+// default is resolved as snailc itself, the folder holding it, or a release folder with bin/snailc
+// in it. The default takes the snailc on PATH, else the one `snailc setup` installed this extension
+// with (snailc-path.txt beside it), which works before a PATH it changed reaches VS Code, else the
+// one tools/install puts in its default location.
 function compilerPath() {
     const setting = (vscode.workspace.getConfiguration('snail').get('compilerPath') || '').trim();
     const exe = exeName();
