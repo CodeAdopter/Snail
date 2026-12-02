@@ -59,12 +59,12 @@ struct Scene3D
     # starting over after a hot reset sends nothing again.
     fn mesh(m: *Mesh) -> int
         let key = mesh_key(m)
-        for i, k in mesh_keys
-            if k == key: return mesh_numbers[i]
-        var g = alloc[GpuMesh](1)
-        g[0] = gpu.upload_mesh(m)
-        meshes.push(g)
-        let number = renderer.add_mesh(g)
+        for i, stored_key in mesh_keys
+            if stored_key == key: return mesh_numbers[i]
+        var gpu_mesh = alloc[GpuMesh](1)
+        gpu_mesh[0] = gpu.upload_mesh(m)
+        meshes.push(gpu_mesh)
+        let number = renderer.add_mesh(gpu_mesh)
         mesh_keys.push(key)
         mesh_numbers.push(number)
         return number
@@ -72,36 +72,36 @@ struct Scene3D
     # Makes a box `size.x` wide, `size.y` high and `size.z` deep, centered on the origin, and
     # returns its mesh number.
     fn box(size: Vec3) -> int
-        var m: Mesh
-        m.init(24, 36)
-        defer m.free_all()
-        add_box(&m, size)
-        return mesh(&m)
+        var built: Mesh
+        built.init(24, 36)
+        defer built.free_all()
+        add_box(&built, size)
+        return mesh(&built)
 
     # Makes a sphere of `radius` around the origin and returns its mesh number.
     fn sphere(radius: f32) -> int
-        var m: Mesh
-        m.init(561, 3072)
-        defer m.free_all()
-        add_sphere(&m, radius, 32, 16)
-        return mesh(&m)
+        var built: Mesh
+        built.init(561, 3072)
+        defer built.free_all()
+        add_sphere(&built, radius, 32, 16)
+        return mesh(&built)
 
     # Makes a flat ground facing up, `width` along x and `depth` along z, and returns its mesh
     # number.
     fn plane(width: f32, depth: f32) -> int
-        var m: Mesh
-        m.init(4, 6)
-        defer m.free_all()
-        add_plane(&m, width, depth, 1, 1)
-        return mesh(&m)
+        var built: Mesh
+        built.init(4, 6)
+        defer built.free_all()
+        add_plane(&built, width, depth, 1, 1)
+        return mesh(&built)
 
     # Makes a cylinder with its axis up, centered on the origin, and returns its mesh number.
     fn cylinder(radius: f32, height: f32) -> int
-        var m: Mesh
-        m.init(132, 384)
-        defer m.free_all()
-        add_cylinder(&m, radius, height, 32, true)
-        return mesh(&m)
+        var built: Mesh
+        built.init(132, 384)
+        defer built.free_all()
+        add_cylinder(&built, radius, height, 32, true)
+        return mesh(&built)
 
     # Draws `mesh` this frame, placed by `model` and tinted `color`.
     fn draw(mesh: int, model: Mat4, color: Color)
@@ -121,25 +121,26 @@ struct Scene3D
     fn fit_picture()
         var area: SDL_FRect
         SDL_GetRenderLogicalPresentationRect(win.renderer, &area)
-        let w = max(1, area.w as int)
-        let h = max(1, area.h as int)
-        if picture != null and w == picture_width and h == picture_height: return
+        let pixels_wide = max(1, area.w as int)
+        let pixels_high = max(1, area.h as int)
+        if picture != null and pixels_wide == picture_width and pixels_high == picture_height: return
         if picture != null: SDL_DestroyTexture(picture)
-        picture = SDL_CreateTexture(win.renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, w, h)
+        picture = SDL_CreateTexture(win.renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, pixels_wide,
+            pixels_high)
         if picture == null: panic("cannot make the 3D picture: {str(SDL_GetError())}")
         let texture = SDL_GetPointerProperty(SDL_GetTextureProperties(picture), SDL_PROP_TEXTURE_GPU_TEXTURE_POINTER, null)
-        gpu.set_target(texture as *SDL_GPUTexture, w, h)
-        picture_width = w
-        picture_height = h
+        gpu.set_target(texture as *SDL_GPUTexture, pixels_wide, pixels_high)
+        picture_width = pixels_wide
+        picture_height = pixels_high
 
     # Lets go of the scene's meshes, pipelines and picture; the window and its device stay.
     fn close()
-        kept_scenes.retain(|k| k != self)
+        kept_scenes.retain(|scene| scene != self)
         gpu.wait()
         renderer.release()
-        for g in meshes
-            gpu.release_mesh(g)
-            free(g)
+        for gpu_mesh in meshes
+            gpu.release_mesh(gpu_mesh)
+            free(gpu_mesh)
         meshes.free()
         mesh_keys.free()
         mesh_numbers.free()
@@ -148,15 +149,15 @@ struct Scene3D
         gpu.close()
 
 # Returns a hash of a mesh's vertex and index bytes, by FNV-1a.
-private fn mesh_key(m: *Mesh) -> u64
-    var h: u64 = 14695981039346656037
-    let vertex_bytes = m.vertices as *u8
-    for i in 0..m.vertex_count as i64 * sizeof(Vertex)
-        h = (h ^ vertex_bytes[i] as u64) * 1099511628211
-    let index_bytes = m.indices as *u8
-    for i in 0..m.index_count as i64 * 4
-        h = (h ^ index_bytes[i] as u64) * 1099511628211
-    return h ^ (m.vertex_count as u64 << 32 | m.index_count as u64)
+private fn mesh_key(mesh: *Mesh) -> u64
+    var hash: u64 = 14695981039346656037
+    let vertex_bytes = mesh.vertices as *u8
+    for i in 0..mesh.vertex_count as i64 * sizeof(Vertex)
+        hash = (hash ^ vertex_bytes[i] as u64) * 1099511628211
+    let index_bytes = mesh.indices as *u8
+    for i in 0..mesh.index_count as i64 * 4
+        hash = (hash ^ index_bytes[i] as u64) * 1099511628211
+    return hash ^ (mesh.vertex_count as u64 << 32 | mesh.index_count as u64)
 
 # The scenes made in this window, which a running hot build's reset leaves as they are
 # (docs/hot.md), and how many of them the current run of `window()` was handed.
@@ -186,15 +187,15 @@ extend Window
             kept.renderer.line_count = 0
             kept.renderer.overlay.clear()
             return kept
-        var s = new Scene3D
-        s.win = self
-        s.gpu.open_shared(device, sdl, ScenePictureFormat)
-        s.camera.init()
-        s.fit_picture()
-        s.renderer.init(&s.gpu)
-        kept_scenes.push(s)
+        var scene = new Scene3D
+        scene.win = self
+        scene.gpu.open_shared(device, sdl, ScenePictureFormat)
+        scene.camera.init()
+        scene.fit_picture()
+        scene.renderer.init(&scene.gpu)
+        kept_scenes.push(scene)
         scenes_given += 1
-        return s
+        return scene
 
     # Moves the 2D drawing onto a GPU device lib/engine can draw with too, taking the images'
     # pixels along.
