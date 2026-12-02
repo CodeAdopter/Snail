@@ -49,12 +49,12 @@ struct WebRequest
     # them.
     fn header_joined(name: str, out: *[..]u8) -> str
         out.clear()
-        var n = 0
+        var count = 0
         for i in 0..header_count
             if not web_same(headers[i].name, name): continue
-            if n > 0: out.push(',')
+            if count > 0: out.push(',')
             web_add(out, headers[i].value)
-            n += 1
+            count += 1
         return web_text(out)
 
     # Writes the decoded value of the query parameter `name` to `out`. Returns false if it is
@@ -87,24 +87,24 @@ struct WebResponse
 
     # Returns the total length of the parts.
     fn parts_len() -> i64
-        var n: i64 = 0
-        for p in parts[0..parts.len]: n += p.len
-        return n
+        var total: i64 = 0
+        for part in parts[0..parts.len]: total += part.len
+        return total
 
     # Keeps only `count` bytes of the parts, from `first`, for a byte range.
     fn keep_parts(first: i64, count: i64)
         var kept: [..]WebPart
         var at: i64 = 0
         var left = count
-        for p in parts[0..parts.len]
-            if left > 0 and at + p.len > first
+        for part in parts[0..parts.len]
+            if left > 0 and at + part.len > first
                 let skip = max(first - at, 0)
-                let n = min(p.len - skip, left)
-                kept.push(WebPart(file: p.file, at: p.at + skip, len: n))
-                left -= n
-            at += p.len
+                let taken = min(part.len - skip, left)
+                kept.push(WebPart(file: part.file, at: part.at + skip, len: taken))
+                left -= taken
+            at += part.len
         parts.clear()
-        for p in kept[0..kept.len]: parts.push(p)
+        for part in kept[0..kept.len]: parts.push(part)
         kept.free()
 
     # Returns true if parts are sent after the head: not for HEAD, nor for a status without a body.
@@ -216,16 +216,16 @@ struct WebParse
     close: bool
     error: int
 
-# Returns true if `c` is a token character (RFC 9110), as methods and header names use.
-fn web_tchar(c: u8) -> bool
-    if c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c >= '0' and c <= '9': return true
-    return c == '!' or c == '#' or c == '$' or c == '%' or c == '&' or c == '\'' or c == '*' or c == '+' or c == '-' or c == '.' or c == '^' or c == '_' or c == '`' or c == '|' or c == '~'
+# Returns true if `byte` is a token character (RFC 9110), as methods and header names use.
+fn web_tchar(byte: u8) -> bool
+    if byte >= 'a' and byte <= 'z' or byte >= 'A' and byte <= 'Z' or byte >= '0' and byte <= '9': return true
+    return byte in "!#$%&'*+-.^_`|~"
 
 # Reads the request line and headers of `text[0..head_end]` into `req`. Returns 0, or the status to
 # answer with before closing: 400, 411, 414, 431 or 505.
-fn web_parse_head(text: str, req: *WebRequest, p: *WebParse, max_line: int, max_body: i64) -> int
+fn web_parse_head(text: str, req: *WebRequest, parse: *WebParse, max_line: int, max_body: i64) -> int
     var line_end: i64 = 0
-    while line_end < p.head_end and text[line_end] != '\r': line_end += 1
+    while line_end < parse.head_end and text[line_end] != '\r': line_end += 1
     if line_end > max_line: return 414
     if line_end + 1 >= text.len or text[line_end + 1] != '\n': return 400
     let line = text[0..line_end]
@@ -245,8 +245,8 @@ fn web_parse_head(text: str, req: *WebRequest, p: *WebParse, max_line: int, max_
     elif version.len == 8 and version[0..5] == "HTTP/": return 505
     else: return 400
     for i in 0..req.target.len
-        let c = req.target[i]
-        if c <= 0x20 or c == 0x7F: return 400
+        let byte = req.target[i]
+        if byte <= 0x20 or byte == 0x7F: return 400
 
     req.header_count = 0
     var host_count = 0
@@ -255,9 +255,9 @@ fn web_parse_head(text: str, req: *WebRequest, p: *WebParse, max_line: int, max_
     var close = req.version == 10
     var chunked = false
     var expect_continue = false
-    while at < p.head_end
+    while at < parse.head_end
         var end = at
-        while end < p.head_end and text[end] != '\r': end += 1
+        while end < parse.head_end and text[end] != '\r': end += 1
         if end + 1 >= text.len or text[end + 1] != '\n': return 400
         let field = text[at..end]
         at = end + 2
@@ -271,20 +271,20 @@ fn web_parse_head(text: str, req: *WebRequest, p: *WebParse, max_line: int, max_
             if not web_tchar(name[i]): return 400
         let value = web_trim(field[colon + 1..field.len])
         for i in 0..value.len
-            let c = value[i]
-            if c < 0x20 and c != '\t' or c >= 0x7F: return 400
+            let byte = value[i]
+            if byte < 0x20 and byte != '\t' or byte >= 0x7F: return 400
         if req.header_count == WebMaxHeaders: return 431
         req.headers[req.header_count] = WebHeader(name: name, value: value)
         req.header_count += 1
         if web_same(name, "Host"): host_count += 1
         elif web_same(name, "Content-Length")
-            var n: i64 = 0
+            var declared: i64 = 0
             if value.len == 0 or value.len > 18: return 400
             for i in 0..value.len
                 if value[i] < '0' or value[i] > '9': return 400
-                n = n * 10 + (value[i] - '0')
-            if length >= 0 and n != length: return 400
-            length = n
+                declared = declared * 10 + (value[i] - '0')
+            if length >= 0 and declared != length: return 400
+            length = declared
         elif web_same(name, "Transfer-Encoding")
             if chunked or not web_same(value, "chunked"): return 400
             chunked = true
@@ -297,13 +297,13 @@ fn web_parse_head(text: str, req: *WebRequest, p: *WebParse, max_line: int, max_
     if chunked and length >= 0: return 400
     # A request that sends a body says how long it is, as http.sys demands in front of IIS.
     if length < 0 and not chunked and (req.method == "POST" or req.method == "PUT"): return 411
-    p.close = close
-    p.chunked = chunked
-    p.body_len = chunked ? 0 : max(length, 0)
-    p.expect_continue = expect_continue and req.version == 11
+    parse.close = close
+    parse.chunked = chunked
+    parse.body_len = chunked ? 0 : max(length, 0)
+    parse.expect_continue = expect_continue and req.version == 11
     req.too_large = not chunked and length > max_body
-    let q = web_split_target(req)
-    return q
+    let result = web_split_target(req)
+    return result
 
 # Returns true if the comma-separated `value` holds `token`, ignoring case.
 fn web_has_token(value: str, token: str) -> bool
@@ -328,25 +328,25 @@ fn web_split_target(req: *WebRequest) -> int
             req.query = target.len > 0 ? target[1..target.len] : ""
             return 0
     if target.len == 0 or target[0] != '/': return 400
-    var q: i64 = 0
-    while q < target.len and target[q] != '?': q += 1
-    req.query = q < target.len ? target[q + 1..target.len] : ""
-    let raw = target[0..q]
+    var query_start: i64 = 0
+    while query_start < target.len and target[query_start] != '?': query_start += 1
+    req.query = query_start < target.len ? target[query_start + 1..target.len] : ""
+    let raw = target[0..query_start]
     let out = &req.path_buffer
     out.clear()
     var i: i64 = 0
     while i < raw.len
-        let c = raw[i]
-        if c == '%' and i + 2 < raw.len and web_hex_value(raw[i + 1]) >= 0 and web_hex_value(raw[i + 2]) >= 0
-            let b = (web_hex_value(raw[i + 1]) * 16 + web_hex_value(raw[i + 2])) as u8
-            if b == 0: return 400
-            if b == '/'
+        let byte = raw[i]
+        if byte == '%' and i + 2 < raw.len and web_hex_value(raw[i + 1]) >= 0 and web_hex_value(raw[i + 2]) >= 0
+            let decoded = (web_hex_value(raw[i + 1]) * 16 + web_hex_value(raw[i + 2])) as u8
+            if decoded == 0: return 400
+            if decoded == '/'
                 web_add(out, raw[i..i + 3])
             else
-                out.push(b)
+                out.push(decoded)
             i += 3
         else
-            out.push(c)
+            out.push(byte)
             i += 1
     web_remove_dots(out)
     req.path = web_text(out)
@@ -383,32 +383,32 @@ fn web_remove_dots(path: *[..]u8)
 # Undoes chunked framing. Given the body's bytes from `start`, finds where the chunks end, and only
 # once all of them have arrived moves their data together at `start`. Returns `WebParseMore`,
 # `WebParseDone` (with `body_len` set, or -1 if the data passes `max_body`), or `WebParseBad`.
-fn web_unchunk(buffer: *[..]u8, start: i64, length: i64, p: *WebParse, max_body: i64) -> int
+fn web_unchunk(buffer: *[..]u8, start: i64, length: i64, parse: *WebParse, max_body: i64) -> int
     let end = start + length
     var total: i64 = 0
     var read = start
     loop
         var size: i64 = 0
         var data: i64 = 0
-        let r = web_chunk_line(buffer, read, end, ref size, ref data)
-        if r != WebParseDone: return r
+        let result = web_chunk_line(buffer, read, end, ref size, ref data)
+        if result != WebParseDone: return result
         if size == 0
             # The trailer section: header lines until an empty one.
-            var t = data
+            var line_start = data
             loop
-                var e = t
-                while e + 1 < end and not (buffer[e] == '\r' and buffer[e + 1] == '\n')
-                    if e - t > 8192: return WebParseBad
-                    e += 1
-                if e + 1 >= end: return WebParseMore
-                if e == t
-                    p.chunks_end = e + 2
+                var line_end = line_start
+                while line_end + 1 < end and not (buffer[line_end] == '\r' and buffer[line_end + 1] == '\n')
+                    if line_end - line_start > 8192: return WebParseBad
+                    line_end += 1
+                if line_end + 1 >= end: return WebParseMore
+                if line_end == line_start
+                    parse.chunks_end = line_end + 2
                     break
-                t = e + 2
+                line_start = line_end + 2
             break
         total += size
         if total > max_body
-            p.body_len = -1
+            parse.body_len = -1
             return WebParseDone
         if data + size + 2 > end: return WebParseMore
         if buffer[data + size] != '\r' or buffer[data + size + 1] != '\n': return WebParseBad
@@ -423,7 +423,7 @@ fn web_unchunk(buffer: *[..]u8, start: i64, length: i64, p: *WebParse, max_body:
         if write != data: web_move(&buffer[write], &buffer[data], size as u64)
         write += size
         read = data + size + 2
-    p.body_len = total
+    parse.body_len = total
     return WebParseDone
 
 # Reads the chunk-size line at `read`, and sets `size` and `data`, where the chunk's data starts.
@@ -434,17 +434,17 @@ fn web_chunk_line(buffer: *[..]u8, read: i64, end: i64, ref size: i64, ref data:
         line_end += 1
     if line_end + 1 >= end: return WebParseMore
     var digits = 0
-    var k = read
+    var at = read
     size = 0
-    while k < line_end and web_hex_value(buffer[k]) >= 0
+    while at < line_end and web_hex_value(buffer[at]) >= 0
         # Fifteen hex digits fill 60 bits; a sixteenth would overflow the size before it was
         # counted, so the count is checked first.
         if digits == 15: return WebParseBad
-        size = size * 16 + web_hex_value(buffer[k])
+        size = size * 16 + web_hex_value(buffer[at])
         digits += 1
-        k += 1
+        at += 1
     if digits == 0: return WebParseBad
-    if k < line_end and buffer[k] != ';': return WebParseBad
+    if at < line_end and buffer[at] != ';': return WebParseBad
     data = line_end + 2
     return WebParseDone
 
