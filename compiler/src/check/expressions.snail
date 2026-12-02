@@ -62,14 +62,14 @@ fn check_expr(e: *Expr, scope: *Scope, expected: *Ty)
                     fail(part.expr.pos, cat(["cannot print the union ", ty_name(part.expr.ty), "; print the field in use"]))
                 if k == KMeta or k == KArray or k == KSlice or k == KList or k == KVec or k == KFn or k == KCFn or k == KSeq or part.expr.ty == ty_void
                     fail(part.expr.pos, cat(["cannot print a ", ty_name(part.expr.ty)]))
-            let s = e as *StrLit
+            let lit = e as *StrLit
             # Text wanted as a `[..]u8` is a new list holding it, which lasts until the program
             # frees it.
             if wants_owned_text(expected)
-                s.owned = true
+                lit.owned = true
                 e.ty = expected
                 return
-            if not s.printed and s.is_interpolated(): note_temp_text(e.pos, scope)
+            if not lit.printed and lit.is_interpolated(): note_temp_text(e.pos, scope)
             e.ty = ty_str
             return
         EName
@@ -85,26 +85,26 @@ fn check_expr(e: *Expr, scope: *Scope, expected: *Ty)
             check_call(e as *CallExpr, scope, expected)
             return
         EUnary
-            let u = e as *UnaryExpr
-            check_expr(u.operand, scope, u.op == Not ? ty_bool : expected)
-            let ot = u.operand.ty
-            if u.op != Not and ot.kind == KStruct
-                u.op_call = operator_call(op_text(u.op), one(u.operand), u.pos)
-                e.ty = u.op_call.ty
+            let unary = e as *UnaryExpr
+            check_expr(unary.operand, scope, unary.op == Not ? ty_bool : expected)
+            let ot = unary.operand.ty
+            if unary.op != Not and ot.kind == KStruct
+                unary.op_call = operator_call(op_text(unary.op), one(unary.operand), unary.pos)
+                e.ty = unary.op_call.ty
                 return
-            if u.op == Not
+            if unary.op == Not
                 if not is_condition_type(ot)
-                    fail(u.pos, cat(["'not' needs a bool, integer or pointer, not ", ty_name(ot)]))
+                    fail(unary.pos, cat(["'not' needs a bool, integer or pointer, not ", ty_name(ot)]))
                 e.ty = ty_bool
             elif ot.kind == KVec
                 e.ty = ot
-            elif u.op == Minus
+            elif unary.op == Minus
                 if is_prim_float(float_base(ot)): e.ty = ot
                 elif is_integer_like(ot): e.ty = ot == ty_untyped_int ? ty_untyped_int : promote(ot)
-                else: fail(u.pos, cat(["cannot negate ", ty_name(ot)]))
+                else: fail(unary.pos, cat(["cannot negate ", ty_name(ot)]))
             else
                 if not is_integer_like(ot)
-                    fail(u.pos, cat(["'~' needs an integer, not ", ty_name(ot)]))
+                    fail(unary.pos, cat(["'~' needs an integer, not ", ty_name(ot)]))
                 e.ty = bit_index_of(ot) != null or ot == ty_untyped_int ? ot : promote(ot)
             return
         EBinary
@@ -232,13 +232,15 @@ fn check_expr(e: *Expr, scope: *Scope, expected: *Ty)
             e.ty = ptr_of(resolve_type((e as *TypeOpExpr).type))
             return
         EAddrOf
-            let a = e as *OperandExpr
-            check_expr(a.operand, scope, null)
-            if not addressable_operand(a.operand)
-                fail(a.pos, "can only take the address of a variable, field or element")
-            if into_temporary(a.operand)
-                fail(a.pos, "an array a call gives, or a literal of rows copied in, is gone after its statement, so nothing may point into it; keep it in a let first")
-            e.ty = ptr_of(a.operand.ty)
+            let operand_expr = e as *OperandExpr
+            check_expr(operand_expr.operand, scope, null)
+            if not addressable_operand(operand_expr.operand)
+                fail(operand_expr.pos, "can only take the address of a variable, field or element")
+            if into_temporary(operand_expr.operand)
+                fail(operand_expr.pos,
+                    cat2("an array a call gives, or a literal of rows copied in, is gone after its statement, so ",
+                    "nothing may point into it; keep it in a let first"))
+            e.ty = ptr_of(operand_expr.operand.ty)
             return
         EDeref
             let d = e as *OperandExpr
@@ -248,27 +250,27 @@ fn check_expr(e: *Expr, scope: *Scope, expected: *Ty)
             e.ty = (d.operand.ty as *PtrTy).elem
             return
         ESizeOf
-            let so = e as *TypeOpExpr
-            so.measured = resolve_type(so.type)
-            if so.measure == MeasureIs or so.measure == MeasureIsKind
-                if so.measure == MeasureIs
+            let type_op = e as *TypeOpExpr
+            type_op.measured = resolve_type(type_op.type)
+            if type_op.measure == MeasureIs or type_op.measure == MeasureIsKind
+                if type_op.measure == MeasureIs
                     # `T is list` and the other kind words, unless a type has that name.
-                    let word = type_kind_word(so.compared)
-                    if word.len > 0 and lookup_type(word, so.pos.file) == null
-                        so.measure = MeasureIsKind
-                        so.kind_word = word
+                    let word = type_kind_word(type_op.compared)
+                    if word.len > 0 and lookup_type(word, type_op.pos.file) == null
+                        type_op.measure = MeasureIsKind
+                        type_op.kind_word = word
                     else
-                        so.compared_ty = resolve_type(so.compared)
+                        type_op.compared_ty = resolve_type(type_op.compared)
                 e.ty = ty_bool
                 return
-            if so.measure == MeasureOffset
-                if so.measured.kind != KStruct
-                    fail(so.pos, cat(["offsetof needs a struct or union, not ", ty_name(so.measured),
-                        so.measured.kind == KPacked ? ", whose fields are bits of one integer" : ""]))
-                let field = (so.measured as *StructTy).find(so.field)
+            if type_op.measure == MeasureOffset
+                if type_op.measured.kind != KStruct
+                    fail(type_op.pos, cat(["offsetof needs a struct or union, not ", ty_name(type_op.measured),
+                        type_op.measured.kind == KPacked ? ", whose fields are bits of one integer" : ""]))
+                let field = (type_op.measured as *StructTy).find(type_op.field)
                 if field == null
-                    fail(so.pos, cat([ty_name(so.measured), " has no field '", so.field, "'"]))
-                so.field_cname = field.cname
+                    fail(type_op.pos, cat([ty_name(type_op.measured), " has no field '", type_op.field, "'"]))
+                type_op.field_cname = field.cname
             e.ty = ty_i64
             return
     fail(e.pos, "unsupported expression")
@@ -310,13 +312,13 @@ fn unify_job(env: *void)
 # `f()[0]` and `f()[1].x` do. A field reached through a pointer is not inside the temporary.
 fn into_temporary(e: *Expr) -> bool
     if e.kind == EIndex
-        let ix = e as *IndexExpr
-        if ix.target.ty.kind == KArray
-            return is_temporary_array(ix.target) or into_temporary(ix.target)
+        let index_expr = e as *IndexExpr
+        if index_expr.target.ty.kind == KArray
+            return is_temporary_array(index_expr.target) or into_temporary(index_expr.target)
         return false
     if e.kind == EMember
-        let m = e as *MemberExpr
-        if m.member_kind == MField and not m.through_pointer: return into_temporary(m.target)
+        let member = e as *MemberExpr
+        if member.member_kind == MField and not member.through_pointer: return into_temporary(member.target)
     return false
 
 # Returns the common type of the values `a` and `b`, such as the branches of a ternary. An untyped
@@ -433,50 +435,50 @@ fn check_lambda(lam: *LambdaExpr, scope: *Scope, expected: *Ty)
             require_assignable(lam.body, ret)
             require_lasting(lam.body, "a lambda's result")
         return
-    let ft = expected as *FnTy
+    let fn_ty = expected as *FnTy
     lam.ty = expected
     if lam.assign != null
-        if ft.ret != ty_void
+        if fn_ty.ret != ty_void
             fail(lam.pos, cat(["an assignment gives no value, and a ", ty_name(expected), " must give one"]))
         check_stmt(lam.assign as *Stmt, inner)
         return
-    check_expr(lam.body, inner, ft.ret == ty_void ? null : ft.ret)
-    if ft.ret != ty_void
-        require_assignable(lam.body, ft.ret)
+    check_expr(lam.body, inner, fn_ty.ret == ty_void ? null : fn_ty.ret)
+    if fn_ty.ret != ty_void
+        require_assignable(lam.body, fn_ty.ret)
         require_lasting(lam.body, "a lambda's result")
 
 # Checks the index or slice `ix`, or a generic name given its type arguments.
 fn check_index(ix: *IndexExpr, scope: *Scope)
     # A generic struct's name with type arguments, `Stack[int]`, names that instance as a type.
     if ix.target.kind == EName and scope.find((ix.target as *NameExpr).name) == null
-        let n = ix.target as *NameExpr
-        let tmpl = struct_template_in(n.name, n.pos.file)
+        let ident = ix.target as *NameExpr
+        let tmpl = struct_template_in(ident.name, ident.pos.file)
         if tmpl != null
             let st = struct_instance(tmpl, carg_types(ix.indices), ix.pos)
-            refer(n.pos, tmpl.decl.pos, true, n.name)
-            n.name_kind = NType
-            n.target = st
-            n.ty = meta_of(st as *Ty)
-            ix.ty = n.ty
+            refer(ident.pos, tmpl.decl.pos, true, ident.name)
+            ident.name_kind = NType
+            ident.target = st
+            ident.ty = meta_of(st as *Ty)
+            ix.ty = ident.ty
             return
         # A generic function given its type arguments, `dispatch[Shop]`, is that instance as a
         # function value, which the emitter writes for the index expression.
-        let f = find_named(&ck.functions, n.name, n.pos.file)
+        let f = find_named(&ck.functions, ident.name, ident.pos.file)
         if f != null and f.generic != null and f.decl.cparams.len == 0 and ix.indices.len == f.decl.tparams.len
             let inst = instantiate(f, carg_types(ix.indices), ix.pos)
             if ck.body_of == null or ck.body_of.template != f
                 f.referenced = true
             if inst.is_extern() or has_ref_param(inst)
-                fail(ix.pos, cat(["'", n.name, "' cannot be a function value"]))
+                fail(ix.pos, cat(["'", ident.name, "' cannot be a function value"]))
             let params = take(inst.params.len * sizeof(*Ty) + 8) as **Ty
             for i, p in inst.params
                 params[i] = p.ty
-            n.name_kind = NFunctionValue
-            n.target = inst
-            n.ty = fn_ty_of(params[0..inst.params.len], inst.ret, false)
-            refer_fn(n.pos, inst, n.name)
-            note_fn_value(n, inst)
-            ix.ty = n.ty
+            ident.name_kind = NFunctionValue
+            ident.target = inst
+            ident.ty = fn_ty_of(params[0..inst.params.len], inst.ret, false)
+            refer_fn(ident.pos, inst, ident.name)
+            note_fn_value(ident, inst)
+            ix.ty = ident.ty
             return
     check_expr(ix.target, scope, null)
     var t = ix.target.ty
@@ -492,11 +494,11 @@ fn check_index(ix: *IndexExpr, scope: *Scope)
 
     let index = ix.indices[0]
     if index.kind == ERange
-        let r = index as *RangeExpr
-        check_expr(r.lo, scope, null)
-        check_expr(r.hi, scope, null)
-        if not is_integer_like(r.lo.ty) or not is_integer_like(r.hi.ty)
-            fail(r.pos, "slice bounds must be integers")
+        let range = index as *RangeExpr
+        check_expr(range.lo, scope, null)
+        check_expr(range.hi, scope, null)
+        if not is_integer_like(range.lo.ty) or not is_integer_like(range.hi.ty)
+            fail(range.pos, "slice bounds must be integers")
         if is_temporary_array(ix.target)
             fail(ix.pos, "a slice of an array a call gives, or of a literal of rows copied in, would point at it after its statement; keep the array in a let first")
         match t.kind
@@ -507,7 +509,7 @@ fn check_index(ix: *IndexExpr, scope: *Scope)
             else
                 if t == ty_str: ix.ty = ty_str
                 else: fail(ix.pos, cat(["cannot slice ", ty_name(t)]))
-        r.ty = ty_i64
+        range.ty = ty_i64
         return
 
     # An array declared as `[Key]T` is indexed by the enum `Key`, so members need no qualification.
@@ -612,18 +614,18 @@ fn joined_text(left: *Expr, right: *Expr, pos: Pos) -> *StrLit
                 pieces.push(part.expr)
         else
             pieces.push(side)
-    let s = new_expr(EStr, sizeof(StrLit), pos) as *StrLit
+    let lit = new_expr(EStr, sizeof(StrLit), pos) as *StrLit
     let parts = take(pieces.len * sizeof(*StrPart) + 8) as **StrPart
     for i, piece in pieces
         let p = take(sizeof(StrPart)) as *StrPart
         p.is_interp = true
         p.expr = piece
         parts[i] = p
-    s.parts = parts[0..pieces.len]
-    s.raw = ""
-    s.ty = ty_str
+    lit.parts = parts[0..pieces.len]
+    lit.raw = ""
+    lit.ty = ty_str
     pieces.free()
-    return s
+    return lit
 
 # Returns why values of type `t` cannot be compared field by field, or null if they can: every
 # field is a number, bool, enum, str, pointer or such a struct. A list's, slice's or array's fields
@@ -631,10 +633,10 @@ fn joined_text(left: *Expr, right: *Expr, pos: Pos) -> *StrLit
 # own.
 fn fieldwise_problem(t: *Ty, depth: int) -> str
     if t.kind == KStruct
-        let st = t as *StructTy
-        if struct_is_union(st): return cat3("the union ", ty_name(t), " shares its fields' bytes")
+        let struct_ty = t as *StructTy
+        if struct_is_union(struct_ty): return cat3("the union ", ty_name(t), " shares its fields' bytes")
         if depth > 16: return "it nests too deeply"
-        for f in st.fields
+        for f in struct_ty.fields
             let why = fieldwise_problem(f.ty, depth + 1)
             if not is_null(why): return why
         return null_text()
@@ -701,14 +703,16 @@ fn check_chain(c: *ChainExpr, scope: *Scope)
         prev = o.ty
     let pairs = take(c.ops.len * sizeof(*BinaryExpr) + 8) as **BinaryExpr
     for i, op in c.ops
-        let b = new_expr(EBinary, sizeof(BinaryExpr), c.operands[i + 1].pos) as *BinaryExpr
-        b.op = op
-        b.left = c.operands[i]
-        b.right = c.operands[i + 1]
-        compare_checked(b)
-        if b.op_call != null
-            fail(b.pos, "a chain of comparisons takes numbers, text, enums and structs compared field by field; write a comparison with its own operator apart, joined with and")
-        pairs[i] = b
+        let binary = new_expr(EBinary, sizeof(BinaryExpr), c.operands[i + 1].pos) as *BinaryExpr
+        binary.op = op
+        binary.left = c.operands[i]
+        binary.right = c.operands[i + 1]
+        compare_checked(binary)
+        if binary.op_call != null
+            fail(binary.pos,
+                cat2("a chain of comparisons takes numbers, text, enums and structs compared field by field; write a ",
+                "comparison with its own operator apart, joined with and"))
+        pairs[i] = binary
     c.pairs = pairs[0..c.ops.len]
     c.ty = ty_bool
 
