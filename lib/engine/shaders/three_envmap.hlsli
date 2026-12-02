@@ -1,10 +1,12 @@
 // three.js r128's environment light for MeshStandardMaterial with an envMap made by its
-// PMREMGenerator, the cube's six faces at every blur level packed into one texture in three's
-// cubeUV layout, RGBE as its render target keeps them and read texel by texel. A texel is looked up
-// by cube_uv_reflection's own arithmetic, the four round a point blended and two blur levels mixed
-// by roughness, then added to a standard surface as lights_physical and lights_fragment_maps add
-// it, the irradiance from the normal's way, the radiance from the reflection's. Include it after
-// three_standard.hlsli. The texture's rows run as WebGL uploaded them, so its v is three's.
+// PMREMGenerator. The cube's six faces at every blur level are packed into one texture in three's
+// cubeUV layout, as RGBE as its render target keeps them, and read texel by texel.
+//
+// A texel is looked up by cube_uv_reflection's own arithmetic: the four around a point are blended,
+// and two blur levels are mixed by roughness. The light is then added to a standard surface as
+// lights_physical and lights_fragment_maps add it: the irradiance from the normal's direction, and
+// the radiance from the reflection's. Include it after three_standard.hlsli. The texture's rows run
+// as WebGL uploaded them, so its v is three's.
 #ifndef THREE_ENVMAP_HLSLI
 #define THREE_ENVMAP_HLSLI
 
@@ -13,13 +15,15 @@
 #define THREE_CUBEUV_MAX_TILE 256.0
 #define THREE_CUBEUV_MIN_TILE 16.0
 
-// RGBEToLinear, the shared exponent in alpha.
+// Returns the RGBE color `v` as linear, as three's RGBEToLinear does, with the shared exponent in
+// alpha.
 float3 three_rgbe(float4 v)
 {
     return v.rgb * exp2(v.a * 255.0 - 128.0);
 }
 
-// Which face of the cube a way out lands on, 0 to 5 for x, y, z then minus x, y, z.
+// Returns the face of the cube that direction `d` lands on: 0 to 5 for x, y and z, then minus x, y
+// and z.
 float three_cube_face(float3 d)
 {
     float3 a = abs(d);
@@ -37,7 +41,7 @@ float three_cube_face(float3 d)
     return face;
 }
 
-// Where on its face a way out lands, 0 to 1 across and up.
+// Returns where on its face direction `d` lands, from 0 to 1 across and up.
 float2 three_cube_face_uv(float3 d, float face)
 {
     float2 uv;
@@ -50,12 +54,14 @@ float2 three_cube_face_uv(float3 d, float face)
     return 0.5 * (uv + 1.0);
 }
 
+// Returns the linear color of the texel at `uv`.
 float3 three_cube_texel(Texture2D<float4> env, SamplerState s, float2 uv)
 {
     return three_rgbe(env.SampleLevel(s, uv, 0.0));
 }
 
-// One blur level's colour a way out sees, the four texels round it blended, bilinearCubeUV.
+// Returns the color that `direction` sees at blur level `mip_int`, with the four texels around it
+// blended, as three's bilinearCubeUV does.
 float3 three_cube_bilinear(Texture2D<float4> env, SamplerState s, float3 direction, float mip_int)
 {
     float face = three_cube_face(direction);
@@ -88,7 +94,7 @@ float3 three_cube_bilinear(Texture2D<float4> env, SamplerState s, float3 directi
     return lerp(tm, bm, f.y);
 }
 
-// The blur level a roughness reads, three's piecewise fit.
+// Returns the blur level that `roughness` reads, by three's piecewise fit.
 float three_roughness_to_mip(float roughness)
 {
     float mip = 0.0;
@@ -100,7 +106,8 @@ float three_roughness_to_mip(float roughness)
     return mip;
 }
 
-// textureCubeUV, the light from a way out at a roughness, two blur levels mixed.
+// Returns the light from direction `dir` at `roughness`, with two blur levels mixed, as three's
+// textureCubeUV does.
 float3 three_texture_cube_uv(Texture2D<float4> env, SamplerState s, float3 dir, float roughness)
 {
     float mip = clamp(three_roughness_to_mip(roughness), -2.0, THREE_CUBEUV_MAX_MIP);
@@ -112,6 +119,8 @@ float3 three_texture_cube_uv(Texture2D<float4> env, SamplerState s, float3 dir, 
     return lerp(color0, color1, mip_f);
 }
 
+// Returns the scale and bias of the specular BRDF integrated over the hemisphere, by three's
+// integrateSpecularBRDF fit.
 float2 three_integrate_specular_brdf(float dot_nv, float roughness)
 {
     float4 c0 = float4(-1.0, -0.0275, -0.572, 0.022);
@@ -121,6 +130,8 @@ float2 three_integrate_specular_brdf(float dot_nv, float roughness)
     return float2(-1.04, 1.04) * a004 + r.zw;
 }
 
+// Returns Schlick's Fresnel term for `f0` with roughness, as three's F_Schlick_RoughnessDependent
+// gives it.
 float3 three_f_schlick_rough(float3 f0, float dot_nv, float roughness)
 {
     float fresnel = exp2((-5.55473 * dot_nv - 6.98316) * dot_nv);
@@ -128,9 +139,10 @@ float3 three_f_schlick_rough(float3 f0, float dot_nv, float roughness)
     return fr * fresnel + f0;
 }
 
-// What the environment adds to a standard surface facing n seen along v, its albedo and specular
-// colour and roughness as lights_physical_fragment works them, at the env's intensity:
-// RE_IndirectSpecular_Physical's single and multiple scattering of the radiance and irradiance.
+// Adds to `indirect_diffuse` and `indirect_specular` what the environment gives a standard surface
+// facing `n`, seen along `v`, at the map's `intensity`. The albedo, specular color and roughness
+// are as lights_physical_fragment works them out. This is RE_IndirectSpecular_Physical's single
+// and multiple scattering of the radiance and irradiance.
 void three_env_light(Texture2D<float4> env, SamplerState s, float intensity, float3 n, float3 v, float3 albedo, float3 specular, float roughness, inout float3 indirect_diffuse, inout float3 indirect_specular)
 {
     float3 irradiance = THREE_PI * three_texture_cube_uv(env, s, n, 1.0) * intensity;
@@ -154,9 +166,9 @@ void three_env_light(Texture2D<float4> env, SamplerState s, float intensity, flo
     indirect_diffuse += diffuse * cosine;
 }
 
-// A standard surface lit by the sun, the hemisphere and the environment, three_standard with
-// envMap, its roughness widened by how fast geometry_n turns across the pixel. Hemi scales the
-// hemisphere's light, 1 for all of it. The light leaving it, before emissive and fog.
+// Returns the light leaving a standard surface lit by the sun, the hemisphere and the environment,
+// before emissive and fog. This is `three_standard` with an envMap, its roughness widened by how
+// fast `geometry_n` turns across the pixel. `hemi` scales the hemisphere's light, 1 for all of it.
 float3 three_standard_env(Texture2D<float4> env, SamplerState s, float intensity, float3 diffuse, float3 n, float3 geometry_n, float3 wp, float roughness, float metalness, float3 sun_color, float3 hemi)
 {
     float3 albedo = diffuse * (1.0 - metalness);
