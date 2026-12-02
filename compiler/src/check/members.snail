@@ -14,49 +14,50 @@ use check/relations
 use check/lifetimes
 use check/expressions
 
-# Checks the member access `m`. On a type, a member is an enum member, an integer type's `min` or
+# Checks the member `access`. On a type, a member is an enum member, an integer type's `min` or
 # `max`, a static method read as a constant, or an enum's `count`. On a value, it is a field, a
 # method read as a field, or a built-in member, in that order.
-fn check_member(m: *MemberExpr, scope: *Scope, expected: *Ty)
-    if starts_with(m.name, "(")
-        fail(m.name_pos, cat3("value.", m.name, " names a field only in a loop over fields(T): for f in fields(T)"))
-    check_expr(m.target, scope, null)
-    let target = m.target.ty
-    if completion_wanted and m.name == CompletionMarker
+fn check_member(access: *MemberExpr, scope: *Scope, expected: *Ty)
+    if starts_with(access.name, "(")
+        fail(access.name_pos, cat3("value.", access.name,
+            " names a field only in a loop over fields(T): for f in fields(T)"))
+    check_expr(access.target, scope, null)
+    let target = access.target.ty
+    if completion_wanted and access.name == CompletionMarker
         complete_members(target)
-        fail(m.pos, "completion")
+        fail(access.pos, "completion")
 
     if target.kind == KMeta
         let t = meta_type(target)
         if t.kind == KEnum
-            let member = (t as *EnumTy).find(m.name)
+            let member = (t as *EnumTy).find(access.name)
             if member != null
-                m.member_kind = MEnumMember
-                m.info = member
-                m.ty = t
-                refer_ty(m.pos, t as *NamedTy, m.name)
+                access.member_kind = MEnumMember
+                access.info = member
+                access.ty = t
+                refer_ty(access.pos, t as *NamedTy, access.name)
                 return
-        if is_prim_int(t) and (m.name == "min" or m.name == "max")
-            m.member_kind = MTypeConst
-            m.ty = t
+        if is_prim_int(t) and (access.name == "min" or access.name == "max")
+            access.member_kind = MTypeConst
+            access.ty = t
             return
         # A static method with no parameters may be read like a constant: `Color.default`.
         if is_named(t)
-            let method = (t as *NamedTy).methods.get_or(m.name, null)
+            let method = (t as *NamedTy).methods.get_or(access.name, null)
             if method != null and method.is_static and method.params.len == 0 and method.cparams.len == 0
-                let call = new_expr(ECall, sizeof(CallExpr), m.pos) as *CallExpr
-                call.callee = m as *Expr
+                let call = new_expr(ECall, sizeof(CallExpr), access.pos) as *CallExpr
+                call.callee = access as *Expr
                 var none: []*Expr
                 bind_call(call, method, null, none, false, scope, null)
-                m.member_kind = MMethod
-                m.info = call
-                m.ty = call.ty
+                access.member_kind = MMethod
+                access.info = call
+                access.ty = call.ty
                 return
-        if t.kind == KEnum and m.name == "count"
-            m.member_kind = MTypeConst
-            m.ty = ty_i32
+        if t.kind == KEnum and access.name == "count"
+            access.member_kind = MTypeConst
+            access.ty = ty_i32
             return
-        fail(m.pos, cat([ty_name(t), " has no member '", m.name, "'"]))
+        fail(access.pos, cat([ty_name(t), " has no member '", access.name, "'"]))
 
     # A pointer to a struct, tuple, list or slice reaches the members of what it points to.
     var value = target
@@ -64,71 +65,72 @@ fn check_member(m: *MemberExpr, scope: *Scope, expected: *Ty)
         let elem = (target as *PtrTy).elem
         if elem.kind == KStruct or elem.kind == KTuple or elem.kind == KList or elem.kind == KSlice
             value = elem
-            m.through_pointer = true
+            access.through_pointer = true
 
     match value.kind
         KStruct
-            let st = value as *StructTy
-            let field = st.find(m.name)
+            let struct_ty = value as *StructTy
+            let field = struct_ty.find(access.name)
             if field != null
-                m.member_kind = MField
-                m.info = field
-                m.ty = field.ty
-                refer_ty(m.pos, st as *NamedTy, cat([st.type_name, ".", m.name]))
+                access.member_kind = MField
+                access.info = field
+                access.ty = field.ty
+                refer_ty(access.pos, struct_ty as *NamedTy, cat([struct_ty.type_name, ".", access.name]))
                 return
         KPacked
-            let pk = value as *PackedTy
-            let pf = pk.find(m.name)
-            if pf != null
-                m.member_kind = MPackedField
-                m.info = pf
-                m.ty = pf.ty
-                refer_ty(m.pos, pk as *NamedTy, cat([pk.type_name, ".", m.name]))
+            let packed = value as *PackedTy
+            let packed_field = packed.find(access.name)
+            if packed_field != null
+                access.member_kind = MPackedField
+                access.info = packed_field
+                access.ty = packed_field.ty
+                refer_ty(access.pos, packed as *NamedTy, cat([packed.type_name, ".", access.name]))
                 return
         KTuple
-            let tt = value as *TupleTy
-            if tt.optional
-                fail(m.pos, cat2(ty_name(value), " has no fields; take its value with or or ??, or both parts with let (value, ok) = ..."))
-            let index = parse_index(m.name)
-            if index >= 0 and index < tt.elems.len
-                m.member_kind = MTupleField
-                m.tuple_index = index
-                m.ty = tt.elems[index]
+            let tuple = value as *TupleTy
+            if tuple.optional
+                fail(access.pos, cat2(ty_name(value),
+                    " has no fields; take its value with or or ??, or both parts with let (value, ok) = ..."))
+            let index = parse_index(access.name)
+            if index >= 0 and index < tuple.elems.len
+                access.member_kind = MTupleField
+                access.tuple_index = index
+                access.ty = tuple.elems[index]
                 return
 
     # A method may be read like a field, as a call with no arguments: `v.length`. A parameter
     # without a default is then reported as a missing argument.
     if is_named(value)
-        let method = (value as *NamedTy).methods.get_or(m.name, null)
+        let method = (value as *NamedTy).methods.get_or(access.name, null)
         if method != null and not method.is_static
-            let call = new_expr(ECall, sizeof(CallExpr), m.pos) as *CallExpr
-            call.callee = m as *Expr
-            check_method_call(call, m, method, null, scope, expected)
-            m.member_kind = MMethod
-            m.info = call
-            m.ty = call.ty
+            let call = new_expr(ECall, sizeof(CallExpr), access.pos) as *CallExpr
+            call.callee = access as *Expr
+            check_method_call(call, access, method, null, scope, expected)
+            access.member_kind = MMethod
+            access.info = call
+            access.ty = call.ty
             return
 
-    let builtin = builtin_member_type(value, m.name)
+    let builtin = builtin_member_type(value, access.name)
     if builtin != null
-        if m.name == "ptr" and is_temporary_array(m.target)
-            fail(m.pos, "an array a call gives, or a literal of rows copied in, is gone after its statement, so nothing may point into it; keep it in a let first")
-        m.member_kind = MBuiltin
-        m.ty = builtin
+        if access.name == "ptr" and is_temporary_array(access.target)
+            fail(access.pos, "an array a call gives, or a literal of rows copied in, is gone after its statement, so nothing may point into it; keep it in a let first")
+        access.member_kind = MBuiltin
+        access.ty = builtin
         return
 
-    fail(m.pos, cat([ty_name(target), " has no field or method '", m.name, "'"]))
+    fail(access.pos, cat([ty_name(target), " has no field or method '", access.name, "'"]))
 
-# Returns the tuple element index that the member name `s` spells, as in `t.1`: a decimal number
-# that fits in an i32. Returns -1 if the name is not one.
-fn parse_index(s: str) -> int
-    if s.len == 0 or s.len > 10: return -1
-    var n: i64 = 0
-    for i in 0..s.len
-        let c = s[i]
-        if c < '0' or c > '9': return -1
-        n = n * 10 + (c - '0')
-    return n > 2147483647 ? -1 : n as int
+# Returns the tuple element index that the member `name` spells, as in `t.1`: a decimal number that
+# fits in an i32. Returns -1 if the name is not one.
+fn parse_index(name: str) -> int
+    if name.len == 0 or name.len > 10: return -1
+    var number: i64 = 0
+    for i in 0..name.len
+        let digit = name[i]
+        if digit < '0' or digit > '9': return -1
+        number = number * 10 + (digit - '0')
+    return number > 2147483647 ? -1 : number as int
 
 # Returns the type of the built-in member `name` of a value of type `t`, or null if `t` has no
 # such member.
@@ -136,8 +138,8 @@ fn builtin_member_type(t: *Ty, name: str) -> *Ty
     # Unsigned and untyped integers are bit sets. `first` and `last` give a bit position, typed by
     # `@bits(T)` if the type declares one.
     if is_integer_like(t) and t.kind != KEnum and t.kind != KPacked
-        let r = repr(t)
-        if not r.is_signed() or r.prim == UntypedInt
+        let prim = repr(t)
+        if not prim.is_signed() or prim.prim == UntypedInt
             if name == "count": return ty_i32
             if name == "first" or name == "last"
                 let index = bit_index_of(t)
@@ -145,7 +147,7 @@ fn builtin_member_type(t: *Ty, name: str) -> *Ty
             if name == "many" or name == "any" or name == "none": return ty_bool
             # `swap_bytes` reverses the byte order, so it needs a typed integer, whose size is
             # known.
-            if name == "swap_bytes": return r.prim == UntypedInt ? null : t
+            if name == "swap_bytes": return prim.prim == UntypedInt ? null : t
             return null
     if t.kind == KSlice
         if name == "len": return ty_i64
@@ -167,9 +169,9 @@ fn builtin_member_type(t: *Ty, name: str) -> *Ty
     # `f32.from_bits`, converts them back.
     if is_prim_float(t): return name == "bits" ? (t == ty_f32 ? ty_u32 : is_half(t) ? ty_u16 : ty_u64) : null
     if t.kind == KVec
-        let vt = t as *VecTy
+        let vec = t as *VecTy
         if name == "bits": return ty_u64
-        if name == "sum" or name == "min" or name == "max": return vt.elem as *Ty
+        if name == "sum" or name == "min" or name == "max": return vec.elem as *Ty
         if name == "any" or name == "all": return ty_bool
         return null
     return null
