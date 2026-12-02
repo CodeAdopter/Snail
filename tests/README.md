@@ -19,6 +19,7 @@ alter the generated code.
 | `cases/NAME.snail` + `NAME.out` | The program builds, runs and prints exactly `NAME.out`. |
 | `cases/NAME.snail` starting `# error N: TEXT` | `snailc check` fails with an error at line `N` containing `TEXT`. |
 | `hello.snail` | A tour of the language. |
+| `examples/` | The programs that teach the language, from `easy` to `features`: each prints exactly its `NAME.out` or `expected.out` (see `examples/README.md`). |
 | `main_args/` | `fn main(args: []str)` gets the arguments after the program's name, quoted and non-ASCII ones as UTF-8. |
 | `library/` | Libraries: `library.toml`, C headers, embedded files and versions. |
 | `embed/` | `embed()` and `embed_dir()`. |
@@ -40,8 +41,9 @@ alter the generated code.
 | `engine/` | `lib/engine` (Windows only): each `NAME.snail` built with `--lib engine`, run in a folder of its own without a window, must print `NAME.out`, numbers within float rounding. |
 | `stream/` | `base/stream`: files read, written, appended, sought and mapped, a child program's output read as a stream, and a child talked with through pipes; mounts `lib/base` by name. |
 
-`tools/test` also runs every program in `examples/` against its saved output (see
-`examples/README.md`), and `snailc init` in a temporary folder, whose new project must run.
+`tools/test` also runs every application in `examples/` (see `examples/README.md`), against its
+saved output where it has one, and `snailc init` in a temporary folder, whose new project must
+run.
 
 Some suites run in temporary folders: universal builds with embedded files, and profile-guided
 builds whose training run reads standard input.

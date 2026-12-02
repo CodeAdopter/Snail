@@ -17,7 +17,7 @@ to build and test it, and the conventions every change follows.
 | `lib/math/` | Vectors, matrices, colors, random numbers, noise, springs, collision, rays and the view frustum for games (see `docs/math.md`). |
 | `tools/` | Snail programs for developing Snail: `test`, `install`, `profile`. |
 | `tests/` | Regression tests (see `tests/README.md`). |
-| `examples/` | Example programs for learning Snail, from easy to hard (see `examples/README.md`). |
+| `examples/` | Example applications to start from (see `examples/README.md`). The programs that teach the language are in `tests/examples/`. |
 | `skills/` | Guides for AI agents, one `SKILL.md` per topic: the language, games, hot mode. `snailc guide` prints them and `snailc setup` installs them as Claude Code skills (see `skills/README.md`). |
 | `editor/vscode/` | The VS Code extension: syntax highlighting, a Run button and a client for `snailc lsp`. |
 | `docs/` | Documentation; `docs/dependencies.md` lists every external requirement and non-Snail file. |
@@ -90,8 +90,9 @@ for its own sake.
 
 Write comments in a concise, professional engineering style.
 
-The programs in `examples/` are the exception: they teach the language, so their comments are
-written for beginners in plain, friendly language. `examples/README.md` describes that style.
+The programs in `examples/` and `tests/examples/` are the exception: they teach the language, so
+their comments are written for beginners in plain, friendly language. `examples/README.md` and
+`tests/examples/README.md` describe that style.
 
 - A function's comment starts with a verb that says what it does: Returns, Reads, Parses,
   Builds, Draws, Frees, Prints. A function that answers yes or no starts "Returns true if".

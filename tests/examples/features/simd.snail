@@ -1,0 +1,112 @@
+# SIMD: one instruction, many values
+#
+# A modern CPU can work on a whole row of numbers at once: compare 32 bytes
+# with 32 other bytes in a single instruction. This is called SIMD ("single
+# instruction, multiple data"). In Snail, a vector type like `u8x32` is a
+# row of 32 bytes that you add, compare and combine all at once.
+#
+# Here we count letters in a long text. The plain way looks at one byte at a
+# time. The SIMD way looks at 32: compare them all with the letter, which
+# gives 32 yes/no answers, squash those into the 32 bits of one number with
+# `.bits`, and count the 1s with `.count`.
+#
+#     text:     t  h  e     s  n  a  i  l     s  l  i  d ...
+#     == 's'?   0  0  0  0  1  0  0  0  0  0  1  0  0  0 ...
+#     .bits  -> 0b...0000010000010000   .count -> 2
+#
+# The same source code becomes SSE, AVX2 or AVX-512 instructions, whichever
+# the CPU it is built for has. A release build targets your own CPU.
+#
+# You'll see:
+#   - `u8x32.splat(c)`: 32 copies of one byte
+#   - `u8x32.load(pointer)`: read 32 bytes from memory
+#   - `==` on vectors, `.bits` to get one bit per lane, and `|` to combine
+#   - `f32x8` for floats, and `.sum` to add up all the lanes
+#
+# Run it:  snailc run tests/examples/features/simd.snail
+
+const Sentence = "the snail slid slowly past the sleepy slug, leaving a silvery trail. "
+
+fn count_plain(text: []u8, letter: u8) -> int
+    var count = 0
+    for c in text
+        if c == letter
+            count += 1
+    return count
+
+fn count_simd(text: []u8, letter: u8) -> int
+    let wanted = u8x32.splat(letter)
+    var count = 0
+    var i = 0
+    while i + 32 <= text.len
+        let chunk = u8x32.load(text.ptr + i)
+        count += (chunk == wanted).bits.count
+        i += 32
+    # The last few bytes don't fill a whole vector: count them one by one.
+    while i < text.len
+        if text[i] == letter
+            count += 1
+        i += 1
+    return count
+
+# Several comparisons at once, combined with `|` (or).
+fn count_vowels(text: []u8) -> int
+    var count = 0
+    var i = 0
+    while i + 32 <= text.len
+        let chunk = u8x32.load(text.ptr + i)
+        let vowels = ((chunk == u8x32.splat('a')) | (chunk == u8x32.splat('e')) |
+            (chunk == u8x32.splat('i')) | (chunk == u8x32.splat('o')) | (chunk == u8x32.splat('u')))
+        count += vowels.bits.count
+        i += 32
+    while i < text.len
+        let c = text[i]
+        if c == 'a' or c == 'e' or c == 'i' or c == 'o' or c == 'u'
+            count += 1
+        i += 1
+    return count
+
+# Where is the first `letter` at or after `start`? `.first` is the lowest set bit.
+fn find_simd(text: []u8, letter: u8, start: int) -> int
+    let wanted = u8x32.splat(letter)
+    var i = start
+    while i + 32 <= text.len
+        let found = (u8x32.load(text.ptr + i) == wanted).bits
+        if found != 0
+            return i + found.first
+        i += 32
+    while i < text.len
+        if text[i] == letter
+            return i
+        i += 1
+    return -1
+
+fn main()
+    # A long text: the sentence 1000 times over.
+    var text: [..]u8
+    for k in 0..1000
+        for c in Sentence as []u8
+            text.push(c)
+    print("the text is {text.len} bytes long")
+    print("")
+
+    for letter in ['s', 'l', 'z']
+        let plain = count_plain(text, letter)
+        let fast = count_simd(text, letter)
+        assert(plain == fast)
+        print("'{letter:c}' appears {fast} times")
+    print("vowels: {count_vowels(text)}")
+    print("the first 'y' is at {find_simd(text, 'y', 0)}, the next at {find_simd(text, 'y', 22)}")
+    print("")
+
+    # Floats too: eight multiplications in one go, then add up the lanes.
+    var a: [16]f32
+    var b: [16]f32
+    for i in 0..16
+        a[i] = i + 1                    # 1, 2, ... 16
+        b[i] = 0.5
+    var sums = f32x8.splat(0.0)
+    for i in [0, 8]
+        sums = sums + f32x8.load(&a[i]) * f32x8.load(&b[i])
+    print("half of 1 + 2 + ... + 16 is {sums.sum}")
+    text.free()
