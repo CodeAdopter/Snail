@@ -10,9 +10,9 @@ use check/relations
 use emit/expressions
 use check/halves
 
-# Returns `v` as a C hex literal without a suffix, such as 0x1F.
-fn hex_text(v: u64) -> str
-    return keep(format(&scratch, "0x{v:X}"))
+# Returns `bits` as a C hex literal without a suffix, such as 0x1F.
+fn hex_text(bits: u64) -> str
+    return keep(format(&scratch, "0x{bits:X}"))
 
 # Returns the C of the str constant `text`.
 fn str_const(text: str) -> str
@@ -21,83 +21,84 @@ fn str_const(text: str) -> str
 # Returns a C string literal for `text`, written byte by byte. Each byte outside printable ASCII is
 # a hex escape, so non-ASCII text reaches C as exactly the UTF-8 bytes Snail measured.
 fn c_string(text: str) -> str
-    var b: Text
-    b.ch('"')
+    var out: Text
+    out.ch('"')
     let digits = "0123456789ABCDEF"
     for i in 0..text.len
-        let c = text[i]
-        if c == '"': b.add("\\\"")
-        elif c == '\\': b.add("\\\\")
-        elif c == '\n': b.add("\\n")
-        elif c == '\t': b.add("\\t")
-        elif c == '\r': b.add("\\r")
-        elif c == 0: b.add("\\0")
-        elif c < ' ' or c > '~'
+        let letter = text[i]
+        if letter == '"': out.add("\\\"")
+        elif letter == '\\': out.add("\\\\")
+        elif letter == '\n': out.add("\\n")
+        elif letter == '\t': out.add("\\t")
+        elif letter == '\r': out.add("\\r")
+        elif letter == 0: out.add("\\0")
+        elif letter < ' ' or letter > '~'
             # A hex escape is closed by "" so that a following hex digit is not read into it.
-            b.add("\\x")
-            b.ch(digits[c >> 4])
-            b.ch(digits[c & 15])
-            b.add("\"\"")
-        else: b.ch(c)
-    b.ch('"')
-    let r = b.done()
-    b.free_all()
-    return r
+            out.add("\\x")
+            out.ch(digits[letter >> 4])
+            out.ch(digits[letter & 15])
+            out.add("\"\"")
+        else: out.ch(letter)
+    out.ch('"')
+    let result = out.done()
+    out.free_all()
+    return result
 
-# Returns the C literal for the compile-time value `v` of type `t`.
-fn literal(v: Value, t: *Ty) -> str
-    if distinct_over_float(t): return cat5("((", (t as *DistinctTy).type_name, ")", literal(v, (t as *DistinctTy).base), ")")
-    if t == ty_bool: return v.bits != 0 ? "true" : "false"
-    if is_half(t): return half_literal(t, half_bits(t, round_half(t, v.float)))
+# Returns the C literal for the compile-time value `constant` of type `t`.
+fn literal(constant: Value, t: *Ty) -> str
+    if distinct_over_float(t): return cat5("((", (t as *DistinctTy).type_name, ")", literal(constant, (t as *DistinctTy).base), ")")
+    if t == ty_bool: return constant.bits != 0 ? "true" : "false"
+    if is_half(t): return half_literal(t, half_bits(t, round_half(t, constant.float)))
     if is_prim_float(t)
         # C has no literal for NaN or infinity, so a folded 0.0 / 0.0 or 1.0 / 0.0 is written with
         # clang's builtins.
         let suffix = t == ty_f32 ? "f" : ""
-        let f = v.float
-        if f != f: return cat3("__builtin_nan", suffix, "(\"\")")
-        if f == 1.0 / 0.0: return cat3("__builtin_inf", suffix, "()")
-        if f == -1.0 / 0.0: return cat3("-__builtin_inf", suffix, "()")
-        var text = t == ty_f32 ? shortest_float_text(f) : shortest_double_text(f)
+        let folded_float = constant.float
+        if folded_float != folded_float: return cat3("__builtin_nan", suffix, "(\"\")")
+        if folded_float == 1.0 / 0.0: return cat3("__builtin_inf", suffix, "()")
+        if folded_float == -1.0 / 0.0: return cat3("-__builtin_inf", suffix, "()")
+        var text = t == ty_f32 ? shortest_float_text(folded_float) : shortest_double_text(folded_float)
         if not contains_char(text, '.') and not contains_char(text, 'E')
             text = cat2(text, ".0")
         return t == ty_f32 ? cat2(text, "f") : text
     if t.kind == KEnum
-        let et = t as *EnumTy
+        let enum_ty = t as *EnumTy
         var member: *EnumMember = null
-        for m in et.members
-            if m.value == v.bits
-                member = m
+        for candidate in enum_ty.members
+            if candidate.value == constant.bits
+                member = candidate
                 break
         # An extern enum's member keeps its C name, checked against the header's value.
         if member != null and ty_is_extern(t)
-            add_extern_check(member.name, int_text(v.bits))
+            add_extern_check(member.name, int_text(constant.bits))
             return member.name
-        if member != null: return cat3(et.type_name, "_", member.name)
-        return cat5("((", et.type_name, ")", int_text(v.bits), ")")
+        if member != null: return cat3(enum_ty.type_name, "_", member.name)
+        return cat5("((", enum_ty.type_name, ")", int_text(constant.bits), ")")
 
-    let r = t == ty_untyped_int ? ty_i64 as *PrimTy : repr(t)
+    let repr_ty = t == ty_untyped_int ? ty_i64 as *PrimTy : repr(t)
     var number = ""
-    if r.is_signed()
+    if repr_ty.is_signed()
         # A C literal has no sign, and 9223372036854775808 does not fit a signed 64-bit literal,
         # so the minimum is written as an expression.
-        if v.bits == 0 - 0x7FFFFFFFFFFFFFFF - 1
+        if constant.bits == 0 - 0x7FFFFFFFFFFFFFFF - 1
             number = "(-9223372036854775807LL - 1)"
         elif t == ty_untyped_int
-            if v.bits >= -2147483648 and v.bits <= 2147483647: number = int_text(v.bits)
-            elif v.bits >= 0: number = cat2(int_text(v.bits), "LL")
-            else: number = cat3("((i64)", hex_text(v.bits as u64), "ULL)")
+            if constant.bits >= -2147483648 and constant.bits <= 2147483647: number = int_text(constant.bits)
+            elif constant.bits >= 0: number = cat2(int_text(constant.bits), "LL")
+            else: number = cat3("((i64)", hex_text(constant.bits as u64), "ULL)")
         else
-            number = r.bits() == 64 ? cat2(int_text(v.bits), "LL") : int_text(v.bits)
+            number = repr_ty.bits() == 64 ? cat2(int_text(constant.bits), "LL") : int_text(constant.bits)
         # A negative literal is parenthesized so it stays one operand, as in x - (-1).
         if starts_with(number, "-") and not starts_with(number, "(")
             number = cat3("(", number, ")")
     else
-        var u = v.bits as u64
-        if r.bits() < 64
-            u &= (1 << r.bits()) - 1
+        var unsigned_bits = constant.bits as u64
+        if repr_ty.bits() < 64
+            unsigned_bits &= (1 << repr_ty.bits()) - 1
         # Large values, and bit sets above 255, are written in hex.
-        let digits = u >= 0x10000 or bit_index_of(t) != null and u >= 256 ? hex_text(u) : uint_text(u)
-        number = r.bits() == 64 ? cat2(digits, "ULL") : r.bits() == 32 ? cat2(digits, "U") : digits
+        let wide = unsigned_bits >= 0x10000 or bit_index_of(t) != null and unsigned_bits >= 256
+        let digits = wide ? hex_text(unsigned_bits) : uint_text(unsigned_bits)
+        number = repr_ty.bits() == 64 ? cat2(digits, "ULL") : repr_ty.bits() == 32 ? cat2(digits, "U") : digits
 
     if t.kind == KPacked: return cat5("((", (t as *PackedTy).type_name, ")", number, ")")
     if t.kind == KDistinct: return cat5("((", (t as *DistinctTy).type_name, ")", number, ")")
