@@ -29,20 +29,20 @@ use syntax/ast_exprs
 use syntax/ast_stmts
 use syntax/parser
 
-# Returns true if the for loop `f` goes over `fields(T)`: the parser kept its body, and `fields` is
-# the built-in. A function of the program called `fields` takes values, so `fields` of a type,
-# which no local hides, is still the built-in, as it must be in a library's generic code.
-fn is_fields_loop(f: *ForStmt, scope: *Scope) -> bool
-    if f.body_tokens.len == 0: return false
+# Returns true if `for_stmt` goes over `fields(T)`: the parser kept its body, and `fields` is the
+# built-in. A function of the program called `fields` takes values, so `fields` of a type, which no
+# local hides, is still the built-in, as it must be in a library's generic code.
+fn is_fields_loop(for_stmt: *ForStmt, scope: *Scope) -> bool
+    if for_stmt.body_tokens.len == 0: return false
     if not ck.functions.has("fields"): return true
-    let arg = (f.iter as *CallExpr).args[0].value
+    let arg = (for_stmt.iter as *CallExpr).args[0].value
     if arg.kind != EName: return false
     let name = (arg as *NameExpr).name
     return scope.find(name) == null and lookup_type(name, arg.pos.file) != null
 
-# Replaces the loop `f` over `fields(T)` with the loop over its written-out copies.
-fn expand_fields_loop(f: *ForStmt)
-    let call = f.iter as *CallExpr
+# Replaces `for_stmt`, a loop over `fields(T)`, with the loop over its written-out copies.
+fn expand_fields_loop(for_stmt: *ForStmt)
+    let call = for_stmt.iter as *CallExpr
     let arg = call.args[0].value
     if arg.kind != EName
         fail(arg.pos, "fields takes the name of a struct type: fields(Point), or fields(T) in a generic function")
@@ -50,15 +50,16 @@ fn expand_fields_loop(f: *ForStmt)
     let t = lookup_type(name, arg.pos.file)
     if t == null or t.kind != KStruct
         fail(arg.pos, cat3("fields takes a struct type, and '", name, "' is not one"))
-    let st = t as *StructTy
-    if not st.resolved: fail(arg.pos, cat3("the fields of '", name, "' are not known yet here"))
-    if f.index_var.len > 0 or f.has_names or f.is_ref or f.reverse or f.step != null or f.filter != null
-        fail(f.pos, "a loop over fields(T) names each field once: for f in fields(T)")
+    let struct_ty = t as *StructTy
+    if not struct_ty.resolved: fail(arg.pos, cat3("the fields of '", name, "' are not known yet here"))
+    if (for_stmt.index_var.len > 0 or for_stmt.has_names or for_stmt.is_ref or for_stmt.reverse or
+            for_stmt.step != null or for_stmt.filter != null)
+        fail(for_stmt.pos, "a loop over fields(T) names each field once: for f in fields(T)")
 
     var out: [..]Token
-    let at = f.pos
+    let at = for_stmt.pos
     let counter = cat2("sn_field_", int_text(hidden_name()))
-    let count = st.fields.len
+    let count = struct_ty.fields.len
     add_token(&out, For, "for", at)
     add_token(&out, Ident, counter, at)
     add_token(&out, In, "in", at)
@@ -75,116 +76,119 @@ fn expand_fields_loop(f: *ForStmt)
         add_token(&out, Ident, counter, at)
         add_token(&out, Newline, "", at)
         add_token(&out, Indent, "", at)
-        for i, field in st.fields
+        for i, field in struct_ty.fields
             add_int(&out, i, at)
-            write_copy(&out, f, st, i, field)
+            write_copy(&out, for_stmt, struct_ty, i, field)
         add_token(&out, Dedent, "", at)
     add_token(&out, Dedent, "", at)
     add_token(&out, Eof, "", at)
     let unrolled = parse_made_stmt(out.ptr[0..out.len], at.file) as *ForStmt
-    unrolled.pos = f.pos
+    unrolled.pos = for_stmt.pos
     unrolled.unroll = true
     unrolled.of_fields = true
-    f[0] = unrolled[0]
+    for_stmt[0] = unrolled[0]
 
-# Appends to `out` the body of `f` for one field: its kept tokens, with each use of the loop's name
-# replaced by what it stands for in this copy.
-fn write_copy(out: *[..]Token, f: *ForStmt, st: *StructTy, index: i64, field: *FieldInfo)
-    let body = f.body_tokens
-    let name = f.var_name
-    let attrs = field_attrs(st, field.name)
-    var k: i64 = 0
+# Appends to `out` the body of `for_stmt` for one field: its kept tokens, with each use of the
+# loop's name replaced by what it stands for in this copy.
+fn write_copy(out: *[..]Token, for_stmt: *ForStmt, struct_ty: *StructTy, index: i64, field: *FieldInfo)
+    let body = for_stmt.body_tokens
+    let name = for_stmt.var_name
+    let attrs = field_attrs(struct_ty, field.name)
+    var at: i64 = 0
     # The last token is the Eof that ends the kept tokens.
     let end = body.len - 1
-    while k < end
-        let t = &body[k]
+    while at < end
+        let token = &body[at]
         # `value.(f)`: the field itself.
-        let is_access = (t.kind == Dot and k + 3 < end and body[k + 1].kind == LParen and body[k + 2].kind == Ident and
-            body[k + 2].text == name and body[k + 3].kind == RParen)
+        let is_access = (token.kind == Dot and at + 3 < end and body[at + 1].kind == LParen and
+            body[at + 2].kind == Ident and body[at + 2].text == name and body[at + 3].kind == RParen)
         if is_access
-            out.push(body[k])
-            out.push(made_token(Ident, field.name, &body[k + 2]))
-            k += 4
+            out.push(body[at])
+            out.push(made_token(Ident, field.name, &body[at + 2]))
+            at += 4
             continue
         # Interpolated text keeps its {...} parts as text inside the token, parsed later.
-        if t.kind == String and contains_char(t.text, '{')
-            var copy = body[k]
-            copy.text = copy_text(t.text, name, field.name, index, attrs, t.pos(f.pos.file))
+        if token.kind == String and contains_char(token.text, '{')
+            var copy = body[at]
+            copy.text = copy_text(token.text, name, field.name, index, attrs, token.pos(for_stmt.pos.file))
             out.push(copy)
-            k += 1
+            at += 1
             continue
-        let is_name = t.kind == Ident and t.text == name and not (k > 0 and body[k - 1].kind == Dot)
+        let is_name = token.kind == Ident and token.text == name and not (at > 0 and body[at - 1].kind == Dot)
         if not is_name
-            out.push(body[k])
-            k += 1
+            out.push(body[at])
+            at += 1
             continue
-        if k + 2 >= end or body[k + 1].kind != Dot or body[k + 2].kind != Ident
-            fail(t.pos(f.pos.file), cat(["a field of fields(T) is used as ", name, ".name, ", name, ".index, ", name,
-                ".has(\"tag\"), ", name, ".tag(\"tag\") or value.(", name, ")"]))
-        let member = &body[k + 2]
+        if at + 2 >= end or body[at + 1].kind != Dot or body[at + 2].kind != Ident
+            fail(token.pos(for_stmt.pos.file), cat(["a field of fields(T) is used as ", name, ".name, ", name,
+                ".index, ", name, ".has(\"tag\"), ", name, ".tag(\"tag\") or value.(", name, ")"]))
+        let member = &body[at + 2]
         if member.text == "name"
-            out.push(made_token(String, field.name, t))
-            k += 3
+            out.push(made_token(String, field.name, token))
+            at += 3
         elif member.text == "index"
-            var n = made_token(Int, int_text(index), t)
-            n.value = index as u64
-            out.push(n)
-            k += 3
+            var number_token = made_token(Int, int_text(index), token)
+            number_token.value = index as u64
+            out.push(number_token)
+            at += 3
         elif member.text == "has" or member.text == "tag"
-            if k + 5 >= end or body[k + 3].kind != LParen or body[k + 4].kind != String or body[k + 5].kind != RParen
-                fail(member.pos(f.pos.file), cat(["write ", name, ".", member.text, "(\"tag\") with the tag's name as text"]))
-            let tag = find_tag(attrs, body[k + 4].text)
+            if (at + 5 >= end or body[at + 3].kind != LParen or body[at + 4].kind != String or
+                    body[at + 5].kind != RParen)
+                fail(member.pos(for_stmt.pos.file), cat(["write ", name, ".", member.text,
+                    "(\"tag\") with the tag's name as text"]))
+            let tag = find_tag(attrs, body[at + 4].text)
             if member.text == "has"
-                out.push(made_token(tag != null ? True : False, tag != null ? "true" : "false", t))
+                out.push(made_token(tag != null ? True : False, tag != null ? "true" : "false", token))
             else
-                out.push(made_token(String, tag_text(tag), t))
-            k += 6
+                out.push(made_token(String, tag_text(tag), token))
+            at += 6
         else
-            fail(member.pos(f.pos.file), cat(["a field has name, index, has(\"tag\") and tag(\"tag\"), not '", member.text, "'"]))
+            fail(member.pos(for_stmt.pos.file), cat(["a field has name, index, has(\"tag\") and tag(\"tag\"), not '",
+                member.text, "'"]))
 
 # Returns the text of a string token for one field. In each {...} part, the loop's name is replaced
 # as it is in code: `f.name` by "hp" and `value.(f)` by `value.hp`. {{ and \{ stay literal braces.
 fn copy_text(raw: str, name: str, field: str, index: i64, attrs: []*Attr, at: Pos) -> str
-    var t: Text
+    var out: Text
     var i: i64 = 0
     var depth = 0
     var quoted = false      # inside a string literal written within a {...} part
     while i < raw.len
-        let c = raw[i]
-        if c == '\\' and i + 1 < raw.len
-            t.ch(c)
-            t.ch(raw[i + 1])
+        let ch = raw[i]
+        if ch == '\\' and i + 1 < raw.len
+            out.ch(ch)
+            out.ch(raw[i + 1])
             i += 2
             continue
         if depth == 0
-            if c == '{' and i + 1 < raw.len and raw[i + 1] == '{'
-                t.add("{{")
+            if ch == '{' and i + 1 < raw.len and raw[i + 1] == '{'
+                out.add("{{")
                 i += 2
                 continue
-            if c == '{': depth = 1
-            t.ch(c)
+            if ch == '{': depth = 1
+            out.ch(ch)
             i += 1
             continue
-        if c == '"': quoted = not quoted
+        if ch == '"': quoted = not quoted
         if not quoted
-            if c == '}'
+            if ch == '}'
                 depth = 0
             # `value.(f)`
             let access = cat3(".(", name, ")")
             if starts_with(raw[i..raw.len], access)
-                t.ch('.')
-                t.add(field)
+                out.ch('.')
+                out.add(field)
                 i += access.len
                 continue
             let starts_word = is_word_start(raw as []u8, i) and (i == 0 or not is_word_char(raw[i - 1]))
             if starts_word and starts_with(raw[i..raw.len], cat2(name, ".")) and (i == 0 or raw[i - 1] != '.')
                 let rest = raw[i + name.len + 1..raw.len]
                 if starts_with(rest, "name") and not continues_word(rest, 4)
-                    t.add(cat3("\"", field, "\""))
+                    out.add(cat3("\"", field, "\""))
                     i += name.len + 5
                     continue
                 if starts_with(rest, "index") and not continues_word(rest, 5)
-                    t.add(int_text(index))
+                    out.add(int_text(index))
                     i += name.len + 6
                     continue
                 var replaced = false
@@ -194,44 +198,44 @@ fn copy_text(raw: str, name: str, field: str, index: i64, attrs: []*Attr, at: Po
                         if close < 0: fail(at, cat(["write ", name, ".", member, "(\"tag\") with the tag's name as text"]))
                         let tag = find_tag(attrs, rest[member.len + 2..close])
                         if member == "has"
-                            t.add(tag != null ? "true" : "false")
+                            out.add(tag != null ? "true" : "false")
                         else
-                            t.add(cat3("\"", tag_text(tag), "\""))
+                            out.add(cat3("\"", tag_text(tag), "\""))
                         i += name.len + 1 + close + 2
                         replaced = true
                 if not replaced
                     fail(at, cat(["a field of fields(T) is used as ", name, ".name, ", name, ".index, ", name,
                         ".has(\"tag\"), ", name, ".tag(\"tag\") or value.(", name, ")"]))
                 continue
-        t.ch(c)
+        out.ch(ch)
         i += 1
-    let r = t.done()
-    t.free_all()
-    return r
+    let result = out.done()
+    out.free_all()
+    return result
 
-# Returns true if `text` goes on with a name's character after its first `n` bytes.
-fn continues_word(text: str, n: i64) -> bool
-    return n < text.len and is_word_char(text[n])
+# Returns true if `text` goes on with a name's character after its first `count` bytes.
+fn continues_word(text: str, count: i64) -> bool
+    return count < text.len and is_word_char(text[count])
 
-# Returns the attributes written on the field `name` of `st`, which are its tags.
-fn field_attrs(st: *StructTy, name: str) -> []*Attr
+# Returns the attributes written on the field `name` of `struct_ty`, which are its tags.
+fn field_attrs(struct_ty: *StructTy, name: str) -> []*Attr
     var none: []*Attr
-    if st.decl == null or st.decl.kind != DStruct: return none
-    for fd in (st.decl as *StructDecl).fields
-        if fd.name == name: return fd.attrs
+    if struct_ty.decl == null or struct_ty.decl.kind != DStruct: return none
+    for field_decl in (struct_ty.decl as *StructDecl).fields
+        if field_decl.name == name: return field_decl.attrs
     return none
 
 # Returns the attribute called `name` in `attrs`, or null if there is none.
 fn find_tag(attrs: []*Attr, name: str) -> *Attr
-    for a in attrs
-        if a.name == name: return a
+    for attr in attrs
+        if attr.name == name: return attr
     return null
 
-# Returns the first argument of the tag `a` as text: a string's text as written, or a number's
-# digits. Returns "" if there is none.
-fn tag_text(a: *Attr) -> str
-    if a == null or a.args.len == 0: return ""
-    let e = a.args[0]
+# Returns the first argument of `tag` as text: a string's text as written, or a number's digits.
+# Returns "" if there is none.
+fn tag_text(tag: *Attr) -> str
+    if tag == null or tag.args.len == 0: return ""
+    let e = tag.args[0]
     if e.kind == EStr: return (e as *StrLit).raw
     if e.kind == EInt: return int_text((e as *IntLit).value as i64)
     return ""
@@ -244,6 +248,6 @@ fn made_token(kind: Tok, text: str, from: *Token) -> Token
 fn add_token(out: *[..]Token, kind: Tok, text: str, at: Pos)
     out.push(Token(kind: kind, line: at.line, col: at.col, text: text))
 
-# Appends to `out` an integer token of the value `n`, at `at`.
-fn add_int(out: *[..]Token, n: i64, at: Pos)
-    out.push(Token(kind: Int, line: at.line, col: at.col, text: int_text(n), value: n as u64))
+# Appends to `out` an integer token of the value `number`, at `at`.
+fn add_int(out: *[..]Token, number: i64, at: Pos)
+    out.push(Token(kind: Int, line: at.line, col: at.col, text: int_text(number), value: number as u64))
