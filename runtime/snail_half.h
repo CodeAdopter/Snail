@@ -18,7 +18,7 @@ typedef struct { u16 bits; } bf16;
 // subnormals. The instructions turn every NaN into one canonical NaN, so a NaN takes the integer
 // conversion below, which keeps its sign and payload as the CPU does.
 
-// Exact, since every f16 value is representable as an f32.
+// Widens `h` to an f32. This is exact, since every f16 value is representable as an f32.
 SN_INLINE f32 sn_f16_f32(f16 h)
 {
 #ifdef __NVPTX__
@@ -92,7 +92,7 @@ SN_INLINE f16 sn_f64_f16(f64 x)
 
 // ---- bf16 --------------------------------------------------------------------------------------
 
-// Exact, since a bf16 is the top 16 bits of an f32.
+// Widens `h` to an f32. This is exact, since a bf16 is the top 16 bits of an f32.
 SN_INLINE f32 sn_bf16_f32(bf16 h) { return __builtin_bit_cast(f32, (u32)h.bits << 16); }
 
 SN_INLINE bf16 sn_f32_bf16(f32 x)
