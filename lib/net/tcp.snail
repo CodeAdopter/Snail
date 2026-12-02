@@ -1,7 +1,8 @@
-# A TCP server on lib/net's completion port, for protocols other than HTTP (lib/web serves HTTP):
-# worker threads, one per core, take whatever finished next, so a connection costs a slot and its
-# buffers, never a thread. The handler is given what a connection has received and not used yet;
-# it answers with send, says how many bytes it used, and may close the connection after its answer.
+# A TCP server on lib/net's completion port, for protocols other than HTTP (lib/web serves HTTP).
+# Worker threads, one per core, take whatever finished next, so a connection costs a slot and its
+# buffers, never a thread. The handler is given what a connection has received and not used yet.
+# It answers with `send`, returns how many bytes it used, and may close the connection after its
+# answer.
 #
 #     fn echo(c: *TcpConn, data: []u8) -> i64
 #         c.send(str(data))
@@ -10,21 +11,21 @@
 #     var server = TcpServer(port: 9000, handler: echo)
 #     if not server.start(): panic(str(server.error))
 #
-# A handler that needs more bytes than came returns 0 and is called again when more arrive; a
-# connection whose unused bytes reach max_input is closed. One that sends nothing and receives
-# nothing for idle_ms is closed too.
+# A handler that needs more bytes than came returns 0 and is called again when more arrive. A
+# connection whose unused bytes reach `max_input` is closed, and so is one that sends and receives
+# nothing for `idle_ms`.
 
 use base/text
 use base/time
 use net/os
 
-const TcpOpAccept = 1
-const TcpOpConn = 2
-const TcpStopKey: u64 = 1
-const TcpAccepts = 32
-const TcpBufferStart = 4096
+const TcpOpAccept = 1               # a finished accept, in a completion
+const TcpOpConn = 2                 # a finished receive or send on a connection
+const TcpStopKey: u64 = 1           # the key that wakes a worker to stop
+const TcpAccepts = 32               # how many accepts wait at once
+const TcpBufferStart = 4096         # the size of a connection's first input buffer
 
-# A connection a TcpServer serves.
+# A connection that a `TcpServer` serves.
 struct TcpConn
     server: *TcpServer
     index: int
@@ -41,10 +42,10 @@ struct TcpConn
     out_sent: i64
     remote: [64]u8
     remote_len: int
-    # The program's own state for this connection, which opened may set and closed free.
+    # The program's own state for this connection, which `opened` may set and `closed` free.
     data: *void
 
-    # Adds bytes to the answer, sent once the handler returns.
+    # Adds `bytes` to the answer, which is sent once the handler returns.
     fn send(bytes: str)
         out += bytes
 
@@ -52,10 +53,12 @@ struct TcpConn
     fn close()
         close_after = true
 
-    # The address of the other end, as text.
+    # Returns the address of the other end, as text.
     fn remote_address() -> str
         return str(remote[0..remote_len])
 
+    # Starts receiving more input, growing the buffer up to `max_input`. Closes the connection if
+    # the buffer is full or the receive cannot start.
     fn post_recv()
         if in_len == input.len
             if input.len >= server.max_input
@@ -67,15 +70,18 @@ struct TcpConn
         unlock(&guard)
         if not ok: finish()
 
+    # Starts sending the rest of the answer. Closes the connection if the send cannot start.
     fn post_send()
         lock(&guard)
         let ok = not closing and sn_net_send(socket, &out[out_sent], out.len - out_sent, io) != 0
         unlock(&guard)
         if not ok: finish()
 
+    # Moves the idle deadline to `idle_ms` from now.
     fn set_deadline()
         atomic_store(&deadline, now_ms() as i64 + server.idle_ms)
 
+    # Handles a finished receive or send of `bytes` bytes.
     fn done(ok: bool, bytes: i64)
         if not ok or closing or bytes == 0
             finish()
@@ -98,7 +104,8 @@ struct TcpConn
         set_deadline()
         answer()
 
-    # Gives the handler what came in, as often as it uses some, then sends its answer or reads on.
+    # Gives the handler what came in, again for as long as it uses some, then sends its answer or
+    # reads on.
     fn answer()
         let handler = server.handler
         loop
@@ -116,7 +123,8 @@ struct TcpConn
         else
             post_recv()
 
-    # Closes the socket and gives the slot back. Called when nothing is pending on it.
+    # Closes the socket and gives the slot back. Call it only when nothing is pending on the
+    # socket.
     fn finish()
         lock(&guard)
         closing = true
@@ -136,6 +144,7 @@ struct TcpConn
         if input.len > 65536: input.free()
         server.give_slot(index)
 
+# A TCP server: set its address, port and handler, then call `start`.
 struct TcpServer
     address: str = "127.0.0.1"
     port: int = 9000
@@ -160,7 +169,7 @@ struct TcpServer
     stopping: int
     error: [..]u8
 
-    # Starts listening and serving. False, with error set, when the address cannot be had.
+    # Starts listening and serving. Returns false, with `error` set, if the address cannot be used.
     fn start() -> bool
         error.clear()
         if sn_net_start() == 0
@@ -191,7 +200,7 @@ struct TcpServer
         timer = spawn(tcp_timer, self)
         return true
 
-    # The port listened on, which the system chose when port was 0.
+    # Returns the port listened on, which the system chose if `port` was 0.
     fn bound_port() -> int
         return sn_net_local_port(listener)
 
@@ -213,6 +222,7 @@ struct TcpServer
         for w in workers: join(w)
         workers.clear()
 
+    # Takes a free connection slot, or returns -1 if none is free.
     fn take_slot() -> int
         lock(&free_lock)
         var slot = -1
@@ -222,12 +232,14 @@ struct TcpServer
         unlock(&free_lock)
         return slot
 
+    # Gives a connection slot back.
     fn give_slot(slot: int)
         lock(&free_lock)
         free_list[free_count] = slot
         free_count += 1
         unlock(&free_lock)
 
+    # Takes on an accepted connection, then starts the next accept.
     fn accepted(io: *void, ok: bool)
         let s = sn_net_io_accepted(io)
         if ok and atomic_load(&stopping) == 0 and sn_net_accepted(listener, s) != 0
@@ -253,6 +265,8 @@ struct TcpServer
             sn_net_close(s)
         if atomic_load(&stopping) == 0: sn_net_accept(port_handle, listener, io)
 
+# Runs on each worker thread: waits for finished operations and handles them until the server
+# stops.
 fn tcp_worker(s: *TcpServer)
     loop
         var key: u64 = 0
@@ -268,7 +282,7 @@ fn tcp_worker(s: *TcpServer)
             let c = sn_net_io_owner(io) as *TcpConn
             c.done(r == 1, bytes)
 
-# Every quarter second: closes connections idle past idle_ms.
+# Closes connections idle past `idle_ms`, checking every quarter second until the server stops.
 fn tcp_timer(s: *TcpServer)
     while atomic_load(&s.stopping) == 0
         sleep_ms(250)
