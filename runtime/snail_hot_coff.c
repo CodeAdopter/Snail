@@ -56,7 +56,7 @@ static int sn_hot_read_names(char *error, size_t error_size)
 static uint16_t sn_hot_u16(const unsigned char *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 static uint32_t sn_hot_u32(const unsigned char *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
-// A symbol's or section's name: 8 bytes, or a string table offset.
+// Returns a symbol's or section's name, which is 8 bytes or a string table offset.
 static const char *sn_hot_symbol_name(const unsigned char *s, const char *strings, char short_name[9])
 {
     if (sn_hot_u32(s) == 0) return strings + sn_hot_u32(s + 4);
