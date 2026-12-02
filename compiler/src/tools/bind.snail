@@ -140,30 +140,30 @@ fn bind_job(env: *void)
 fn bind_main(args: *[..]str) -> int
     var header = null_text()
     var output = null_text()
-    var cc = null_text()
+    var clang_path = null_text()
     var includes: [..]str
     var i = 1
     while i < args.len
-        let a = args[i]
+        let word = args[i]
         let has_next = i + 1 < args.len
-        if a == "-I" and has_next
+        if word == "-I" and has_next
             includes.push(full_path(args[i + 1]))
             i += 1
-        elif a == "--prefix" and has_next
+        elif word == "--prefix" and has_next
             bd.prefixes.push(args[i + 1])
             i += 1
-        elif a == "-o" and has_next
+        elif word == "-o" and has_next
             output = full_path(args[i + 1])
             i += 1
-        elif a == "--cc" and has_next
-            cc = args[i + 1]
+        elif word == "--cc" and has_next
+            clang_path = args[i + 1]
             i += 1
-        elif starts_with(a, "-I") and a.len > 2
-            includes.push(full_path(a[2..a.len]))
-        elif is_null(header) and not starts_with(a, "-")
-            header = a
+        elif starts_with(word, "-I") and word.len > 2
+            includes.push(full_path(word[2..word.len]))
+        elif is_null(header) and not starts_with(word, "-")
+            header = word
         else
-            write_stderr(cat3("unknown option '", a, "'\n"))
+            write_stderr(cat3("unknown option '", word, "'\n"))
             return 2
         i += 1
     if is_null(header) or bd.prefixes.len == 0
@@ -172,7 +172,7 @@ fn bind_main(args: *[..]str) -> int
 
     bd.dir = full_path(combine(combine(temp_dir(), "snailc-bind"), int_text(process_id())))
     make_dirs_for(bd.dir)
-    bd.clang = find_tool("clang", cc)
+    bd.clang = find_tool("clang", clang_path)
     bd.header = header
     for x in includes
         bd.include_flags.push(cat2("-I", x))
@@ -181,8 +181,8 @@ fn bind_main(args: *[..]str) -> int
         write_text(output, text)
     else
         write_stdout(text)
-    for s in bd.skipped
-        write_stderr(cat3("left out: ", s, "\n"))
+    for skipped_name in bd.skipped
+        write_stderr(cat3("left out: ", skipped_name, "\n"))
     delete_tree(bd.dir)
     return 0
 
@@ -193,28 +193,28 @@ fn bind_fail(message: str)
 # Returns true if `name` starts with one of the --prefix values.
 fn wanted(name: str) -> bool
     if is_null(name): return false
-    for p in bd.prefixes
-        if starts_with(name, p): return true
+    for prefix in bd.prefixes
+        if starts_with(name, prefix): return true
     return false
 
-# Returns the "kind" of the syntax tree node `d`.
-fn json_kind(d: *Json) -> str
-    return d.text_of("kind")
+# Returns the "kind" of the syntax tree node `node`.
+fn json_kind(node: *Json) -> str
+    return node.text_of("kind")
 
 # Returns the node's "inner" array, or null if it has none.
-fn inner_of(d: *Json) -> *Json
-    let inner = d.get("inner")
+fn inner_of(node: *Json) -> *Json
+    let inner = node.get("inner")
     return inner != null and inner.kind == JArray ? inner : null
 
 # Returns a node's type as (qualType, desugaredQualType). The desugared type defaults to the
 # qualified one, and both are empty if the node has no type.
-fn type_of(d: *Json) -> (str, str)
-    let t = d.get("type")
-    if t == null: return "", ""
-    let q = t.text_of("qualType")
-    let qual = is_null(q) ? "" : q
-    let ds = t.text_of("desugaredQualType")
-    return qual, is_null(ds) ? qual : ds
+fn type_of(node: *Json) -> (str, str)
+    let type_node = node.get("type")
+    if type_node == null: return "", ""
+    let qual_type = type_node.text_of("qualType")
+    let qual = is_null(qual_type) ? "" : qual_type
+    let desugared = type_node.text_of("desugaredQualType")
+    return qual, is_null(desugared) ? qual : desugared
 
 # Returns the Snail bindings for the header: the declarations from clang's syntax tree in header
 # order, then the macro constants, all values verified against the header.
@@ -230,14 +230,14 @@ fn generate() -> str
     loop
         if filter_len >= first.len: break
         var all = true
-        for p in bd.prefixes
-            if filter_len >= p.len or p[filter_len] != first[filter_len]
+        for prefix in bd.prefixes
+            if filter_len >= prefix.len or prefix[filter_len] != first[filter_len]
                 all = false
         if not all: break
         filter_len += 1
     var ast_args: [..]str
-    for a in ["-Xclang", "-ast-dump=json"]
-        ast_args.push(a)
+    for piece in ["-Xclang", "-ast-dump=json"]
+        ast_args.push(piece)
     if filter_len > 0
         ast_args.push("-Xclang")
         ast_args.push(cat2("-ast-dump-filter=", first[0..filter_len]))
@@ -245,23 +245,23 @@ fn generate() -> str
     for x in bd.include_flags
         ast_args.push(x)
     ast_args.push(source)
-    let r = run_command(command_line(bd.clang, ast_args.ptr[0..ast_args.len]), 1, "", false)
-    if r.code != 0: bind_fail(cat2("clang could not read the header:\n", r.err))
+    let result = run_command(command_line(bd.clang, ast_args.ptr[0..ast_args.len]), 1, "", false)
+    if result.code != 0: bind_fail(cat2("clang could not read the header:\n", result.err))
 
-    var reader = JsonTreeReader(text: r.out, at: 0)
+    var reader = JsonTreeReader(text: result.out, at: 0)
     while reader.more()
         if reader.text[reader.at] != '{'
             # A top-level value that is not an object is read and skipped.
             reader.value()
             continue
-        let d = reader.value()
-        let kind = json_kind(d)
-        let name = d.text_of("name")
+        let root = reader.value()
+        let kind = json_kind(root)
+        let name = root.text_of("name")
         if not wanted(name): continue
-        if kind == "TypedefDecl": read_typedef(d, name)
-        elif kind == "RecordDecl": read_record(d, name)
-        elif kind == "EnumDecl": read_enum(d, name)
-        elif kind == "FunctionDecl": read_function(d, name)
+        if kind == "TypedefDecl": read_typedef(root, name)
+        elif kind == "RecordDecl": read_record(root, name)
+        elif kind == "EnumDecl": read_enum(root, name)
+        elif kind == "FunctionDecl": read_function(root, name)
 
     # Snail names C types by their typedefs, since in C a record or enum is usable by a bare name
     # only if a typedef gives it one. Start from every typedef, then repeatedly drop those whose
@@ -277,13 +277,13 @@ fn generate() -> str
         let removed = dropped.len
         dropped.free()
         if removed == 0: break
-    for (name, t) in bd.typedefs.items()
+    for (name, typedef) in bd.typedefs.items()
         if not bd.type_names.has(name)
-            bd.skipped.push(cat3(name, ": typedef of ", t.qual))
+            bd.skipped.push(cat3(name, ": typedef of ", typedef.qual))
 
-    var sb: Text
-    sb.add(cat3("# Written by snailc bind from ", bd.header, ", so edits here are lost when it runs again.\n\n"))
-    sb.add(cat3("extern include \"", bd.header, "\"\n"))
+    var out: Text
+    out.add(cat3("# Written by snailc bind from ", bd.header, ", so edits here are lost when it runs again.\n\n"))
+    out.add(cat3("extern include \"", bd.header, "\"\n"))
     # Consecutive functions are written on consecutive lines; every other declaration is preceded
     # by a blank line.
     var last = ""
@@ -294,70 +294,70 @@ fn generate() -> str
         if kind == "typedef"
             # typedef struct X X is written by the record itself. A typedef of a record under
             # another name is written as that record, with the typedef's name.
-            let t = bd.typedefs.get_or(name, null)
-            if not bd.type_names.has(name) or t.tag == name: continue
-            let aliased = is_null(t.tag) ? null : bd.records.get_or(t.tag, null)
+            let typedef = bd.typedefs.get_or(name, null)
+            if not bd.type_names.has(name) or typedef.tag == name: continue
+            let aliased = is_null(typedef.tag) ? null : bd.records.get_or(typedef.tag, null)
             if aliased != null
-                begin_decl(&sb, kind, &last, t.doc.len > 0 ? t.doc : aliased.doc)
-                write_record(&sb, name, aliased)
+                begin_decl(&out, kind, &last, typedef.doc.len > 0 ? typedef.doc : aliased.doc)
+                write_record(&out, name, aliased)
             else
-                begin_decl(&sb, kind, &last, t.doc)
-                sb.add(cat5("extern type ", name, " = ", typedef_target(name), "\n"))
+                begin_decl(&out, kind, &last, typedef.doc)
+                out.add(cat5("extern type ", name, " = ", typedef_target(name), "\n"))
             bd.written.add(name)
         elif kind == "record"
             if not bd.type_names.has(name) or bd.written.has(name): continue
             let record = bd.records.get_or(name, null)
-            begin_decl(&sb, kind, &last, record.doc)
+            begin_decl(&out, kind, &last, record.doc)
             if record.complete
-                write_record(&sb, name, record)
+                write_record(&out, name, record)
             else
-                sb.add(cat3("extern type ", name, "\n"))
+                out.add(cat3("extern type ", name, "\n"))
             bd.written.add(name)
         elif kind == "enum"
             if not bd.type_names.has(name): continue
             let e = bd.enums.get_or(name, null)
             # A member above the int range needs a u32 enum.
             var big = false
-            for m in e.members
-                if m.value > 0x7FFFFFFF
+            for member in e.members
+                if member.value > 0x7FFFFFFF
                     big = true
-            begin_decl(&sb, kind, &last, e.doc)
-            sb.add(cat4("extern enum ", name, big ? ": u32" : "", "\n"))
-            for m in e.members
-                sb.add(cat5("    ", m.name, " = ", int_text(m.value), "\n"))
-                bd.checks.push(BindCheck(m.name, int_text(m.value)))
+            begin_decl(&out, kind, &last, e.doc)
+            out.add(cat4("extern enum ", name, big ? ": u32" : "", "\n"))
+            for member in e.members
+                out.add(cat5("    ", member.name, " = ", int_text(member.value), "\n"))
+                bd.checks.push(BindCheck(member.name, int_text(member.value)))
             bd.written.add(name)
         elif kind == "function"
-            let f = bd.functions.get_or(name, null)
-            let ret = map_type(f.ret)
+            let function = bd.functions.get_or(name, null)
+            let ret = map_type(function.ret)
             var bad: [..]str
             var params: [..]str
-            for p in f.params
-                let t = map_type(p.type)
-                if is_null(t) or t == "void"
-                    bad.push(p.type)
+            for param in function.params
+                let mapped = map_type(param.type)
+                if is_null(mapped) or mapped == "void"
+                    bad.push(param.type)
                 else
-                    params.push(cat3(p.name, ": ", t))
+                    params.push(cat3(param.name, ": ", mapped))
             if is_null(ret)
-                bad.push(f.ret)
+                bad.push(function.ret)
             if bad.len > 0
                 bd.skipped.push(cat3(name, ": no Snail type for ", join_list(", ", &bad)))
                 continue
-            begin_decl(&sb, kind, &last, f.doc)
-            sb.add(cat6("extern fn ", name, "(", join_list(", ", &params), ")",
+            begin_decl(&out, kind, &last, function.doc)
+            out.add(cat6("extern fn ", name, "(", join_list(", ", &params), ")",
                 cat2(ret == "void" ? "" : cat2(" -> ", ret), "\n")))
             bd.written.add(name)
 
-    write_macros(&sb)
+    write_macros(&out)
     verify()
-    return sb.done()
+    return out.done()
 
 # Writes the blank line that precedes a declaration of this kind, then its documentation, and
 # records the kind in `last`. A documented declaration stands apart from the ones around it.
-fn begin_decl(sb: *Text, kind: str, last: *str, doc: str = "")
+fn begin_decl(out: *Text, kind: str, last: *str, doc: str = "")
     if kind != "function" or last[0] != "function" or doc.len > 0
-        sb.ch('\n')
-    sb.add(doc)
+        out.ch('\n')
+    out.add(doc)
     if doc.len > 0
         last[0] = "documented"
         return
@@ -365,49 +365,50 @@ fn begin_decl(sb: *Text, kind: str, last: *str, doc: str = "")
 
 # Records a typedef and, if it names a struct, union or enum that has a tag name, that tag. A
 # typedef seen again keeps its first place in the order.
-fn read_typedef(d: *Json, name: str)
-    let (qual, desugared) = type_of(d)
+fn read_typedef(node: *Json, name: str)
+    let (qual, desugared) = type_of(node)
     var tag = null_text()
-    let inner = inner_of(d)
+    let inner = inner_of(node)
     if inner != null
-        for k in 0..inner.count
-            let x = inner.item(k)
-            let td = x.get("decl")
-            if td == null: continue
-            let tn = td.text_of("name")
-            let tk = json_kind(td)
-            if td.get("name") != null and (tk == "RecordDecl" or tk == "EnumDecl")
-                tag = tn
+        for index in 0..inner.count
+            let x = inner.item(index)
+            let decl_node = x.get("decl")
+            if decl_node == null: continue
+            let decl_name = decl_node.text_of("name")
+            let decl_kind = json_kind(decl_node)
+            if decl_node.get("name") != null and (decl_kind == "RecordDecl" or decl_kind == "EnumDecl")
+                tag = decl_name
     if not bd.typedefs.has(name)
         bd.order.push(BindOrder("typedef", name))
-    let t = take(sizeof(BindTypedef)) as *BindTypedef
-    t.qual = qual
-    t.desugared = desugared
-    t.tag = tag
-    t.doc = comment_lines(inner)
-    bd.typedefs.set(name, t)
+    let typedef = take(sizeof(BindTypedef)) as *BindTypedef
+    typedef.qual = qual
+    typedef.desugared = desugared
+    typedef.tag = tag
+    typedef.doc = comment_lines(inner)
+    bd.typedefs.set(name, typedef)
 
 # Records a struct or union. A complete definition replaces a forward declaration, and a record
 # already complete is kept. Fields Snail cannot express (unnamed nested types and bit fields) are
 # skipped and listed.
-fn read_record(d: *Json, name: str)
-    let complete = d.is_true("completeDefinition")
+fn read_record(node: *Json, name: str)
+    let complete = node.is_true("completeDefinition")
     let known = bd.records.get_or(name, null)
     if known != null and (known.complete or not complete): return
     let record = take(sizeof(BindRecord)) as *BindRecord
     record.name = name
-    record.is_union = d.text_of("tagUsed") == "union"
+    record.is_union = node.text_of("tagUsed") == "union"
     record.complete = complete
-    let inner = inner_of(d)
+    let inner = inner_of(node)
     record.doc = comment_lines(inner)
     if inner != null
-        for k in 0..inner.count
-            let f = inner.item(k)
-            if json_kind(f) != "FieldDecl": continue
-            let fname = f.text_of("name")
+        for index in 0..inner.count
+            let field_node = inner.item(index)
+            if json_kind(field_node) != "FieldDecl": continue
+            let fname = field_node.text_of("name")
             let field_name = is_null(fname) ? "" : fname
-            let (field_type, _) = type_of(f)
-            if field_name.len == 0 or contains_text(field_type, "(unnamed") or contains_text(field_type, "(anonymous") or f.get("isBitfield") != null
+            let (field_type, _) = type_of(field_node)
+            if (field_name.len == 0 or contains_text(field_type, "(unnamed") or
+                    contains_text(field_type, "(anonymous") or field_node.get("isBitfield") != null)
                 bd.skipped.push(cat4(name, ".", field_name.len > 0 ? field_name : "unnamed field",
                     ": a nested unnamed type or bit field"))
                 continue
@@ -418,18 +419,18 @@ fn read_record(d: *Json, name: str)
 
 # Records an enum's members. A member with no value from clang takes the previous value plus one,
 # as in C.
-fn read_enum(d: *Json, name: str)
+fn read_enum(node: *Json, name: str)
     let e = take(sizeof(BindEnum)) as *BindEnum
     var next: i64 = 0
-    let inner = inner_of(d)
+    let inner = inner_of(node)
     e.doc = comment_lines(inner)
     if inner != null
-        for k in 0..inner.count
-            let m = inner.item(k)
-            if json_kind(m) != "EnumConstantDecl": continue
-            let (found, v) = evaluated_value(m)
-            let value = found ? v : next
-            e.members.push(BindMember(m.text_of("name"), value))
+        for index in 0..inner.count
+            let member_node = inner.item(index)
+            if json_kind(member_node) != "EnumConstantDecl": continue
+            let (found, value_string) = evaluated_value(member_node)
+            let value = found ? value_string : next
+            e.members.push(BindMember(member_node.text_of("name"), value))
             next = value + 1
     if not bd.enums.has(name)
         bd.order.push(BindOrder("enum", name))
@@ -437,34 +438,34 @@ fn read_enum(d: *Json, name: str)
 
 # Records a function, once per name. Variadic functions are skipped. An unnamed parameter is named
 # a<index>, and a parameter named like a Snail keyword gets a trailing underscore.
-fn read_function(d: *Json, name: str)
+fn read_function(node: *Json, name: str)
     if bd.functions.has(name): return
-    if d.is_true("variadic")
+    if node.is_true("variadic")
         bd.skipped.push(cat2(name, ": takes a variable number of arguments"))
         return
-    let (signature, _) = type_of(d)
-    let f = take(sizeof(BindFunction)) as *BindFunction
-    f.name = name
-    f.ret = return_part(signature)
+    let (signature, _) = type_of(node)
+    let function = take(sizeof(BindFunction)) as *BindFunction
+    function.name = name
+    function.ret = return_part(signature)
     var index = 0
-    let inner = inner_of(d)
-    f.doc = comment_lines(inner)
+    let inner = inner_of(node)
+    function.doc = comment_lines(inner)
     if inner != null
-        for k in 0..inner.count
-            let p = inner.item(k)
-            if json_kind(p) != "ParmVarDecl": continue
-            let pn = p.text_of("name")
-            var pname = is_null(pn) ? "" : pn
+        for item_index in 0..inner.count
+            let param_node = inner.item(item_index)
+            if json_kind(param_node) != "ParmVarDecl": continue
+            let param_name = param_node.text_of("name")
+            var pname = is_null(param_name) ? "" : param_name
             if pname.len == 0
                 pname = cat2("a", int_text(index))
-            for kw in BindKeywords
-                if pname == kw
+            for word in BindKeywords
+                if pname == word
                     pname = cat2(pname, "_")
                     break
-            let (ptype, _) = type_of(p)
-            f.params.push(BindField(pname, ptype))
+            let (ptype, _) = type_of(param_node)
+            function.params.push(BindField(pname, ptype))
             index += 1
-    bd.functions.set(name, f)
+    bd.functions.set(name, function)
     bd.order.push(BindOrder("function", name))
 
 # Returns the value that clang computed for an enum member's initializer: the first ConstantExpr
@@ -473,12 +474,12 @@ fn read_function(d: *Json, name: str)
 fn evaluated_value(node: *Json) -> (bool, i64)
     let inner = inner_of(node)
     if inner == null: return false, 0
-    for k in 0..inner.count
-        let child = inner.item(k)
+    for index in 0..inner.count
+        let child = inner.item(index)
         if json_kind(child) == "ConstantExpr"
-            let v = child.text_of("value")
-            if not is_null(v)
-                let (ok, parsed) = parse_long(v)
+            let value_string = child.text_of("value")
+            if not is_null(value_string)
+                let (ok, parsed) = parse_long(value_string)
                 if ok: return true, parsed
         let (deeper, value) = evaluated_value(child)
         if deeper: return true, value
@@ -487,35 +488,35 @@ fn evaluated_value(node: *Json) -> (bool, i64)
 # Parses a decimal i64: optional surrounding white space, an optional sign, then digits. Returns
 # false for any other character and for a value outside the i64 range.
 fn parse_long(text: str) -> (bool, i64)
-    let s = trim(text)
+    let trimmed = trim(text)
     var i: i64 = 0
     var negative = false
-    if i < s.len and (s[i] == '-' or s[i] == '+')
-        negative = s[i] == '-'
+    if i < trimmed.len and (trimmed[i] == '-' or trimmed[i] == '+')
+        negative = trimmed[i] == '-'
         i += 1
-    if i >= s.len: return false, 0
-    var v: u64 = 0
-    while i < s.len
-        let c = s[i]
-        if c < '0' or c > '9': return false, 0
-        let d = (c - '0') as u64
-        if v > (0xFFFFFFFFFFFFFFFF - d) / 10: return false, 0
-        v = v * 10 + d
+    if i >= trimmed.len: return false, 0
+    var number: u64 = 0
+    while i < trimmed.len
+        let letter = trimmed[i]
+        if letter < '0' or letter > '9': return false, 0
+        let digit = (letter - '0') as u64
+        if number > (0xFFFFFFFFFFFFFFFF - digit) / 10: return false, 0
+        number = number * 10 + digit
         i += 1
     if negative
-        if v > 0x8000000000000000: return false, 0
-        return true, (0 - v) as i64
-    if v > 0x7FFFFFFFFFFFFFFF: return false, 0
-    return true, v as i64
+        if number > 0x8000000000000000: return false, 0
+        return true, (0 - number) as i64
+    if number > 0x7FFFFFFFFFFFFFFF: return false, 0
+    return true, number as i64
 
 # Returns the decimal digits of `text` as a u64, every other character ignored. It is used only on
 # the constant reader's output, so there is no overflow check.
 fn parse_ulong(text: str) -> u64
-    var v: u64 = 0
+    var number: u64 = 0
     for i in 0..text.len
         if text[i] >= '0' and text[i] <= '9'
-            v = v * 10 + (text[i] - '0') as u64
-    return v
+            number = number * 10 + (text[i] - '0') as u64
+    return number
 
 # Returns the Snail type that a typedef binds to, or null if it cannot be bound:
 # - a typedef that shares its name with its tag is the record or enum itself;
@@ -525,27 +526,27 @@ fn parse_ulong(text: str) -> u64
 #   function type becomes *void;
 # - void and array types cannot be bound.
 fn typedef_target(name: str) -> str
-    let t = bd.typedefs.get_or(name, null)
-    if not is_null(t.tag) and t.tag == name
+    let typedef = bd.typedefs.get_or(name, null)
+    if not is_null(typedef.tag) and typedef.tag == name
         return bd.records.has(name) or bd.enums.has(name) ? name : null_text()
-    if not is_null(t.tag) and bd.records.has(t.tag): return name
+    if not is_null(typedef.tag) and bd.records.has(typedef.tag): return name
     var target = null_text()
-    if contains_char(t.desugared, '(')
-        target = map_type(t.desugared)
+    if contains_char(typedef.desugared, '(')
+        target = map_type(typedef.desugared)
         if not starts_with(target, "extern fn("): target = "*void"
     else
-        target = map_type(t.desugared)
+        target = map_type(typedef.desugared)
         if is_null(target)
-            target = map_type(t.qual)
+            target = map_type(typedef.qual)
     if is_null(target) or target == "void" or starts_with(target, "["): return null_text()
     return target
 
 # Writes a record. A field with no Snail type is skipped and listed.
-fn write_record(sb: *Text, name: str, record: *BindRecord)
-    sb.add(cat4("extern ", record.is_union ? "union" : "struct", " ", cat2(name, "\n")))
-    for f in record.fields
-        let t = map_type(f.type)
-        if is_null(t) or t == "void"
-            bd.skipped.push(cat5(name, ".", f.name, ": no Snail type for ", f.type))
+fn write_record(out: *Text, name: str, record: *BindRecord)
+    out.add(cat4("extern ", record.is_union ? "union" : "struct", " ", cat2(name, "\n")))
+    for field in record.fields
+        let mapped = map_type(field.type)
+        if is_null(mapped) or mapped == "void"
+            bd.skipped.push(cat5(name, ".", field.name, ": no Snail type for ", field.type))
             continue
-        sb.add(cat5("    ", f.name, ": ", t, "\n"))
+        out.add(cat5("    ", field.name, ": ", mapped, "\n"))
