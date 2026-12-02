@@ -38,24 +38,24 @@ struct UiGradient
     # Returns the same gradient with a stop of `color` at `at` added after the others. A ninth stop
     # is dropped.
     fn stop(at: f32, color: Color) -> UiGradient
-        var g = *self
-        if g.count < 8
-            g.stops[g.count] = UiStop(at, color)
-            g.count += 1
-        return g
+        var added = *self
+        if added.count < 8
+            added.stops[added.count] = UiStop(at, color)
+            added.count += 1
+        return added
 
     # Returns where along the gradient point `p` lies, 0 at its start and 1 at its end.
     fn place(p: Vec2) -> f32
         if not radial
-            let d = b - a
-            let len = d.length_squared
-            return len > 0.0 ? (p - a).dot(d) / len : 0.0
-        let q = Vec2((p.x - a.x) / squash.x, (p.y - a.y) / squash.y)
-        let dc = Vec2((b.x - a.x) / squash.x, (b.y - a.y) / squash.y)
+            let axis = b - a
+            let span = axis.length_squared
+            return span > 0.0 ? (p - a).dot(axis) / span : 0.0
+        let from_a = Vec2((p.x - a.x) / squash.x, (p.y - a.y) / squash.y)
+        let a_to_b = Vec2((b.x - a.x) / squash.x, (b.y - a.y) / squash.y)
         let dr = r1 - r0
-        let qa = dc.dot(dc) - dr * dr
-        let qb = q.dot(dc) + r0 * dr
-        let qc = q.dot(q) - r0 * r0
+        let qa = a_to_b.dot(a_to_b) - dr * dr
+        let qb = from_a.dot(a_to_b) + r0 * dr
+        let qc = from_a.dot(from_a) - r0 * r0
         if abs(qa) < 1.0e-6: return qb != 0.0 ? qc / (2.0 * qb) : 0.0
         # Two circles round one centre meet the middle in a single root, which rounding may take a
         # hair below nothing.
@@ -75,27 +75,27 @@ struct UiGradient
         if t <= stops[0].at: return stops[0].color
         for i in 1..count
             if t <= stops[i].at
-                let s0 = stops[i - 1]
-                let s1 = stops[i]
-                let span = s1.at - s0.at
-                return span > 0.0 ? s0.color.lerp(s1.color, (t - s0.at) / span) : s1.color
+                let before = stops[i - 1]
+                let after = stops[i]
+                let span = after.at - before.at
+                return span > 0.0 ? before.color.lerp(after.color, (t - before.at) / span) : after.color
         return stops[count - 1].color
 
 extend UiCanvas
     # Fills a path of several parts with the gradient `g`, each part as `fill_parts` finds them,
     # faded by `alpha`.
     fn fill_parts_gradient(path: *UiPath, g: UiGradient, alpha: f32 = 1.0)
-        let n = path.contours.len as int
-        if n <= 1
+        let run_count = path.contours.len as int
+        if run_count <= 1
             fill_path_gradient(path, g, alpha)
             return
-        for i in 0..n
+        for i in 0..run_count
             let depth = contour_depth(path, i)
             if depth % 2 == 1: continue
             part.clear()
             part.tolerance = path.tolerance
             copy_contour(path, i, &part)
-            for j in 0..n
+            for j in 0..run_count
                 if j != i and contour_depth(path, j) == depth + 1 and contour_within(path, j, i): copy_contour(path, j, &part)
             fill_path_gradient(&part, g, alpha)
 
@@ -104,9 +104,9 @@ extend UiCanvas
     # gradient `g` at every point and faded by `alpha`. The triangles are cut fine enough that the
     # gradient's stops show between the path's points.
     fn fill_path_gradient(path: *UiPath, g: UiGradient, alpha: f32 = 1.0)
-        let px = path_pixel(path)
+        let pixel = path_pixel(path)
         if not gather(path, true): return
-        if not fill_core(px, 1.0): fill_core(px, 0.0)
+        if not fill_core(pixel, 1.0): fill_core(pixel, 0.0)
         let runs = ranges.len / 2
         mesh_batch()
         # A straight gradient is cut only along its stops' lines, and a round one finer than a step.
@@ -114,26 +114,29 @@ extend UiCanvas
         if g.radial
             var lo = inner[0]
             var hi = inner[0]
-            for p in inner
-                lo = lo.min(p)
-                hi = hi.max(p)
+            for point in inner
+                lo = lo.min(point)
+                hi = hi.max(point)
             let area = (hi.x - lo.x) * (hi.y - lo.y)
-            step = max(UiGradientStep * px, sqrt(area * 2.0 / UiGradientMostTriangles))
-        var t = 0
-        while t + 2 < triangles.len
-            if g.radial: gradient_tri(inner[triangles[t]], inner[triangles[t + 1]], inner[triangles[t + 2]], &g, alpha, step, 0)
-            else: linear_tri(inner[triangles[t]], inner[triangles[t + 1]], inner[triangles[t + 2]], &g, alpha)
-            t += 3
+            step = max(UiGradientStep * pixel, sqrt(area * 2.0 / UiGradientMostTriangles))
+        var corner = 0
+        while corner + 2 < triangles.len
+            let a = inner[triangles[corner]]
+            let b = inner[triangles[corner + 1]]
+            let c = inner[triangles[corner + 2]]
+            if g.radial: gradient_tri(a, b, c, &g, alpha, step, 0)
+            else: linear_tri(a, b, c, &g, alpha)
+            corner += 3
         var base = 0
-        for r in 0..runs
-            let count = ranges[r * 2 + 1]
+        for run in 0..runs
+            let count = ranges[run * 2 + 1]
             for k in 0..count
                 let i = base + k
                 let j = base + (k + 1) % count
-                let ci = pack_color(g.at(inner[i]).with_alpha(g.at(inner[i]).a * alpha))
-                let cj = pack_color(g.at(inner[j]).with_alpha(g.at(inner[j]).a * alpha))
-                tri(inner[i], outer[i], outer[j], ci, ci & 0x00FFFFFF, cj & 0x00FFFFFF)
-                tri(inner[i], outer[j], inner[j], ci, cj & 0x00FFFFFF, cj)
+                let color_i = pack_color(g.at(inner[i]).with_alpha(g.at(inner[i]).a * alpha))
+                let color_j = pack_color(g.at(inner[j]).with_alpha(g.at(inner[j]).a * alpha))
+                tri(inner[i], outer[i], outer[j], color_i, color_i & 0x00FFFFFF, color_j & 0x00FFFFFF)
+                tri(inner[i], outer[j], inner[j], color_i, color_j & 0x00FFFFFF, color_j)
             base += count
 
     # Fills the triangle `a`, `b`, `c` with a straight gradient, cut along each stop's line, where
@@ -141,7 +144,7 @@ extend UiCanvas
     # its corners. Long thin triangles cost a few pieces each rather than thousands.
     fn linear_tri(a: Vec2, b: Vec2, c: Vec2, g: *UiGradient, alpha: f32)
         var poly: [16]Vec2
-        var n = 3
+        var corners = 3
         poly[0] = a
         poly[1] = b
         poly[2] = c
@@ -149,31 +152,31 @@ extend UiCanvas
             let cut = g.stops[k].at
             var below: [16]Vec2
             var above: [16]Vec2
-            var nb = 0
-            var na = 0
-            for i in 0..n
+            var below_count = 0
+            var above_count = 0
+            for i in 0..corners
                 let p = poly[i]
-                let q = poly[(i + 1) % n]
+                let q = poly[(i + 1) % corners]
                 let fp = g.place(p) - cut
                 let fq = g.place(q) - cut
-                if fp <= 0.0 and nb < 16
-                    below[nb] = p
-                    nb += 1
-                if fp >= 0.0 and na < 16
-                    above[na] = p
-                    na += 1
+                if fp <= 0.0 and below_count < 16
+                    below[below_count] = p
+                    below_count += 1
+                if fp >= 0.0 and above_count < 16
+                    above[above_count] = p
+                    above_count += 1
                 if (fp < 0.0 and fq > 0.0) or (fp > 0.0 and fq < 0.0)
-                    let m = p + (q - p) * (fp / (fp - fq))
-                    if nb < 16
-                        below[nb] = m
-                        nb += 1
-                    if na < 16
-                        above[na] = m
-                        na += 1
-            linear_fan(below[0..nb], g, alpha)
-            n = na
-            for i in 0..na: poly[i] = above[i]
-        linear_fan(poly[0..n], g, alpha)
+                    let crossing = p + (q - p) * (fp / (fp - fq))
+                    if below_count < 16
+                        below[below_count] = crossing
+                        below_count += 1
+                    if above_count < 16
+                        above[above_count] = crossing
+                        above_count += 1
+            linear_fan(below[0..below_count], g, alpha)
+            corners = above_count
+            for i in 0..above_count: poly[i] = above[i]
+        linear_fan(poly[0..corners], g, alpha)
 
     # Fills the convex polygon `pts` as a fan of triangles, coloured by the gradient at their
     # corners.
