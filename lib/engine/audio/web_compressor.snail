@@ -1,16 +1,20 @@
 use config
 use math/vec2
 
-# Frames the compressor looks ahead, Chrome's fixed 6 ms, in a ring of WebCompressorRing.
+# The frames in the ring the compressor looks ahead through, by Chrome's fixed 6 ms.
 const WebCompressorRing = 1024
+# How many frames apart the compressor works out how its gain moves.
 const WebCompressorDivision = 32
 
-# Web Audio's DynamicsCompressorNode as Chrome runs it, the input's peak through a curve that is
-# straight to the threshold, bends over knee decibels and then turns down by ratio, a detector that
-# follows it, a gain that attacks and releases with Chrome's adaptive release, worked out every 32
-# frames, the sound itself 6 ms behind so the gain is down before a hit arrives, and the makeup
-# gain Chrome adds so the full scale stays loud. Levels in decibels, times in seconds. Its ring is
-# taken when it is set up.
+# Web Audio's DynamicsCompressorNode as Chrome runs it:
+# - The input's peak goes through a curve that is straight to the threshold, bends over `knee`
+#   decibels, and then turns down by `ratio`.
+# - A detector follows it.
+# - A gain attacks and releases with Chrome's adaptive release, worked out every 32 frames.
+# - The sound itself runs 6 ms behind, so the gain is down before a hit arrives.
+# - The makeup gain that Chrome adds keeps the full scale loud.
+#
+# Levels are in decibels and times in seconds. Its ring is taken when it is set up.
 struct WebCompressor
     threshold: f32
     knee: f32
@@ -40,11 +44,14 @@ struct WebCompressor
     division: int
     shown: f32
 
+    # Returns a compressor set up as `setup` sets one up.
     static fn made(threshold: f32, knee: f32, ratio: f32, attack: f32, release: f32) -> WebCompressor
         var c: WebCompressor
         c.setup(threshold, knee, ratio, attack, release)
         return c
 
+    # Sets the compressor up with its threshold and knee in decibels, its ratio, and its attack and
+    # release in seconds. Takes its ring the first time, and clears it.
     fn setup(threshold_db: f32, knee_db: f32, ratio_to_one: f32, attack_seconds: f32, release_seconds: f32)
         threshold = threshold_db
         knee = knee_db
@@ -78,15 +85,18 @@ struct WebCompressor
         division = 0
         shown = 1.0
 
-    # Straight to the threshold, then bending toward threshold plus one over k.
+    # Returns `x` through the knee: straight to the threshold, then bending toward the threshold
+    # plus one over `curve`.
     fn knee_curve(x: f32, curve: f32) -> f32
         if x < linear_threshold: return x
         return linear_threshold + (1.0 - exp(-curve * (x - linear_threshold))) / curve
 
+    # Returns `x` through the whole curve: the knee, then the ratio's slope above it.
     fn saturate(x: f32, curve: f32) -> f32
         if x < knee_threshold: return knee_curve(x, curve)
         return db_to_linear(knee_out_db + slope * (linear_to_db(x) - knee_threshold_db))
 
+    # Returns the slope, in decibels, of the knee bent by `curve` at `x`.
     fn slope_at(x: f32, curve: f32) -> f32
         if x < linear_threshold: return 1.0
         let x2 = x * 1.001
@@ -96,7 +106,7 @@ struct WebCompressor
         let y2_db = linear_to_db(knee_curve(x2, curve))
         return (y2_db - y_db) / (x2_db - x_db)
 
-    # The knee's k whose slope at its top is the ratio's, found as Chrome finds it.
+    # Returns the knee's k whose slope at its top is `wanted_slope`, found as Chrome finds it.
     fn k_at_slope(wanted_slope: f32) -> f32
         let x = db_to_linear(threshold + knee)
         var low: f32 = 0.1
@@ -108,7 +118,8 @@ struct WebCompressor
             guess = sqrt(low * high)
         return guess
 
-    # How fast the gain moves for the next 32 frames, toward where the detector says it should be.
+    # Works out how fast the gain moves for the next 32 frames, toward where the detector says it
+    # should be.
     fn plan()
         if not_finite(detector): detector = 1.0
         let scaled = asin(detector) / (Pi * 0.5)
@@ -127,7 +138,7 @@ struct WebCompressor
             let x = 0.25 / max(0.5, max_attack_db)
             envelope_rate = 1.0 - pow(x, 1.0 / (attack * AudioRate as f32))
 
-    # One frame in, the frame from 6 ms ago out, turned down as it needs.
+    # Takes in one frame, `l` and `r`, and returns the frame from 6 ms ago, turned down as it needs.
     fn process(l: f32, r: f32) -> Vec2
         if division == 0: plan()
         division = (division + 1) % WebCompressorDivision
@@ -151,27 +162,31 @@ struct WebCompressor
         write = (write + 1) % WebCompressorRing
         return out
 
+    # Frees the ring.
     fn free_all()
         free(ring)
         ring = null
 
-    # How far it is turning the sound down now, in decibels.
+    # Returns how far it is turning the sound down now, in decibels.
     fn reduction_db() -> f32
         return linear_to_db(shown)
 
-    # A block of interleaved left and right samples in place.
+    # Compresses a block of interleaved left and right samples in place.
     fn process_all(samples: []f32)
         for f in 0..samples.len as int / 2
             let v = process(samples[f * 2], samples[f * 2 + 1])
             samples[f * 2] = v.x
             samples[f * 2 + 1] = v.y
 
+# Returns the gain of `db` decibels.
 fn db_to_linear(db: f32) -> f32
     return pow(10.0, 0.05 * db)
 
+# Returns the gain `x` in decibels, or -1000 for silence.
 fn linear_to_db(x: f32) -> f32
     if x <= 0.0: return -1000.0
     return 20.0 * log10(x)
 
+# Returns true if `x` is NaN or infinite.
 fn not_finite(x: f32) -> bool
     return x != x or abs(x) > 3.4e38
