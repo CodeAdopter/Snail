@@ -8,7 +8,9 @@
 // The language server: `snailc lsp`, reached through a client of the Language Server Protocol
 // written here, so the extension needs no packages. It reports errors and hints as code is typed
 // and answers hover, go to definition, the outline, inlay hints, completion (the fields and
-// methods after a dot, and the names in scope) and parameter hints while a call is typed.
+// methods after a dot, and the names in scope) and parameter hints while a call is typed. A
+// snail.toml or library.toml that is saved or changed on disk is reported to it, so it analyzes
+// the open files again with the new settings.
 //
 // Check on save, used when the language server is turned off or cannot start: saving or opening a
 // .snail file or snail.toml runs `snailc check` for its project and shows its errors and notes in
@@ -301,6 +303,8 @@ const server = {
     nextId: 1,
     replies: new Map(),     // request id -> its promise's resolve
     changes: new Map(),     // document URI -> the timer of a change not sent yet
+    settings: new Map(),    // snail.toml or library.toml URI -> its change not sent yet
+    settingsTimer: undefined,
     restarts: 0,
 };
 
@@ -342,7 +346,12 @@ function startServer(context) {
         vscode.workspace.onDidOpenTextDocument((d) => { if (server.running && isServerDocument(d)) opened(d); }),
         vscode.workspace.onDidChangeTextDocument((e) => { if (server.running && isServerDocument(e.document)) changed(e.document); }),
         vscode.workspace.onDidSaveTextDocument((d) => {
-            if (!server.running || !isServerDocument(d)) return;
+            if (!server.running) return;
+            if (isSettingsFile(d.uri)) {
+                settingsChanged(d.uri, FileChanged);
+                return;
+            }
+            if (!isServerDocument(d)) return;
             flush(d);
             notify('textDocument/didSave', { textDocument: { uri: d.uri.toString() } });
         }),
@@ -362,6 +371,36 @@ function startServer(context) {
         vscode.languages.registerSignatureHelpProvider(SnailFiles, { provideSignatureHelp: signatureAt }, '(', ','),
         { dispose: stopServer },
     );
+    // Changes to the files that say how a program is built, made in the editor or on disk, go to
+    // the server, which analyzes the open documents' projects again.
+    const settings = vscode.workspace.createFileSystemWatcher('**/{snail,library}.toml');
+    settings.onDidCreate((uri) => settingsChanged(uri, FileCreated));
+    settings.onDidChange((uri) => settingsChanged(uri, FileChanged));
+    settings.onDidDelete((uri) => settingsChanged(uri, FileDeleted));
+    context.subscriptions.push(settings);
+}
+
+// LSP FileChangeType values.
+const FileCreated = 1;
+const FileChanged = 2;
+const FileDeleted = 3;
+
+function isSettingsFile(uri) {
+    return uri.scheme === 'file' && /(^|[\\/])(snail|library)\.toml$/i.test(uri.fsPath);
+}
+
+// Reports a change to a snail.toml or library.toml to the server as workspace/didChangeWatchedFiles.
+// Changes are gathered for 200 ms and sent together, so a save, which both the save event and the
+// file watcher report, and a Save All analyze once.
+function settingsChanged(uri, type) {
+    if (!server.running || !isSettingsFile(uri)) return;
+    server.settings.set(uri.toString(), type);
+    clearTimeout(server.settingsTimer);
+    server.settingsTimer = setTimeout(() => {
+        const changes = [...server.settings].map(([key, kind]) => ({ uri: key, type: kind }));
+        server.settings.clear();
+        if (server.running && changes.length > 0) notify('workspace/didChangeWatchedFiles', { changes });
+    }, 200);
 }
 
 // Restarts a server that exits unexpectedly, up to three times. After that, check on save takes

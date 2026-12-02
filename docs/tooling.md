@@ -506,7 +506,8 @@ but keeps the last index, so hover and go to definition keep working while code 
 
 Saving a file analyzes the project of every open document again, since each analysis reads the
 project's other files from disk. So does a change to a `snail.toml` or `library.toml`, saved or
-made on disk, which the editor reports with `workspace/didChangeWatchedFiles`; each open file's
+made on disk, which the editor reports with `workspace/didChangeWatchedFiles` (the VS Code
+extension watches those in the workspace and reports every one that is saved); each open file's
 project is found again first, since a new or deleted `snail.toml` changes it. Adding
 `libs = ["game"]` to `snail.toml` thus clears the errors of `use game` in the open files without
 reopening them. An editor that takes dynamic registrations is asked to watch `snail.toml`,
