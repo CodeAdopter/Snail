@@ -38,40 +38,40 @@ struct ClipGrab
     # down to even numbers. Drops the frame if the next buffer is still in use.
     fn copy(frame: *Frame, gpu: *Gpu)
         want = false
-        let s = &slots[next]
-        if s.pending
+        let slot = &slots[next]
+        if slot.pending
             dropped += 1
             return
-        let cw = (w > 0 ? min(w, texture.width) : texture.width) / 2 * 2
-        let ch = (h > 0 ? min(h, texture.height) : texture.height) / 2 * 2
+        let clip_width = (w > 0 ? min(w, texture.width) : texture.width) / 2 * 2
+        let clip_height = (h > 0 ? min(h, texture.height) : texture.height) / 2 * 2
         var from = &texture
-        if cw != texture.width or ch != texture.height
-            if not small.handle or small.width != cw or small.height != ch
+        if clip_width != texture.width or clip_height != texture.height
+            if not small.handle or small.width != clip_width or small.height != clip_height
                 if small.handle: gpu.release_texture(&small)
-                small = gpu.render_target(cw, ch, CaptureFormat)
+                small = gpu.render_target(clip_width, clip_height, CaptureFormat)
             var blit: SDL_GPUBlitInfo
             blit.source = SDL_GPUBlitRegion(texture: texture.handle, w: texture.width as u32, h: texture.height as u32)
-            blit.destination = SDL_GPUBlitRegion(texture: small.handle, w: cw as u32, h: ch as u32)
+            blit.destination = SDL_GPUBlitRegion(texture: small.handle, w: clip_width as u32, h: clip_height as u32)
             blit.load_op = SDL_GPU_LOADOP_DONT_CARE
             blit.filter = SDL_GPU_FILTER_LINEAR
             SDL_BlitGPUTexture(frame.cmd, &blit)
             from = &small
-        let bytes = (cw * ch * 4) as u32
-        if not s.buffer or s.bytes != bytes
-            if s.buffer: SDL_ReleaseGPUTransferBuffer(gpu.device, s.buffer)
+        let bytes = (clip_width * clip_height * 4) as u32
+        if not slot.buffer or slot.bytes != bytes
+            if slot.buffer: SDL_ReleaseGPUTransferBuffer(gpu.device, slot.buffer)
             let info = SDL_GPUTransferBufferCreateInfo(usage: SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, size: bytes)
-            s.buffer = SDL_CreateGPUTransferBuffer(gpu.device, &info)
-            s.bytes = bytes
+            slot.buffer = SDL_CreateGPUTransferBuffer(gpu.device, &info)
+            slot.bytes = bytes
         let pass = SDL_BeginGPUCopyPass(frame.cmd)
-        let region = SDL_GPUTextureRegion(texture: from.handle, w: cw as u32, h: ch as u32, d: 1)
-        let to = SDL_GPUTextureTransferInfo(transfer_buffer: s.buffer)
+        let region = SDL_GPUTextureRegion(texture: from.handle, w: clip_width as u32, h: clip_height as u32, d: 1)
+        let to = SDL_GPUTextureTransferInfo(transfer_buffer: slot.buffer)
         SDL_DownloadFromGPUTexture(pass, &region, &to)
         SDL_EndGPUCopyPass(pass)
-        s.pending = true
-        s.submitted = false
-        s.w = cw
-        s.h = ch
-        s.tag = tag
+        slot.pending = true
+        slot.submitted = false
+        slot.w = clip_width
+        slot.h = clip_height
+        slot.tag = tag
         grabbed = next
         next = (next + 1) % ClipGrabRing
 
@@ -81,41 +81,41 @@ struct ClipGrab
         if grabbed < 0
             frame.submit()
             return
-        let s = &slots[grabbed]
+        let slot = &slots[grabbed]
         grabbed = -1
-        s.submitted = true
+        slot.submitted = true
         if frame.timer
             frame.submit()
             return
-        s.fence = SDL_SubmitGPUCommandBufferAndAcquireFence(frame.cmd)
+        slot.fence = SDL_SubmitGPUCommandBufferAndAcquireFence(frame.cmd)
 
     # Hands each frame copied out and done since to `take`, oldest first, as its pixels, size and
     # tag.
     fn collect(gpu: *Gpu, take: fn(*u8, int, int, i64))
         for k in 0..ClipGrabRing
-            let s = &slots[(next + k) % ClipGrabRing]
-            if not s.pending: continue
-            if not s.submitted: return
-            if s.fence
-                if not SDL_QueryGPUFence(gpu.device, s.fence): return
-                SDL_ReleaseGPUFence(gpu.device, s.fence)
-                s.fence = null
+            let slot = &slots[(next + k) % ClipGrabRing]
+            if not slot.pending: continue
+            if not slot.submitted: return
+            if slot.fence
+                if not SDL_QueryGPUFence(gpu.device, slot.fence): return
+                SDL_ReleaseGPUFence(gpu.device, slot.fence)
+                slot.fence = null
             else: gpu.wait()
-            let p = SDL_MapGPUTransferBuffer(gpu.device, s.buffer, false) as *u8
-            if p
-                take(p, s.w, s.h, s.tag)
-                SDL_UnmapGPUTransferBuffer(gpu.device, s.buffer)
-            s.pending = false
+            let pixels = SDL_MapGPUTransferBuffer(gpu.device, slot.buffer, false) as *u8
+            if pixels
+                take(pixels, slot.w, slot.h, slot.tag)
+                SDL_UnmapGPUTransferBuffer(gpu.device, slot.buffer)
+            slot.pending = false
 
     # Lets go of every frame still on its way, as when a clip ends.
     fn forget(gpu: *Gpu)
         for k in 0..ClipGrabRing
-            let s = &slots[k]
-            if s.fence
-                SDL_WaitForGPUFences(gpu.device, true, &s.fence, 1)
-                SDL_ReleaseGPUFence(gpu.device, s.fence)
-                s.fence = null
-            s.pending = false
+            let slot = &slots[k]
+            if slot.fence
+                SDL_WaitForGPUFences(gpu.device, true, &slot.fence, 1)
+                SDL_ReleaseGPUFence(gpu.device, slot.fence)
+                slot.fence = null
+            slot.pending = false
 
     # Frees the buffers and the textures.
     fn release(gpu: *Gpu)
