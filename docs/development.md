@@ -13,8 +13,9 @@ The state of work on `main` that is not in a release yet. Released versions list
 - A function that keeps a parameter of a function type (stores it in a field, global, list or
   `var`) cannot be a function value itself, since calls through the value could not be checked.
 - `compiler/src` must build with the last release (0.1.6), so it cannot use what came after it,
-  such as an inclusive range `lo..=hi`. The `+ 1` ranges in `lib/` and `tests/` move to `..=` once
-  a release has it.
+  such as an inclusive range `lo..=hi`. Neither can `lib/base`, which the compiler and `tools/`
+  mount. Their `lo..hi + 1` ranges move to `..=` once a release has it; the other libraries and
+  the tests already use it.
 
 ### Libraries
 
