@@ -19,7 +19,8 @@
 
 #define SN_GPU_INF64 __builtin_inf()
 
-// The upper 32 bits of x's representation, which hold its sign, exponent and top fraction bits.
+// Returns the upper 32 bits of x's representation, which hold its sign, exponent and top fraction
+// bits.
 SN_INLINE u32 sn_gpu_high(f64 x) { return (u32)(sn_gpu_bits64(x) >> 32); }
 
 // x with the low 32 bits of its representation cleared, the high part of a split of x.
@@ -27,8 +28,8 @@ SN_INLINE f64 sn_gpu_clear_low(f64 x) { return sn_gpu_double(sn_gpu_bits64(x) & 
 
 // ---- sin, cos, tan -----------------------------------------------------------------------------
 
-// sin(x + y) for |x + y| <= pi/4, where y is the low part of a double-double argument (fdlibm
-// __kernel_sin).
+// Returns sin(x + y) for |x + y| <= pi/4, where y is the low part of a double-double argument
+// (fdlibm __kernel_sin).
 SN_INLINE f64 sn_gpu_sin_kernel(f64 x, f64 y)
 {
     const f64 s1 = -1.66666666666666324348e-01, s2 = 8.33333333332248946124e-03,
@@ -41,7 +42,7 @@ SN_INLINE f64 sn_gpu_sin_kernel(f64 x, f64 y)
     return x - ((z * (0.5 * y - v * r) - y) - v * s1);
 }
 
-// cos(x + y) for |x + y| <= pi/4 (fdlibm __kernel_cos).
+// Returns cos(x + y) for |x + y| <= pi/4 (fdlibm __kernel_cos).
 SN_INLINE f64 sn_gpu_cos_kernel(f64 x, f64 y)
 {
     const f64 c1 = 4.16666666666666019037e-02, c2 = -1.38888888888741095749e-03,
@@ -55,8 +56,8 @@ SN_INLINE f64 sn_gpu_cos_kernel(f64 x, f64 y)
     return w + (((1.0 - w) - hz) + (z * r - x * y));
 }
 
-// tan(x + y) for |x + y| <= pi/4, or -1 / tan(x + y) when odd is set (fdlibm __kernel_tan, as musl
-// writes it). Above 0.6744 it uses tan(pi/4 - x), so the polynomial's argument stays small.
+// Returns tan(x + y) for |x + y| <= pi/4, or -1 / tan(x + y) when odd is set (fdlibm __kernel_tan,
+// as musl writes it). Above 0.6744 it uses tan(pi/4 - x), so the polynomial's argument stays small.
 SN_INLINE f64 sn_gpu_tan_kernel(f64 x, f64 y, i32 odd)
 {
     const f64 t0 = 3.33333333333334091986e-01, t1 = 1.33333333333201242699e-01,
@@ -113,8 +114,8 @@ static const u32 sn_gpu_two_over_pi64[42] = { 0, 0,
     0xEF2F118Bu, 0x5A0A6D1Fu, 0x6D367ECFu, 0x27CB09B7u, 0x4F463F66u, 0x9E5FEA2Du, 0x7527BAC7u, 0xEBE5F17Bu,
     0x3D0739F7u, 0x8A5292EAu, 0x6BFB5FB1u, 0x1F8D5D08u, 0x56033046u, 0xFC7B6BABu, 0xF0CFBC20u, 0x9AF4361Du };
 
-// The 64 bits of 2/pi from bit k on, where bit 1 is the first after the binary point and the bits
-// before it (k >= -63) are 0.
+// Returns the 64 bits of 2/pi from bit k on, where bit 1 is the first after the binary point and
+// the bits before it (k >= -63) are 0.
 SN_INLINE u64 sn_gpu_two_over_pi_bits(i32 k)
 {
     i32 p = k + 63;
@@ -265,7 +266,7 @@ static f64 sn_gpu_tan(f64 x)
 #define SN_GPU_PIO2_HI 1.57079632679489655800e+00
 #define SN_GPU_PIO2_LO 6.12323399573676603587e-17
 
-// The rational approximation R(z) of (asin(x) - x) / x^3 at z = x^2 (fdlibm asin).
+// Returns the rational approximation R(z) of (asin(x) - x) / x^3 at z = x^2 (fdlibm asin).
 SN_INLINE f64 sn_gpu_asin_ratio(f64 z)
 {
     const f64 ps0 = 1.66666666666666657415e-01, ps1 = -3.25565818622400915405e-01,
@@ -278,8 +279,9 @@ SN_INLINE f64 sn_gpu_asin_ratio(f64 z)
     return p / q;
 }
 
-// asin(x) = x + x^3 R(x^2) below 0.5; above, asin(x) = pi/2 - 2 asin(sqrt((1 - x) / 2)), with
-// sqrt split into a high and low part where the cancellation would otherwise cost accuracy.
+// Returns asin(x). It is x + x^3 R(x^2) below 0.5. Above, asin(x) = pi/2 - 2 asin(sqrt((1 - x) /
+// 2)), with sqrt split into a high and low part where the cancellation would otherwise cost
+// accuracy.
 static f64 sn_gpu_asin(f64 x)
 {
     u32 hx = sn_gpu_high(x);
@@ -406,8 +408,8 @@ static f64 sn_gpu_atan(f64 x)
     return negative ? -z : z;
 }
 
-// The special cases of C's atan2 (C17 F.10.1.4), signed zeros included, then atan(|y / x|) placed
-// in its quadrant (fdlibm atan2).
+// Computes C's `atan2`: its special cases (C17 F.10.1.4), signed zeros included, then atan(|y / x|)
+// placed in its quadrant (fdlibm atan2).
 static f64 sn_gpu_atan2(f64 y, f64 x)
 {
     const f64 pi = 3.1415926535897931160e+00, pi_lo = 1.2246467991473531772e-16;
@@ -557,11 +559,11 @@ static f64 sn_gpu_tanh(f64 x)
 
 // ---- pow ---------------------------------------------------------------------------------------
 
-// log2(x) for a finite x > 0, as the double-double hi + lo returned and stored in *lo, accurate to
-// about 2^-64 relative. x = 2^k m with m in [sqrt(1/2), sqrt(2)), and log(m) = 2 atanh(s) =
-// 2s + 2s^3/3 + 2s^5 P(s^2) with s = (m - 1) / (m + 1). s, the cubic term and every sum that
-// would lose bits are double-doubles; the rest of the series is at most 2^-12 of the result, so a
-// plain double suffices for it.
+// Returns log2(x) for a finite x > 0, as the double-double hi + lo returned and stored in *lo,
+// accurate to about 2^-64 relative. x = 2^k m with m in [sqrt(1/2), sqrt(2)), and log(m) = 2
+// atanh(s) = 2s + 2s^3/3 + 2s^5 P(s^2) with s = (m - 1) / (m + 1). s, the cubic term and every sum
+// that would lose bits are double-doubles; the rest of the series is at most 2^-12 of the result,
+// so a plain double suffices for it.
 SN_INLINE f64 sn_gpu_log2_dd(f64 x, f64 *lo)
 {
     i32 k = 0;
@@ -625,16 +627,16 @@ SN_INLINE f64 sn_gpu_log2_dd(f64 x, f64 *lo)
     return r;
 }
 
-// Whether y is an integer, and whether it is an odd one.
+// These return true if `y` is an integer, and if it is an odd one.
 SN_INLINE bool sn_gpu_is_integer64(f64 y) { return __builtin_trunc(y) == y; }
 SN_INLINE bool sn_gpu_is_odd64(f64 y)
 {
     return __builtin_fabs(y) < 0x1p53 && sn_gpu_is_integer64(y) && ((i64)y & 1);
 }
 
-// The special cases of C's pow (C17 F.10.4.4), then 2^t for t = y log2 |x| in double-double:
-// t = n + f with n an integer, and 2^f = e^(f ln2) from the exp series with a first-order
-// correction for the low part.
+// Computes C's `pow`: its special cases (C17 F.10.4.4), then 2^t for t = y log2 |x| in
+// double-double: t = n + f with n an integer, and 2^f = e^(f ln2) from the exp series with a
+// first-order correction for the low part.
 static f64 sn_gpu_pow(f64 x, f64 y)
 {
     if (y == 0.0 || x == 1.0) return 1.0;
@@ -677,8 +679,8 @@ static f64 sn_gpu_pow(f64 x, f64 y)
 
 // ---- hypot -------------------------------------------------------------------------------------
 
-// sqrt(x^2 + y^2) without overflow or underflow: both are scaled by a power of two so the larger
-// is near 1, the squares and their sum are double-doubles, and one Newton step corrects the
+// Returns sqrt(x^2 + y^2) without overflow or underflow. Both are scaled by a power of two so the
+// larger is near 1. The squares and their sum are double-doubles, and one Newton step corrects the
 // square root, which makes the result nearly always correctly rounded.
 static f64 sn_gpu_hypot(f64 x, f64 y)
 {
@@ -706,11 +708,11 @@ static f64 sn_gpu_hypot(f64 x, f64 y)
 
 // ---- erf ---------------------------------------------------------------------------------------
 
-// erf(x) = x + x P(x^2) for |x| < 0.875, with P the Taylor series of (erf(x) - x) / x to its x^34
-// term. Above, erf(x) = 1 - e^(-x^2) h(x), where h(x) = erfc(x) e^(x^2) is a polynomial in
-// t = |x| - mid on [0.875, 2), [2, 3.5) and [3.5, 6), each fitted to well below what the result
-// can show. x^2 is split into hi + lo exactly, so e^(-x^2) = e^(-hi) (1 - lo) loses no accuracy
-// to its rounding. From 6 on, erf is 1.
+// Returns erf(x). It is x + x P(x^2) for |x| < 0.875, with P the Taylor series of (erf(x) - x) / x
+// to its x^34 term. Above, erf(x) = 1 - e^(-x^2) h(x), where h(x) = erfc(x) e^(x^2) is a polynomial
+// in t = |x| - mid on [0.875, 2), [2, 3.5) and [3.5, 6), each fitted to well below what the result
+// can show. x^2 is split into hi + lo exactly, so e^(-x^2) = e^(-hi) (1 - lo) loses no accuracy to
+// its rounding. From 6 on, erf is 1.
 static f64 sn_gpu_erf(f64 x)
 {
     f64 a = __builtin_fabs(x);
