@@ -106,14 +106,14 @@ fn compile_shader(dxc: str, path: str, stage: int, entry: str, pos: Pos, librari
         # finds code.dxil, which `look_in_cache` checks first, also finds the listing.
         let part = cat([".", int_text(process_id()), ".part"])
         var args: [..]str
-        for a in ["-T", ShaderProfiles[stage], "-E", entry, "-HV", "2021"]
-            args.push(a)
+        for arg in ["-T", ShaderProfiles[stage], "-E", entry, "-HV", "2021"]
+            args.push(arg)
         let folders = include_folders(libraries)
-        for f in folders
+        for folder in folders
             args.push("-I")
-            args.push(f)
-        for a in ["-Fo", cat2(dxil, part), "-Fc", cat2(listing, part), path]
-            args.push(a)
+            args.push(folder)
+        for arg in ["-Fo", cat2(dxil, part), "-Fc", cat2(listing, part), path]
+            args.push(arg)
         let (ok, output) = capture(dxc, args.ptr[0..args.len])
         if not ok
             fail(pos, cat([file_name_of(path), " does not compile as a ", ShaderStages[stage], " shader:\n",
@@ -130,10 +130,10 @@ fn compile_shader(dxc: str, path: str, stage: int, entry: str, pos: Pos, librari
     info.compiler = dxc
     var joined: Text
     let folders = include_folders(libraries)
-    for i, f in folders
+    for i, folder in folders
         if i > 0
             joined.ch(';')
-        joined.add(f)
+        joined.add(folder)
     info.includes = joined.done()
     joined.free_all()
     info.entry = entry
@@ -146,19 +146,20 @@ fn compile_shader(dxc: str, path: str, stage: int, entry: str, pos: Pos, librari
     let text = (found ? file_bytes(precomputed.listing, precomputed.listing_size) : (read_file(listing) or [])) as str
     var start: i64 = 0
     while start < text.len
-        var k = start
-        while k < text.len and text[k] != '\n' and text[k] != '\r'
-            k += 1
-        let raw = text[start..k]
-        start = k < text.len and text[k] == '\r' and k + 1 < text.len and text[k + 1] == '\n' ? k + 2 : k + 1
+        var row_end = start
+        while row_end < text.len and text[row_end] != '\n' and text[row_end] != '\r'
+            row_end += 1
+        let raw = text[start..row_end]
+        let crlf = row_end + 1 < text.len and text[row_end] == '\r' and text[row_end + 1] == '\n'
+        start = crlf ? row_end + 2 : row_end + 1
         # The binding table is a block of ';' comment lines. The first code line after it ends it.
         if raw.len == 0 or raw[0] != ';'
             if in_table: break
             continue
-        var c: i64 = 0
-        while c < raw.len and raw[c] == ';'
-            c += 1
-        let line = trim(raw[c..raw.len])
+        var text_start: i64 = 0
+        while text_start < raw.len and raw[text_start] == ';'
+            text_start += 1
+        let line = trim(raw[text_start..raw.len])
         if starts_with(line, "Resource Bindings")
             in_table = true
             continue
@@ -184,14 +185,14 @@ fn compile_shader(dxc: str, path: str, stage: int, entry: str, pos: Pos, librari
         # letter followed by the register number, such as "b2".
         var slots = count
         let bind = cols[5]
-        var b: i64 = 0
-        while b < bind.len and bind[b] >= 'a' and bind[b] <= 'z'
-            b += 1
-        var d = b
-        while d < bind.len and bind[d] >= '0' and bind[d] <= '9'
-            d += 1
-        if b > 0 and d > b
-            slots = parse_int(bind[b..d]) as int + count
+        var digits_start: i64 = 0
+        while digits_start < bind.len and bind[digits_start] >= 'a' and bind[digits_start] <= 'z'
+            digits_start += 1
+        var digits_end = digits_start
+        while digits_end < bind.len and bind[digits_end] >= '0' and bind[digits_end] <= '9'
+            digits_end += 1
+        if digits_start > 0 and digits_end > digits_start
+            slots = parse_int(bind[digits_start..digits_end]) as int + count
         if kind == "cbuffer": info.uniform_buffers = max(info.uniform_buffers, slots)
         elif kind == "sampler": info.samplers = max(info.samplers, slots)
         elif kind == "texture" and buffer: info.storage_buffers += count
@@ -216,26 +217,26 @@ fn compile_shader(dxc: str, path: str, stage: int, entry: str, pos: Pos, librari
     shaders_compiled.set(cat([hash, "|", source]), info)
     return info
 
-# Returns `s` without the white space at its end.
-fn trim_end(s: str) -> str
-    var n = s.len
-    while n > 0 and is_space(s[n - 1])
-        n -= 1
-    return s[0..n]
+# Returns `text` without the white space at its end.
+fn trim_end(text: str) -> str
+    var length = text.len
+    while length > 0 and is_space(text[length - 1])
+        length -= 1
+    return text[0..length]
 
-# Returns true if `s` is a decimal integer: optional surrounding white space, an optional sign,
+# Returns true if `text` is a decimal integer: optional surrounding white space, an optional sign,
 # then digits. A magnitude above 2147483648 is rejected.
-fn is_int_text(s: str) -> bool
-    let t = trim(s)
+fn is_int_text(text: str) -> bool
+    let trimmed = trim(text)
     var i: i64 = 0
-    if i < t.len and (t[i] == '-' or t[i] == '+')
+    if i < trimmed.len and (trimmed[i] == '-' or trimmed[i] == '+')
         i += 1
-    if i >= t.len: return false
-    var n: i64 = 0
-    while i < t.len
-        if t[i] < '0' or t[i] > '9': return false
-        n = n * 10 + (t[i] - '0')
-        if n > 2147483648: return false
+    if i >= trimmed.len: return false
+    var magnitude: i64 = 0
+    while i < trimmed.len
+        if trimmed[i] < '0' or trimmed[i] > '9': return false
+        magnitude = magnitude * 10 + (trimmed[i] - '0')
+        if magnitude > 2147483648: return false
         i += 1
     return true
 
@@ -254,58 +255,58 @@ fn split_white(line: str) -> []str
             if i == line.len: break
             continue
         i += 1
-    let q = take(parts.len * sizeof(str)) as *str
-    for k in 0..parts.len
-        q[k] = parts[k]
-    let n = parts.len
+    let items = take(parts.len * sizeof(str)) as *str
+    for index in 0..parts.len
+        items[index] = parts[index]
+    let count = parts.len
     parts.free()
-    return q[0..n]
+    return items[0..count]
 
 # Returns the index of the first byte of `text` at or after `i` that is not white space.
 fn skip_regex_space(text: str, i: i64) -> i64
-    var k = i
-    while k < text.len and is_space(text[k])
-        k += 1
-    return k
+    var at = i
+    while at < text.len and is_space(text[at])
+        at += 1
+    return at
 
 # Reads the decimal digits of `text` from `i` on. Returns the index after them and their value.
 fn read_digits(text: str, i: i64) -> (i64, int)
-    var k = i
-    var n = 0
-    while k < text.len and text[k] >= '0' and text[k] <= '9'
-        n = n * 10 + (text[k] - '0')
-        k += 1
-    return k, n
+    var at = i
+    var number = 0
+    while at < text.len and text[at] >= '0' and text[at] <= '9'
+        number = number * 10 + (text[at] - '0')
+        at += 1
+    return at, number
 
-# Returns true if `c` is an ASCII letter, a digit or '_'.
-fn is_word_char(c: u8) -> bool
-    return c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c >= '0' and c <= '9' or c == '_'
+# Returns true if `ch` is an ASCII letter, a digit or '_'.
+fn is_word_char(ch: u8) -> bool
+    return ch >= 'a' and ch <= 'z' or ch >= 'A' and ch <= 'Z' or ch >= '0' and ch <= '9' or ch == '_'
 
 # Returns the thread-group size of the compute entry point `entry`, and true if it was found: x, y
 # and z from the first occurrence of "[numthreads(x, y, z)] void <entry>" in `text`, with decimal
 # numbers. Any white space may separate the tokens, at least one space must follow "void", and
 # `entry` must not continue into a longer identifier.
 fn find_numthreads(text: str, entry: str) -> (int, int, int, bool)
-    for p in 0..text.len
-        if text[p] != '[': continue
-        var i = skip_regex_space(text, p + 1)
+    for start in 0..text.len
+        if text[start] != '[': continue
+        var i = skip_regex_space(text, start + 1)
         if not (i + 10 <= text.len and text[i..i + 10] == "numthreads"): continue
         i = skip_regex_space(text, i + 10)
         if i >= text.len or text[i] != '(': continue
         i = skip_regex_space(text, i + 1)
-        let (i1, x) = read_digits(text, i)
-        if i1 == i: continue
-        i = skip_regex_space(text, i1)
+        let (after_x, x) = read_digits(text, i)
+        if after_x == i: continue
+        i = skip_regex_space(text, after_x)
         if i >= text.len or text[i] != ',': continue
         i = skip_regex_space(text, i + 1)
-        let (i2, y) = read_digits(text, i)
-        if i2 == i: continue
-        i = skip_regex_space(text, i2)
+        let (after_y, y) = read_digits(text, i)
+        if after_y == i: continue
+        i = skip_regex_space(text, after_y)
         if i >= text.len or text[i] != ',': continue
         i = skip_regex_space(text, i + 1)
-        let (i3, z) = read_digits(text, i)
-        if i3 == i: continue
-        i = skip_regex_space(text, i3)
+        let (after_z, z) = read_digits(text, i)
+        if after_z == i: continue
+        i = skip_regex_space(text, after_z)
         if i >= text.len or text[i] != ')': continue
         i = skip_regex_space(text, i + 1)
         if i >= text.len or text[i] != ']': continue
