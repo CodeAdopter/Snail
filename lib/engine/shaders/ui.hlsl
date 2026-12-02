@@ -22,7 +22,8 @@ struct UiOut
     float4 color : TEXCOORD1;
 };
 
-// screen.xy is 2 over the width and height in pixels.
+// Places an overlay vertex given in pixels from the top left. `screen.xy` is 2 over the width and
+// height in pixels.
 UiOut ui_vs(UiIn i)
 {
     UiOut o;
@@ -32,6 +33,7 @@ UiOut ui_vs(UiIn i)
     return o;
 }
 
+// Returns the vertex's color with its alpha times the atlas's coverage at `uv`.
 float4 ui_ps(UiOut i) : SV_Target0
 {
     return float4(i.color.rgb, i.color.a * atlas.Sample(atlas_sampler, i.uv).a);
