@@ -1,16 +1,14 @@
 use math/vec2d
 use ui/font_file
 
-# Texels a glyph's em spans in the atlas, and how many texels of distance the field holds across
-# an edge, half inside and half out.
-const MsdfEm = 48.0
-const MsdfRange = 12.0
+const MsdfEm = 48.0         # texels a glyph's em spans in the atlas
+const MsdfRange = 12.0      # texels of distance the field holds across an edge, half on each side
 const MsdfRed = 1
 const MsdfGreen = 2
 const MsdfBlue = 4
 const MsdfWhite = 7
 
-# One edge in atlas texels, y down, the channels it counts in and its bounds.
+# One edge in atlas texels, with y down: its points, the channels it counts in, and its bounds.
 struct MsdfEdge
     p0: Vec2d
     p1: Vec2d
@@ -20,20 +18,23 @@ struct MsdfEdge
     lo: Vec2d
     hi: Vec2d
 
+    # Returns the edge's direction where it starts.
     fn start_dir() -> Vec2d
         if not curved or (p1.x == p0.x and p1.y == p0.y): return p2 - p0
         return p1 - p0
 
+    # Returns the edge's direction where it ends.
     fn end_dir() -> Vec2d
         if not curved or (p2.x == p1.x and p2.y == p1.y): return p2 - p0
         return p2 - p1
 
+    # Returns the point at `t` along the edge, from 0 at its start to 1 at its end.
     fn at(t: f64) -> Vec2d
         if not curved: return p0 + (p2 - p0) * t
         let u = 1.0 - t
         return p0 * (u * u) + p1 * (2.0 * u * t) + p2 * (t * t)
 
-    # The piece from t0 to t1, still one edge of the same kind.
+    # Returns the piece from `t0` to `t1`, as an edge of the same kind.
     fn part(t0: f64, t1: f64) -> MsdfEdge
         var e = *self
         e.p0 = at(t0)
@@ -42,13 +43,15 @@ struct MsdfEdge
         else: e.p1 = e.p2
         return e
 
+# One closed contour of a `MsdfMaker`: `count` edges from edge `first`, and the way it winds.
 struct MsdfContour
     first: int
     count: int
     winding: int
 
-# How near an edge comes to a point, signed by the side the point is on, how squarely the point
-# faces the edge, to choose between edges equally near at a corner, and where along the edge.
+# How near an edge comes to a point, signed by the side the point is on. `dot` says how squarely the
+# point faces the edge, to choose between edges equally near at a corner, and `t` says where along
+# the edge the nearest point is.
 struct MsdfNear
     distance: f64
     dot: f64
@@ -59,14 +62,17 @@ struct MsdfNear
 struct MsdfPick
     near: [4]MsdfNear
 
+# Returns true if `a` is nearer than `b`, or as near and faced more squarely.
 fn msdf_nearer(a: MsdfNear, b: MsdfNear) -> bool
     let da = abs(a.distance)
     let db = abs(b.distance)
     return da < db or (da == db and a.dot < b.dot)
 
+# Returns a nearness farther than any edge, with no edge.
 fn msdf_far() -> MsdfNear
     return MsdfNear(1.0e30, 1.0, -1, 0.0)
 
+# Returns the median of `a`, `b` and `c`.
 fn median3(a: f64, b: f64, c: f64) -> f64
     return max(min(a, b), min(max(a, b), c))
 
@@ -94,6 +100,7 @@ struct MsdfMaker
     plane_y1: f32
     sign: f64
 
+    # Frees all the maker's lists.
     fn free_all()
         edges.free()
         contours.free()
@@ -105,8 +112,9 @@ struct MsdfMaker
         bad.free()
         rgba.free()
 
-    # Makes the glyph's field in rgba, width by height texels, and its box in ems, y up. Gives false
-    # for a glyph with no outline.
+    # Makes the field of the glyph outline `o`, whose em is `units` font units, in `rgba`: `width`
+    # by `height` texels, and its box in ems with y up in the `plane_` fields. Returns false for a
+    # glyph with no outline.
     fn make(o: *GlyphOutline, units: f32) -> bool
         width = 0
         height = 0
@@ -186,8 +194,8 @@ struct MsdfMaker
                 for k in from..to: edges[c.first + k % c.count].color = color
         corners.free()
 
-    # A contour with one corner gets three runs, magenta, white and yellow from the corner on,
-    # its edges cut in thirds when it has fewer than three.
+    # Colours contour `ci`, which has one corner at edge `corner`, in three runs from the corner on:
+    # magenta, white and yellow. If the contour has fewer than three edges, they are cut in thirds.
     fn teardrop(ci: int, corner: int)
         let c = contours[ci]
         let colors = [MsdfRed | MsdfBlue, MsdfWhite, MsdfRed | MsdfGreen]
@@ -210,6 +218,7 @@ struct MsdfMaker
         contours[ci].count = made
         for i in 0..made: edges.push(parts[i])
 
+    # Fills `field` with the distances of every texel, then `rgba` with them as bytes.
     fn render()
         let cells = width * height
         field.resize(cells * 4)
@@ -251,7 +260,8 @@ struct MsdfMaker
             for k in 0..4: v |= (clamp(field[i * 4 + k] * 255.0 + 0.5, 0.0, 255.0) as u32) << (k * 8)
             rgba[i] = v
 
-    # Where the edges cross the row, as x then the way the outline winds there, sorted by x.
+    # Fills `crossings` with where the edges cross the row at `y`: pairs of x and the way the
+    # outline winds there, sorted by x.
     fn row_crossings(y: f64)
         crossings.clear()
         for e in edges
@@ -296,11 +306,13 @@ struct MsdfMaker
             crossings[j * 2 + 2] = x
             crossings[j * 2 + 3] = w
 
+    # Adds a crossing at `x` where the outline winds the way `way` says, 1 or -1.
     fn add_crossing(x: f64, way: f64)
         crossings.push(x)
         crossings.push(way)
 
-    # The four distances at one point, red, green, blue and plain, combined over the contours.
+    # Returns the four distances at point `p`, combined over the contours: red, green, blue and
+    # plain.
     fn texel(p: Vec2d) -> (f64, f64, f64, f64)
         for ci in 0..contours.len
             let c = contours[ci]
@@ -330,8 +342,8 @@ struct MsdfMaker
             found[ci * 4 + 3] = pick.near[3].distance * sign
         return combine()
 
-    # The channel's distance to its nearest edge, extended straight past the edge's ends, or the
-    # plain distance when no edge of the contour carries the channel.
+    # Returns a channel's distance from `p` to its nearest edge `near`, extended straight past the
+    # edge's ends. Returns the `plain` distance if no edge of the contour carries the channel.
     fn pseudo(near: MsdfNear, plain: MsdfNear, p: Vec2d) -> f64
         if near.edge < 0: return plain.distance * sign
         # Past the field's range only the plain distance counts. An edge's line extended that far
@@ -353,8 +365,9 @@ struct MsdfMaker
                 if abs(side) <= abs(d): d = side
         return d * sign
 
-    # Chlumsky's overlapping contour combiner. Inside an outer contour its own edges count, and
-    # outside every hole the hole's, so edges buried inside other contours leave no seam.
+    # Returns the four distances combined over the contours by Chlumsky's overlapping contour
+    # combiner. Inside an outer contour its own edges count, and outside every hole the hole's, so
+    # edges buried inside other contours leave no seam.
     fn combine() -> (f64, f64, f64, f64)
         var shape = 0
         var inner = -1
@@ -385,7 +398,8 @@ struct MsdfMaker
         if resolved(chosen) == resolved(shape): chosen = shape
         return found[chosen * 4], found[chosen * 4 + 1], found[chosen * 4 + 2], found[chosen * 4 + 3]
 
-    # The distances over every contour at once, each channel from its nearest edge anywhere.
+    # Returns the distances over every contour at once, each channel from its nearest edge
+    # anywhere, and the plain one from contour `shape`.
     fn whole(shape: int) -> (f64, f64, f64, f64)
         var best: [3]int
         for k in 0..3
@@ -394,11 +408,12 @@ struct MsdfMaker
                 if msdf_nearer(picks[ci].near[k], picks[best[k]].near[k]): best[k] = ci
         return found[best[0] * 4], found[best[1] * 4 + 1], found[best[2] * 4 + 2], found[shape * 4 + 3]
 
+    # Returns the median of contour `ci`'s three channel distances.
     fn resolved(ci: int) -> f64
         return median3(found[ci * 4], found[ci * 4 + 1], found[ci * 4 + 2])
 
-    # Texels whose channels change so much toward a neighbour that blending them would draw a
-    # false edge take the median in every channel, the older error correction of msdfgen.
+    # Gives the median in every channel to texels whose channels change so much toward a neighbour
+    # that blending them would draw a false edge. This is the older error correction of msdfgen.
     fn correct_clashes()
         let threshold = 1.001 / MsdfRange as f64
         for i in 0..width * height: bad[i] = false
@@ -413,6 +428,8 @@ struct MsdfMaker
             field[i * 4 + 1] = m
             field[i * 4 + 2] = m
 
+    # Returns true if blending texels `i` and `j` would draw a false edge, with `threshold` the
+    # smallest change between them that counts.
     fn clashes(i: int, j: int, threshold: f64) -> bool
         var a0 = field[i * 4]
         var a1 = field[i * 4 + 1]
@@ -431,7 +448,8 @@ struct MsdfMaker
                 msdf_swap(ref b0, ref b1)
         return abs(b1 - a1) >= threshold and not (b0 == b1 and b0 == b2) and abs(a2 - 0.5) >= abs(b2 - 0.5)
 
-# The signed distance from p to the edge as msdfgen measures it, negative on the edge's right.
+# Returns the signed distance from `p` to edge `e` as msdfgen measures it, negative on the edge's
+# right.
 fn edge_distance(e: *MsdfEdge, p: Vec2d) -> MsdfNear
     if not e.curved
         let aq = p - e.p0
@@ -468,16 +486,18 @@ fn edge_distance(e: *MsdfEdge, p: Vec2d) -> MsdfNear
     if t < 0.5: return MsdfNear(best, abs(e.start_dir().normalized.dot(qa.normalized)), 0, t)
     return MsdfNear(best, abs(end_dir.normalized.dot(to_end.normalized)), 0, t)
 
+# Swaps `a` and `b`.
 fn msdf_swap(ref a: f64, ref b: f64)
     let t = a
     a = b
     b = t
 
+# Returns 1 if `x` is above zero, else -1.
 fn msdf_sign(x: f64) -> f64
     return x > 0.0 ? 1.0 : -1.0
 
-# The real roots of a t cubed plus b t squared plus c t plus d, falling back to the quadratic when a
-# is too small to trust. Gives how many it found.
+# Writes to `roots` the real roots of a t cubed plus b t squared plus c t plus d, and returns how
+# many it found. It falls back to the quadratic if `a` is too small to trust.
 fn solve_cubic(roots: *[3]f64, a: f64, b: f64, c: f64, d: f64) -> int
     if a != 0.0
         let bn = b / a
@@ -497,6 +517,8 @@ fn solve_cubic(roots: *[3]f64, a: f64, b: f64, c: f64, d: f64) -> int
         return 1
     return 0
 
+# Writes to `roots` the real roots of t cubed plus a t squared plus b t plus c, and returns how many
+# it found.
 fn solve_normed_cubic(roots: *[3]f64, a: f64, b: f64, c: f64) -> int
     let a2 = a * a
     var q = (a2 - 3.0 * b) / 9.0
