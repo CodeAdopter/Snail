@@ -1,4 +1,4 @@
-# JSON written from and read into Snail values through fields(T).
+# Writes Snail values as JSON and reads JSON into them, through `fields(T)`.
 #
 #     struct Player
 #         name: str
@@ -13,41 +13,48 @@
 #     defer json.free()
 #     let login = json.read[Login]() or return reply(400, json.error)
 #
-# A bool is true or false; an integer or float a number (a float that is not finite, null); a str
-# or [..]u8 a string; an enum its member's name; a list, slice or array an array; a T? its value or
-# null; a struct an object of its fields, each named by its @json("name") tag or its own name.
-# @skip leaves a field out both ways. Reading ignores keys no field has, leaves fields whose key is
-# missing as they started (zero, or the field's default), and gives none for anything malformed or
-# of another shape, a number too large for its field included.
+# How values map to JSON:
+# - A bool is true or false. An integer or float is a number; a float that is not finite is null.
+# - A str or `[..]u8` is a string, and an enum is its member's name.
+# - A list, slice or array is an array. A `T?` is its value or null.
+# - A struct is an object of its fields, each named by its `@json("name")` tag or its own name.
+#   `@skip` leaves a field out both ways.
 #
-# base/json_tree reads JSON of any shape into a tree.
+# Reading ignores keys that no field has, and leaves fields whose key is missing as they started:
+# zero, or the field's default. It returns none for anything malformed or of another shape,
+# including a number too large for its field.
+#
+# For JSON of any shape, use `JsonDoc` at the end of this file, or base/json_tree.
 
 use base/text
 
-# The deepest a value may nest, in arrays and objects, before reading stops: a request body of a
-# million [ cannot run the stack out.
+# How deep a value may nest in arrays and objects before reading stops, so that a request body of
+# a million [ cannot overflow the stack.
 const JsonMaxDepth = 256
 
-# x as JSON text, a new list the program frees. pretty breaks it into indented lines.
+# Returns `x` as JSON text in a new list that the caller frees. `pretty` breaks it into indented
+# lines.
 fn to_json[T](x: T, pretty: bool = false) -> [..]u8
     var out: [..]u8
     write_json(&out, x, pretty)
     return out
 
-# Appends x as JSON text to out.
+# Appends `x` to `out` as JSON text.
 fn write_json[T](out: *[..]u8, x: T, pretty: bool = false)
     var w = JsonWriter(out: out, pretty: pretty)
     w.value(x)
 
-# The T text holds, or none when it is not JSON of that shape. Text with escapes, \n or é, is
-# decoded into memory kept for the rest of the run, which suits configs and saves; a server reads
-# with a JsonReader, which also says what was wrong, and frees it.
+# Parses `text` as JSON into a `T`. Returns none if it is not JSON of that shape. Strings with
+# escapes, such as \n or é, are decoded into memory kept for the rest of the run, which suits
+# configs and saves. A server should read with a `JsonReader`, which also says what was wrong and
+# frees its memory.
 fn from_json[T](text: str) -> T?
     var r = JsonReader(text: text)
     return r.read[T]()
 
-# Frees the lists that a JSON read made in the value at p, in its fields and items at any depth,
-# and leaves them empty. Its str fields view the text or a reader's memory and are not freed.
+# Frees the lists that a JSON read made in the value at `p`, in its fields and items at any depth,
+# and leaves them empty. Its str fields point into the text or a reader's memory, so they are not
+# freed.
 fn free_json[T](p: *T)
     if T is list
         free_json_items(p)
@@ -72,9 +79,9 @@ private fn free_json_some[U](p: *(U?))
     # A T? holds its value first.
     free_json(p as *U)
 
-# Appends s to out as a JSON string, in quotes, escaped as System.Text.Json's relaxed encoder escapes:
-# quotes, backslashes, control characters (C1 ones as well) and DEL, and a lone UTF-16 surrogate kept
-# in WTF-8 as U+FFFD; everything else stays UTF-8.
+# Appends `s` to `out` as a quoted JSON string, escaped as System.Text.Json's relaxed encoder
+# escapes it. Quotes, backslashes, control characters (C1 ones too) and DEL are escaped, and a lone
+# UTF-16 surrogate kept in WTF-8 becomes U+FFFD. Everything else stays UTF-8.
 fn write_json_string(out: *[..]u8, s: str)
     out.push('"')
     var i: i64 = 0
@@ -108,15 +115,16 @@ fn write_json_string(out: *[..]u8, s: str)
     if s.len > plain: *out += s[plain..s.len]
     out.push('"')
 
+# Appends the byte `code` as a \u00XX escape.
 private fn json_escape_unit(out: *[..]u8, code: u8)
     let hex = "0123456789ABCDEF"
     *out += "\\u00"
     out.push(hex[code >> 4])
     out.push(hex[code & 15])
 
-# Writes JSON into a list, putting in the commas itself: any value through value, through fields(T)
-# for a struct, or piece by piece with begin_object, key, string, int and the rest, for a shape
-# decided as it is written. pretty breaks it into indented lines.
+# Writes JSON into a list and puts in the commas itself. Write any value with `value`, which uses
+# `fields(T)` for a struct, or write piece by piece with `begin_object`, `key`, `string`, `int` and
+# the rest, for a shape decided while writing. `pretty` breaks the output into indented lines.
 #
 #     var w = JsonWriter(out: &out)
 #     w.begin_object()
@@ -132,63 +140,74 @@ struct JsonWriter
     after_key: bool
     first: [JsonMaxDepth + 1]bool   # nothing is written yet in the array or object at this depth
 
+    # Starts an object.
     fn begin_object()
         start()
         out.push('{')
         open()
 
+    # Ends the object.
     fn end_object()
         close('}')
 
+    # Starts an array.
     fn begin_array()
         start()
         out.push('[')
         open()
 
+    # Ends the array.
     fn end_array()
         close(']')
 
-    # The name of the object member whose value comes next.
+    # Writes the name of the object member whose value comes next.
     fn key(name: str)
         start()
         write_json_string(out, name)
         *out += pretty ? ": " : ":"
         after_key = true
 
+    # Writes `s` as a string.
     fn string(s: str)
         start()
         write_json_string(out, s)
 
+    # Writes `n` as a number.
     fn int(n: i64)
         start()
         *out += "{n}"
 
-    # A number, or null for one that is not finite.
+    # Writes `x` as a number, or null if it is not finite.
     fn number(x: f64)
         start()
         *out += x - x == 0.0 ? "{x}" : "null"
 
+    # Writes true or false.
     fn boolean(b: bool)
         start()
         *out += b ? "true" : "false"
 
+    # Writes null.
     fn null()
         start()
         *out += "null"
 
-    # A value written exactly as given, which must be JSON.
+    # Writes `text` exactly as given. It must be valid JSON.
     fn raw(text: str)
         start()
         *out += text
 
-    # Starts a string whose contents the caller appends to out, text that needs no escapes.
+    # Starts a string whose contents the caller appends to `out` directly, as text that needs no
+    # escapes. `close_string` ends it.
     fn open_string()
         start()
         out.push('"')
 
+    # Ends a string that `open_string` started.
     fn close_string()
         out.push('"')
 
+    # Writes `x` as JSON, in the form its type takes.
     fn value[T](x: T)
         if T is bool
             boolean(x)
@@ -218,12 +237,14 @@ struct JsonWriter
         else
             static_assert(false, "JSON holds booleans, numbers, text, enums, lists, arrays, T? and structs of them")
 
+    # Writes `xs` as an array.
     fn items[U](xs: []U)
         begin_array()
         for i in 0..xs.len
             value(xs[i])
         end_array()
 
+    # Writes the struct `x` as an object of its fields.
     fn object[T](x: T)
         begin_object()
         for f in fields(T)
@@ -233,7 +254,8 @@ struct JsonWriter
             value(x.(f))
         end_object()
 
-    # Before a value: the comma after the one before it, and in pretty output its line.
+    # Writes what goes before a value: a comma after the value before it, and in pretty output a
+    # new line.
     fn start()
         if after_key
             after_key = false
@@ -243,28 +265,30 @@ struct JsonWriter
         first[depth] = false
         line()
 
+    # Goes one level deeper, for a new array or object.
     fn open()
         depth += 1
         if depth > JsonMaxDepth: panic("JSON written deeper than {JsonMaxDepth} levels")
         first[depth] = true
 
+    # Goes back one level and writes the closing bracket `c`.
     fn close(c: u8)
         let empty = first[depth]
         depth -= 1
         if not empty: line()
         out.push(c)
 
-    # In pretty output, a line break and the indent of the current depth.
+    # In pretty output, writes a line break and the indent of the current depth.
     fn line()
         if not pretty: return
         out.push('\n')
         for i in 0..depth * 2
             out.push(' ')
 
-# Reads JSON into Snail values. A string views the text when it has no escapes; one with escapes is
-# decoded into blocks the reader holds until free. The lists a read fills belong to the value,
-# freed with free_json. After a read that gives none, error says what was wrong and error_at at
-# which byte.
+# Reads JSON into Snail values. A string without escapes points into the text, and one with
+# escapes is decoded into blocks the reader keeps until `free`. The lists a read fills belong to
+# the value, and `free_json` frees them. After a read returns none, `error` says what was wrong and
+# `error_at` gives the byte.
 #
 #     var json = JsonReader(text: body)
 #     defer json.free()
@@ -277,15 +301,16 @@ struct JsonReader
     depth: int
     blocks: [..][..]u8
 
-    # The T the text holds, or none when it is not JSON of that shape, with nothing left allocated.
+    # Parses the text into a `T`. Returns none, with nothing left allocated, if it is not JSON of
+    # that shape.
     fn read[T]() -> T?
         var x: T
         if read_into(&x): return x
         return null
 
-    # Reads the text into the value at p, whose fields the text leaves out keep what they hold.
-    # When the text is not JSON of its shape, gives false and frees the lists the read made, which
-    # leaves those fields empty.
+    # Reads the text into the value at `p`. Fields the text leaves out keep what they hold. If the
+    # text is not JSON of that shape, returns false and frees the lists the read made, which leaves
+    # those fields empty.
     fn read_into[T](p: *T) -> bool
         at = 0
         depth = 0
@@ -298,12 +323,14 @@ struct JsonReader
         free_json(p)
         return false
 
-    # Frees the decoded text of strings that had escapes; the values read must not be used after.
+    # Frees the decoded text of strings that had escapes. The values read must not be used
+    # afterward.
     fn free()
         for i in 0..blocks.len
             blocks[i].free()
         blocks.free()
 
+    # Reads one value into `*p`. Returns false and sets `error` if it fails.
     fn value[T](p: *T) -> bool
         skip_white()
         if T is bool
@@ -351,6 +378,7 @@ struct JsonReader
             static_assert(false, "JSON holds booleans, numbers, text, enums, lists, arrays, T? and structs of them")
             return false
 
+    # Reads a value into the optional `*p`.
     fn some[U](p: *(U?)) -> bool
         var u: U
         if not value(&u)
@@ -359,6 +387,7 @@ struct JsonReader
         *p = u
         return true
 
+    # Reads an array into the list `*p`.
     fn items[U](p: *[..]U) -> bool
         open('[') or return false
         if close(']'): return true
@@ -371,6 +400,7 @@ struct JsonReader
             if close(']'): return true
             comma(']') or return false
 
+    # Reads an array into the fixed-size `items`. Fails if the array is longer.
     fn slots[U](items: []U) -> bool
         open('[') or return false
         if close(']'): return true
@@ -382,6 +412,7 @@ struct JsonReader
             if close(']'): return true
             comma(']') or return false
 
+    # Reads an object into the struct `*p`, skipping keys that no field has.
     fn object[T](p: *T) -> bool
         open('{') or return false
         if close('}'): return true
@@ -402,6 +433,7 @@ struct JsonReader
             if close('}'): return true
             comma('}') or return false
 
+    # Reads a whole number into `*p`. Fails if it does not fit `T`.
     fn integer[T](p: *T) -> bool
         var negative = false
         if at < text.len and text[at] == '-'
@@ -432,7 +464,7 @@ struct JsonReader
             *p = x
         return true
 
-    # Starts an array or an object: its opening bracket, one level deeper.
+    # Reads the opening bracket `c` of an array or object, one level deeper.
     fn open(c: u8) -> bool
         skip_white()
         if at >= text.len or text[at] != c: return failed(c == '[' ? "expected [" : "expected {{")
@@ -441,7 +473,7 @@ struct JsonReader
         if depth > JsonMaxDepth: return failed("the value nests too deep")
         return true
 
-    # Whether the array or object ends here, at c, which is then passed.
+    # Returns true and reads past `c` if the array or object ends here.
     fn close(c: u8) -> bool
         skip_white()
         if at < text.len and text[at] == c
@@ -450,24 +482,27 @@ struct JsonReader
             return true
         return false
 
+    # Reads the comma between items. Fails if there is none, naming the closing bracket `c` as
+    # the other choice.
     fn comma(c: u8) -> bool
         if at < text.len and text[at] == ','
             at += 1
             return true
         return failed(c == ']' ? "expected , or ]" : "expected , or }")
 
-    # Notes why reading stopped, keeping the first reason, and gives false.
+    # Records why reading stopped, keeping the first reason, and returns false.
     fn failed(what: str) -> bool
         if error.len == 0
             error = what
             error_at = at
         return false
 
+    # Skips whitespace.
     fn skip_white()
         while at < text.len and (text[at] == ' ' or text[at] == '\n' or text[at] == '\r' or text[at] == '\t')
             at += 1
 
-    # Whether the literal w is here, ending there, which is then passed.
+    # Returns true and reads past the literal `w` if it comes next as a whole word.
     fn word(w: str) -> bool
         let end = at + w.len
         if end > text.len or text[at..end] != w: return false
@@ -475,7 +510,8 @@ struct JsonReader
         at = end
         return true
 
-    # The text of a JSON number here: -, digits without a leading 0, a fraction, an exponent.
+    # Reads a JSON number and returns its text: an optional -, digits without a leading 0, an
+    # optional fraction and an optional exponent.
     fn number_text() -> str?
         let start = at
         if at < text.len and text[at] == '-': at += 1
@@ -504,7 +540,8 @@ struct JsonReader
                 at += 1
         return text[start..at]
 
-    # The string here: a view of the text, or its escapes decoded into a block.
+    # Reads a string and returns it, as a view into the text or with its escapes decoded into a
+    # block.
     fn string() -> str?
         if at >= text.len or text[at] != '"'
             failed("expected a string")
@@ -565,6 +602,7 @@ struct JsonReader
         at = end + 1
         return out.ptr[first..out.len] as str
 
+    # Reads four hex digits and returns their value, or -1 if they are not hex.
     fn hex4() -> int
         if at + 4 > text.len: return -1
         var v = 0
@@ -579,7 +617,7 @@ struct JsonReader
         at += 4
         return v
 
-    # A block with room for bytes more, whose earlier text never moves.
+    # Returns a block with room for `bytes` more bytes. Text already in a block never moves.
     fn room(bytes: i64) -> *[..]u8
         if blocks.len > 0
             let last = &blocks[blocks.len - 1]
@@ -588,7 +626,7 @@ struct JsonReader
         b.reserve(max(bytes, 4096))
         return b
 
-    # Passes over one value of any kind, for a key no field has.
+    # Reads past one value of any kind, for a key that no field has.
     fn skip_value() -> bool
         skip_white()
         if at >= text.len: return failed("expected a value")
@@ -615,7 +653,7 @@ struct JsonReader
         let n = number_text()
         return n != null
 
-# Appends code point code to out as UTF-8.
+# Appends the code point `code` to `out` as UTF-8.
 fn push_utf8(out: *[..]u8, code: int)
     if code < 0x80
         out.push(code as u8)
@@ -643,9 +681,9 @@ const JsonTrue: u8 = 5
 const JsonFalse: u8 = 6
 const JsonNull: u8 = 7
 
-# One value of a JsonDoc. A string points between its quotes, still escaped when escaped says so,
-# and an object's member carries its name the same way. first and next link the items of an array
-# or object.
+# One value of a `JsonDoc`. A string's `start` and `end` point between its quotes, and `escaped`
+# says whether it still holds escapes. An object member carries its name the same way, in the
+# `key_` fields. `first` and `next` link the items of an array or object.
 struct JsonNode
     kind: u8
     escaped: bool
@@ -658,9 +696,9 @@ struct JsonNode
     next: int = -1
     count: int
 
-# A whole JSON document of any shape, read at once and strictly, as System.Text.Json reads: no
-# comments, no trailing commas, valid escapes and UTF-8, at most max_depth levels. On failure path
-# says where the reader was, $.fens[2] style, for messages that say where.
+# A whole JSON document of any shape, read at once and as strictly as System.Text.Json reads: no
+# comments, no trailing commas, valid escapes and UTF-8, and at most `max_depth` levels. On
+# failure, `path` says where the reader was, in the style $.fens[2], for error messages.
 #
 #     var doc: JsonDoc
 #     defer doc.free()
@@ -678,6 +716,7 @@ struct JsonDoc
     path: [..]u8
     scratch: [..]u8
 
+    # Reads `input` as a whole document. Returns false if it is not valid JSON.
     fn parse(input: str) -> bool
         text = input
         nodes.clear()
@@ -692,13 +731,15 @@ struct JsonDoc
         skip_ws()
         return at == text.len
 
+    # Returns the document's top value.
     fn root() -> *JsonNode
         return &nodes[0]
 
+    # Returns node `i`.
     fn node(i: int) -> *JsonNode
         return &nodes[i]
 
-    # The member of the object node o named name, or null.
+    # Returns the member of the object node `o` named `name`, or null if there is none.
     fn member(o: *JsonNode, name: str) -> *JsonNode
         if o.kind != JsonObject: return null
         var n = o.first
@@ -708,13 +749,14 @@ struct JsonDoc
             n = item.next
         return null
 
+    # Skips whitespace.
     fn skip_ws()
         while at < text.len
             let c = text[at]
             if c != ' ' and c != '\n' and c != '\r' and c != '\t': return
             at += 1
 
-    # Reads one value into a new node and gives its index, or -1.
+    # Reads one value into a new node and returns its index, or -1 if the text is not valid.
     fn value(depth: int) -> int
         skip_ws()
         if at >= text.len: return -1
@@ -808,12 +850,14 @@ struct JsonDoc
             return me
         return -1
 
+    # Reads past the literal `w` and returns true if it comes next.
     fn doc_word(w: str) -> bool
         if at + w.len > text.len or text[at..at + w.len] != w: return false
         at += w.len
         return true
 
-    # Reads a string after its opening quote, through its closing one.
+    # Reads a string after its opening quote, through its closing one, and sets `escaped` if it
+    # has escapes. Returns false if it is not a valid string.
     fn string_body(ref escaped: bool) -> bool
         escaped = false
         while at < text.len
@@ -850,6 +894,7 @@ struct JsonDoc
             at += n
         return false
 
+    # Reads past a JSON number. Returns false if there is none.
     fn doc_number() -> bool
         if at < text.len and text[at] == '-': at += 1
         if at < text.len and text[at] == '0'
@@ -869,7 +914,7 @@ struct JsonDoc
             while at < text.len and text[at] >= '0' and text[at] <= '9': at += 1
         return true
 
-    # A string node's text with its escapes undone, into out when it has any.
+    # Returns a string node's text with its escapes undone, decoded into `out` if it has any.
     fn string_of(n: *JsonNode, out: *[..]u8) -> str
         out.clear()
         let raw = text[n.start..n.end]
@@ -877,7 +922,7 @@ struct JsonDoc
         json_unescape(raw, out)
         return str(*out)
 
-    # An object member's name, its escapes undone.
+    # Returns an object member's name with its escapes undone, decoded into `out` if it has any.
     fn key_of(n: *JsonNode, out: *[..]u8) -> str
         out.clear()
         let raw = text[n.key_start..n.key_end]
@@ -885,17 +930,18 @@ struct JsonDoc
         json_unescape(raw, out)
         return str(*out)
 
-    # The number's text, for a number node.
+    # Returns a number node's text.
     fn raw(n: *JsonNode) -> str
         return text[n.start..n.end]
 
+    # Frees the nodes and buffers.
     fn free()
         nodes.free()
         path.free()
         scratch.free()
 
-# Appends a JSON string's contents with escapes undone, as UTF-8; a lone surrogate stays as its
-# WTF-8 bytes.
+# Appends the contents of the JSON string `s` to `out` with escapes undone, as UTF-8. A lone
+# surrogate stays as its WTF-8 bytes.
 fn json_unescape(s: str, out: *[..]u8)
     var i: i64 = 0
     while i < s.len
@@ -923,7 +969,8 @@ fn json_unescape(s: str, out: *[..]u8)
         else: out.push(e)
         i += 2
 
-# The UTF-16 unit the \u escape at text[at] names, or -1 when it is no escape of four hex digits.
+# Returns the UTF-16 unit that the \u escape at `text[at]` names, or -1 if there is no escape of
+# four hex digits there.
 fn json_unit(text: str, at: i64) -> int
     if at + 6 > text.len or text[at] != '\\' or text[at + 1] != 'u': return -1
     var unit = 0
@@ -937,8 +984,8 @@ fn json_unit(text: str, at: i64) -> int
         unit = unit << 4 | h
     return unit
 
-# A JSON number that is a whole number within lo..hi, as TryGetInt32 and its kin read one: no
-# fraction, no exponent.
+# Parses the JSON number `s` as a whole number from `lo` to `hi`, both included, as TryGetInt32 and
+# its kin read one: no fraction and no exponent. Returns none otherwise.
 fn json_whole(s: str, lo: i64, hi: i64) -> i64?
     var i: i64 = 0
     var negative = false
