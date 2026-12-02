@@ -10,46 +10,46 @@ extend SoundGraph
         begin_block()
         for k in 0..node_count
             let i = order[k] as int
-            let d = &nodes[i]
-            let l = &s.outs[i * 2 * GraphBlock]
-            let r = &s.outs[(i * 2 + 1) * GraphBlock]
-            if source(d.kind) and not d.off
-                d.silent = d.ended or age + n <= d.start_frame or d.stop_frame <= age
-            match d.kind
-                OscillatorNode: run_oscillator(d, l, n, s)
-                BufferNode: run_player(d, l, r, n, s)
+            let node = &nodes[i]
+            let out_left = &s.outs[i * 2 * GraphBlock]
+            let out_right = &s.outs[(i * 2 + 1) * GraphBlock]
+            if source(node.kind) and not node.off
+                node.silent = node.ended or age + n <= node.start_frame or node.stop_frame <= age
+            match node.kind
+                OscillatorNode: run_oscillator(node, out_left, n, s)
+                BufferNode: run_player(node, out_left, out_right, n, s)
                 ConstantNode
-                    fill(d.param, n, s)
-                    for f in 0..n: l[f] = sounding(d, age + f) ? s.values[f] as f32 : 0.0
-                    d.stereo = false
+                    fill(node.param, n, s)
+                    for f in 0..n: out_left[f] = sounding(node, age + f) ? s.values[f] as f32 : 0.0
+                    node.stereo = false
                 else
-                    gather(d, n, s)
-                    if d.ever and d.stereo != d.was_stereo: start_over(d)
-                    d.was_stereo = d.stereo
-                    d.ever = true
-                    let hushed = d.quiet_in and quiet_long(d)
-                    if not d.quiet_in: d.loud_to = age + n
-                    d.silent = hushed
+                    gather(node, n, s)
+                    if node.ever and node.stereo != node.was_stereo: start_over(node)
+                    node.was_stereo = node.stereo
+                    node.ever = true
+                    let hushed = node.quiet_in and quiet_long(node)
+                    if not node.quiet_in: node.loud_to = age + n
+                    node.silent = hushed
                     if hushed
                         for f in 0..n
-                            l[f] = 0.0
-                            r[f] = 0.0
-                        if d.kind == PannerNode: d.stereo = true
+                            out_left[f] = 0.0
+                            out_right[f] = 0.0
+                        if node.kind == PannerNode: node.stereo = true
                         continue
-                    match d.kind
+                    match node.kind
                         FilterNode
-                            run_filter(d, l, r, n, s)
-                            filter_tail(d, s, n)
+                            run_filter(node, out_left, out_right, n, s)
+                            filter_tail(node, s, n)
                         GainNode
-                            fill(d.param, n, s)
+                            fill(node.param, n, s)
                             for f in 0..n
-                                let g = s.values[f] as f32
-                                l[f] = s.in_left[f] * g
-                                r[f] = s.in_right[f] * g
-                        PannerNode: run_panner(d, l, r, n, s)
+                                let level = s.values[f] as f32
+                                out_left[f] = s.in_left[f] * level
+                                out_right[f] = s.in_right[f] * level
+                        PannerNode: run_panner(node, out_left, out_right, n, s)
                         else
-                            run_shaper(d, l, r, n, s)
-                            shaper_tail(d)
+                            run_shaper(node, out_left, out_right, n, s)
+                            shaper_tail(node)
         for w in 0..wire_count
             let to = wires[w].to
             if to != GraphOut and to != GraphSend: continue
@@ -57,11 +57,11 @@ extend SoundGraph
             if into == null: continue
             let from = wires[w].from as int
             if nodes[from].off: continue
-            let l = &s.outs[from * 2 * GraphBlock]
-            let r = nodes[from].stereo ? &s.outs[(from * 2 + 1) * GraphBlock] : l
+            let out_left = &s.outs[from * 2 * GraphBlock]
+            let out_right = nodes[from].stereo ? &s.outs[(from * 2 + 1) * GraphBlock] : out_left
             for f in 0..n
-                into[f * 2] += l[f]
-                into[f * 2 + 1] += r[f]
+                into[f * 2] += out_left[f]
+                into[f * 2 + 1] += out_right[f]
         end_block(n)
         age += n
         return age < end
@@ -125,8 +125,8 @@ extend SoundGraph
     # rate, read between frames, looping or stopping at its end. Its rate and detune are read once
     # a block, as Web Audio reads them.
     fn run_player(d: *SoundNode, l: *f32, r: *f32, n: int, s: *GraphScratch)
-        let b = d.buffer
-        d.stereo = b.channels > 1
+        let buffer = d.buffer
+        d.stereo = buffer.channels > 1
         if d.ended or age + n <= d.start_frame
             for f in 0..n
                 l[f] = 0.0
@@ -136,7 +136,7 @@ extend SoundGraph
         fill(d.param + SlotDetune, 1, s, 1)
         var speed = s.values[0]
         if s.values[GraphBlock] != 0.0: speed *= pow(2.0, s.values[GraphBlock] / 1200.0)
-        let frames = b.frames as f64
+        let frames = buffer.frames as f64
         let rate = AudioRate as f64
         var loop_from = 0.0
         var loop_to = frames
@@ -167,13 +167,13 @@ extend SoundGraph
             let t = (d.position - i0 as f64) as f32
             var i1 = i0 + 1
             if i1 >= loop_to as int and d.looping: i1 = loop_from as int
-            if i1 >= b.frames: i1 = d.looping ? 0 : i0
-            let c = b.channels
-            let x0 = b.data[i0 * c]
-            l[f] = t == 0.0 ? x0 : x0 + (b.data[i1 * c] - x0) * t
-            if c > 1
-                let y0 = b.data[i0 * c + 1]
-                r[f] = t == 0.0 ? y0 : y0 + (b.data[i1 * c + 1] - y0) * t
+            if i1 >= buffer.frames: i1 = d.looping ? 0 : i0
+            let channels = buffer.channels
+            let x0 = buffer.data[i0 * channels]
+            l[f] = t == 0.0 ? x0 : x0 + (buffer.data[i1 * channels] - x0) * t
+            if channels > 1
+                let y0 = buffer.data[i0 * channels + 1]
+                r[f] = t == 0.0 ? y0 : y0 + (buffer.data[i1 * channels + 1] - y0) * t
             else
                 r[f] = l[f]
             d.position += speed
@@ -206,41 +206,41 @@ extend SoundGraph
         d.stereo = true
         let quarter = Pi * 0.5
         if not moving and not stereo_in
-            let x = (clamp(s.values[0], -1.0, 1.0) + 1.0) * 0.5
-            let gl = cos(x * quarter) as f32
-            let gr = sin(x * quarter) as f32
+            let share = (clamp(s.values[0], -1.0, 1.0) + 1.0) * 0.5
+            let gain_left = cos(share * quarter) as f32
+            let gain_right = sin(share * quarter) as f32
             for f in 0..n
-                l[f] = s.in_left[f] * gl
-                r[f] = s.in_left[f] * gr
+                l[f] = s.in_left[f] * gain_left
+                r[f] = s.in_left[f] * gain_right
             return
         for f in 0..n
-            let p = clamp(s.values[f], -1.0, 1.0)
-            let inl = s.in_left[f]
-            let inr = s.in_right[f]
+            let balance = clamp(s.values[f], -1.0, 1.0)
+            let input_left = s.in_left[f]
+            let input_right = s.in_right[f]
             if not stereo_in
-                let x = (p + 1.0) * 0.5
-                l[f] = inl * cos(x * quarter) as f32
-                r[f] = inl * sin(x * quarter) as f32
-            elif p <= 0.0
-                let x = p + 1.0
-                l[f] = inl + inr * cos(x * quarter) as f32
-                r[f] = inr * sin(x * quarter) as f32
+                let share = (balance + 1.0) * 0.5
+                l[f] = input_left * cos(share * quarter) as f32
+                r[f] = input_left * sin(share * quarter) as f32
+            elif balance <= 0.0
+                let share = balance + 1.0
+                l[f] = input_left + input_right * cos(share * quarter) as f32
+                r[f] = input_right * sin(share * quarter) as f32
             else
-                l[f] = inl * cos(p * quarter) as f32
-                r[f] = inr + inl * sin(p * quarter) as f32
+                l[f] = input_left * cos(balance * quarter) as f32
+                r[f] = input_right + input_left * sin(balance * quarter) as f32
 
     # Renders the shaper `d` into `l` and `r`. It reads its curve at the input, between points,
     # where -1 is its first point and 1 its last, at the rate or at twice it. Oversampled, each ear
     # keeps its own filters going.
     fn run_shaper(d: *SoundNode, l: *f32, r: *f32, n: int, s: *GraphScratch)
-        let c = d.curve
+        let points = d.curve
         if d.oversample > 1
             let left = &oversamplers[d.over]
             let right = &oversamplers[d.over + 1]
             for f in 0..n
-                l[f] = left.next(s.in_left[f], c)
-                r[f] = d.stereo ? right.next(s.in_right[f], c) : l[f]
+                l[f] = left.next(s.in_left[f], points)
+                r[f] = d.stereo ? right.next(s.in_right[f], points) : l[f]
             return
         for f in 0..n
-            l[f] = shape_curve(c, s.in_left[f])
-            r[f] = d.stereo ? shape_curve(c, s.in_right[f]) : l[f]
+            l[f] = shape_curve(points, s.in_left[f])
+            r[f] = d.stereo ? shape_curve(points, s.in_right[f]) : l[f]
