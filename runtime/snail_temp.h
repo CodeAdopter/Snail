@@ -1,18 +1,18 @@
-// Interpolated strings used as values: "score {n}" passed to a function, bound with let or handed
-// to C as a cstr. snailc appends this file after snail.h, whose str and sn_panic it uses, only when
-// the program makes such a string.
+// Interpolated strings used as values: "score {n}" passed to a function, bound with `let` or
+// handed to C as a `cstr`. snailc appends this file after snail.h, whose `str` and `sn_panic` it
+// uses, only when the program makes such a string.
 //
 // The text is formatted into per-thread scratch memory and lasts until the end of the block that
-// made it. A block that makes such text records the scratch position when it starts (sn_temp_get)
-// and restores it at every exit (sn_temp_set), so a loop's body reuses the same bytes on every
-// pass. Text is never moved once written, so each string made in a block stays valid until that
-// block ends, however many are made after it. Each one ends with a zero byte, past its length, so
-// its bytes are also a C string.
+// made it. A block that makes such text records the scratch position when it starts
+// (`sn_temp_get`) and restores it at every exit (`sn_temp_set`), so a loop's body reuses the same
+// bytes on every pass. Text is never moved once written, so each string made in a block stays
+// valid until that block ends, however many are made after it. Each one ends with a zero byte,
+// past its length, so its bytes are also a C string.
 //
-// The first SN_TEMP_FIRST bytes are a thread-local array, which needs no allocation and goes away
-// with its thread. Text beyond it goes into blocks from malloc, each chained to the one before;
-// restoring a position frees the blocks made after it, so no memory outlives the outermost block
-// that made text, and a thread that ends holds none.
+// The first `SN_TEMP_FIRST` bytes are a thread-local array, which needs no allocation and goes
+// away with its thread. Text beyond it goes into blocks from `malloc`, each chained to the one
+// before. Restoring a position frees the blocks made after it, so no memory outlives the outermost
+// block that made text, and a thread that ends holds none.
 
 #define SN_TEMP_FIRST 4096
 
@@ -33,10 +33,11 @@ static _Thread_local u8 sn_temp_first[SN_TEMP_FIRST];
 static _Thread_local sn_temp_mark sn_temp_at;
 #endif
 
+// Returns the current scratch position, for `sn_temp_set` to restore.
 static inline sn_temp_mark sn_temp_get(void) { return sn_temp_at; }
 
-// Blocks are restored in the reverse order they were entered, so every block made since m is
-// newer than m's and is freed.
+// Restores the scratch position `m` and frees the blocks made since. Blocks are restored in the
+// reverse order they were entered, so every block made since `m` is newer than `m`'s and is freed.
 static inline void sn_temp_set(sn_temp_mark m)
 {
     while (sn_temp_at.block != m.block && sn_temp_at.block)
@@ -50,6 +51,7 @@ static inline void sn_temp_set(sn_temp_mark m)
 
 // Formats into the scratch memory and returns the text. A string that does not fit in the room
 // left starts a new block, twice the size of the current one or large enough for the string.
+// Panics if the text cannot be formatted or there is no memory for it.
 static __attribute__((unused, format(printf, 1, 2))) str sn_temp_format(const char *format, ...)
 {
     u8 *base = sn_temp_at.block ? (u8 *)(sn_temp_at.block + 1) : sn_temp_first;
