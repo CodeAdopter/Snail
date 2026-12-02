@@ -16,13 +16,13 @@ fn struct_is_union(st: *StructTy) -> bool
 # Returns true if `t` is a C type declared with extern.
 fn ty_is_extern(t: *Ty) -> bool
     if not is_named(t): return false
-    let d = (t as *NamedTy).decl
-    return d != null and (d as *TypeDecl).is_extern
+    let decl = (t as *NamedTy).decl
+    return decl != null and (decl as *TypeDecl).is_extern
 
 # Returns true if `t` is a primitive unsigned integer type. A distinct type over one does not count.
 fn is_unsigned_int(t: *Ty) -> bool
-    let p = as_prim(t)
-    return p != null and p.is_int() and not p.is_signed()
+    let prim = as_prim(t)
+    return prim != null and prim.is_int() and not prim.is_signed()
 
 # Returns true if a value of type `t` can be tested as a condition: a bool, an integer that is not
 # an enum, or a pointer-like type.
@@ -49,8 +49,8 @@ fn is_integer_like(t: *Ty) -> bool
 fn repr(t: *Ty) -> *PrimTy
     match t.kind
         KPrim
-            let p = t as *PrimTy
-            if p.is_int() or t == ty_bool: return p
+            let prim = t as *PrimTy
+            if prim.is_int() or t == ty_bool: return prim
         KEnum: return (t as *EnumTy).base as *PrimTy
         KDistinct: return repr((t as *DistinctTy).base)
         KPacked: return (t as *PackedTy).base as *PrimTy
@@ -77,11 +77,11 @@ fn landed(e: *Expr) -> *Ty
 fn fits_int(e: *Expr) -> bool
     if e.kind == EInt: return (e as *IntLit).value <= 0x7FFFFFFF
     if e.kind == ETernary
-        let t = e as *TernaryExpr
-        if not is_comptime(t.cond): return fits_int(t.then) and fits_int(t.otherwise)
+        let ternary = e as *TernaryExpr
+        if not is_comptime(ternary.cond): return fits_int(ternary.then) and fits_int(ternary.otherwise)
     if not is_comptime(e): return true
-    let v = eval(e, null, 0)
-    return v.ty == null or v.bits >= -2147483648 and v.bits <= 2147483647
+    let folded = eval(e, null, 0)
+    return folded.ty == null or folded.bits >= -2147483648 and folded.bits <= 2147483647
 
 # Returns the float type that a value of type `t` computes in: `t`, or a distinct float type's
 # base.
@@ -122,8 +122,8 @@ fn assignable(from: *Ty, to: *Ty, e: *Expr) -> bool
         if from != ty_str or e == null: return false
         # Interpolated text ends with a zero byte (runtime/snail_temp.h), so it is a C string too.
         if e.kind == EStr: return true
-        let c = const_sym_of(e)
-        return c != null and c.is_string
+        let constant = const_sym_of(e)
+        return constant != null and constant.is_string
     # A `seq[T]` takes a seq of the same items, or the items of an array, slice, list or str.
     if to.kind == KSeq
         let elem = (to as *SeqTy).elem
@@ -141,16 +141,16 @@ fn assignable(from: *Ty, to: *Ty, e: *Expr) -> bool
     if to.kind == KDistinct and (to as *DistinctTy).base.kind == KCFn
         return from == ty_null or from == (to as *DistinctTy).base
     if to.kind == KTuple and from.kind == KTuple
-        let tt = to as *TupleTy
-        let ft = from as *TupleTy
-        if tt.elems.len != ft.elems.len: return false
-        for i in 0..tt.elems.len
-            if not assignable(ft.elems[i], tt.elems[i], null): return false
+        let to_tuple = to as *TupleTy
+        let from_tuple = from as *TupleTy
+        if to_tuple.elems.len != from_tuple.elems.len: return false
+        for i in 0..to_tuple.elems.len
+            if not assignable(from_tuple.elems[i], to_tuple.elems[i], null): return false
         return true
     if to.kind == KArray and from.kind == KArray
-        let ta = to as *ArrayTy
-        let fa = from as *ArrayTy
-        return ta.length == fa.length and assignable(fa.elem, ta.elem, null)
+        let to_array = to as *ArrayTy
+        let from_array = from as *ArrayTy
+        return to_array.length == from_array.length and assignable(from_array.elem, to_array.elem, null)
     return false
 
 # Reports an error unless `e` converts implicitly to `to`, as `require_argument` does. A slice may
@@ -175,22 +175,24 @@ fn require_argument(e: *Expr, to: *Ty)
 fn require_fits(e: *Expr, to_type: *Ty, partner: bool)
     let to = is_optional(to_type) ? optional_elem(to_type) : to_type
     if e.ty != ty_untyped_int or not (is_prim_int(to) or distinct_over_int(to)) or not is_comptime(e): return
-    let r = repr(to)
-    let bits = r.bits()
+    let prim = repr(to)
+    let bits = prim.bits()
     if bits >= 64: return
-    let v = eval(e, null, 0)
-    if v.ty == null: return
+    let folded = eval(e, null, 0)
+    if folded.ty == null: return
     let one: i64 = 1
-    var lo: i64 = r.is_signed() ? 0 - (one << (bits - 1)) : 0
-    var hi: i64 = r.is_signed() ? (one << (bits - 1)) - 1 : (one << bits) - 1
+    var lo: i64 = prim.is_signed() ? 0 - (one << (bits - 1)) : 0
+    var hi: i64 = prim.is_signed() ? (one << (bits - 1)) - 1 : (one << bits) - 1
     if is_bit_pattern(e)
         lo = 0 - (one << (bits - 1))
         hi = (one << bits) - 1
-    if v.bits >= lo and v.bits <= hi: return
+    if folded.bits >= lo and folded.bits <= hi: return
     let range = cat(["from ", int_text(lo), " to ", int_text(hi)])
     if partner
-        fail(e.pos, cat([int_text(v.bits), " does not fit in ", ty_name(to), ", the other side's type, which it would take; convert that side first, as in x as int, or write a value ", range]))
-    fail(e.pos, cat([int_text(v.bits), " does not fit in ", ty_name(to), ", which holds values ", range, "; use a wider type, or write ", int_text(v.bits), " as ", ty_name(to), " to keep its low bits"]))
+        fail(e.pos, cat([int_text(folded.bits), " does not fit in ", ty_name(to), ", the other side's type, ",
+            "which it would take; convert that side first, as in x as int, or write a value ", range]))
+    fail(e.pos, cat([int_text(folded.bits), " does not fit in ", ty_name(to), ", which holds values ", range,
+        "; use a wider type, or write ", int_text(folded.bits), " as ", ty_name(to), " to keep its low bits"]))
 
 # Returns true if the integer constant `e` is written as a pattern of bits: a hex or binary
 # literal, ~, a bit operation on one, or a constant declared so.
@@ -199,20 +201,21 @@ fn is_bit_pattern(e: *Expr) -> bool
         EInt: return (e as *IntLit).is_pattern
         EUnary: return (e as *UnaryExpr).op == Tilde or is_bit_pattern((e as *UnaryExpr).operand)
         EBinary
-            let b = e as *BinaryExpr
-            if b.op == Amp or b.op == Pipe or b.op == Caret or b.op == Shl: return true
-            return is_bit_pattern(b.left) or is_bit_pattern(b.right)
+            let binary = e as *BinaryExpr
+            if binary.op == Amp or binary.op == Pipe or binary.op == Caret or binary.op == Shl: return true
+            return is_bit_pattern(binary.left) or is_bit_pattern(binary.right)
         EName
-            let c = const_sym_of(e)
-            return c != null and c.decl != null and c.decl.value != null and is_bit_pattern(c.decl.value)
+            let constant = const_sym_of(e)
+            if constant == null or constant.decl == null or constant.decl.value == null: return false
+            return is_bit_pattern(constant.decl.value)
     return false
 
 # Returns `t` after C's integer promotion: anything narrower than 32 bits becomes int. An integer
 # constant stays untyped.
 fn promote(t: *Ty) -> *Ty
     if t == ty_untyped_int: return t
-    let r = repr(t)
-    return r.bits() < 32 ? ty_i32 : r as *Ty
+    let prim = repr(t)
+    return prim.bits() < 32 ? ty_i32 : prim as *Ty
 
 # Returns the type of a binary arithmetic result on `a` and `b`, following C's usual arithmetic
 # conversions: both sides are promoted, the wider wins, and at equal width an unsigned side wins.
@@ -220,15 +223,15 @@ fn promote(t: *Ty) -> *Ty
 fn integer_union(a: *Ty, b: *Ty, pos: Pos) -> *Ty
     if not is_integer_like(a) or not is_integer_like(b)
         fail(pos, cat(["expected integers, found ", ty_name(a), " and ", ty_name(b)]))
-    let pa = promote(a)
-    let pb = promote(b)
-    if pa == ty_untyped_int: return pb
-    if pb == ty_untyped_int: return pa
-    let ra = pa as *PrimTy
-    let rb = pb as *PrimTy
-    if ra.bits() != rb.bits(): return ra.bits() > rb.bits() ? pa : pb
-    if not ra.is_signed(): return pa
-    return pb
+    let promoted_a = promote(a)
+    let promoted_b = promote(b)
+    if promoted_a == ty_untyped_int: return promoted_b
+    if promoted_b == ty_untyped_int: return promoted_a
+    let prim_a = promoted_a as *PrimTy
+    let prim_b = promoted_b as *PrimTy
+    if prim_a.bits() != prim_b.bits(): return prim_a.bits() > prim_b.bits() ? promoted_a : promoted_b
+    if not prim_a.is_signed(): return promoted_a
+    return promoted_b
 
 # Returns the result type of an arithmetic, bitwise or shift operator on operands that are not
 # structs, and of a comparison between vectors.
@@ -237,19 +240,20 @@ fn binary_result(op: Tok, left: *Expr, right: *Expr, pos: Pos) -> *Ty
     let b = right.ty
 
     if a.kind == KVec or b.kind == KVec
-        let v = a.kind == KVec ? a : b
+        let vec = a.kind == KVec ? a : b
         let other = a.kind == KVec ? b : a
-        if other.kind == KVec and other != v
+        if other.kind == KVec and other != vec
             fail(pos, cat(["vector shapes differ: ", ty_name(a), " and ", ty_name(b)]))
         if other.kind != KVec and not (is_prim_int(other) or is_prim_float(other))
-            fail(pos, cat(["cannot combine ", ty_name(v), " with ", ty_name(other)]))
+            fail(pos, cat(["cannot combine ", ty_name(vec), " with ", ty_name(other)]))
         # Lanes of f16 and bf16 are floats. &, | and ^ combine the bits of two such vectors, as for
         # the masks that comparisons give.
-        if is_half_vec(v) and (op == Percent or op == Shl or op == Shr)
+        if is_half_vec(vec) and (op == Percent or op == Shl or op == Shr)
             fail(pos, cat(["operator '", op_text(op), "' cannot combine ", ty_name(a), " and ", ty_name(b)]))
-        if is_half_vec(v) and (op == Amp or op == Pipe or op == Caret) and other.kind != KVec
-            fail(pos, cat(["operator '", op_text(op), "' combines two ", ty_name(v), " vectors, not a vector and ", ty_name(other)]))
-        return v
+        if is_half_vec(vec) and (op == Amp or op == Pipe or op == Caret) and other.kind != KVec
+            fail(pos, cat(["operator '", op_text(op), "' combines two ", ty_name(vec), " vectors, not a vector and ",
+                ty_name(other)]))
+        return vec
 
     # A distinct float type keeps its type with itself and with a constant, as a distinct integer
     # type does. With any other float or integer, it computes as its base type.
