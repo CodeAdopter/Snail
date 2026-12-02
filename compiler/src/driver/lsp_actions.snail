@@ -36,9 +36,9 @@ fn lsp_index_library(root: str)
         let rel = replace_char(relative_path(root, path), '\\', '/')
         if starts_with(rel, "tests/") or contains_text(rel, "/tests/"): continue
         let use_path = cat3(library, "/", rel[0..rel.len - 6])
-        for g in globals_of(path)
-            if g.kind == "enum member": continue
-            lsp_declared.push(LspDeclared(name: g.name, use_path: use_path, library: library))
+        for declared in globals_of(path)
+            if declared.kind == "enum member": continue
+            lsp_declared.push(LspDeclared(name: declared.name, use_path: use_path, library: library))
     files.free()
 
 # Reads every library that the project at `folder` could use into the index: those that came with
@@ -74,13 +74,13 @@ fn lsp_unknown_name(message: str) -> str
 # bring in an unknown name, at most 6 a name.
 fn lsp_code_action(id: str, params: str)
     lsp_json_decode(lsp_json_member2(params, "textDocument", "uri"), &lsp_scratch_text)
-    let d = lsp_doc_for_uri(lsp_scratch_text.view())
+    let doc = lsp_doc_for_uri(lsp_scratch_text.view())
     let diagnostics = lsp_json_member2(params, "context", "diagnostics")
     lsp_begin_result(id)
     lsp_out.ch('[')
     var first = true
     var i = lsp_json_space(diagnostics, 0)
-    if d != null and i < diagnostics.len and diagnostics[i] == '['
+    if doc != null and i < diagnostics.len and diagnostics[i] == '['
         i += 1
         var mounted: [..]str
         var project: *Project = null
@@ -97,30 +97,30 @@ fn lsp_code_action(id: str, params: str)
             if fix.len > 0
                 if not first: lsp_out.ch(',')
                 first = false
-                lsp_add_fix_action(d, fix, diagnostic)
+                lsp_add_fix_action(doc, fix, diagnostic)
             var message: Text
             lsp_json_decode(lsp_json_member(diagnostic, "message"), &message)
             let name = keep(lsp_unknown_name(message.view()))
             message.free_all()
             if name.len == 0: continue
             if not indexed
-                project = lsp_index_for(directory_name(d.path.view()), &mounted)
+                project = lsp_index_for(directory_name(doc.path.view()), &mounted)
                 indexed = true
             var offered: Set[str]
-            for k in 0..lsp_declared.len
-                let decl = &lsp_declared[k]
+            for index in 0..lsp_declared.len
+                let decl = &lsp_declared[index]
                 if decl.name != name or offered.has(decl.use_path): continue
                 if offered.len == 6: break
                 offered.add(decl.use_path)
                 if not first: lsp_out.ch(',')
                 first = false
-                lsp_add_use_action(d, decl, diagnostic, project, &mounted)
+                lsp_add_use_action(doc, decl, diagnostic, project, &mounted)
         mounted.free()
     lsp_out.ch(']')
     lsp_end_result()
 
 # Writes the code action of a fix that an error carries: its edit, titled with what it does.
-fn lsp_add_fix_action(d: *LspDoc, fix: str, diagnostic: str)
+fn lsp_add_fix_action(doc: *LspDoc, fix: str, diagnostic: str)
     lsp_out.add("{{\"title\":")
     var title: Text
     lsp_json_decode(lsp_json_member(fix, "title"), &title)
@@ -129,7 +129,7 @@ fn lsp_add_fix_action(d: *LspDoc, fix: str, diagnostic: str)
     lsp_out.add(",\"kind\":\"quickfix\",\"isPreferred\":true,\"diagnostics\":[")
     lsp_out.add(diagnostic)
     lsp_out.add("],\"edit\":{{\"changes\":{{")
-    lsp_json_text(&lsp_out, d.uri.view())
+    lsp_json_text(&lsp_out, doc.uri.view())
     lsp_out.add(":[{{\"range\":")
     lsp_out.add(lsp_json_member(fix, "range"))
     lsp_out.add(",\"newText\":")
@@ -138,10 +138,10 @@ fn lsp_add_fix_action(d: *LspDoc, fix: str, diagnostic: str)
 
 # Writes a code action that adds `use decl.use_path` to the document, and the library of `decl` to
 # the project's libs if it is not there.
-fn lsp_add_use_action(d: *LspDoc, decl: *LspDeclared, diagnostic: str, project: *Project, mounted: *[..]str)
+fn lsp_add_use_action(doc: *LspDoc, decl: *LspDeclared, diagnostic: str, project: *Project, mounted: *[..]str)
     var listed = false
-    for m in mounted
-        if equals_ignore_case(m, decl.library): listed = true
+    for library_name in mounted
+        if equals_ignore_case(library_name, decl.library): listed = true
     let add_library = project != null and not listed
     lsp_out.add("{{\"title\":")
     let title = add_library ? cat(["use ", decl.use_path, ", and add ", decl.library, " to libs in snail.toml"]) : cat2("use ", decl.use_path)
@@ -149,9 +149,9 @@ fn lsp_add_use_action(d: *LspDoc, decl: *LspDeclared, diagnostic: str, project: 
     lsp_out.add(",\"kind\":\"quickfix\",\"isPreferred\":true,\"diagnostics\":[")
     lsp_out.add(diagnostic)
     lsp_out.add("],\"edit\":{{\"changes\":{{")
-    lsp_json_text(&lsp_out, d.uri.view())
+    lsp_json_text(&lsp_out, doc.uri.view())
     lsp_out.add(":[")
-    let (line, alone) = lsp_use_line(d.text.view())
+    let (line, alone) = lsp_use_line(doc.text.view())
     lsp_add_insert(line, cat3("use ", decl.use_path, alone ? "\n\n" : "\n"))
     lsp_out.ch(']')
     if add_library
@@ -178,20 +178,20 @@ fn lsp_use_line(text: str) -> (i64, bool)
     var header: i64 = 0         # the lines of the opening comments
     var in_header = true
     var blank_after = false     # a blank line follows the opening comments
-    var n: i64 = 0
+    var line_number: i64 = 0
     for line in split_char(text, 10)
-        let l = trim(line)
-        if starts_with(l, "use ")
-            last_use = n
+        let trimmed = trim(line)
+        if starts_with(trimmed, "use ")
+            last_use = line_number
             in_header = false
-        elif l.len > 0 and l[0] == '#'
-            if in_header: header = n + 1
-        elif l.len == 0
-            if in_header and n == header and header > 0: blank_after = true
+        elif trimmed.len > 0 and trimmed[0] == '#'
+            if in_header: header = line_number + 1
+        elif trimmed.len == 0
+            if in_header and line_number == header and header > 0: blank_after = true
             in_header = false
         else
             break
-        n += 1
+        line_number += 1
     if last_use >= 0: return last_use + 1, false
     return blank_after ? header + 1 : header, true
 
@@ -200,27 +200,27 @@ fn lsp_use_line(text: str) -> (i64, bool)
 fn lsp_add_library_edit(project: *Project, library: str)
     let libs = project.find("libs")
     if libs != null and libs.has_list
-        var t: Text
-        t.add("libs = [")
+        var out: Text
+        out.add("libs = [")
         for i, item in libs.list
-            if i > 0: t.add(", ")
-            t.ch('"')
-            t.add(item)
-            t.ch('"')
-        if libs.list.len > 0: t.add(", ")
-        t.add(cat3("\"", library, "\"]"))
+            if i > 0: out.add(", ")
+            out.ch('"')
+            out.add(item)
+            out.ch('"')
+        if libs.list.len > 0: out.add(", ")
+        out.add(cat3("\"", library, "\"]"))
         let line = (libs.line - 1) as i64
         lsp_out.add("{{\"range\":")
         lsp_json_range(&lsp_out, line, 0, line + 1, 0)
         lsp_out.add(",\"newText\":")
-        lsp_json_text(&lsp_out, cat2(t.view(), "\n"))
+        lsp_json_text(&lsp_out, cat2(out.view(), "\n"))
         lsp_out.ch('}')
-        t.free_all()
+        out.free_all()
         return
     # Before the first section, or at the end.
     let text = (read_file(project.path) or []) as str
     var line: i64 = 0
-    var n: i64 = 0
+    var line_count: i64 = 0
     var start: i64 = 0
     var at_end = true
     while start < text.len
@@ -230,8 +230,8 @@ fn lsp_add_library_edit(project: *Project, library: str)
         if starts_with(trim(text[start..end]), "[")
             at_end = false
             break
-        n += 1
+        line_count += 1
         start = end + 1
-    line = n
+    line = line_count
     let ends_open = at_end and text.len > 0 and text[text.len - 1] != '\n'
     lsp_add_insert(line, cat3(ends_open ? "\n" : "", cat3("libs = [\"", library, "\"]"), "\n"))
