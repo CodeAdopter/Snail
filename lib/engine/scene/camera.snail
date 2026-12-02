@@ -1,11 +1,15 @@
+# A 3D camera with its projections, and orbit and fly controls that steer it with the mouse and
+# keys.
 use math/geometry
 use platform/input
 
-# Where the view is from and which way it faces. Unturned, it looks down -z with y up. With ortho
-# above zero it sees straight ahead without perspective, ortho units high, as icons are painted.
-# With clipped, nothing on the near side of the plane clip is drawn, its way xyz and reach w in the
-# world, kept where xyz dot a point plus w is above nought, the near plane turned onto it as a
-# portal's or a mirror's camera wants, Lengyel's oblique near plane.
+# Where the view is from and which way it faces. With no rotation, it looks down -z with y up.
+# - With `ortho` above zero, it sees straight ahead without perspective, `ortho` units high, as
+#   icons are drawn.
+# - With `clipped`, nothing on the near side of the plane `clip` is drawn. `clip.xyz` is the plane's
+#   normal in the world and `clip.w` its offset: a point `p` is kept where `clip.xyz` dot `p` plus
+#   `clip.w` is above zero. The near plane is turned onto that plane, as a portal's or a mirror's
+#   camera needs (Lengyel's oblique near plane).
 struct Camera
     position: Vec3
     rotation: Quat
@@ -15,6 +19,7 @@ struct Camera
     clip: Vec4
     clipped: bool
 
+    # Sets no rotation, a vertical field of view of 0.9 radians and the near plane at 0.05.
     fn init()
         rotation = Quat.identity()
         fov_y = 0.9
@@ -29,13 +34,16 @@ struct Camera
     fn up() -> Vec3
         return rotation * Vec3.up()
 
+    # Turns the camera to face `target`, keeping y up.
     fn look_at(target: Vec3)
         rotation = Quat.look_rotation(target - position, Vec3.up())
 
+    # Returns the view matrix, which takes world space to camera space.
     fn view() -> Mat4
         return Mat4.rotation(rotation.conjugate) * Mat4.translation(-position)
 
-    # From the eye through a point on a width by height screen, x and y from its top left.
+    # Returns the ray from the eye through the point (`x`, `y`) of a `width` by `height` screen,
+    # measured from its top left.
     fn ray_through(x: f32, y: f32, width: f32, height: f32) -> Ray
         if ortho > 0.0
             let side = (x / width - 0.5) * ortho * width / height
@@ -46,8 +54,8 @@ struct Camera
         let upward = (1.0 - y / height * 2.0) * reach
         return Ray(position, (forward() + right() * across + up() * upward).normalized)
 
-    # Where p falls on a width by height screen, from its top left, and whether it is in front of
-    # the eye, as ray_through turned round.
+    # Returns true if `p` is in front of the near plane, and where it falls on a `width` by
+    # `height` screen, measured from its top left. This is the inverse of `ray_through`.
     fn screen_point(p: Vec3, width: f32, height: f32) -> (bool, Vec2)
         let d = p - position
         let deep = d.dot(forward())
@@ -58,16 +66,20 @@ struct Camera
         let upward = d.dot(up()) / (deep * reach)
         return (true, Vec2((across * 0.5 + 0.5) * width, (0.5 - upward * 0.5) * height))
 
+    # Returns the projection matrix for a screen of width over height `aspect`: orthographic if
+    # `ortho` is above zero, oblique if `clipped`, and otherwise a reverse-Z perspective with no far
+    # plane.
     fn projection(aspect: f32) -> Mat4
         if ortho > 0.0: return Mat4.orthographic(-ortho * aspect * 0.5, ortho * aspect * 0.5, -ortho * 0.5, ortho * 0.5, near, 1000.0)
         if clipped: return oblique(aspect)
         return Mat4.perspective_infinite(fov_y, aspect, near)
 
-    # The reverse-Z projection with its near plane turned onto clip, the depth row is the w row less k
-    # times the plane in view space, so a point is in front of the near plane just where it is on
-    # the kept side of clip, at depth 1 on the plane and falling with distance along every ray. K is
-    # as large as keeps the depth above nought out to the horizon in every corner of the view. While
-    # the eye itself is on the kept side there is nothing to cut, and the plain projection stands.
+    # Returns the reverse-Z projection with its near plane turned onto `clip`. The depth row is the
+    # w row minus `k` times the plane in view space. So a point is in front of the near plane
+    # exactly where it is on the kept side of `clip`, at depth 1 on the plane and falling with
+    # distance along every ray. `k` is just under the largest value that keeps the depth above zero
+    # out to the horizon in every corner of the view. While the eye itself is on the kept side,
+    # there is nothing to cut, and it returns the plain projection.
     fn oblique(aspect: f32) -> Mat4
         let n = Vec3(clip.x, clip.y, clip.z)
         if n.dot(position) + clip.w >= 0.0: return Mat4.perspective_infinite(fov_y, aspect, near)
@@ -81,24 +93,28 @@ struct Camera
         let k: f32 = most > 0.0 ? 0.95 / most : 1.0
         return Mat4.rows(Vec4(f / aspect, 0.0, 0.0, 0.0), Vec4(0.0, f, 0.0, 0.0), Vec4(-k * nv.x, -k * nv.y, -1.0 - k * nv.z, -k * cw), Vec4(0.0, 0.0, -1.0, 0.0))
 
-# Turns around a target as the left button drags, pans with the right, and zooms with the wheel.
+# Orbits a target: dragging with the left button turns around it, the right button pans, and the
+# wheel zooms.
 struct OrbitControl
     target: Vec3
     distance: f32
     yaw: f32
     pitch: f32
 
+    # Starts `from_distance` away from `around`, looking down at it from a fixed angle.
     fn init(around: Vec3, from_distance: f32)
         target = around
         distance = from_distance
         yaw = 0.6
         pitch = 0.5
 
+    # Steers the orbit with the mouse and places `camera` on it.
     fn update(camera: *Camera, input: *Input)
         steer(camera, input)
         place(camera)
 
-    # The mouse part alone, so a game can skip it while a panel has the mouse.
+    # Steers the orbit with the mouse without placing the camera, so a game can skip it while a
+    # panel has the mouse.
     fn steer(camera: *Camera, input: *Input)
         if input.mouse.down(MouseLeft)
             yaw -= input.mouse.dx * 0.006
@@ -108,23 +124,26 @@ struct OrbitControl
             target = target - camera.right * (input.mouse.dx * scale) + camera.up * (input.mouse.dy * scale)
         distance = clamp(distance * pow(0.88, input.mouse.wheel), 0.2, 500.0)
 
+    # Places `camera` on the orbit, facing the target.
     fn place(camera: *Camera)
         camera.position = target + Vec3(sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch)) * distance
         camera.look_at(target)
 
-# Flies where it faces, W A S D to move, E and Q up and down, Shift to hurry, and the mouse turns the
-# view while the right button is held.
+# Flies where it faces: W, A, S and D move, E and Q move up and down, Shift hurries, and the mouse
+# turns the view while the right button is held.
 struct FlyControl
     yaw: f32
     pitch: f32
     speed: f32
 
+    # Starts facing the way `camera` faces.
     fn init(camera: *Camera)
         speed = 4.0
         let f = camera.forward
         yaw = atan2(-f.x, -f.z)
         pitch = asin(clamp(f.y, -1.0, 1.0))
 
+    # Turns and moves `camera` for a frame of `dt` seconds.
     fn update(camera: *Camera, input: *Input, dt: f32)
         if input.mouse.down(MouseRight)
             yaw -= input.mouse.dx * 0.004
