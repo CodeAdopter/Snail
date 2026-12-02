@@ -7,42 +7,42 @@ use syntax/ast_stmts
 use syntax/ast_exprs
 
 extend Parser
-    # Parses the loop variable of `f`, or a parenthesized list of names if each element is a tuple
-    # to unpack. The list form sets `var_name` to the placeholder "(each)".
-    fn parse_loop_variable(f: *ForStmt)
+    # Parses the loop variable of `for_stmt`, or a parenthesized list of names if each element is a
+    # tuple to unpack. The list form sets `var_name` to the placeholder "(each)".
+    fn parse_loop_variable(for_stmt: *ForStmt)
         if not accept(LParen)
-            f.var_name = expect_local_name("loop variable")
+            for_stmt.var_name = expect_local_name("loop variable")
             return
         var names: [..]str
         loop
             names.push(expect_local_name("loop variable"))
             if not accept(Comma): break
         expect(RParen, "')'")
-        let q = take(names.len * sizeof(str)) as *str
-        copy(q, &names[0], names.len)
-        f.names = q[0..names.len]
-        f.has_names = true
+        let copied = take(names.len * sizeof(str)) as *str
+        copy(copied, &names[0], names.len)
+        for_stmt.names = copied[0..names.len]
+        for_stmt.has_names = true
         names.free()
-        f.var_name = "(each)"
+        for_stmt.var_name = "(each)"
 
-    # Parses the words after the sequence of the loop `f` that change how it is walked. They are not
+    # Parses the words after the sequence of `for_stmt` that change how it is walked. They are not
     # reserved: a name cannot follow an expression, so each is recognized only in this position and
     # remains usable as a name elsewhere.
-    fn parse_for_modifiers(f: *ForStmt)
+    fn parse_for_modifiers(for_stmt: *ForStmt)
         while at(Ident)
             let word = peek().text
             if word == "reverse"
-                if f.reverse: fail(here(), "'reverse' is given twice")
+                if for_stmt.reverse: fail(here(), "'reverse' is given twice")
                 next()
-                f.reverse = true
+                for_stmt.reverse = true
             elif word == "step"
-                if f.step != null: fail(here(), "'step' is given twice")
+                if for_stmt.step != null: fail(here(), "'step' is given twice")
                 next()
-                f.step = parse_expr()
+                for_stmt.step = parse_expr()
             elif word == "where"
-                if f.filter != null: fail(here(), "'where' is given twice; join the conditions with 'and'")
+                if for_stmt.filter != null: fail(here(), "'where' is given twice; join the conditions with 'and'")
                 next()
-                f.filter = parse_expr()
+                for_stmt.filter = parse_expr()
             else
                 return
 
@@ -50,12 +50,12 @@ extend Parser
     # per field.
     fn is_fields_call(e: *Expr) -> bool
         if e.kind != ECall: return false
-        let c = e as *CallExpr
-        return c.args.len == 1 and c.callee.kind == EName and (c.callee as *NameExpr).name == "fields"
+        let call = e as *CallExpr
+        return call.args.len == 1 and call.callee.kind == EName and (call.callee as *NameExpr).name == "fields"
 
     # Parses a block: either ': stmt' on the same line or an indented block on the following lines.
     fn parse_block() -> *Block
-        let b = new_block(here())
+        let block = new_block(here())
         let mark = stack.mark()
         let colon = here()
         if accept(Colon)
@@ -63,9 +63,9 @@ extend Parser
             if at(Newline)
                 fail(colon, "a ':' takes its statement on the same line; for an indented block on the next lines, leave out the ':'")
             stack.push(parse_stmt())
-            let (q, n) = stack.pop_to(mark)
-            b.stmts = (q as **Stmt)[0..n]
-            return b
+            let (items, count) = stack.pop_to(mark)
+            block.stmts = (items as **Stmt)[0..count]
+            return block
 
         expect(Newline, "':' or a new line before the block")
         skip_newlines()
@@ -74,9 +74,9 @@ extend Parser
             stack.push(parse_stmt())
             skip_newlines()
         expect(Dedent, "end of block")
-        let (q, n) = stack.pop_to(mark)
-        b.stmts = (q as **Stmt)[0..n]
-        return b
+        let (items, count) = stack.pop_to(mark)
+        block.stmts = (items as **Stmt)[0..count]
+        return block
 
     # Ends a simple statement. It needs a `Newline` unless a block or the file ends here, or a
     # match expression's arms have already ended it.
@@ -93,8 +93,8 @@ extend Parser
     fn parse_match_expr() -> *Expr
         let pos = here()
         expect(Match, "'match'")
-        let m = new_expr(EMatch, sizeof(MatchExpr), pos) as *MatchExpr
-        m.subject = parse_expr()
+        let match_expr = new_expr(EMatch, sizeof(MatchExpr), pos) as *MatchExpr
+        match_expr.subject = parse_expr()
         expect(Newline, "a new line after the match subject")
         skip_newlines()
         expect(Indent, "indented match arms")
@@ -102,7 +102,7 @@ extend Parser
         while not at(Dedent) and not at(Eof)
             if accept(Else)
                 expect(Colon, "':' after else")
-                m.else_value = parse_expr()
+                match_expr.else_value = parse_expr()
             else
                 let mark = stack.mark()
                 stack.push(parse_expr_or_range())
@@ -116,10 +116,10 @@ extend Parser
             expect(Newline, "end of the arm")
             skip_newlines()
         expect(Dedent, "end of match")
-        let (q, n) = stack.pop_to(arms)
-        m.arms = (q as **MatchExprArm)[0..n]
+        let (items, count) = stack.pop_to(arms)
+        match_expr.arms = (items as **MatchExprArm)[0..count]
         closed_by_arms = true
-        return m as *Expr
+        return match_expr as *Expr
 
     # Parses one statement. A statement's position is that of its first token.
     fn parse_stmt() -> *Stmt
@@ -136,9 +136,10 @@ extend Parser
             At
                 # `@unroll` before a for loop asks clang to unroll it fully.
                 let attrs = parse_attrs(true)
-                for a in attrs
-                    if a.name != "unroll" or a.args.len > 0
-                        fail(pos, cat3("@", a.name, " does not apply to a statement; only @unroll does, before a for loop"))
+                for attr in attrs
+                    if attr.name != "unroll" or attr.args.len > 0
+                        fail(pos, cat3("@", attr.name,
+                            " does not apply to a statement; only @unroll does, before a for loop"))
                 if not at(For): fail(here(), "@unroll goes before a for loop")
                 stmt = parse_stmt()
                 (stmt as *ForStmt).unroll = true
@@ -147,50 +148,50 @@ extend Parser
                 # `for x in xs`, or `for i, x in xs` with the index first. `ref` before the item's
                 # name makes it name each item in place.
                 next()
-                let f = new_stmt(SFor, sizeof(ForStmt), pos) as *ForStmt
+                let for_stmt = new_stmt(SFor, sizeof(ForStmt), pos) as *ForStmt
                 var ref_pos = here()
-                f.is_ref = accept(Ref)
-                parse_loop_variable(f)
+                for_stmt.is_ref = accept(Ref)
+                parse_loop_variable(for_stmt)
                 if accept(Comma)
-                    if f.has_names: fail(here(), "the index comes first, as in for i, (a, b) in xs")
-                    if f.is_ref: fail(ref_pos, "ref goes before the item, not the index: for i, ref x in xs")
-                    f.index_var = f.var_name
+                    if for_stmt.has_names: fail(here(), "the index comes first, as in for i, (a, b) in xs")
+                    if for_stmt.is_ref: fail(ref_pos, "ref goes before the item, not the index: for i, ref x in xs")
+                    for_stmt.index_var = for_stmt.var_name
                     ref_pos = here()
-                    f.is_ref = accept(Ref)
-                    parse_loop_variable(f)
-                if f.is_ref and f.has_names
+                    for_stmt.is_ref = accept(Ref)
+                    parse_loop_variable(for_stmt)
+                if for_stmt.is_ref and for_stmt.has_names
                     fail(ref_pos, "ref names a whole item, so it cannot unpack one: for ref x in xs, then x.0, x.1")
                 expect(In, "'in'")
-                f.iter = parse_expr_or_range()
-                parse_for_modifiers(f)
+                for_stmt.iter = parse_expr_or_range()
+                parse_for_modifiers(for_stmt)
                 let body_start = p
-                f.body = parse_block()
-                if is_fields_call(f.iter)
-                    f.body_tokens = saved_tokens(body_start, p)
-                stmt = f as *Stmt
+                for_stmt.body = parse_block()
+                if is_fields_call(for_stmt.iter)
+                    for_stmt.body_tokens = saved_tokens(body_start, p)
+                stmt = for_stmt as *Stmt
 
             While
                 next()
-                let w = new_stmt(SWhile, sizeof(WhileStmt), pos) as *WhileStmt
-                w.cond = parse_expr()
-                w.body = parse_block()
-                stmt = w as *Stmt
+                let while_stmt = new_stmt(SWhile, sizeof(WhileStmt), pos) as *WhileStmt
+                while_stmt.cond = parse_expr()
+                while_stmt.body = parse_block()
+                stmt = while_stmt as *Stmt
 
             Loop
                 next()
-                let l = new_stmt(SLoop, sizeof(LoopStmt), pos) as *LoopStmt
-                l.body = parse_block()
-                stmt = l as *Stmt
+                let loop_stmt = new_stmt(SLoop, sizeof(LoopStmt), pos) as *LoopStmt
+                loop_stmt.body = parse_block()
+                stmt = loop_stmt as *Stmt
 
             Match
                 stmt = parse_match() as *Stmt
 
             Return
                 next()
-                let r = new_stmt(SReturn, sizeof(ReturnStmt), pos) as *ReturnStmt
+                let return_stmt = new_stmt(SReturn, sizeof(ReturnStmt), pos) as *ReturnStmt
                 if not at(Newline) and not at(Dedent) and not at(Eof)
-                    r.value = parse_expr_or_tuple()
-                stmt = r as *Stmt
+                    return_stmt.value = parse_expr_or_tuple()
+                stmt = return_stmt as *Stmt
                 end_simple()
 
             Break
@@ -202,25 +203,25 @@ extend Parser
                 # `defer` followed by ':' or a line break defers a block. Otherwise it defers one
                 # statement.
                 next()
-                let d = new_stmt(SDefer, sizeof(DeferStmt), pos) as *DeferStmt
+                let defer_stmt = new_stmt(SDefer, sizeof(DeferStmt), pos) as *DeferStmt
                 if at(Colon) or at(Newline)
-                    let b = new_stmt(SBlock, sizeof(BlockStmt), here()) as *BlockStmt
-                    b.body = parse_block()
-                    d.inner = b as *Stmt
+                    let block_stmt = new_stmt(SBlock, sizeof(BlockStmt), here()) as *BlockStmt
+                    block_stmt.body = parse_block()
+                    defer_stmt.inner = block_stmt as *Stmt
                 else
-                    d.inner = parse_stmt()
-                stmt = d as *Stmt
+                    defer_stmt.inner = parse_stmt()
+                stmt = defer_stmt as *Stmt
 
             With
                 # `with name = value` names the value. `with value` leaves it unnamed.
                 next()
-                let w = new_stmt(SWith, sizeof(WithStmt), pos) as *WithStmt
+                let with_stmt = new_stmt(SWith, sizeof(WithStmt), pos) as *WithStmt
                 if at(Ident) and peek_at(1).kind == Assign
-                    w.name = next().text
+                    with_stmt.name = next().text
                     next()
-                w.value = parse_expr()
-                w.body = parse_block()
-                stmt = w as *Stmt
+                with_stmt.value = parse_expr()
+                with_stmt.body = parse_block()
+                stmt = with_stmt as *Stmt
 
             Continue
                 next()
@@ -232,42 +233,42 @@ extend Parser
                 # yield only where a value follows it, so a name called `yield` still works.
                 if at(Ident) and peek().text == "yield" and starts_value(peek_at(1))
                     next()
-                    let y = new_stmt(SYield, sizeof(YieldStmt), pos) as *YieldStmt
-                    y.value = parse_expr_or_tuple()
+                    let yield_stmt = new_stmt(SYield, sizeof(YieldStmt), pos) as *YieldStmt
+                    yield_stmt.value = parse_expr_or_tuple()
                     end_simple()
-                    y.pos = pos
-                    return y as *Stmt
+                    yield_stmt.pos = pos
+                    return yield_stmt as *Stmt
                 # An expression statement, or an assignment if an assignment operator follows.
                 let e = parse_expr()
                 let op = peek().kind
                 if is_assign_op(op)
                     next()
-                    let a = new_stmt(SAssign, sizeof(AssignStmt), pos) as *AssignStmt
-                    a.target = e
-                    a.op = op
-                    a.value = parse_expr_or_tuple()
-                    stmt = a as *Stmt
+                    let assign = new_stmt(SAssign, sizeof(AssignStmt), pos) as *AssignStmt
+                    assign.target = e
+                    assign.op = op
+                    assign.value = parse_expr_or_tuple()
+                    stmt = assign as *Stmt
                 else
-                    let x = new_stmt(SExpr, sizeof(ExprStmt), pos) as *ExprStmt
-                    x.expr = e
-                    stmt = x as *Stmt
+                    let expr_stmt = new_stmt(SExpr, sizeof(ExprStmt), pos) as *ExprStmt
+                    expr_stmt.expr = e
+                    stmt = expr_stmt as *Stmt
                 end_simple()
         stmt.pos = pos
         return stmt
 
-    # Returns true if `t` can begin the value after `yield`, on the same line: anything but an
+    # Returns true if `token` can begin the value after `yield`, on the same line: anything but an
     # operator, a line end or punctuation that would continue a name called `yield`.
-    fn starts_value(t: *Token) -> bool
-        match t.kind
+    fn starts_value(token: *Token) -> bool
+        match token.kind
             Newline, Dedent, Eof, Dot, LBracket, Colon, Comma, RParen, RBracket: return false
-            else: return not is_assign_op(t.kind)
+            else: return not is_assign_op(token.kind)
 
     # Parses `let`, `var` or `const`, with one name or a parenthesized list of names to unpack a
     # tuple into.
     fn parse_let() -> *LetStmt
         let kind = next().kind
-        let l = new_stmt(SLet, sizeof(LetStmt), here()) as *LetStmt
-        l.bind = kind == Let ? Let : kind == Var ? Var : Const
+        let let_stmt = new_stmt(SLet, sizeof(LetStmt), here()) as *LetStmt
+        let_stmt.bind = kind == Let ? Let : kind == Var ? Var : Const
         var names: [..]str
         if accept(LParen)
             loop
@@ -276,33 +277,33 @@ extend Parser
             expect(RParen, "')'")
         else
             names.push(expect_local_name("variable name"))
-        let q = take(names.len * sizeof(str)) as *str
-        copy(q, &names[0], names.len)
-        l.names = q[0..names.len]
+        let copied = take(names.len * sizeof(str)) as *str
+        copy(copied, &names[0], names.len)
+        let_stmt.names = copied[0..names.len]
         names.free()
         if accept(Colon)
-            l.type = parse_type()
+            let_stmt.type = parse_type()
         if accept(Assign)
             # `undefined` is special only as the entire initializer, so it remains usable as a name.
             let after = peek_at(1).kind
             if at(Ident) and peek().text == "undefined" and (after == Newline or after == Dedent or after == Eof)
                 let at_pos = next().pos(file)
-                if l.bind != Var: fail(at_pos, "only a 'var' can start undefined")
-                if l.type == null
+                if let_stmt.bind != Var: fail(at_pos, "only a 'var' can start undefined")
+                if let_stmt.type == null
                     fail(at_pos, "an undefined variable needs a type: var name: T = undefined")
-                if l.names.len > 1: fail(at_pos, "give each undefined variable its own 'var'")
-                l.undefined = true
+                if let_stmt.names.len > 1: fail(at_pos, "give each undefined variable its own 'var'")
+                let_stmt.undefined = true
             else
-                l.init = parse_expr_or_tuple()
-        if l.init == null and l.type == null: fail(here(), "a variable needs a type or a value")
-        if l.bind != Var and l.init == null: fail(here(), "'let' and 'const' need a value")
-        return l
+                let_stmt.init = parse_expr_or_tuple()
+        if let_stmt.init == null and let_stmt.type == null: fail(here(), "a variable needs a type or a value")
+        if let_stmt.bind != Var and let_stmt.init == null: fail(here(), "'let' and 'const' need a value")
+        return let_stmt
 
     # Parses an if statement with its `elif` and `else` arms. `else if` is parsed as an else block
     # holding a nested if.
     fn parse_if() -> *IfStmt
         expect(If, "'if'")
-        let s = new_stmt(SIf, sizeof(IfStmt), here()) as *IfStmt
+        let if_stmt = new_stmt(SIf, sizeof(IfStmt), here()) as *IfStmt
         let arms = stack.mark()
         let first = take(sizeof(IfArm)) as *IfArm
         first.cond = parse_expr()
@@ -315,49 +316,49 @@ extend Parser
             arm.body = parse_block()
             stack.push(arm)
             skip_newlines_before(Elif, Else)
-        let (q, n) = stack.pop_to(arms)
-        s.arms = (q as **IfArm)[0..n]
+        let (items, count) = stack.pop_to(arms)
+        if_stmt.arms = (items as **IfArm)[0..count]
         if accept(Else)
             if at(If)
-                let b = new_block(here())
+                let block = new_block(here())
                 let one = take(8) as **Stmt
                 one[0] = parse_if_as_stmt()
-                b.stmts = one[0..1]
-                s.else_body = b
+                block.stmts = one[0..1]
+                if_stmt.else_body = block
             else
-                s.else_body = parse_block()
-        return s
+                if_stmt.else_body = parse_block()
+        return if_stmt
 
     # Parses the if of an `else if`, positioned at its `if` keyword as `parse_stmt` positions
     # statements.
     fn parse_if_as_stmt() -> *Stmt
         let pos = here()
-        let s = parse_if()
-        s.pos = pos
-        return s as *Stmt
+        let if_stmt = parse_if()
+        if_stmt.pos = pos
+        return if_stmt as *Stmt
 
     # Lets an `elif` or `else` follow `Newline` tokens after an if. The newlines are skipped only if
     # `a` or `b` comes next, and are otherwise left to end the statement.
     fn skip_newlines_before(a: Tok, b: Tok)
-        var q = p
-        while tokens[q].kind == Newline
-            q += 1
-        if tokens[q].kind == a or tokens[q].kind == b
-            p = q
+        var look = p
+        while tokens[look].kind == Newline
+            look += 1
+        if tokens[look].kind == a or tokens[look].kind == b
+            p = look
 
     # Parses a match statement: `match subject`, then indented arms, each a list of labels followed
     # by a block. An `else` arm handles the values that no label names.
     fn parse_match() -> *MatchStmt
         expect(Match, "'match'")
-        let s = new_stmt(SMatch, sizeof(MatchStmt), here()) as *MatchStmt
-        s.subject = parse_expr()
+        let match_stmt = new_stmt(SMatch, sizeof(MatchStmt), here()) as *MatchStmt
+        match_stmt.subject = parse_expr()
         expect(Newline, "a new line after the match subject")
         skip_newlines()
         expect(Indent, "indented match arms")
         let arms = stack.mark()
         while not at(Dedent) and not at(Eof)
             if accept(Else)
-                s.else_body = parse_block()
+                match_stmt.else_body = parse_block()
             else
                 let mark = stack.mark()
                 stack.push(parse_expr_or_range())
@@ -369,6 +370,6 @@ extend Parser
                 stack.push(arm)
             skip_newlines()
         expect(Dedent, "end of match")
-        let (q, n) = stack.pop_to(arms)
-        s.arms = (q as **MatchArm)[0..n]
-        return s
+        let (items, count) = stack.pop_to(arms)
+        match_stmt.arms = (items as **MatchArm)[0..count]
+        return match_stmt
