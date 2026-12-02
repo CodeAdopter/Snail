@@ -64,72 +64,73 @@ fn embed_split(path: str, known_size: i64) -> str
 
 # Returns a case-insensitive hash of `text` as hex digits, for names that depend only on the text.
 fn split_hash(text: str) -> str
-    let h = hash_folded(text)
-    return keep(format(&scratch, "{h:X}"))
+    let hash = hash_folded(text)
+    return keep(format(&scratch, "{hash:X}"))
 
-# Returns the C name of the ShaderCode constant for the compiled shader `s`. The constant is
+# Returns the C name of the ShaderCode constant for the compiled shader `info`. The constant is
 # written once per DXIL path, source and entry point.
-fn shader_data(s: *ShaderInfo) -> str
-    let key = cat5(s.dxil_path, "|", s.source, "|", s.entry)
+fn shader_data(info: *ShaderInfo) -> str
+    let key = cat5(info.dxil_path, "|", info.source, "|", info.entry)
     let known = em.shaders_written.find(key)
     if known != null: return *known
     let name = em.split ? cat2("sn_shader_", split_hash(key)) : cat2("sn_shader_", int_text(em.shaders_written.len))
     em.shaders_written.set(key, name)
-    let code = embed_sized(s.dxil_path, s.dxil_size)
+    let code = embed_sized(info.dxil_path, info.dxil_size)
     let type = shader_code_type()
     need_type(type as *Ty)
     em.uses_cstr = true
-    var b: Text
-    b.add(cat9(em.split ? "const ShaderCode " : "static const ShaderCode ", name,
-        " = {{ .dxil = {{ (u8 *)", code, ", sizeof(", code, ") }, .entry = ", c_string(s.entry),
+    var out: Text
+    out.add(cat9(em.split ? "const ShaderCode " : "static const ShaderCode ", name,
+        " = {{ .dxil = {{ (u8 *)", code, ", sizeof(", code, ") }, .entry = ", c_string(info.entry),
         ", .source = "))
-    b.add(cat6(c_string(s.source), ", .compiler = ", c_string(s.compiler), ", .includes = ",
-        c_string(s.includes), ", .stage = "))
-    b.add(cat12(int_text(s.stage), ", .samplers = ", int_text(s.samplers), ", .storage_textures = ",
-        int_text(s.storage_textures), ", .storage_buffers = ", int_text(s.storage_buffers),
-        ", .uniform_buffers = ", int_text(s.uniform_buffers), ", .rw_storage_textures = ",
-        int_text(s.read_write_textures), ", .rw_storage_buffers = "))
-    b.add(cat9(int_text(s.read_write_buffers), ", .threads_x = ", int_text(s.threads_x),
-        ", .threads_y = ", int_text(s.threads_y), ", .threads_z = ", int_text(s.threads_z), " };\n", ""))
+    out.add(cat6(c_string(info.source), ", .compiler = ", c_string(info.compiler), ", .includes = ",
+        c_string(info.includes), ", .stage = "))
+    out.add(cat12(int_text(info.stage), ", .samplers = ", int_text(info.samplers), ", .storage_textures = ",
+        int_text(info.storage_textures), ", .storage_buffers = ", int_text(info.storage_buffers),
+        ", .uniform_buffers = ", int_text(info.uniform_buffers), ", .rw_storage_textures = ",
+        int_text(info.read_write_textures), ", .rw_storage_buffers = "))
+    out.add(cat9(int_text(info.read_write_buffers), ", .threads_x = ", int_text(info.threads_x),
+        ", .threads_y = ", int_text(info.threads_y), ", .threads_z = ", int_text(info.threads_z), " };\n", ""))
     if em.split
-        em.split_data.push(keep(b.view()))
+        em.split_data.push(keep(out.view()))
         em.split_data_decls.push(cat3("extern const ShaderCode ", name, ";\n"))
     else
-        em.static_data.add(b.view())
-    b.free_all()
+        em.static_data.add(out.view())
+    out.free_all()
     return name
 
 # Returns the []EmbeddedFile value of an `embed_dir` call: a constant array of the folder's files,
 # written once per folder, with each file's bytes embedded as `embed()` embeds them.
-fn embed_dir_value(d: *DirFiles) -> str
-    let st = embedded_file_type() as *Ty
-    let slice = slice_of(st)
-    need_type(st)
+fn embed_dir_value(dir_files: *DirFiles) -> str
+    let file_ty = embedded_file_type() as *Ty
+    let slice = slice_of(file_ty)
+    need_type(file_ty)
     need_type(slice)
-    if d.files.len == 0: return cat3("((", c_type(slice), "){{ 0, 0 })")
-    return cat(["((", c_type(slice), "){{ (", c_type(st), " *)", embed_dir_data(d, c_type(st)), ", ",
-        int_text(d.files.len), " })"])
+    if dir_files.files.len == 0: return cat3("((", c_type(slice), "){{ 0, 0 })")
+    return cat(["((", c_type(slice), "){{ (", c_type(file_ty), " *)", embed_dir_data(dir_files, c_type(file_ty)), ", ",
+        int_text(dir_files.files.len), " })"])
 
-# Returns the C name of the array of `type` that lists the files of `d`, and writes the array the
+# Returns the C name of the array of `type` that lists the files of `dir_files`, and writes the array the
 # first time.
-fn embed_dir_data(d: *DirFiles, type: str) -> str
-    let key = cat2("dir|", d.folder)
+fn embed_dir_data(dir_files: *DirFiles, type: str) -> str
+    let key = cat2("dir|", dir_files.folder)
     let known = em.embedded.find(key)
     if known != null: return *known
-    let name = em.split ? cat2("sn_embed_dir_", split_hash(d.folder)) : cat2("sn_embed_dir_", int_text(em.embedded.len))
+    let name = (em.split ? cat2("sn_embed_dir_", split_hash(dir_files.folder)) :
+        cat2("sn_embed_dir_", int_text(em.embedded.len)))
     em.embedded.set(key, name)
-    var b: Text
-    b.add(cat5(em.split ? "const " : "static const ", type, " ", name, "[] = {{\n"))
-    for f in d.files
-        let size = (file_stat(f.path) ?? FileStamp()).size
-        let data = embed_sized(f.path, size)
-        b.add(cat9("    {{ .path = {{ (u8 *)", c_string(f.name), ", ", int_text(f.name.len), " }, .data = {{ (u8 *)",
-            data, ", ", int_text(size), " } },\n"))
-    b.add("};\n")
+    var out: Text
+    out.add(cat5(em.split ? "const " : "static const ", type, " ", name, "[] = {{\n"))
+    for file in dir_files.files
+        let size = (file_stat(file.path) ?? FileStamp()).size
+        let data = embed_sized(file.path, size)
+        out.add(cat9("    {{ .path = {{ (u8 *)", c_string(file.name), ", ", int_text(file.name.len),
+            " }, .data = {{ (u8 *)", data, ", ", int_text(size), " } },\n"))
+    out.add("};\n")
     if em.split
-        em.split_data.push(keep(b.view()))
-        em.split_data_decls.push(cat(["extern const ", type, " ", name, "[", int_text(d.files.len), "];\n"]))
+        em.split_data.push(keep(out.view()))
+        em.split_data_decls.push(cat(["extern const ", type, " ", name, "[", int_text(dir_files.files.len), "];\n"]))
     else
-        em.static_data.add(b.view())
-    b.free_all()
+        em.static_data.add(out.view())
+    out.free_all()
     return name
