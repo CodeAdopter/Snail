@@ -28,30 +28,30 @@ fn version_text(pos: Pos) -> *Expr
     lit.parts = parts.ptr[0..1]
     return lit as *Expr
 
-# Works out the type and value of the constant `c`, once. Reports an error if the constant depends
-# on itself.
-fn resolve_const(c: *ConstSym)
-    if c.ty != null: return
-    if c.evaluating: fail(c.decl.pos, cat(["constant '", c.name, "' depends on itself"]))
-    c.evaluating = true
+# Works out the type and value of `constant`, once. Reports an error if the constant depends on
+# itself.
+fn resolve_const(constant: *ConstSym)
+    if constant.ty != null: return
+    if constant.evaluating: fail(constant.decl.pos, cat(["constant '", constant.name, "' depends on itself"]))
+    constant.evaluating = true
     let scope = new_scope(null, null)
-    let declared = c.decl.type == null ? null : resolve_type(c.decl.type)
-    var value = c.decl.value
-    let tuned = find_attr(c.decl.attrs, "tune") != null
-    if tuned and (c.decl.is_extern or value.kind == EStr or value.kind == EArray or value.kind == ETuple)
-        fail(c.decl.pos, "@tune takes a number constant: @tune const Margin = 150")
+    let declared = constant.decl.type == null ? null : resolve_type(constant.decl.type)
+    var value = constant.decl.value
+    let tuned = find_attr(constant.decl.attrs, "tune") != null
+    if tuned and (constant.decl.is_extern or value.kind == EStr or value.kind == EArray or value.kind == ETuple)
+        fail(constant.decl.pos, "@tune takes a number constant: @tune const Margin = 150")
 
-    if c.decl.is_extern
+    if constant.decl.is_extern
         # Referenced by its C name. A value given here lets Snail fold it and use it as a match
         # label.
-        c.ty = declared
+        constant.ty = declared
         if value != null
             check_expr(value, scope, declared)
             require_assignable(value, declared)
-            var v = eval_required(value, scope)
-            v.ty = c.ty
-            c.value = convert_value(v, c.ty)
-        c.evaluating = false
+            var folded = eval_required(value, scope)
+            folded.ty = constant.ty
+            constant.value = convert_value(folded, constant.ty)
+        constant.evaluating = false
         return
 
     check_expr(value, scope, declared)
@@ -59,46 +59,47 @@ fn resolve_const(c: *ConstSym)
         # `version()` is known at compile time, so the constant holds snail.toml's version as a
         # string literal.
         value = version_text(value.pos)
-        c.decl.value = value
+        constant.decl.value = value
     if is_plain_str(value)
-        c.is_string = true
-        c.ty = ty_str
+        constant.is_string = true
+        constant.ty = ty_str
     elif value.kind == ECall and (value as *CallExpr).call_kind == CConstructor and value.ty.kind == KStruct or value.kind == ETuple
         if declared != null
             require_assignable(value, declared)
-        c.ty = declared != null ? declared : landed(value)
-        require_static(value, scope, c.ty)
-        c.is_aggregate = true
+        constant.ty = declared != null ? declared : landed(value)
+        require_static(value, scope, constant.ty)
+        constant.is_aggregate = true
     elif value.kind == EArray
-        c.is_array = true
-        c.ty = declared != null ? declared : value.ty
-        require_static(value, scope, c.ty)
+        constant.is_array = true
+        constant.ty = declared != null ? declared : value.ty
+        require_static(value, scope, constant.ty)
     else
         if declared != null
             require_assignable(value, declared)
-        var v = eval_required(value, scope)
-        c.ty = declared != null ? declared : value.ty
-        v.ty = c.ty
+        var folded = eval_required(value, scope)
+        constant.ty = declared != null ? declared : value.ty
+        folded.ty = constant.ty
         # An f32, f16 or bf16 constant holds its value rounded to the type, as the program stores
         # it, so it is the same value at every use.
-        c.value = is_half(float_base(c.ty)) or float_base(c.ty) == ty_f32 ? convert_value(v, c.ty) : v
+        let narrow = is_half(float_base(constant.ty)) or float_base(constant.ty) == ty_f32
+        constant.value = narrow ? convert_value(folded, constant.ty) : folded
         if tuned
             # In a tune build the constant is a variable, so it takes the type its value lands as
             # and has a single C type.
             let t = declared != null ? declared : landed(value)
             if not (is_prim_int(t) or is_prim_float(t))
-                fail(c.decl.pos, "@tune takes a number constant: @tune const Margin = 150")
+                fail(constant.decl.pos, "@tune takes a number constant: @tune const Margin = 150")
             if ck.options.tune
-                c.ty = t
-                c.value = convert_value(v, t)
-                c.is_tuned = true
-    c.evaluating = false
+                constant.ty = t
+                constant.value = convert_value(folded, t)
+                constant.is_tuned = true
+    constant.evaluating = false
 
 # Returns the constant that `e` names, or null if `e` is not a constant's name.
 fn const_sym_of(e: *Expr) -> *ConstSym
     if e.kind != EName: return null
-    let n = e as *NameExpr
-    return n.name_kind == NConst ? n.target as *ConstSym : null
+    let name = e as *NameExpr
+    return name.name_kind == NConst ? name.target as *ConstSym : null
 
 # Reports an error unless `e` can be written as a C static initializer, as constants and field
 # defaults must be. That is a folded number, a non-interpolated string, a function name, null, a
@@ -106,25 +107,25 @@ fn const_sym_of(e: *Expr) -> *ConstSym
 # name an array constant, so it points at data with static storage duration.
 fn require_static(e: *Expr, scope: *Scope, want: *Ty)
     if want.kind == KSlice and e.ty.kind == KArray
-        let c = const_sym_of(e)
-        if c == null or not c.is_array
+        let constant = const_sym_of(e)
+        if constant == null or not constant.is_array
             fail(e.pos, "a slice in a constant or a field default is the name of an array constant, so it points at data that lasts: const Sizes = [1, 2, 3]")
         return
     match e.kind
         ECall
             let call = e as *CallExpr
             if call.call_kind == CConstructor and e.ty.kind == KStruct
-                let st = e.ty as *StructTy
+                let struct_ty = e.ty as *StructTy
                 if call.base != null
                     fail(call.base.pos, "a constant cannot be built from another with ..; write its fields out")
                 for i in 0..call.ordered.len
-                    let a = call.ordered[i]
-                    if a != null
-                        require_static(a, scope, st.fields[i].ty)
+                    let arg = call.ordered[i]
+                    if arg != null
+                        require_static(arg, scope, struct_ty.fields[i].ty)
                 return
         EName
-            let c = const_sym_of(e)
-            if c != null and (c.is_aggregate or c.is_array or c.is_string): return
+            let constant = const_sym_of(e)
+            if constant != null and (constant.is_aggregate or constant.is_array or constant.is_string): return
         EStr
             if not (e as *StrLit).is_interpolated(): return
         EArray
@@ -134,10 +135,10 @@ fn require_static(e: *Expr, scope: *Scope, want: *Ty)
         ETuple
             let items = (e as *ListExpr).items
             for i, item in items
-                var w = item.ty
+                var item_want = item.ty
                 if want.kind == KTuple and i < (want as *TupleTy).elems.len
-                    w = (want as *TupleTy).elems[i]
-                require_static(item, scope, w)
+                    item_want = (want as *TupleTy).elems[i]
+                require_static(item, scope, item_want)
             return
     # A function's address is a constant C resolves at link time.
     if e.ty.kind == KFn or e.kind == ENull
@@ -147,13 +148,13 @@ fn require_static(e: *Expr, scope: *Scope, want: *Ty)
     # Anything else must fold to a number.
     eval_required(e, scope)
 
-# Checks the default `d` of the field `f`, which must be a static constant of the field's type. It
-# is written wherever a value holding the field is initialized.
-fn check_field_default(f: *FieldInfo, d: *Expr)
+# Checks `default_value`, the default of `field`, which must be a static constant of the field's
+# type. It is written wherever a value holding the field is initialized.
+fn check_field_default(field: *FieldInfo, default_value: *Expr)
     let scope = new_scope(null, null)
-    check_expr(d, scope, f.ty)
-    require_assignable(d, f.ty)
-    require_static(d, scope, f.ty)
+    check_expr(default_value, scope, field.ty)
+    require_assignable(default_value, field.ty)
+    require_static(default_value, scope, field.ty)
 
 # Returns true if a value of type `t` starts with some field at its default rather than all zero.
 # That is a struct with a field default, or a struct, tuple or array that contains one. A union
@@ -167,16 +168,16 @@ fn has_defaults(t: *Ty) -> bool
     var has = false
     match t.kind
         KStruct
-            let st = t as *StructTy
-            if not struct_is_union(st)
-                for f in st.fields
-                    if f.default != null or has_defaults(f.ty)
+            let struct_ty = t as *StructTy
+            if not struct_is_union(struct_ty)
+                for field in struct_ty.fields
+                    if field.default != null or has_defaults(field.ty)
                         has = true
                         break
         KArray: has = has_defaults((t as *ArrayTy).elem)
         KTuple
-            for e in (t as *TupleTy).elems
-                if has_defaults(e)
+            for elem in (t as *TupleTy).elems
+                if has_defaults(elem)
                     has = true
                     break
     ck.with_defaults.set(t, has)
