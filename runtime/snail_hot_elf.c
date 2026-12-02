@@ -9,8 +9,8 @@
 
 #ifdef __linux__
 
-// The whole of a file in memory, which stays: the names in its string tables are kept. 0 when it
-// cannot be read.
+// Reads the whole of a file into memory, which stays, since the names in its string tables are
+// kept. Returns 0 if the file cannot be read.
 static unsigned char *sn_hot_read_whole(const char *path, size_t *size)
 {
     FILE *f = fopen(path, "rb");
@@ -33,8 +33,8 @@ static unsigned char *sn_hot_read_whole(const char *path, size_t *size)
     return data;
 }
 
-// The section headers of an ELF file of size bytes, or 0 when it is not a 64-bit x86-64 one of
-// that kind.
+// Returns the section headers of an ELF file of `size` bytes, or 0 if it is not a 64-bit x86-64 one
+// of that kind.
 static const Elf64_Shdr *sn_hot_sections(const unsigned char *data, size_t size, int kind, int *count)
 {
     if (size < sizeof(Elf64_Ehdr)) return 0;
@@ -47,8 +47,8 @@ static const Elf64_Shdr *sn_hot_sections(const unsigned char *data, size_t size,
     return (const Elf64_Shdr *)(data + e->e_shoff);
 }
 
-// The program's own names: every function and global its symbol table holds, statics too, at the
-// addresses it was loaded at.
+// Reads the program's own names: every function and global its symbol table holds, statics too, at
+// the addresses it was loaded at.
 static int sn_hot_read_names(char *error, size_t error_size)
 {
     size_t size = 0;
