@@ -29,8 +29,8 @@ struct Loader
 
 # Loads the file at `path` after the files it uses, so dependencies come first (and their init
 # blocks run first). Fails if it reaches a file that is still loading, which means a cycle of uses.
-fn load_file(l: *Loader, path: str, root: str, library: str, from: Pos, has_from: bool)
-    let existing = l.loaded.find(path)
+fn load_file(loader: *Loader, path: str, root: str, library: str, from: Pos, has_from: bool)
+    let existing = loader.loaded.find(path)
     if existing != null
         if *existing == null and has_from
             fail(from, cat(["'", file_name_of(path), "' uses itself through a cycle of 'use'"]))
@@ -42,42 +42,42 @@ fn load_file(l: *Loader, path: str, root: str, library: str, from: Pos, has_from
         if not has_from
             at = Pos(file_id(path), 1, 1)
         fail(at, cat(["cannot find '", path, "'"]))
-    l.loaded.set(path, null)
-    let sf = take(sizeof(SourceFile)) as *SourceFile
-    sf.path = path
-    sf.file = file_id(path)
-    sf.module_name = file_name_without_extension(path)
+    loader.loaded.set(path, null)
+    let source = take(sizeof(SourceFile)) as *SourceFile
+    source.path = path
+    source.file = file_id(path)
+    source.module_name = file_name_without_extension(path)
     var data = edited.ptr[0..edited.len]
     if not has_edits
         data = ahead_read(path) or []
-    sf.text = normalize_newlines(data)
-    parse_file(sf, sf.text)
-    sf.root = root
-    sf.library = library
+    source.text = normalize_newlines(data)
+    parse_file(source, source.text)
+    source.root = root
+    source.library = library
 
     # Every use is resolved first, so the files not loaded yet can be read ahead while the first
     # ones load. A use that could mean two files still fails in source order, after the uses
     # before it have loaded.
-    let n = sf.uses.len
-    let targets = take(n * sizeof(UseTarget) + 8) as *UseTarget
-    let unread = take(n * sizeof(str) + 8) as *str
+    let use_count = source.uses.len
+    let targets = take(use_count * sizeof(UseTarget) + 8) as *UseTarget
+    let unread = take(use_count * sizeof(str) + 8) as *str
     var unread_count = 0
-    for i in 0..n
-        targets[i] = use_target(sf, sf.uses[i], l.libraries)
-        if l.loaded.find(targets[i].path) == null
+    for i in 0..use_count
+        targets[i] = use_target(source, source.uses[i], loader.libraries)
+        if loader.loaded.find(targets[i].path) == null
             unread[unread_count] = targets[i].path
             unread_count += 1
     ahead_queue(unread[0..unread_count])
-    for i in 0..n
-        let t = &targets[i]
-        if not is_null(t.clash)
-            fail(sf.use_positions[i], cat(["'use ", sf.uses[i], "' could mean ", t.clash, " or the library '",
-                t.library, "'; rename one of them"]))
-        sf.used_files.push(t.path)
-        load_file(l, t.path, t.root, t.library, sf.use_positions[i], true)
+    for i in 0..use_count
+        let target = &targets[i]
+        if not is_null(target.clash)
+            fail(source.use_positions[i], cat(["'use ", source.uses[i], "' could mean ", target.clash,
+                " or the library '", target.library, "'; rename one of them"]))
+        source.used_files.push(target.path)
+        load_file(loader, target.path, target.root, target.library, source.use_positions[i], true)
 
-    l.loaded.set(path, sf)
-    l.files.push(sf)
+    loader.loaded.set(path, source)
+    loader.files.push(source)
 
 # Where a use leads: the file it reads, the root that file's own uses resolve under, and the
 # library it is in. `clash` names the local file that the use could also mean, if there is one.
@@ -87,13 +87,13 @@ struct UseTarget
     library: str
     clash: str
 
-# Returns where `use use_path` in the file `sf` leads. use a/b reads a/b.snail under the root of
+# Returns where `use use_path` in the file `source` leads. use a/b reads a/b.snail under the root of
 # the file it is written in. If the first name is a library, the rest of the path is read under
 # that library's root instead. A library's name alone, as in use game, reads the library's file of
 # that name, game/game.snail, if it has one.
-fn use_target(sf: *SourceFile, use_path: str, libraries: *Map[str, str]) -> UseTarget
+fn use_target(source: *SourceFile, use_path: str, libraries: *Map[str, str]) -> UseTarget
     let file = cat2(use_path, ".snail")
-    let local = contains_char(use_path, '/') ? full_path(combine(sf.root, file)) : combine(sf.root, file)
+    let local = contains_char(use_path, '/') ? full_path(combine(source.root, file)) : combine(source.root, file)
     let slash = index_of(use_path, '/')
     if slash > 0
         let lib = libraries.find(use_path[0..slash])
@@ -111,30 +111,30 @@ fn use_target(sf: *SourceFile, use_path: str, libraries: *Map[str, str]) -> UseT
                 return UseTarget(in_library, *lib, use_path, clash)
     # A file reached by climbing out of the root is a root of its own: its uses resolve beside it.
     if starts_with(use_path, "../")
-        return UseTarget(local, directory_name(local), sf.library, null_text())
-    return UseTarget(local, sf.root, sf.library, null_text())
+        return UseTarget(local, directory_name(local), source.library, null_text())
+    return UseTarget(local, source.root, source.library, null_text())
 
 # Loads, parses and checks the program without writing any C. Returns the files with dependencies
 # first.
 fn load_and_check(entry: str, options: *Options) -> [..]*SourceFile
-    var l: Loader
-    l.loaded.ignore_case = paths_ignore_case()
-    l.libraries = &options.libraries
+    var loader: Loader
+    loader.loaded.ignore_case = paths_ignore_case()
+    loader.libraries = &options.libraries
     var none: Pos
     phase_start()
     ahead_start()
     let root = is_null(options.root) ? directory_name(entry) : options.root
-    load_file(&l, entry, root, null_text(), none, false)
+    load_file(&loader, entry, root, null_text(), none, false)
     ahead_stop()
     if phases_on == 1
-        write_stderr(keep(format(&scratch, "snailc:   {l.files.len} files\n")))
+        write_stderr(keep(format(&scratch, "snailc:   {loader.files.len} files\n")))
     phase_end("load and parse")
-    new_checker(l.files, options)
+    new_checker(loader.files, options)
     check_program()
     phase_end("check")
     if phases_on == 1
         write_stderr(keep(format(&scratch, "snailc:   of which shaders {shader_ms:.1} ms: {shader_keys_made} keys, {shader_bytes_hashed / 1048576} MB hashed\n")))
-    return l.files
+    return loader.files
 
 # Returns the C runtime included in every program. The functions after it return the parts that
 # only some programs need.
@@ -194,10 +194,10 @@ fn compile_program(entry: str, debug: bool, line_file: str, options: *Options) -
     em.embed_base = options.embed_base
     if options.testing: select_tests(entry, options.test_root)
     em.fuzz_filter = options.fuzz_filter
-    let c = emit_program(runtime_text(), list_runtime_text(), simd_runtime_text())
+    let c_text = emit_program(runtime_text(), list_runtime_text(), simd_runtime_text())
     options.on_panic = em.panic_hook != null
     phase_end("emit")
-    return c
+    return c_text
 
 # The arguments and result of `compile_program`, for running it under `try_call`.
 struct CompileJob
@@ -239,15 +239,15 @@ fn library_program(root: str) -> str
             rels[j + 1] = rels[j]
             j -= 1
         rels[j + 1] = item
-    var t: Text
-    for r in rels
-        t.add(cat4("use ", name, "/", r))
-        t.ch('\n')
-    t.add("\nfn main()\n    return\n")
+    var out: Text
+    for relative in rels
+        out.add(cat4("use ", name, "/", relative))
+        out.ch('\n')
+    out.add("\nfn main()\n    return\n")
     let dir = make_dirs(combine(temp_dir(), "snailc-uses"))
     let path = combine(dir, cat2(name, "_all.snail"))
-    write_text(path, t.view())
-    t.free_all()
+    write_text(path, out.view())
+    out.free_all()
     return path
 
 # Appends every .snail file under `dir` to `out`, as a path relative to `root` with '/' separators
@@ -255,14 +255,14 @@ fn library_program(root: str) -> str
 fn collect_snail_files(root: str, dir: str, out: *[..]str)
     let (entries, ok) = list_dir(dir)
     if not ok: return
-    for k in 0..entries.len
-        let e = &entries[k]
-        let path = combine(dir, e.name)
-        if e.is_dir
-            if not is_build_output(e.name, path)
+    for index in 0..entries.len
+        let entry = &entries[index]
+        let path = combine(dir, entry.name)
+        if entry.is_dir
+            if not is_build_output(entry.name, path)
                 collect_snail_files(root, path, out)
             continue
-        if not ends_with_ignore_case(e.name, ".snail"): continue
+        if not ends_with_ignore_case(entry.name, ".snail"): continue
         out.push(replace_char(change_extension(relative_path(root, path), null_text()), '\\', '/'))
 
 # Returns true if the folder `name` at `path` is where snailc put a build: a folder named build
@@ -272,12 +272,12 @@ fn is_build_output(name: str, path: str) -> bool
     if name != "build": return false
     let (entries, ok) = list_dir(path)
     if not ok: return false
-    for k in 0..entries.len
-        let e = &entries[k]
-        if e.is_dir
-            if e.name == "debug": return true
+    for index in 0..entries.len
+        let entry = &entries[index]
+        if entry.is_dir
+            if entry.name == "debug": return true
             continue
         for ext in [".exe", ".c", ".pdb", ".o", ".obj"]
-            if ends_with_ignore_case(e.name, ext): return true
-        if index_of(e.name, '.') < 0: return true
+            if ends_with_ignore_case(entry.name, ext): return true
+        if index_of(entry.name, '.') < 0: return true
     return false
