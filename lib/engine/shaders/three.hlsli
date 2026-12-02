@@ -1,7 +1,8 @@
-// three.js r128's shading, for ports of games made with it, its lights as its built in materials
-// light, its shadow maps read with its filters, and its fog. A port's material includes this,
-// draws with three_vs or a vertex shader of its own giving ThreeOut, and builds its fragment
-// shader from these pieces in three's order, so a pixel comes out as the game's does.
+// three.js r128's shading, for ports of games made with it: its lights as its built-in materials
+// light them, its shadow maps read with its filters, and its fog. A port's material includes this
+// file and draws with `three_vs`, or with a vertex shader of its own that gives `ThreeOut`. It
+// builds its fragment shader from these pieces in three's order, so a pixel comes out as the
+// game's does.
 #ifndef THREE_HLSLI
 #define THREE_HLSLI
 
@@ -20,14 +21,14 @@ cbuffer ThreeLights : register(b0, space3)
     Lighting lights;
 };
 
-// The same lights for a vertex shader, as three's Lambert lights each vertex.
+// The same lights, for a vertex shader, since three's Lambert material lights each vertex.
 cbuffer ThreeVertexLights : register(b1, space1)
 {
     Lighting vertex_lights;
 };
 
-// A material's four values, and its flags. x of the flags is 1 for a material three draws with
-// fog off.
+// A material's four values, and its flags. The flags' `x` is 1 for a material that three draws
+// with fog off.
 cbuffer ThreeMaterial : register(b1, space3)
 {
     float4 material[4];
@@ -42,7 +43,7 @@ Texture2D<float> shadow_map1 : register(t2, space2);
 SamplerState shadow_sampler1 : register(s2, space2);
 Texture2D<float> shadow_map2 : register(t3, space2);
 SamplerState shadow_sampler2 : register(s3, space2);
-// The last map comes after a material's three extra images, MaxExtraTextures.
+// The last map comes after a material's three extra images (`MaxExtraTextures`).
 Texture2D<float> shadow_map3 : register(t7, space2);
 SamplerState shadow_sampler3 : register(s7, space2);
 
@@ -59,7 +60,7 @@ struct ThreeIn
     float4 tint : TEXCOORD8;
 };
 
-// What a three material's pixel works from. Depth is how far ahead of the camera the point is, as
+// What a three material's pixel works from. `depth` is how far ahead of the camera the point is, as
 // three's fog measures it, and each shadow coordinate is where the point falls in that map.
 struct ThreeOut
 {
@@ -74,25 +75,28 @@ struct ThreeOut
     float4 shadow2 : TEXCOORD7;
 };
 
+// Returns the sRGB color `c` decoded to linear.
 float3 three_srgb_to_linear(float3 c)
 {
     return select(c <= 0.04045, c / 12.92, pow((c + 0.055) / 1.055, 2.4));
 }
 
-// A point moved along its normal by the map's normal bias, then into the map, as three's
-// shadowmap_vertex does.
+// Returns where a point falls in shadow map `k`. The point is moved along its normal `n` by the
+// map's normal bias, then into the map, as three's shadowmap_vertex does.
 float4 three_shadow_coord(int k, float3 world, float3 n)
 {
     float4 p = float4(world + n * frame.shadow_push[k].x, 1.0);
     return mul(frame.shadow_matrix[k], p);
 }
 
-// The normal an instance's matrix gives, as three bends normals for an InstancedMesh, each axis
-// divided by its squared length, then turned, which undoes a scale without a full inverse.
-// An axis scaled to nothing, as a thing growing from nothing has for a frame, has no inverse, and
-// dividing by its length would make the normal NaN, which bloom spreads into a black square. The
-// normal is then the cofactors' instead, which keep a flattened top facing as it will an instant
-// later, and straight up when two axes are gone and nothing of it shows.
+// Returns the normal that an instance's matrix gives, as three bends normals for an InstancedMesh:
+// each axis divided by its squared length, then turned, which undoes a scale without a full
+// inverse.
+//
+// An axis scaled to nothing, as a thing growing from nothing has for a frame, has no inverse.
+// Dividing by its length would make the normal NaN, which bloom spreads into a black square. The
+// normal then comes from the cofactors instead, which keep a flattened top facing as it will an
+// instant later. If two axes are gone and nothing of it shows, the normal is straight up.
 float3 three_instance_normal(float3 n, float4 model0, float4 model1, float4 model2)
 {
     float3 m0 = model0.xyz;
@@ -108,8 +112,10 @@ float3 three_instance_normal(float3 n, float4 model0, float4 model1, float4 mode
     return dot(c, c) > 1.0e-30 ? c : float3(0.0, 1.0, 0.0);
 }
 
-// The vertex shader of three's built in materials over the engine's Vertex, colours as written,
-// the vertex colour times the draw's tint, as three multiplies a material's colour by vColor.
+// Places a vertex of three's built-in materials, from the engine's `Vertex`. Its color is the
+// vertex color times the draw's tint, as three multiplies a material's color by vColor, each
+// decoded from sRGB first if `frame.eye.w` says so. It also works out the fog depth and where the
+// point falls in the first three shadow maps.
 ThreeOut three_vs(ThreeIn i)
 {
     ThreeOut o;
@@ -128,16 +134,18 @@ ThreeOut three_vs(ThreeIn i)
     return o;
 }
 
-// three's texture2DCompare, lit where the point is no further from the light than what the map
-// holds. The engine draws its maps reverse Z, so the depth three would hold is one less it.
+// Returns 1 if the point is lit, as three's texture2DCompare decides, and 0 otherwise. It is lit if
+// it is no farther from the light than what the map holds. The engine draws its maps with reverse
+// Z, so the depth three would hold is 1 minus the map's.
 float three_compare(Texture2D<float> map, SamplerState s, float2 uv, float z)
 {
     return step(z, 1.0 - map.SampleLevel(s, uv, 0.0));
 }
 
-// three's getShadow for its PCF soft filter, nine reads blended by where the point falls between
-// texels, or with a radius below 0 the nearest four blended, a filter an edge one texel soft.
-// Info is the map's row of Lighting.shadow, its size, bias and radius. Outside the map it is lit.
+// Returns how lit a point is, from 0 to 1, as three's getShadow gives it for its PCF soft filter:
+// nine reads blended by where the point falls between texels. With a radius below 0, it blends the
+// nearest four instead, a filter that makes an edge one texel soft. `info` is the map's row of
+// `Lighting.shadow`: its size, bias and radius. A point outside the map is lit.
 float three_get_shadow(Texture2D<float> map, SamplerState s, float4 info, float4 coord)
 {
     float shadow = 1.0;
@@ -165,8 +173,8 @@ float three_get_shadow(Texture2D<float> map, SamplerState s, float4 info, float4
     return shadow;
 }
 
-// The last map's shadow at a point with its normal, its place in the map found here from the
-// lights rather than carried from the vertex, 1 where the map is not drawn.
+// Returns the last map's shadow at point `world` with normal `n`. Its place in the map is found
+// here from the lights rather than carried from the vertex. Returns 1 if the map is not drawn.
 float three_last_shadow(float3 world, float3 n)
 {
     if (lights.shadow[3].x < 0.5) return 1.0;
@@ -174,7 +182,7 @@ float three_last_shadow(float3 world, float3 n)
     return three_get_shadow(shadow_map3, shadow_sampler3, lights.shadow[3], c);
 }
 
-// Map k's shadow at the pixel, 1 where the map is not drawn.
+// Returns map `k`'s shadow at the pixel, or 1 if the map is not drawn.
 float three_shadow(int k, ThreeOut i)
 {
     if (lights.shadow[k].x < 0.5) return 1.0;
@@ -183,26 +191,28 @@ float three_shadow(int k, ThreeOut i)
     return three_get_shadow(shadow_map2, shadow_sampler2, lights.shadow[2], i.shadow2);
 }
 
-// Where the camera is, three's cameraPosition.
+// Returns where the camera is, three's cameraPosition.
 float3 three_eye()
 {
     return lights.eye.xyz;
 }
 
-// The way to the sun, as three's directional light gives it.
+// Returns the direction to the sun, as three's directional light gives it.
 float3 three_sun_way()
 {
     return -lights.sun_direction.xyz;
 }
 
-// What the hemisphere light gives a surface facing n, before the PI three takes back in its BRDF.
+// Returns what the hemisphere light gives a surface facing `n`, before the PI that three takes back
+// in its BRDF.
 float3 three_hemisphere(float3 n)
 {
     float w = 0.5 * n.y + 0.5;
     return lerp(lights.ground_color.rgb, lights.sky_color.rgb, w) * THREE_PI;
 }
 
-// three's toon ramp with no gradient map, two tones split at 0.7 of the way round.
+// Returns three's toon ramp with no gradient map, for normal `n` and light direction `l`: two
+// tones, split at 0.7 of the way around.
 float3 three_toon_gradient(float3 n, float3 l)
 {
     float d = dot(n, l);
@@ -210,7 +220,8 @@ float3 three_toon_gradient(float3 n, float3 l)
     return coord.x < 0.7 ? float3(0.7, 0.7, 0.7) : float3(1.0, 1.0, 1.0);
 }
 
-// three's fog over a finished colour, unless the material has it off.
+// Returns the finished color `c` with three's fog over it at `depth`, unless the material has fog
+// off.
 float3 three_fog(float3 c, float depth)
 {
     if (material_flags.x > 0.5 || lights.fog.x < 0.5) return c;
@@ -218,14 +229,16 @@ float3 three_fog(float3 c, float depth)
     return lerp(c, lights.fog_color.rgb, k);
 }
 
-// The min keeps the driver from folding the sums that make p into the dot, which ANGLE's D3D11
-// never does, as the sine turns that last bit into another hash.
+// Returns a hash of `p`, from 0 to 1. The min keeps the driver from folding the sums that make `p`
+// into the dot, which ANGLE's D3D11 never does. The sine would turn a difference in that last bit
+// into another hash.
 float three_fog_hash(float2 p)
 {
     p = min(p, 1.0e30);
     return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453);
 }
 
+// Returns smooth value noise at `p`, from 0 to 1.
 float three_fog_noise(float2 p)
 {
     float2 i = floor(p);
@@ -234,9 +247,10 @@ float three_fog_noise(float2 p)
     return lerp(lerp(three_fog_hash(i), three_fog_hash(i + float2(1.0, 0.0)), f.x), lerp(three_fog_hash(i + float2(0.0, 1.0)), three_fog_hash(i + float2(1.0, 1.0)), f.x), f.y);
 }
 
-// The ground fog over a finished colour at world point wp, its density falling off by e every so
-// many metres up and summed from the eye to the point, in banks drifting over the ground and evened
-// out far off. Only under exp2 fog, and not where the material has fog off.
+// Returns the finished color `c` with the ground fog over it at world point `wp`. The fog's density
+// falls off by e every so many meters up and is summed from the eye to the point, in banks that
+// drift over the ground and even out far off. It applies only under exp2 fog, and not where the
+// material has fog off.
 float3 three_height_fog(float3 c, float3 wp)
 {
     if (material_flags.x > 0.5 || lights.fog.x < 1.5 || lights.fog.w <= 0.0 || lights.height_fog.y <= 0.0) return c;
@@ -252,7 +266,8 @@ float3 three_height_fog(float3 c, float3 wp)
     return lerp(c, lights.height_fog_color.rgb, min(1.0 - exp(-d), lights.height_fog.w));
 }
 
-// The ground fog, then three's fog, over a finished colour at world point wp, depth ahead of the eye.
+// Returns the finished color `c` with the ground fog, then three's fog, over it, at world point
+// `wp` and `depth` ahead of the eye.
 float3 three_fog_at(float3 c, float depth, float3 wp)
 {
     return three_fog(three_height_fog(c, wp), depth);
