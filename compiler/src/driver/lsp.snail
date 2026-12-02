@@ -1,9 +1,9 @@
-# snailc lsp: a language server for editors, speaking the Language Server Protocol (JSON-RPC with
+# `snailc lsp`: a language server for editors, speaking the Language Server Protocol (JSON-RPC with
 # Content-Length framing) on stdin and stdout.
 #
 # It keeps the text of the documents the editor has open, and after every change runs
 # `snailc analyze` (tools/analyze.snail) in a child process, passing that text on the child's
-# stdin. Each analysis therefore starts with fresh memory: the compiler's arena is never freed, so
+# stdin. So each analysis starts with fresh memory. The compiler's arena is never freed, so
 # checking in this process would grow it with every keystroke. The server keeps everything large
 # (document text, analysis results, messages) in Text buffers it reuses, and copies nothing large
 # into the arena, so its memory stays bounded however long it runs.
@@ -22,6 +22,7 @@ use base/process
 use driver/config
 use driver/lsp_actions
 
+# A document the editor has opened.
 struct LspDoc
     uri: Text           # as the editor names it
     path: Text          # the file it is, as a full path
@@ -29,6 +30,7 @@ struct LspDoc
     open: bool
     project: *LspProject   # found once, when the document is first opened
 
+# What one analysis covers: a project folder or a lone file, and what its last analysis found.
 struct LspProject
     target: Text        # what lsp_analyze is given: a project folder, or a lone .snail file
     library: Text       # the library a lone file belongs to, mounted for its analysis, or empty
@@ -39,9 +41,9 @@ struct LspProject
     analyzed: bool
     program_ok: bool    # program holds an analysis that checked and no document changed since
 
-# How long an analysis of every file of a program answers later requests, in milliseconds: long
-# enough for the requests a symbol search sends while its query is typed, short enough that a file
-# changed outside the editor is soon read again.
+# How long an analysis of every file of a program answers later requests, in milliseconds. It is
+# long enough for the requests that a symbol search sends while its query is typed, and short
+# enough that a file changed outside the editor is soon read again.
 const ProgramIndexMs = 2000.0
 
 var lsp_docs: [..]*LspDoc
@@ -61,7 +63,7 @@ var lsp_patched: Text       # a document's text with the completion marker at th
 
 # ---- Reading and writing messages --------------------------------------------------------------
 
-# Reads more of stdin into lsp_in, first moving the unconsumed bytes to the front, so the buffer
+# Reads more of stdin into `lsp_in`, first moving the unconsumed bytes to the front, so the buffer
 # holds at most one message and what follows it. Returns false at the end of the input.
 fn lsp_fill() -> bool
     if lsp_in_at > 0
@@ -76,8 +78,8 @@ fn lsp_fill() -> bool
     lsp_in.len += n
     return true
 
-# The index of the blank line that ends the headers starting at lsp_in_at, or -1 when it has not
-# arrived yet; *body_at is set to where the body starts.
+# Returns the index of the blank line that ends the headers starting at `lsp_in_at`, or -1 if it
+# has not arrived yet. Sets `*body_at` to where the body starts.
 fn lsp_headers_end(body_at: *i64) -> i64
     var i = lsp_in_at
     while i + 1 < lsp_in.len
@@ -91,7 +93,8 @@ fn lsp_headers_end(body_at: *i64) -> i64
         i += 1
     return -1
 
-# Reads one message into lsp_body: headers up to a blank line, then Content-Length bytes.
+# Reads one message into `lsp_body`: headers up to a blank line, then Content-Length bytes. Returns
+# false at the end of the input.
 fn lsp_read_message() -> bool
     var body_at: i64 = 0
     var end = lsp_headers_end(&body_at)
@@ -117,6 +120,7 @@ fn lsp_read_message() -> bool
     lsp_in_at = body_start + length
     return true
 
+# Writes the message in `lsp_out` to stdout, after its Content-Length header.
 fn lsp_send()
     lsp_frame.clear()
     lsp_frame.add("Content-Length: ")
@@ -129,13 +133,14 @@ fn lsp_send()
 # Values are found by scanning the message text in place, and only strings are decoded, into a
 # reused buffer, so reading a message allocates nothing.
 
+# Returns the index of the first byte at or after `at` that is not JSON white space.
 fn lsp_json_space(s: str, at: i64) -> i64
     var i = at
     while i < s.len and (s[i] == ' ' or s[i] == '\n' or s[i] == '\r' or s[i] == '\t')
         i += 1
     return i
 
-# The index just past the JSON value that starts at or after at.
+# Returns the index just past the JSON value that starts at or after `at`.
 fn lsp_json_skip(s: str, at: i64) -> i64
     var i = lsp_json_space(s, at)
     if i >= s.len: return i
@@ -165,8 +170,8 @@ fn lsp_json_skip(s: str, at: i64) -> i64
         i += 1
     return i
 
-# The text of member key of the object obj, or "" when it has none. Keys are compared as written,
-# which is right for the protocol's keys, none of which needs an escape.
+# Returns the text of the member `key` of the object `obj`, or "" if it has none. Keys are compared
+# as written, which is right for the protocol's keys, none of which needs an escape.
 fn lsp_json_member(obj: str, key: str) -> str
     var i = lsp_json_space(obj, 0)
     if i >= obj.len or obj[i] != '{': return ""
@@ -185,10 +190,11 @@ fn lsp_json_member(obj: str, key: str) -> str
         if i < obj.len and obj[i] == ','
             i += 1
 
+# Returns the member `b` of the member `a` of `obj`, or "" if either is missing.
 fn lsp_json_member2(obj: str, a: str, b: str) -> str
     return lsp_json_member(lsp_json_member(obj, a), b)
 
-# The last item of the array arr, or "" when it is empty.
+# Returns the last item of the array `arr`, or "" if it is empty.
 fn lsp_json_last(arr: str) -> str
     var i = lsp_json_space(arr, 0)
     if i >= arr.len or arr[i] != '[': return ""
@@ -203,19 +209,23 @@ fn lsp_json_last(arr: str) -> str
         if i < arr.len and arr[i] == ','
             i += 1
 
+# Returns the JSON number `value` as an integer.
 fn lsp_json_int(value: str) -> i64
     return parse_int(value)
 
+# Returns the value of the hex digit `c`, or 0 if it is not one.
 fn lsp_hex_digit(c: u8) -> int
     if c >= '0' and c <= '9': return c - '0'
     if c >= 'a' and c <= 'f': return c - 'a' + 10
     if c >= 'A' and c <= 'F': return c - 'A' + 10
     return 0
 
+# Returns the four hex digits at `s[at]` as a number, or 0 if there are fewer than four.
 fn lsp_hex4(s: str, at: i64) -> int
     if at + 4 > s.len: return 0
     return lsp_hex_digit(s[at]) << 12 | lsp_hex_digit(s[at + 1]) << 8 | lsp_hex_digit(s[at + 2]) << 4 | lsp_hex_digit(s[at + 3])
 
+# Adds the code point `cp` to `t` as UTF-8.
 fn lsp_add_utf8(t: *Text, cp: int)
     if cp < 0x80
         t.ch(cp as u8)
@@ -232,7 +242,7 @@ fn lsp_add_utf8(t: *Text, cp: int)
         t.ch((0x80 | cp >> 6 & 0x3F) as u8)
         t.ch((0x80 | cp & 0x3F) as u8)
 
-# Decodes the JSON string value into into, replacing what it held.
+# Decodes the JSON string `value` into `into`, replacing what it held.
 fn lsp_json_decode(value: str, into: *Text)
     into.clear()
     if value.len < 2 or value[0] != '"': return
@@ -263,6 +273,7 @@ fn lsp_json_decode(value: str, into: *Text)
                 lsp_add_utf8(into, cp)
             else: into.ch(e)
 
+# Adds `s` to `t` as a JSON string, with quotes and escapes.
 fn lsp_json_text(t: *Text, s: str)
     t.ch('"')
     for i in 0..s.len
@@ -279,6 +290,7 @@ fn lsp_json_text(t: *Text, s: str)
         else: t.ch(c)
     t.ch('"')
 
+# Adds an LSP position to `t`. Both numbers count from 0, and negative ones are written as 0.
 fn lsp_json_position(t: *Text, line: i64, character: i64)
     t.add("{{\"line\":")
     t.add_int(max(0, line))
@@ -286,6 +298,7 @@ fn lsp_json_position(t: *Text, line: i64, character: i64)
     t.add_int(max(0, character))
     t.ch('}')
 
+# Adds an LSP range to `t`, from `start` on `line` to `end` on `end_line`.
 fn lsp_json_range(t: *Text, line: i64, start: i64, end_line: i64, end: i64)
     t.add("{{\"start\":")
     lsp_json_position(t, line, start)
@@ -295,8 +308,8 @@ fn lsp_json_range(t: *Text, line: i64, start: i64, end_line: i64, end: i64)
 
 # ---- URIs and paths ----------------------------------------------------------------------------
 
-# The file a file: URI names, into lsp_path_text: percent escapes decoded, and on Windows the slash
-# before the drive letter dropped and '/' turned into '\'.
+# Returns the file that a file: URI names, in `lsp_path_text`. Percent escapes are decoded, and on
+# Windows the slash before the drive letter is dropped and '/' turned into '\'.
 fn lsp_uri_path(uri: str) -> str
     lsp_path_text.clear()
     var s = uri
@@ -315,13 +328,14 @@ fn lsp_uri_path(uri: str) -> str
         i += 1
     return lsp_path_text.view()
 
+# Returns true if `c` is written as it is in a URI, without a percent escape.
 fn lsp_uri_byte_kept(c: u8) -> bool
     return (c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c >= '0' and c <= '9' or c == '-' or c == '.' or
         c == '_' or c == '~' or c == '/')
 
-# The URI for a path, into lsp_uri_text, written as VS Code writes them
-# (file:///c%3A/dir/file.snail), unless the editor has the file open, whose URI is used as it gave
-# it.
+# Returns the URI for `path`, in `lsp_uri_text`, written as VS Code writes them
+# (file:///c%3A/dir/file.snail). If the editor has the file open, its URI is used as the editor
+# gave it.
 fn lsp_path_uri(path: str) -> str
     let d = lsp_doc_for_path(path)
     if d != null: return d.uri.view()
@@ -344,21 +358,25 @@ fn lsp_path_uri(path: str) -> str
             lsp_uri_text.ch("0123456789ABCDEF"[c & 15])
     return lsp_uri_text.view()
 
+# Returns true if the paths `a` and `b` name the same file, ignoring case where the system does.
 fn lsp_same_file(a: str, b: str) -> bool
     return paths_ignore_case() ? equals_ignore_case(a, b) : a == b
 
 # ---- Documents and projects --------------------------------------------------------------------
 
+# Returns the document the editor named `uri`, or null if there is none.
 fn lsp_doc_for_uri(uri: str) -> *LspDoc
     for d in lsp_docs
         if d.uri.view() == uri: return d
     return null
 
+# Returns the open document of the file at `path`, or null if the editor has none open.
 fn lsp_doc_for_path(path: str) -> *LspDoc
     for d in lsp_docs
         if d.open and lsp_same_file(d.path.view(), path): return d
     return null
 
+# Returns the document `uri`, marked open, and makes it with its project the first time.
 fn lsp_open_doc(uri: str) -> *LspDoc
     var d = lsp_doc_for_uri(uri)
     if d == null
@@ -370,11 +388,13 @@ fn lsp_open_doc(uri: str) -> *LspDoc
     d.open = true
     return d
 
-# What analyze is run for to cover path: the folder of the nearest snail.toml above it, or the
-# file by itself. A file below a library.toml that comes before any snail.toml belongs to that
-# library, which is mounted for the analysis (library). The library's file of its own name, as
-# game/game.snail, is analyzed when it has one, since it loads every file of the library and the
-# files may refer to each other's names without use lines; otherwise the file by itself.
+# Writes to `into` what analyze is run for to cover `path`: the folder of the nearest snail.toml
+# above it, or the file by itself.
+#
+# A file below a library.toml that comes before any snail.toml belongs to that library, which is
+# mounted for the analysis (`library`). The library's file of its own name, as game/game.snail, is
+# analyzed if it has one, since it loads every file of the library, and the files may refer to
+# each other's names without use lines. Otherwise the file is analyzed by itself.
 fn lsp_target_for(path: str, into: *Text, library: *Text)
     into.clear()
     lsp_library_for(path, library)
@@ -392,8 +412,8 @@ fn lsp_target_for(path: str, into: *Text, library: *Text)
         dir = up
     into.add(path)
 
-# The folder of the library path belongs to: that of the nearest library.toml above it, when no
-# snail.toml comes first; else empty.
+# Writes to `into` the folder of the library that `path` belongs to: that of the nearest
+# library.toml above it, if no snail.toml comes first. Otherwise leaves `into` empty.
 fn lsp_library_for(path: str, into: *Text)
     into.clear()
     var dir = directory_name(path)
@@ -406,6 +426,7 @@ fn lsp_library_for(path: str, into: *Text)
         if up.len == 0 or up == dir: return
         dir = up
 
+# Returns the project that the analysis of the file at `path` runs for.
 fn lsp_project_for(path: str) -> *LspProject
     var target: Text
     var library: Text
@@ -415,7 +436,7 @@ fn lsp_project_for(path: str) -> *LspProject
     library.free_all()
     return p
 
-# The project analyze is run for with this target and library, made on first use.
+# Returns the project that analyze is run for with this `target` and `library`, made on first use.
 fn lsp_project_of(target: str, library: str) -> *LspProject
     for p in lsp_projects
         if lsp_same_file(p.target.view(), target) and p.library.view() == library: return p
@@ -425,7 +446,7 @@ fn lsp_project_of(target: str, library: str) -> *LspProject
     lsp_projects.push(p)
     return p
 
-# Whether an analysis that checked lists path among the files its program uses.
+# Returns true if an analysis that checked lists `path` among the files its program uses.
 fn lsp_uses(index: str, path: str) -> bool
     var at: i64 = 0
     loop
@@ -435,7 +456,8 @@ fn lsp_uses(index: str, path: str) -> bool
 
 # ---- Analysis ----------------------------------------------------------------------------------
 
-# Splits text into its tab-separated fields; the field after the last tab runs to the end.
+# Returns field `n`, counted from 0, of the tab-separated `line`, or "" if it has fewer fields.
+# The field after the last tab runs to the end of the line.
 fn lsp_field(line: str, n: int) -> str
     var start: i64 = 0
     var k = 0
@@ -446,10 +468,11 @@ fn lsp_field(line: str, n: int) -> str
             start = i + 1
     return k == n ? line[start..line.len] : ""
 
+# Returns field `n` of `line` as an integer.
 fn lsp_field_int(line: str, n: int) -> i64
     return parse_int(lsp_field(line, n))
 
-# Unescapes a text field of analyze's output (\\, \t, \n) into into.
+# Unescapes a text field of analyze's output (\\, \t, \n) into `into`.
 fn lsp_unescape(s: str, into: *Text)
     into.clear()
     var i: i64 = 0
@@ -462,7 +485,8 @@ fn lsp_unescape(s: str, into: *Text)
             into.ch(s[i])
             i += 1
 
-# The next line of text from at[0] on that starts with kind and a tab; at[0] moves past it.
+# Returns the next line of `text` from `at[0]` on that starts with `kind` and a tab, and moves
+# `at[0]` past it. Returns false if there is none.
 fn lsp_next_record(text: str, at: *i64, kind: u8) -> (str, bool)
     while at[0] < text.len
         var end = at[0]
@@ -473,6 +497,7 @@ fn lsp_next_record(text: str, at: *i64, kind: u8) -> (str, bool)
         if line.len > 1 and line[0] == kind and line[1] == '\t': return line, true
     return "", false
 
+# Returns the number of lines in `s`: one more than its line breaks.
 fn lsp_line_count(s: str) -> i64
     var n: i64 = 1
     for i in 0..s.len
@@ -490,8 +515,8 @@ fn lsp_add_file(path: str, text: str)
     lsp_input.add(text)
     lsp_input.ch('\n')
 
-# Runs snailc analyze for the project with lsp_input on its stdin, and keeps what it prints in
-# lsp_output. A file of a library is analyzed with that library mounted, which mounts the
+# Runs `snailc analyze` for the project with `lsp_input` on its stdin, and keeps what it prints in
+# `lsp_output`. A file of a library is analyzed with that library mounted, which mounts the
 # libraries its library.toml names.
 fn lsp_run_analysis(p: *LspProject)
     let library = p.library.view()
@@ -510,6 +535,7 @@ fn lsp_run_analysis(p: *LspProject)
     if errors != null
         snc_free(errors)
 
+# Analyzes the project after a change to an open document, and publishes its diagnostics.
 fn lsp_analyze(p: *LspProject)
     # A document changed, so no program's index of all its files is current.
     for q in lsp_projects
@@ -526,8 +552,9 @@ fn lsp_analyze(p: *LspProject)
         p.index.add(text)
     lsp_publish_diagnostics(p, text)
     if not checked: return
-    # An open file the project's program does not use, such as a file no use line names yet, is
-    # analyzed by itself. That analysis reuses lsp_output, so p.index is read here, not text.
+    # An open file that the project's program does not use, such as a file no use line names yet,
+    # is analyzed by itself. That analysis reuses `lsp_output`, so `p.index` is read here, not
+    # `text`.
     for d in lsp_docs
         if d.open and d.project == p and not lsp_uses(p.index.view(), d.path.view())
             var library: Text
@@ -538,8 +565,8 @@ fn lsp_analyze(p: *LspProject)
                 d.project = alone
                 lsp_analyze(alone)
 
-# Publishes the D lines of an analysis per file, and empty lists for the files the previous one
-# reported that this one does not.
+# Publishes the D lines of an analysis per file, and empty lists for the files that the previous
+# analysis reported and this one does not.
 fn lsp_publish_diagnostics(p: *LspProject, text: str)
     var paths: Text
     var at: i64 = 0
@@ -568,6 +595,7 @@ fn lsp_publish_diagnostics(p: *LspProject, text: str)
     p.reported.add(listed)
     paths.free_all()
 
+# Returns true if one of `lines` names the same file as `path`.
 fn lsp_contains_line(lines: str, path: str) -> bool
     var start: i64 = 0
     for i in 0..lines.len
@@ -576,6 +604,7 @@ fn lsp_contains_line(lines: str, path: str) -> bool
             start = i + 1
     return false
 
+# Publishes the diagnostics in the D lines of `text` for the file at `path`.
 fn lsp_publish_file(path: str, text: str)
     lsp_out.clear()
     lsp_out.add("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":")
@@ -618,22 +647,26 @@ fn lsp_publish_file(path: str, text: str)
 
 # ---- Requests ----------------------------------------------------------------------------------
 
+# Starts the answer to request `id` in `lsp_out`, up to its result.
 fn lsp_begin_result(id: str)
     lsp_out.clear()
     lsp_out.add("{{\"jsonrpc\":\"2.0\",\"id\":")
     lsp_out.add(id.len > 0 ? id : "null")
     lsp_out.add(",\"result\":")
 
+# Ends the answer in `lsp_out` and sends it.
 fn lsp_end_result()
     lsp_out.ch('}')
     lsp_send()
 
+# Answers request `id` with a null result.
 fn lsp_reply_null(id: str)
     lsp_begin_result(id)
     lsp_out.add("null")
     lsp_end_result()
 
-# The document a request names and its project, analyzed if it has not been yet.
+# Returns the document that a request names and its project, analyzed if it has not been yet.
+# Returns nulls if there is no such document.
 fn lsp_request_doc(params: str) -> (*LspDoc, *LspProject)
     lsp_json_decode(lsp_json_member2(params, "textDocument", "uri"), &lsp_scratch_text)
     let d = lsp_doc_for_uri(lsp_scratch_text.view())
@@ -641,7 +674,7 @@ fn lsp_request_doc(params: str) -> (*LspDoc, *LspProject)
     if not d.project.analyzed: lsp_analyze(d.project)
     return d, d.project
 
-# The R line of the project's index at the request's position, or "".
+# Returns the R line of the project's index at the request's position, or "" if there is none.
 fn lsp_reference_at(params: str) -> str
     let (d, p) = lsp_request_doc(params)
     if d == null: return ""
@@ -658,6 +691,7 @@ fn lsp_reference_at(params: str) -> str
         let col = lsp_field_int(r, 3)
         if character >= col and character < col + lsp_field_int(r, 4): return r
 
+# Answers a hover request with the text of the name at its position.
 fn lsp_hover(id: str, params: str)
     let r = lsp_reference_at(params)
     if r.len == 0
@@ -674,6 +708,7 @@ fn lsp_hover(id: str, params: str)
     lsp_out.ch('}')
     lsp_end_result()
 
+# Answers a go to definition request with where the name at its position is declared.
 fn lsp_definition(id: str, params: str)
     let r = lsp_reference_at(params)
     if r.len == 0 or lsp_field(r, 5).len == 0 or lsp_field_int(r, 6) < 1
@@ -689,9 +724,9 @@ fn lsp_definition(id: str, params: str)
     lsp_out.ch('}')
     lsp_end_result()
 
-# The lines of an analysis of every file of the project's program but a library's (an A line), as
-# references and workspace symbols need, or "" when the program does not check. An analysis that
-# checked is reused for ProgramIndexMs, unless a document changes before.
+# Returns the lines of an analysis of every file of the project's program but a library's (an A
+# line), as references and workspace symbols need, or "" if the program does not check. An
+# analysis that checked is reused for `ProgramIndexMs`, unless a document changes before.
 fn lsp_program_index(p: *LspProject) -> str
     if p.program_ok and now_ms() - p.program_at < ProgramIndexMs: return p.program.view()
     lsp_input.clear()
@@ -705,27 +740,28 @@ fn lsp_program_index(p: *LspProject) -> str
     p.program_at = now_ms()
     return p.program.view()
 
-# Whether two R lines lead to the same declaration.
+# Returns true if two R lines lead to the same declaration.
 fn lsp_same_declaration(a: str, b: str) -> bool
     return (lsp_field(a, 6) == lsp_field(b, 6) and lsp_field(a, 7) == lsp_field(b, 7) and
         lsp_same_file(lsp_field(a, 5), lsp_field(b, 5)))
 
-# An R line without its hover text: the name's file and position and its declaration's.
-# References and highlights skip a line whose place is the one before it, so a name the analyzer's
-# walk reached twice would still be listed once.
+# Returns an R line without its hover text: the name's file and position, and its declaration's.
+# References and highlights skip a line whose place is the one before it, so a name that the
+# analyzer's walk reached twice is still listed once.
 fn lsp_reference_place(r: str) -> str
     return r[0..r.len - lsp_field(r, 8).len]
 
-# The range an R line covers, as LSP JSON.
+# Writes the range that an R line covers to `lsp_out`, as LSP JSON.
 fn lsp_reference_range(r: str)
     let l = lsp_field_int(r, 2) - 1
     let c = lsp_field_int(r, 3) - 1
     lsp_json_range(&lsp_out, l, c, l, c + lsp_field_int(r, 4))
 
-# Every name that leads to the same declaration as the name at the position, in the files of the
-# program but a library's and in the files the editor has open. The last analysis indexes only the
-# open files, so this takes the index of them all (lsp_program_index). A program that does not
-# check has no complete index, so its last one, of the open files, answers instead.
+# Answers a references request: every name that leads to the same declaration as the name at the
+# position, in the files of the program but a library's and in the files the editor has open. The
+# last analysis indexes only the open files, so this takes the index of them all
+# (`lsp_program_index`). A program that does not check has no complete index, so its last one, of
+# the open files, answers instead.
 fn lsp_references(id: str, params: str)
     let r = lsp_reference_at(params)
     if r.len == 0 or lsp_field(r, 5).len == 0 or lsp_field_int(r, 6) < 1
@@ -761,10 +797,10 @@ fn lsp_references(id: str, params: str)
     lsp_out.ch(']')
     lsp_end_result()
 
-# The declarations whose names hold the query, ignoring case, as editors' symbol searches match;
-# an empty query matches every name. They come from every project of the open documents: each
-# project's program files but a library's (lsp_program_index). A member's container is the
-# declaration its parent_line names.
+# Answers a workspace symbols request: the declarations whose names hold the query, ignoring case,
+# as editors' symbol searches match. An empty query matches every name. They come from every
+# project of the open documents: each project's program files but a library's
+# (`lsp_program_index`). A member's container is the declaration that its parent_line names.
 fn lsp_workspace_symbols(id: str, params: str)
     var query: Text
     lsp_json_decode(lsp_json_member(params, "query"), &query)
@@ -807,6 +843,7 @@ fn lsp_workspace_symbols(id: str, params: str)
     query.free_all()
     done.free()
 
+# Returns true if `list` holds `p`.
 fn lsp_project_listed(list: *[..]*LspProject, p: *LspProject) -> bool
     for q in list
         if q == p: return true
@@ -820,9 +857,9 @@ struct LspTop
 var lsp_tops: [..]LspTop    # the top-level declarations of lsp_tops_file
 var lsp_tops_file: Text
 
-# The name of the declaration an S line's parent_line names in its file, or "" for a top-level
-# one. The file's top-level declarations are gathered once, when a line of another file comes, so
-# listing a file's symbols reads the index once more rather than once per member.
+# Returns the name of the declaration that an S line's parent_line names in its file, or "" for a
+# top-level one. The file's top-level declarations are gathered once, when a line of another file
+# comes, so listing a file's symbols reads the index once more rather than once per member.
 fn lsp_container_name(index: str, s: str) -> str
     let parent = lsp_field_int(s, 7)
     if parent == 0: return ""
@@ -841,8 +878,9 @@ fn lsp_container_name(index: str, s: str) -> str
         if t.line == parent: return t.name
     return ""
 
-# Every name in the document that leads to the same declaration as the name at the position,
-# the declaration's own name included, so the editor can mark them all.
+# Answers a document highlight request: every name in the document that leads to the same
+# declaration as the name at the position, the declaration's own name included, so the editor can
+# mark them all.
 fn lsp_document_highlight(id: str, params: str)
     let r = lsp_reference_at(params)
     if r.len == 0 or lsp_field(r, 5).len == 0 or lsp_field_int(r, 6) < 1
@@ -872,6 +910,7 @@ fn lsp_document_highlight(id: str, params: str)
     lsp_out.ch(']')
     lsp_end_result()
 
+# Writes the document symbol of the S line `s` to `lsp_out`, with the JSON of its `children`.
 fn lsp_add_symbol(s: str, children: str)
     let line = lsp_field_int(s, 4) - 1
     let col = lsp_field_int(s, 5) - 1
@@ -889,8 +928,8 @@ fn lsp_add_symbol(s: str, children: str)
     lsp_out.add(children)
     lsp_out.add("]}}")
 
-# The outline: the declarations of the document, with fields, members and methods inside the
-# declaration whose line their parent_line names.
+# Answers a document symbols request with the outline: the declarations of the document, with
+# fields, members and methods inside the declaration whose line their parent_line names.
 fn lsp_document_symbols(id: str, params: str)
     let (d, p) = lsp_request_doc(params)
     if d == null
@@ -932,6 +971,7 @@ fn lsp_document_symbols(id: str, params: str)
     lsp_end_result()
     children.free_all()
 
+# Answers an inlay hints request with the I lines of the document's last analysis.
 fn lsp_inlay_hints(id: str, params: str)
     let (d, p) = lsp_request_doc(params)
     if d == null
@@ -959,6 +999,7 @@ fn lsp_inlay_hints(id: str, params: str)
     lsp_out.ch(']')
     lsp_end_result()
 
+# Answers the initialize request with what the server can do.
 fn lsp_initialize(id: str)
     lsp_begin_result(id)
     lsp_out.add("{{\"capabilities\":{{\"textDocumentSync\":{{\"openClose\":true,\"change\":1,\"save\":{{\"includeText\":false}}}},")
@@ -972,6 +1013,7 @@ fn lsp_initialize(id: str)
     lsp_out.add("}}}}")
     lsp_end_result()
 
+# Answers request `id` with the error for a method the server does not support.
 fn lsp_method_not_found(id: str)
     lsp_out.clear()
     lsp_out.add("{{\"jsonrpc\":\"2.0\",\"id\":")
@@ -979,11 +1021,12 @@ fn lsp_method_not_found(id: str)
     lsp_out.add(",\"error\":{{\"code\":-32601,\"message\":\"not supported by snailc lsp\"}}}}")
     lsp_send()
 
-# The text a didOpen or didChange carries: the document, or the last full-text change.
+# Returns the text that a didOpen or didChange carries: the document, or the last full-text change.
 fn lsp_changed_text(params: str, method: str) -> str
     if method == "textDocument/didOpen": return lsp_json_member2(params, "textDocument", "text")
     return lsp_json_member(lsp_json_last(lsp_json_member(params, "contentChanges")), "text")
 
+# Handles one message. Returns false for the exit notification.
 fn lsp_handle(message: str) -> bool
     lsp_json_decode(lsp_json_member(message, "method"), &lsp_scratch_text)
     var method_buffer: [64]u8
@@ -1021,6 +1064,7 @@ fn lsp_handle(message: str) -> bool
     elif id.len > 0 and not starts_with(method, "$/"): lsp_method_not_found(id)
     return true
 
+# Runs `snailc lsp`: handles messages until the input ends or the editor says exit.
 fn lsp_run() -> int
     while lsp_read_message()
         if not lsp_handle(lsp_body.view()): return 0
