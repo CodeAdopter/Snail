@@ -23,8 +23,8 @@ use check/type_tests
 
 # Returns the value that is not known at compile time.
 fn no_value() -> Value
-    var v: Value
-    return v
+    var unknown: Value
+    return unknown
 
 # Returns the integer or bool value `bits` of type `t`.
 fn value(bits: i64, t: *Ty) -> Value
@@ -64,8 +64,9 @@ fn is_comptime(e: *Expr) -> bool
                 NConst
                     # Array, string, aggregate and `@tune` constants do not fold. An extern
                     # constant folds only if its value is known.
-                    let c = ident.target as *ConstSym
-                    return not c.is_array and not c.is_string and not c.is_aggregate and not c.is_tuned and (not c.is_extern() or c.value.ty != null)
+                    let constant = ident.target as *ConstSym
+                    return (not constant.is_array and not constant.is_string and not constant.is_aggregate
+                        and not constant.is_tuned and (not constant.is_extern() or constant.value.ty != null))
                 NEnumMember: return true
                 NLocal
                     let local = ident.target as *LocalSym
@@ -79,10 +80,11 @@ fn is_comptime(e: *Expr) -> bool
                 # call, which must still run. Members of pointers, slices, lists and strings
                 # depend on run-time data.
                 MBuiltin
-                    let tt = member.target.ty
-                    return (tt.kind == KArray and member.name == "len" and not has_call(member.target) or
+                    let target_type = member.target.ty
+                    return (target_type.kind == KArray and member.name == "len" and not has_call(member.target) or
                         is_comptime(member.target) and
-                        not (tt.kind == KPtr or tt.kind == KSlice or tt.kind == KList) and tt != ty_str)
+                        not (target_type.kind == KPtr or target_type.kind == KSlice
+                            or target_type.kind == KList) and target_type != ty_str)
                 MPackedField: return is_comptime(member.target)
                 MMethod: return is_comptime(member.info as *Expr)
                 else: return false
@@ -90,32 +92,35 @@ fn is_comptime(e: *Expr) -> bool
             let unary = e as *UnaryExpr
             return unary.ty.kind != KVec and unary.op_call == null and is_comptime(unary.operand)
         EBinary
-            let b = e as *BinaryExpr
+            let binary = e as *BinaryExpr
             # A search (`x in [a, b]`, `x in items`) is not folded. Clang folds the comparisons.
-            if b.tests_value() or b.in_test != null: return false
-            return b.ty.kind != KVec and b.op_call == null and not b.fieldwise and b.left.ty != ty_str and is_comptime(b.left) and is_comptime(b.right)
+            if binary.tests_value() or binary.in_test != null: return false
+            return (binary.ty.kind != KVec and binary.op_call == null and not binary.fieldwise
+                and binary.left.ty != ty_str and is_comptime(binary.left) and is_comptime(binary.right))
         ETernary
             let t = e as *TernaryExpr
             return is_comptime(t.cond) and is_comptime(t.then) and is_comptime(t.otherwise)
         ECast
-            let c = e as *CastExpr
-            return is_comptime(c.value) and not (c.ty.kind == KPtr or c.ty.kind == KCFn or c.ty.kind == KVec)
+            let cast = e as *CastExpr
+            return (is_comptime(cast.value) and not (cast.ty.kind == KPtr or cast.ty.kind == KCFn
+                or cast.ty.kind == KVec))
         ECall
             let call = e as *CallExpr
             match call.call_kind
                 CCast: return is_comptime(call.ordered[0])
                 CPackedConstructor
-                    for a in call.ordered
-                        if a != null and not is_comptime(a): return false
+                    for arg in call.ordered
+                        if arg != null and not is_comptime(arg): return false
                     return true
                 CBuiltin
-                    let b = call.builtin
-                    let folds = (b == "min" or b == "max" or b == "abs" or b == "clamp" or b == "float.from_bits" or
-                        b == "likely" or b == "unlikely" or is_wrapping(b) or b == "rotl" or b == "rotr" or
-                        float_arity(b) > 0 and call.ty.kind != KVec)
+                    let builtin = call.builtin
+                    let folds = (builtin == "min" or builtin == "max" or builtin == "abs" or builtin == "clamp"
+                        or builtin == "float.from_bits" or builtin == "likely" or builtin == "unlikely"
+                        or is_wrapping(builtin) or builtin == "rotl" or builtin == "rotr"
+                        or float_arity(builtin) > 0 and call.ty.kind != KVec)
                     if not folds: return false
-                    for a in call.ordered
-                        if not is_comptime(a): return false
+                    for arg in call.ordered
+                        if not is_comptime(arg): return false
                     return true
                 # A call folds if the callee's body is a single expression that folds with the
                 # arguments known. A receiver reached through a pointer is read at run time.
@@ -123,10 +128,10 @@ fn is_comptime(e: *Expr) -> bool
                     if call.fn_sym == null or call.fn_sym.expr_body() == null: return false
                     if call.receiver != null and (call.receiver.ty.kind == KPtr or not is_comptime(call.receiver))
                         return false
-                    for a in call.cargs
-                        if not is_comptime(a): return false
-                    for a in call.ordered
-                        if a == null or not is_comptime(a): return false
+                    for arg in call.cargs
+                        if not is_comptime(arg): return false
+                    for arg in call.ordered
+                        if arg == null or not is_comptime(arg): return false
                     return body_is_comptime(call.fn_sym)
                 else: return false
         else: return false
@@ -141,35 +146,36 @@ fn body_is_comptime(f: *FnSym) -> bool
     if body == null: return false
     if not ck.comptime_bodies.add(f): return false
     var added: [..]*LocalSym
-    for p in f.cparams
-        if ck.comptime_params.add(p)
-            added.push(p)
-    for p in f.params
-        if ck.comptime_params.add(p)
-            added.push(p)
+    for param in f.cparams
+        if ck.comptime_params.add(param)
+            added.push(param)
+    for param in f.params
+        if ck.comptime_params.add(param)
+            added.push(param)
     if f.self != null and ck.comptime_params.add(f.self)
         added.push(f.self)
     if not f.checked
         check_body(f)
-    let r = is_comptime(body)
-    for p in added
-        ck.comptime_params.remove(p)
+    let known = is_comptime(body)
+    for param in added
+        ck.comptime_params.remove(param)
     ck.comptime_bodies.remove(f)
     added.free()
-    return r
+    return known
 
 # Evaluates `e`, which must be known at compile time, such as a match label, and returns its value.
 # Reports an error saying why if it is not known.
 fn eval_required(e: *Expr, scope: *Scope) -> Value
     if e.ty == null
         check_expr(e, scope, null)
-    let v = eval(e, null, 0)
-    if v.ty == null
-        let t = tuned_const_in(e)
-        if t != null
-            fail(e.pos, cat(["'", t.name, "' is @tune, so a tune build sets it while the program runs; this must be known at compile time"]))
+    let folded = eval(e, null, 0)
+    if folded.ty == null
+        let tuned = tuned_const_in(e)
+        if tuned != null
+            fail(e.pos, cat(["'", tuned.name,
+                "' is @tune, so a tune build sets it while the program runs; this must be known at compile time"]))
         fail(e.pos, "this must be known at compile time")
-    return v
+    return folded
 
 # Returns the first `@tune` constant that `e` reads in a tune build, for the error that explains
 # why the expression does not fold.
@@ -177,19 +183,19 @@ fn tuned_const_in(e: *Expr) -> *ConstSym
     if e == null: return null
     match e.kind
         EName
-            let c = const_sym_of(e)
-            return c != null and c.is_tuned ? c : null
+            let constant = const_sym_of(e)
+            return constant != null and constant.is_tuned ? constant : null
         EUnary: return tuned_const_in((e as *UnaryExpr).operand)
         EBinary
             let binary = e as *BinaryExpr
-            let l = tuned_const_in(binary.left)
-            return l != null ? l : tuned_const_in(binary.right)
+            let found = tuned_const_in(binary.left)
+            return found != null ? found : tuned_const_in(binary.right)
         ETernary
-            let t = e as *TernaryExpr
-            let c = tuned_const_in(t.cond)
-            if c != null: return c
-            let a = tuned_const_in(t.then)
-            return a != null ? a : tuned_const_in(t.otherwise)
+            let ternary = e as *TernaryExpr
+            let in_cond = tuned_const_in(ternary.cond)
+            if in_cond != null: return in_cond
+            let in_then = tuned_const_in(ternary.then)
+            return in_then != null ? in_then : tuned_const_in(ternary.otherwise)
         ECast: return tuned_const_in((e as *CastExpr).value)
         else: return null
 
@@ -268,89 +274,90 @@ fn eval(e: *Expr, env: *Env, depth: int) -> Value
             let ident = e as *NameExpr
             match ident.name_kind
                 NConst
-                    let c = ident.target as *ConstSym
-                    resolve_const(c)
-                    if c.is_tuned
+                    let constant = ident.target as *ConstSym
+                    resolve_const(constant)
+                    if constant.is_tuned
                         var unknown: Value
                         return unknown
-                    return c.value
+                    return constant.value
                 NEnumMember
-                    let m = ident.target as *EnumMember
-                    return value(m.value, m.owner as *Ty)
+                    let member_value = ident.target as *EnumMember
+                    return value(member_value.value, member_value.owner as *Ty)
                 NLocal
-                    let l = ident.target as *LocalSym
-                    let v = env_get(env, l)
-                    if v.ty != null: return v
-                    if l.is_const and l.const_init != null
-                        let init = eval(l.const_init, env, depth + 1)
-                        return init.ty == null ? no_value() : convert_value(init, l.ty)
+                    let local = ident.target as *LocalSym
+                    let bound = env_get(env, local)
+                    if bound.ty != null: return bound
+                    if local.is_const and local.const_init != null
+                        let init = eval(local.const_init, env, depth + 1)
+                        return init.ty == null ? no_value() : convert_value(init, local.ty)
                     return no_value()
                 else: return no_value()
 
         EMember
-            let m = e as *MemberExpr
-            match m.member_kind
+            let access = e as *MemberExpr
+            match access.member_kind
                 MEnumMember
-                    let member = m.info as *EnumMember
+                    let member = access.info as *EnumMember
                     return value(member.value, member.owner as *Ty)
                 # An enum's `count`, or an integer type's `min` or `max`.
                 MTypeConst
-                    let t = meta_type(m.target.ty)
+                    let t = meta_type(access.target.ty)
                     if t.kind == KEnum: return value((t as *EnumTy).members.len, ty_i32)
                     let prim = t as *PrimTy
                     let bits = prim.bits()
-                    var v: i64 = 0
-                    if m.name == "min": v = prim.is_signed() ? -1 << (bits - 1) : 0
-                    elif prim.is_signed(): v = ((1 << (bits - 1)) - 1) as i64
-                    elif bits == 64: v = -1
-                    else: v = ((1 << bits) - 1) as i64
-                    return value(v, t)
+                    var limit: i64 = 0
+                    if access.name == "min": limit = prim.is_signed() ? -1 << (bits - 1) : 0
+                    elif prim.is_signed(): limit = ((1 << (bits - 1)) - 1) as i64
+                    elif bits == 64: limit = -1
+                    else: limit = ((1 << bits) - 1) as i64
+                    return value(limit, t)
                 MBuiltin
-                    if m.target.ty.kind == KArray and m.name == "len"
-                        return value((m.target.ty as *ArrayTy).length, ty_i64)
-                    let target = eval(m.target, env, depth + 1)
+                    if access.target.ty.kind == KArray and access.name == "len"
+                        return value((access.target.ty as *ArrayTy).length, ty_i64)
+                    let target = eval(access.target, env, depth + 1)
                     if target.ty == null: return no_value()
-                    let v = target.bits
+                    let raw_bits = target.bits
                     # An f32 or f64 NaN constant is emitted as C's builtin NaN, so the bits of a
                     # NaN are computed in C as well, to agree with it.
-                    if m.name == "bits" and is_prim_float(target.ty)
+                    if access.name == "bits" and is_prim_float(target.ty)
                         if target.float != target.float: return no_value()
-                        if m.ty == ty_u32: return value((target.float as f32).bits as i64, ty_u32)
-                        if m.ty == ty_u16: return value(half_bits(target.ty, round_half(target.ty, target.float)) as i64, ty_u16)
+                        if access.ty == ty_u32: return value((target.float as f32).bits as i64, ty_u32)
+                        if access.ty == ty_u16
+                            return value(half_bits(target.ty, round_half(target.ty, target.float)) as i64, ty_u16)
                         return value(target.float.bits as i64, ty_u64)
-                    let name = m.name
-                    if name == "count": return value(popcount(v as u64), ty_i32)
-                    if name == "first": return value(trailing_zeros(v as u64), m.ty)
-                    if name == "last": return value(63 - leading_zeros(v as u64), m.ty)
-                    if name == "many": return bool_value(v & (v - 1) != 0)
-                    if name == "any": return bool_value(v != 0)
-                    if name == "none": return bool_value(v == 0)
+                    let name = access.name
+                    if name == "count": return value(popcount(raw_bits as u64), ty_i32)
+                    if name == "first": return value(trailing_zeros(raw_bits as u64), access.ty)
+                    if name == "last": return value(63 - leading_zeros(raw_bits as u64), access.ty)
+                    if name == "many": return bool_value(raw_bits & (raw_bits - 1) != 0)
+                    if name == "any": return bool_value(raw_bits != 0)
+                    if name == "none": return bool_value(raw_bits == 0)
                     if name == "swap_bytes"
-                        let size = repr(m.ty).bits()
-                        let u = v as u64
-                        if size == 64: return value(u.swap_bytes as i64, m.ty)
-                        if size == 32: return value((u as u32).swap_bytes as i64, m.ty)
-                        if size == 16: return value((u as u16).swap_bytes as i64, m.ty)
-                        return value(v & 0xFF, m.ty)
+                        let size = repr(access.ty).bits()
+                        let as_unsigned = raw_bits as u64
+                        if size == 64: return value(as_unsigned.swap_bytes as i64, access.ty)
+                        if size == 32: return value((as_unsigned as u32).swap_bytes as i64, access.ty)
+                        if size == 16: return value((as_unsigned as u16).swap_bytes as i64, access.ty)
+                        return value(raw_bits & 0xFF, access.ty)
                     return no_value()
                 MPackedField
-                    let target = eval(m.target, env, depth + 1)
+                    let target = eval(access.target, env, depth + 1)
                     if target.ty == null: return no_value()
-                    let f = m.info as *PackedFieldInfo
-                    let mask: u64 = f.width == 64 ? 0xFFFFFFFFFFFFFFFF : (1 << f.width) - 1
-                    let raw = (target.bits as u64 >> f.offset) & mask
-                    return convert_value(value(raw as i64, ty_u64), f.ty)
-                MMethod: return eval(m.info as *Expr, env, depth + 1)
+                    let field = access.info as *PackedFieldInfo
+                    let mask: u64 = field.width == 64 ? 0xFFFFFFFFFFFFFFFF : (1 << field.width) - 1
+                    let raw = (target.bits as u64 >> field.offset) & mask
+                    return convert_value(value(raw as i64, ty_u64), field.ty)
+                MMethod: return eval(access.info as *Expr, env, depth + 1)
                 else: return no_value()
 
         EUnary
-            let u = e as *UnaryExpr
-            let v = eval(u.operand, env, depth + 1)
-            if v.ty == null: return no_value()
-            if u.op == Not: return bool_value(v.bits == 0)
-            if u.op == Minus and is_prim_float(float_base(v.ty)): return float_value(u.ty, -v.float)
-            if u.op == Minus: return convert_value(value(0 - v.bits, ty_i64), u.ty)
-            return convert_value(value(~v.bits, ty_i64), u.ty)
+            let unary = e as *UnaryExpr
+            let operand = eval(unary.operand, env, depth + 1)
+            if operand.ty == null: return no_value()
+            if unary.op == Not: return bool_value(operand.bits == 0)
+            if unary.op == Minus and is_prim_float(float_base(operand.ty)): return float_value(unary.ty, -operand.float)
+            if unary.op == Minus: return convert_value(value(0 - operand.bits, ty_i64), unary.ty)
+            return convert_value(value(~operand.bits, ty_i64), unary.ty)
 
         EBinary
             let binary = e as *BinaryExpr
@@ -358,28 +365,28 @@ fn eval(e: *Expr, env: *Env, depth: int) -> Value
             # them.
             if binary.tests_value(): return no_value()
             if binary.op == And or binary.op == Or
-                let l = eval(binary.left, env, depth + 1)
-                if l.ty == null: return no_value()
-                if binary.op == And and l.bits == 0: return bool_value(false)
-                if binary.op == Or and l.bits != 0: return bool_value(true)
-                let r2 = eval(binary.right, env, depth + 1)
-                return r2.ty == null ? no_value() : bool_value(r2.bits != 0)
+                let left_value = eval(binary.left, env, depth + 1)
+                if left_value.ty == null: return no_value()
+                if binary.op == And and left_value.bits == 0: return bool_value(false)
+                if binary.op == Or and left_value.bits != 0: return bool_value(true)
+                let right_value = eval(binary.right, env, depth + 1)
+                return right_value.ty == null ? no_value() : bool_value(right_value.bits != 0)
             let left = eval(binary.left, env, depth + 1)
             let right = eval(binary.right, env, depth + 1)
             if left.ty == null or right.ty == null: return no_value()
             return eval_binary(binary, left, right)
 
         ETernary
-            let t = e as *TernaryExpr
-            let c = eval(t.cond, env, depth + 1)
-            if c.ty == null: return no_value()
-            let chosen = eval(c.bits != 0 ? t.then : t.otherwise, env, depth + 1)
-            return chosen.ty == null ? no_value() : convert_value(chosen, t.ty)
+            let ternary = e as *TernaryExpr
+            let condition = eval(ternary.cond, env, depth + 1)
+            if condition.ty == null: return no_value()
+            let chosen = eval(condition.bits != 0 ? ternary.then : ternary.otherwise, env, depth + 1)
+            return chosen.ty == null ? no_value() : convert_value(chosen, ternary.ty)
 
         ECast
             let cast = e as *CastExpr
-            let v = eval(cast.value, env, depth + 1)
-            return v.ty == null ? no_value() : fold_conversion(v, cast.ty, cast.pos)
+            let operand = eval(cast.value, env, depth + 1)
+            return operand.ty == null ? no_value() : fold_conversion(operand, cast.ty, cast.pos)
 
         ECall: return eval_call(e as *CallExpr, env, depth)
         else: return no_value()
@@ -389,8 +396,8 @@ fn eval(e: *Expr, env: *Env, depth: int) -> Value
 fn eval_call(call: *CallExpr, env: *Env, depth: int) -> Value
     match call.call_kind
         CCast
-            let v = eval(call.ordered[0], env, depth + 1)
-            return v.ty == null ? no_value() : fold_conversion(v, call.ty, call.pos)
+            let operand = eval(call.ordered[0], env, depth + 1)
+            return operand.ty == null ? no_value() : fold_conversion(operand, call.ty, call.pos)
 
         CPackedConstructor
             let packed_ty = call.ty as *PackedTy
@@ -398,46 +405,46 @@ fn eval_call(call: *CallExpr, env: *Env, depth: int) -> Value
             for i in 0..packed_ty.fields.len
                 let arg = call.ordered[i]
                 if arg == null: continue
-                let v = eval(arg, env, depth + 1)
-                if v.ty == null: return no_value()
-                let f = packed_ty.fields[i]
-                let mask: u64 = f.width == 64 ? 0xFFFFFFFFFFFFFFFF : (1 << f.width) - 1
-                raw |= (v.bits as u64 & mask) << f.offset
+                let arg_value = eval(arg, env, depth + 1)
+                if arg_value.ty == null: return no_value()
+                let field = packed_ty.fields[i]
+                let mask: u64 = field.width == 64 ? 0xFFFFFFFFFFFFFFFF : (1 << field.width) - 1
+                raw |= (arg_value.bits as u64 & mask) << field.offset
             return value(raw as i64, call.ty)
 
         CBuiltin
             var values: [..]Value
-            for a in call.ordered
-                let v = eval(a, env, depth + 1)
-                if v.ty == null
+            for arg in call.ordered
+                let arg_value = eval(arg, env, depth + 1)
+                if arg_value.ty == null
                     values.free()
                     return no_value()
-                values.push(v)
-            let r = fold_builtin(call, values.ptr[0..values.len])
+                values.push(arg_value)
+            let result = fold_builtin(call, values.ptr[0..values.len])
             values.free()
-            return r
+            return result
 
         CFunction, CMethod
-            let f = call.fn_sym
-            let body = f.expr_body()
+            let callee = call.fn_sym
+            let body = callee.expr_body()
             if body == null: return no_value()
-            ck.folded.add(f)
-            if not f.checked
-                check_body(f)
+            ck.folded.add(callee)
+            if not callee.checked
+                check_body(callee)
             var inner: Env
-            for i in 0..f.cparams.len
-                let v = eval(call.cargs[i], env, depth + 1)
-                if v.ty == null
+            for i in 0..callee.cparams.len
+                let arg_value = eval(call.cargs[i], env, depth + 1)
+                if arg_value.ty == null
                     inner.free_all()
                     return no_value()
-                inner.set(f.cparams[i], convert_value(v, f.cparams[i].ty))
-            for i in 0..f.params.len
-                let v = eval(call.ordered[i], env, depth + 1)
-                if v.ty == null
+                inner.set(callee.cparams[i], convert_value(arg_value, callee.cparams[i].ty))
+            for i in 0..callee.params.len
+                let arg_value = eval(call.ordered[i], env, depth + 1)
+                if arg_value.ty == null
                     inner.free_all()
                     return no_value()
-                inner.set(f.params[i], convert_value(v, f.params[i].ty))
-            if f.self != null
+                inner.set(callee.params[i], convert_value(arg_value, callee.params[i].ty))
+            if callee.self != null
                 if call.receiver == null
                     inner.free_all()
                     return no_value()
@@ -445,10 +452,10 @@ fn eval_call(call: *CallExpr, env: *Env, depth: int) -> Value
                 if self.ty == null
                     inner.free_all()
                     return no_value()
-                inner.set(f.self, self)
+                inner.set(callee.self, self)
             let result = eval(body, &inner, depth + 1)
             inner.free_all()
-            return result.ty == null ? no_value() : convert_value(result, f.ret)
+            return result.ty == null ? no_value() : convert_value(result, callee.ret)
         else: return no_value()
 
 # Folds the built-in `call` on the known argument `values`, and returns its value or no value.
@@ -460,16 +467,16 @@ fn fold_builtin(call: *CallExpr, values: []Value) -> Value
         let x = values[0].bits as u64
         let y = values[1].bits as u64
         let op = name[9..name.len]
-        let r = op == "add" ? x + y : op == "sub" ? x - y : x * y
-        return convert_value(value(r as i64, ty_i64), call.ty)
+        let wrapped = op == "add" ? x + y : op == "sub" ? x - y : x * y
+        return convert_value(value(wrapped as i64, ty_i64), call.ty)
     if name == "rotl" or name == "rotr"
         let width = repr(call.ty).bits() as u64
         let mask: u64 = width == 64 ? 0xFFFFFFFFFFFFFFFF : ((1 as u64) << width) - 1
         let x = values[0].bits as u64 & mask
-        var n = (values[1].bits as u64) % width
-        if name == "rotr": n = (width - n) % width
-        if n == 0: return convert_value(value(x as i64, ty_i64), call.ty)
-        let rotated = (x << n | x >> (width - n)) & mask
+        var shift = (values[1].bits as u64) % width
+        if name == "rotr": shift = (width - shift) % width
+        if shift == 0: return convert_value(value(x as i64, ty_i64), call.ty)
+        let rotated = (x << shift | x >> (width - shift)) & mask
         return convert_value(value(rotated as i64, ty_i64), call.ty)
     if float_arity(name) > 0
         var x: [3]f64
@@ -548,38 +555,38 @@ fn eval_binary(b: *BinaryExpr, l: Value, r: Value) -> Value
             Ge: return bool_value(x >= y)
             else: return no_value()
 
-    let a = l.bits
-    let c = r.bits
+    let left_bits = l.bits
+    let right_bits = r.bits
     let unsigned_compare = is_unsigned64(b.left.ty) or is_unsigned64(b.right.ty)
     match b.op
-        EqEq: return bool_value(a == c)
-        NotEq: return bool_value(a != c)
-        Lt: return bool_value(unsigned_compare ? a as u64 < c as u64 : a < c)
-        Le: return bool_value(unsigned_compare ? a as u64 <= c as u64 : a <= c)
-        Gt: return bool_value(unsigned_compare ? a as u64 > c as u64 : a > c)
-        Ge: return bool_value(unsigned_compare ? a as u64 >= c as u64 : a >= c)
-        In: return bool_value(c >= 0 and a < 64 and (c as u64 >> (a & 63)) & 1 != 0)
+        EqEq: return bool_value(left_bits == right_bits)
+        NotEq: return bool_value(left_bits != right_bits)
+        Lt: return bool_value(unsigned_compare ? left_bits as u64 < right_bits as u64 : left_bits < right_bits)
+        Le: return bool_value(unsigned_compare ? left_bits as u64 <= right_bits as u64 : left_bits <= right_bits)
+        Gt: return bool_value(unsigned_compare ? left_bits as u64 > right_bits as u64 : left_bits > right_bits)
+        Ge: return bool_value(unsigned_compare ? left_bits as u64 >= right_bits as u64 : left_bits >= right_bits)
+        In: return bool_value(right_bits >= 0 and left_bits < 64 and (right_bits as u64 >> (left_bits & 63)) & 1 != 0)
 
     let unsigned_result = not repr(b.ty).is_signed() and b.ty != ty_untyped_int
     var result: i64 = 0
     match b.op
-        Plus: result = (a as u64 + c as u64) as i64
-        Minus: result = (a as u64 - c as u64) as i64
-        Star: result = (a as u64 * c as u64) as i64
+        Plus: result = (left_bits as u64 + right_bits as u64) as i64
+        Minus: result = (left_bits as u64 - right_bits as u64) as i64
+        Star: result = (left_bits as u64 * right_bits as u64) as i64
         Slash
-            if c == 0: fail(b.pos, "division by zero")
-            result = unsigned_result ? (a as u64 / c as u64) as i64 : a / c
+            if right_bits == 0: fail(b.pos, "division by zero")
+            result = unsigned_result ? (left_bits as u64 / right_bits as u64) as i64 : left_bits / right_bits
         Percent
-            if c == 0: fail(b.pos, "division by zero")
-            result = unsigned_result ? (a as u64 % c as u64) as i64 : a % c
-        Amp: result = a & c
-        Pipe: result = a | c
-        Caret: result = a ^ c
-        Shl: result = c >= 64 ? 0 : (a as u64 << (c & 63)) as i64
+            if right_bits == 0: fail(b.pos, "division by zero")
+            result = unsigned_result ? (left_bits as u64 % right_bits as u64) as i64 : left_bits % right_bits
+        Amp: result = left_bits & right_bits
+        Pipe: result = left_bits | right_bits
+        Caret: result = left_bits ^ right_bits
+        Shl: result = right_bits >= 64 ? 0 : (left_bits as u64 << (right_bits & 63)) as i64
         Shr
-            if c >= 64: result = 0
-            elif unsigned_result or is_unsigned64(b.left.ty): result = (a as u64 >> (c & 63)) as i64
-            else: result = a >> (c & 63)
+            if right_bits >= 64: result = 0
+            elif unsigned_result or is_unsigned64(b.left.ty): result = (left_bits as u64 >> (right_bits & 63)) as i64
+            else: result = left_bits >> (right_bits & 63)
         else: return no_value()
     return convert_value(value(result, ty_i64), b.ty)
 
@@ -597,11 +604,11 @@ fn note_extern_size(t: *Ty, at: Pos)
 # behavior. One that does not, or a NaN, is an error at the conversion.
 fn fold_conversion(v: Value, to: *Ty, at: Pos) -> Value
     if is_prim_float(float_base(v.ty)) and is_integer_like(to) and to != ty_untyped_int and to.kind != KEnum
-        let r = repr(to)
-        let d = trunc(v.float)
-        let top = exp2((r.is_signed() ? r.bits() - 1 : r.bits()) as f64)
-        let bottom = r.is_signed() ? 0.0 - top : 0.0
-        if not (d >= bottom and d < top)
+        let int_type = repr(to)
+        let truncated = trunc(v.float)
+        let top = exp2((int_type.is_signed() ? int_type.bits() - 1 : int_type.bits()) as f64)
+        let bottom = int_type.is_signed() ? 0.0 - top : 0.0
+        if not (truncated >= bottom and truncated < top)
             fail(at, cat(["the constant ", shortest_double_text(v.float), " is outside the range of ", ty_name(to),
                 ", which a conversion of it at run time would leave undefined"]))
     return convert_value(v, to)
@@ -614,11 +621,11 @@ fn convert_value(v: Value, to: *Ty) -> Value
     if to == ty_bool: return Value(v.bits != 0 or v.float != 0.0 ? 1 : 0, to, 0.0)
     if to == ty_untyped_int or not is_integer_like(to): return Value(v.bits, to, v.float)
     var bits = is_prim_float(float_base(v.ty)) ? truncate_to_i64(v.float) : v.bits
-    let r = repr(to)
-    let width = r.bits()
+    let int_type = repr(to)
+    let width = int_type.bits()
     if width < 64
         let mask: i64 = (1 << width) - 1
         bits &= mask
-        if r.is_signed() and bits & (1 << (width - 1)) != 0
+        if int_type.is_signed() and bits & (1 << (width - 1)) != 0
             bits |= ~mask
     return value(bits, to)
