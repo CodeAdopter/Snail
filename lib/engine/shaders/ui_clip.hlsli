@@ -1,8 +1,9 @@
-// How much of a screen pixel the clip c and the clips round it let through. The including file
-// declares groups and clips.
+// Clipping for the UI's shaders. The including file declares `groups` and `clips`.
 #ifndef UI_CLIP_HLSLI
 #define UI_CLIP_HLSLI
 
+// Returns how much of the screen pixel at `pixel` the clip `c` and the clips that hold it let
+// through, from 0 to 1. Clip 0 is none.
 float ui_clip_cover(uint c, float2 pixel)
 {
     float cover = 1.0;
@@ -13,7 +14,7 @@ float ui_clip_cover(uint c, float2 pixel)
         float3 s = float3(pixel, 1.0);
         float w = dot(g.iw.xyz, s);
         float2 q = float2(dot(g.ix.xyz, s), dot(g.iy.xyz, s)) / w;
-        // The screen to group map grows area by its determinant over w cubed.
+        // The screen-to-group map grows area by its determinant over w cubed.
         float px = sqrt(abs(g.iy.w) / max(abs(w * w * w), 1e-20));
         float2 half = cl.rect.zw * 0.5;
         float inside = ui_cover(ui_round_box(q - cl.rect.xy - half, half, cl.radii), max(px, 1e-6));
