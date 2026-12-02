@@ -39,7 +39,7 @@ static double sn_hot_clock_ms(void)
     return (double)t.QuadPart * 1000.0 / (double)hz.QuadPart;
 }
 
-// The file's last write time, 0 when it cannot be read.
+// Returns the file's last write time, or 0 if it cannot be read.
 static uint64_t sn_hot_file_time(const char *path)
 {
     WIN32_FILE_ATTRIBUTE_DATA a;
@@ -72,8 +72,8 @@ static void sn_hot_code_writable(void *at, size_t size, int writable)
 
 static void sn_hot_flush_code(void *at, size_t size) { FlushInstructionCache(GetCurrentProcess(), at, size); }
 
-// A name no Snail file defines, such as a C library or SDL function: the first loaded DLL that
-// exports it.
+// Finds a name that no Snail file defines, such as a C library or SDL function, in the first loaded
+// DLL that exports it.
 static void *sn_hot_library_symbol(const char *name)
 {
     HMODULE modules[512];
@@ -221,7 +221,7 @@ static unsigned char *sn_hot_near(size_t size)
     return 0;
 }
 
-// Whether pc is in the program's own image.
+// Returns true if `pc` is in the program's own image.
 static int sn_hot_in_image(uintptr_t pc)
 {
     uintptr_t image, image_end;
