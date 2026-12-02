@@ -93,9 +93,16 @@ Write comments in a concise, professional engineering style.
 The programs in `examples/` are the exception: they teach the language, so their comments are
 written for beginners in plain, friendly language. `examples/README.md` describes that style.
 
+- A function's comment starts with a verb that says what it does: Returns, Reads, Parses,
+  Builds, Draws, Frees, Prints. A function that answers yes or no starts "Returns true if".
+- Name what goes in and what comes out, then the failure case: "Returns none if ...",
+  "Panics if ...".
 - Explain **why**: purpose, constraints, invariants, non-obvious behavior, and the consequence
   of getting it wrong. Do not restate what the code plainly does.
-- Use precise technical terms and short, direct sentences in the present tense.
+- Use precise technical terms and short, direct sentences in the present tense. One fact per
+  sentence: a colon introduces a list or an example, never a chain of clauses.
+- Keep the articles and verbs. Do not compress a sentence into a noun phrase.
+- Put code names in backticks: `path`, `T`, `free(t.ptr)`. Editors show comments as markdown.
 - No narrative, metaphors, rhetorical or playful phrasing, and no history ("ported from",
   "as the old compiler did"). State the rule itself.
 - Do not comment self-explanatory code. Remove comments that only repeat a name.
@@ -106,6 +113,16 @@ written for beginners in plain, friendly language. `examples/README.md` describe
 - Wrap comment text at 100 columns.
 
 Examples:
+
+```snail
+# Bad: a noun phrase with no verb; the reader must work out what happens.
+# The T TOML text holds, or none when it is not TOML of that shape.
+
+# Good: says what it does, what it returns and when it fails.
+# Parses `text` as TOML into a `T`. Returns none if the text is not valid TOML or its keys
+# do not match `T`'s fields.
+fn from_toml[T](text: str) -> T?
+```
 
 ```snail
 # Bad: narrates and restates.
@@ -156,8 +173,10 @@ fn is_pointer(t: *Ty) -> bool
 
 - `snake_case` for functions, variables, fields and methods; `PascalCase` for types, enum
   members and constants.
-- Use descriptive names. Short names are acceptable only for conventional, narrowly scoped
-  values: `t` for a type, `e` for an expression, `i` for an index.
+- Use descriptive names that say what a value holds: `value`, `path`, `count`, not `v`, `p`,
+  `c`. Short names are acceptable only for conventional, narrowly scoped values: `i` and `j` for
+  an index, `x` and `y` for coordinates, and in the compiler `t` for a type and `e` for an
+  expression.
 - Name a function for what it returns or does, not how.
 
 ### Determinism
