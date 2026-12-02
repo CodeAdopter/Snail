@@ -3,17 +3,19 @@ use audio/glide
 use audio/sound
 use audio/web_filter
 
-# How many of its last frames a track listened to keeps before its gain, for a game to read its
-# spectrum.
+# How many of its last frames a track that is listened to keeps before its gain, for a game to read
+# its spectrum.
 const MusicTapFrames = 2048
 
-# A track playing: its stream read at the track's own rate times its speed, between frames by a
+# A track playing. Its stream is read at the track's own rate times its speed: between frames by a
 # cubic through the four around, and exactly the decoded frames at its own rate and speed 1. Its
-# gain, speed and low pass glide as the game asks, it may wait before it starts, and it may fade
-# out once the track reaches a frame. It stops at the end of its track or of a fade out. Apart, it
-# mixes outside the music's volume, mood and duck. On the web's filters, a high pass and then its
-# low pass are Web Audio's biquads, before its gain, and it may pan as Web Audio's StereoPannerNode.
-# Listened to, its last frames before all of that are kept round taps, made on the heap the first time.
+# gain, speed and low pass glide as the game asks. It may wait before it starts, and it may fade
+# out once the track reaches a frame. It stops at the end of its track or of a fade-out.
+#
+# Set apart, it mixes outside the music's volume, mood and duck. On the web's filters, a high pass
+# and then its low pass are Web Audio's biquads, before its gain, and it may pan as Web Audio's
+# StereoPannerNode does. Listened to, it keeps its last frames before all of that in the `taps`
+# ring, made on the heap the first time.
 struct MusicDeck
     active: bool
     serial: u32
@@ -43,6 +45,8 @@ struct MusicDeck
     taps: *f32
     tap_at: int
 
+    # Starts the track `t` from frame `from` after `delay` frames, fading in over `fade_in` seconds,
+    # with the serial `number`. Returns false if its stream does not open.
     fn start(t: *MusicTrack, from: i64, fade_in: f32, delay: i64, number: u32) -> bool
         active = false
         if not stream.open(t, from): return false
@@ -70,10 +74,12 @@ struct MusicDeck
         tap_at = 0
         return true
 
+    # Stops the track and closes its stream.
     fn stop()
         active = false
         stream.close()
 
+    # Stops the track and frees its stream and taps.
     fn free_all()
         stop()
         stream.free_all()
@@ -81,27 +87,30 @@ struct MusicDeck
             free(taps)
             taps = null
 
-    # Falls to silence over seconds as a cosine and stops there, its low pass closing to sweep_to Hz
-    # on the way when one is given.
+    # Falls to silence over `seconds` as a cosine and stops there. If `sweep_to` is given, the low
+    # pass closes to `sweep_to` Hz on the way.
     fn fade_out(seconds: f32, sweep_to: f32 = 0.0)
         gain.go(0.0, seconds, EqualOut)
         stopping = true
         if sweep_to > 0.0: filter(sweep_to, seconds)
 
-    # Moves its low pass to hz over seconds by equal ratios, open again from MusicOpenCutoff.
+    # Moves its low pass to `hz` over `seconds` along `curve`. Once the cutoff is back at
+    # `MusicOpenCutoff`, the low pass is off again.
     fn filter(hz: f32, seconds: f32, curve: FadeCurve = Exponential)
         cutoff.go(hz, seconds, curve)
         filtering = true
         age = 0
 
-    # The track frame the next frame rendered plays, with how far it is toward the one after.
+    # Returns the track frame that the next rendered frame plays, with how far it is toward the one
+    # after.
     fn position() -> f64
         return stream.place(head) as f64 + phase
 
-    # Track frames played for each frame rendered.
+    # Returns the track frames played for each frame rendered.
     fn step() -> f64
         return ratio * speed.value as f64
 
+    # Returns the deck's next sample, left and right.
     fn next() -> Vec2
         if wait > 0
             wait -= 1
@@ -139,7 +148,8 @@ struct MusicDeck
         if stopping and not gain.moving: stop()
         return panning ? panned(s) : s
 
-    # Its high pass and then its low pass, the low pass's cutoff moved as it glides.
+    # Returns `s` through the high pass and then the low pass, moving the low pass's cutoff as it
+    # glides.
     fn web_filtered(s: Vec2) -> Vec2
         if age % SweepEvery == 0: low.set(WebLowpass, cutoff.value as f64, web_q, 0.0)
         age += 1
@@ -148,8 +158,8 @@ struct MusicDeck
         let r = low.right(high.right(s.y as f64))
         return Vec2(l as f32, r as f32)
 
-    # Web Audio's StereoPannerNode on a stereo sound, the far side's share folded into the near one
-    # by equal power.
+    # Returns `s` panned as Web Audio's StereoPannerNode pans a stereo sound: the far side's share
+    # is folded into the near one by equal power.
     fn panned(s: Vec2) -> Vec2
         let p = clamp(pan.next(), -1.0, 1.0)
         if p <= 0.0
@@ -158,7 +168,8 @@ struct MusicDeck
         let x = p * Pi * 0.5
         return Vec2(s.x * cos(x), s.y + s.x * sin(x))
 
-    # Catmull and Rom's cubic through the frames before and after, exact on a frame.
+    # Returns the sound between frame `head` and the next at `phase`, by Catmull and Rom's cubic
+    # through the frames before and after. It is exact on a frame.
     fn between() -> Vec2
         let a = stream.frame(head - 1)
         let b = stream.frame(head)
