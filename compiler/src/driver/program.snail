@@ -12,6 +12,7 @@ use syntax/ast_types
 use syntax/ast_decls
 use syntax/parser
 use driver/options
+use driver/project
 use driver/read_ahead
 use driver/overlays
 use gpu/shaders
@@ -29,7 +30,8 @@ struct Loader
 
 # Loads the file at `path` after the files it uses, so dependencies come first (and their init
 # blocks run first). Fails if it reaches a file that is still loading, which means a cycle of uses.
-fn load_file(loader: *Loader, path: str, root: str, library: str, from: Pos, has_from: bool)
+# `use_path` is what the use line at `from` names, which a missing file's error explains.
+fn load_file(loader: *Loader, path: str, root: str, library: str, from: Pos, has_from: bool, use_path: str = "")
     let existing = loader.loaded.find(path)
     if existing != null
         if *existing == null and has_from
@@ -41,7 +43,8 @@ fn load_file(loader: *Loader, path: str, root: str, library: str, from: Pos, has
         var at = from
         if not has_from
             at = Pos(file_id(path), 1, 1)
-        fail(at, cat(["cannot find '", path, "'"]))
+        let note = unmounted_library_note(use_path, loader.libraries)
+        fail(at, cat(["cannot find '", path, "'", note]))
     loader.loaded.set(path, null)
     let source = take(sizeof(SourceFile)) as *SourceFile
     source.path = path
@@ -74,10 +77,21 @@ fn load_file(loader: *Loader, path: str, root: str, library: str, from: Pos, has
             fail(source.use_positions[i], cat(["'use ", source.uses[i], "' could mean ", target.clash,
                 " or the library '", target.library, "'; rename one of them"]))
         source.used_files.push(target.path)
-        load_file(loader, target.path, target.root, target.library, source.use_positions[i], true)
+        load_file(loader, target.path, target.root, target.library, source.use_positions[i], true, source.uses[i])
 
     loader.loaded.set(path, source)
     loader.files.push(source)
+
+# Returns what to add to the error of a use line naming a missing file, when the library that
+# `use_path` names first came with snailc and the program does not mount it, so the use is read as
+# a file of the program's own: `use game` without libs = ["game"] looks for game.snail beside the
+# file. Returns "" otherwise.
+fn unmounted_library_note(use_path: str, libraries: *Map[str, str]) -> str
+    let slash = index_of(use_path, '/')
+    let name = slash > 0 ? use_path[0..slash] : use_path
+    if name.len == 0 or libraries.find(name) != null or not is_bundled_library(name): return ""
+    return cat(["; '", name, "' is a library that comes with snailc: mount it with libs = [\"", name,
+        "\"] in snail.toml (or --lib ", name, " for a lone file)"])
 
 # Where a use leads: the file it reads, the root that file's own uses resolve under, and the
 # library it is in. `clash` names the local file that the use could also mean, if there is one.

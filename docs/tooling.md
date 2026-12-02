@@ -109,6 +109,15 @@ when there is one, and otherwise the library of that name that came with `snailc
 `bin` folder (`%LOCALAPPDATA%\Programs\Snail\lib\snail` on Windows, `~/.local/lib/snail` on
 Linux); a `snailc` built inside the Snail repository uses the repository's `lib` folder.
 
+A library is only used once it is mounted: without `libs = ["game"]`, `use game` reads `game.snail`
+beside the file like any other use line. When that file does not exist and `game` is a library
+that came with `snailc`, the error says how to mount it, and the language server offers the quick
+fix that adds it to `libs`:
+
+```text
+main.snail:1:5: error: cannot find '...\game.snail'; 'game' is a library that comes with snailc: mount it with libs = ["game"] in snail.toml (or --lib game for a lone file)
+```
+
 A library's `library.toml`, in its root folder, may set `libs`, `include`, `libpath`, `link`, `dxc`
 and `copy`. These apply to every program using the library, so a program only names the library.
 A library may mount other libraries in turn.
@@ -479,7 +488,8 @@ any editor with an LSP client can use it, and the VS Code extension starts it it
 - **Quick fixes** for an unknown name or type that a library declares, from the libraries that
   came with snailc and those `snail.toml` mounts: the `use` line that brings in its file, after
   the file's other `use` lines, and the library added to `libs` in `snail.toml` when it is not
-  there yet (`use math/vec2` for `Vec2`).
+  there yet (`use math/vec2` for `Vec2`). For `use game` in a project that does not mount `game`,
+  the library added to `libs`.
 - **Hover**: the declaration of the name under the cursor, its comment, and for types, fields and
   structs their size, alignment and offset. A field, enum member, global or constant with no
   comment above it shows the comment at the end of its line (`dt: f32  # seconds since the

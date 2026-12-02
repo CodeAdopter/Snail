@@ -5,6 +5,9 @@
 #
 #     unknown type 'Vec2'   ->   use math/vec2        and   libs = ["math"]
 #
+# For a use line of a library that came with snailc but is not mounted (`use game` without libs =
+# ["game"]), whose error says so, it offers to add the library to libs.
+#
 # The libraries looked in are those that came with snailc and those the project's snail.toml names.
 # Each is read once, by parsing its files (tools/names.snail), and kept for the server's run.
 
@@ -61,6 +64,16 @@ fn lsp_index_for(folder: str, mounted: *[..]str) -> *Project
             if dir_exists(root): lsp_index_library(trim_end_seps(root))
     return project
 
+# Returns the library that a missing file's error says came with snailc but is not mounted
+# (program.snail, `unmounted_library_note`), or "" for other errors.
+fn lsp_unmounted_library(message: str) -> str
+    let at = index_of_text(message, "' is a library that comes with snailc")
+    if at <= 0: return ""
+    var start = at - 1
+    while start >= 0 and message[start] != '\''
+        start -= 1
+    return start >= 0 ? message[start + 1..at] : ""
+
 # Returns the name that an unknown-name or unknown-type error is about, or "" for other errors.
 fn lsp_unknown_name(message: str) -> str
     for lead in ["unknown name '", "unknown type '"]
@@ -101,11 +114,18 @@ fn lsp_code_action(id: str, params: str)
             var message: Text
             lsp_json_decode(lsp_json_member(diagnostic, "message"), &message)
             let name = keep(lsp_unknown_name(message.view()))
+            let library = keep(lsp_unmounted_library(message.view()))
             message.free_all()
-            if name.len == 0: continue
+            if name.len == 0 and library.len == 0: continue
             if not indexed
                 project = lsp_index_for(directory_name(doc.path.view()), &mounted)
                 indexed = true
+            if library.len > 0
+                if project == null or lsp_listed(&mounted, library): continue
+                if not first: lsp_out.ch(',')
+                first = false
+                lsp_add_libs_action(diagnostic, project, library)
+                continue
             var offered: Set[str]
             for index in 0..lsp_declared.len
                 let decl = &lsp_declared[index]
@@ -136,13 +156,28 @@ fn lsp_add_fix_action(doc: *LspDoc, fix: str, diagnostic: str)
     lsp_out.add(lsp_json_member(fix, "newText"))
     lsp_out.add("}]}}}}}")
 
+# Returns true if `mounted` names `library`.
+fn lsp_listed(mounted: *[..]str, library: str) -> bool
+    for library_name in mounted
+        if equals_ignore_case(library_name, library): return true
+    return false
+
+# Writes a code action that adds `library` to the libs of `project`'s snail.toml.
+fn lsp_add_libs_action(diagnostic: str, project: *Project, library: str)
+    lsp_out.add("{{\"title\":")
+    lsp_json_text(&lsp_out, cat3("Add ", library, " to libs in snail.toml"))
+    lsp_out.add(",\"kind\":\"quickfix\",\"isPreferred\":true,\"diagnostics\":[")
+    lsp_out.add(diagnostic)
+    lsp_out.add("],\"edit\":{{\"changes\":{{")
+    lsp_json_text(&lsp_out, lsp_path_uri(project.path))
+    lsp_out.add(":[")
+    lsp_add_library_edit(project, library)
+    lsp_out.add("]}}}}}")
+
 # Writes a code action that adds `use decl.use_path` to the document, and the library of `decl` to
 # the project's libs if it is not there.
 fn lsp_add_use_action(doc: *LspDoc, decl: *LspDeclared, diagnostic: str, project: *Project, mounted: *[..]str)
-    var listed = false
-    for library_name in mounted
-        if equals_ignore_case(library_name, decl.library): listed = true
-    let add_library = project != null and not listed
+    let add_library = project != null and not lsp_listed(mounted, decl.library)
     lsp_out.add("{{\"title\":")
     let title = add_library ? cat(["use ", decl.use_path, ", and add ", decl.library, " to libs in snail.toml"]) : cat2("use ", decl.use_path)
     lsp_json_text(&lsp_out, title)
