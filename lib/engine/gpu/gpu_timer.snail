@@ -1,9 +1,11 @@
+# GPU timing on Direct3D 12: timestamps written between the named parts of each frame, and read
+# back a few frames later.
 use gpu/d3d12
 use gpu/sdl_d3d12
 
-const MaxGpuLaps = 96
-const GpuTimerRing = 4
-const GpuFreshFrames = 8
+const MaxGpuLaps = 96           # the most named parts one frame is split into
+const GpuTimerRing = 4          # how many frames' timestamps can be on their way back at once
+const GpuFreshFrames = 8        # the most frames whose times wait for `take_fresh`
 
 # One frame's timestamps on their way back from the GPU, and the tag it was begun with.
 struct GpuStamps
@@ -12,12 +14,14 @@ struct GpuStamps
     count: int
     tag: int
 
-# What the GPU spends on each named part of a frame. Timestamps are written into SDL's own D3D12
-# command list between the parts and read back a few frames later, once the frame's fence says
-# the GPU is done. A lap is the time since the lap before it. Each frame read back also waits in
-# fresh, its whole time and the tag it was begun with, for a game that steers by the GPU's time to
-# take with take_fresh. A quiet timer prints no report. Each lap also counts the CPU's time since the
-# lap before it in cpu_ms, the time spent encoding that part, summed over cpu_frames frames.
+# Measures what the GPU spends on each named part of a frame. Timestamps are written into SDL's own
+# D3D12 command list between the parts, and read back a few frames later once the frame's fence
+# says the GPU is done. A lap is the time since the lap before it.
+#
+# Each frame read back also waits in `fresh_ms` and `fresh_tag`, with its whole time and the tag it
+# was begun with, for a game that steers by the GPU's time to take with `take_fresh`. A `quiet`
+# timer prints no report. Each lap also adds the CPU's time since the lap before it to `cpu_ms`:
+# the time spent encoding that part, summed over `cpu_frames` frames.
 struct GpuTimer
     device: *SDL_GPUDevice
     d3d: *void
@@ -47,12 +51,15 @@ struct GpuTimer
     cpu_frames: int
     cpu_from: i64
 
+    # Starts on `gpu_device`. Unless it is SDL's D3D12 device of the version whose layout this
+    # knows, the timer says so and times nothing.
     fn open(gpu_device: *SDL_GPUDevice)
         device = gpu_device
         if not sdl_d3d12_known(device)
             print("gpu times need SDL {SdlD3d12Version} on direct3d12")
             broken = true
 
+    # Frees the fences, the query heap and the readback buffer.
     fn close()
         for i in 0..GpuTimerRing
             if ring[i].fence: SDL_ReleaseGPUFence(device, ring[i].fence)
@@ -66,7 +73,8 @@ struct GpuTimer
         heap = null
         d3d = null
 
-    # The query heap and the buffer read back, made on the device of the first list timed.
+    # Makes the query heap and the readback buffer on the device of `found`, the first command list
+    # timed. Returns false if that device cannot be timed.
     fn make(found: *void) -> bool
         var checked = com_query(found, d3d12_command_list_id())
         if not checked: return false
@@ -82,7 +90,8 @@ struct GpuTimer
         mapped = d3d12_map(readback) as *u64
         return mapped != null
 
-    # Starts timing a frame's commands, after reading back every frame the GPU has finished.
+    # Starts timing the frame's commands in `cmd`, after reading back every frame the GPU has
+    # finished.
     fn begin(cmd: *SDL_GPUCommandBuffer)
         collect()
         cpu_from = now_ns()
@@ -102,7 +111,8 @@ struct GpuTimer
         writing = stamps
         lap(null)
 
-    # Marks the end of the part of the frame named, which began at the last lap.
+    # Marks the end of the part of the frame called `name`, which began at the last lap. A null
+    # `name` marks the frame's start.
     fn lap(name: cstr)
         if name
             let now = now_ns()
@@ -114,7 +124,8 @@ struct GpuTimer
         writing.names[writing.count] = name
         writing.count += 1
 
-    # Submits the frame's commands, with its timestamps copied out and a fence to say when.
+    # Submits the frame's commands in `cmd`, with its timestamps copied out and a fence that tells
+    # when they are ready.
     fn submit(cmd: *SDL_GPUCommandBuffer)
         if not writing
             SDL_SubmitGPUCommandBuffer(cmd)
@@ -126,6 +137,7 @@ struct GpuTimer
         writing = null
         next = (next + 1) % GpuTimerRing
 
+    # Reads back every frame whose fence says the GPU is done with it.
     fn collect()
         for i in 0..GpuTimerRing
             let stamps = &ring[i]
@@ -134,6 +146,8 @@ struct GpuTimer
             stamps.fence = null
             read(i)
 
+    # Adds the laps of the frame in ring slot `slot` to the totals and the smoothed averages, and
+    # keeps the frame's whole time for `take_fresh`.
     fn read(slot: int)
         let stamps = &ring[slot]
         let at = mapped + slot * MaxGpuLaps
@@ -154,7 +168,8 @@ struct GpuTimer
             fresh_tag[fresh_n] = stamps.tag
             fresh_n += 1
 
-    # The frames read back since the last take, in the order read, each's milliseconds and tag.
+    # Copies the frames read back since the last take into `ms` and `tags`, in the order read: each
+    # frame's milliseconds and tag. Returns how many there were.
     fn take_fresh(ms: *[GpuFreshFrames]f64, tags: *[GpuFreshFrames]int) -> int
         let n = fresh_n
         for i in 0..n
@@ -163,6 +178,8 @@ struct GpuTimer
         fresh_n = 0
         return n
 
+    # Returns the index of the lap called `name`, adding it if it is new, or -1 if there is no room
+    # for it.
     fn lap_index(name: cstr) -> int
         for i in 0..lap_count
             if str(names[i]) == str(name): return i
@@ -181,7 +198,8 @@ struct GpuTimer
         frames = 0
         cpu_frames = 0
 
-    # The average milliseconds of every lap over the frames read, in the order they first came.
+    # Prints the average milliseconds of every lap over the frames read, in the order the laps
+    # first came. A quiet timer prints nothing.
     fn report()
         if frames == 0 or quiet: return
         let n = frames as f64
