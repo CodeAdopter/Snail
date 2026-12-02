@@ -1,5 +1,5 @@
 // What every UI shape shader shares: the resources, the vertex shader, gradients, and the shape
-// itself worked out as a UiPixel, which a material then shades. Colours are premultiplied, sRGB
+// itself worked out as a `UiPixel`, which a material then shades. Colors are premultiplied sRGB,
 // as written.
 #ifndef UI_SHAPE_CORE_HLSLI
 #define UI_SHAPE_CORE_HLSLI
@@ -50,12 +50,16 @@ struct ShapeOut
 
 static const float2 UiCorners[6] = { float2(0, 0), float2(1, 0), float2(1, 1), float2(0, 0), float2(1, 1), float2(0, 1) };
 
+// Returns the screen position of group `g`'s point `p` before the divide, with `w` as its third
+// value.
 float3 ui_to_screen(UiGroup g, float2 p)
 {
     float3 s = float3(p, 1.0);
     return float3(dot(g.x.xyz, s), dot(g.y.xyz, s), dot(g.w.xyz, s));
 }
 
+// Places a corner of a shape's quad, which reaches two pixels past the shape so its soft edge fits.
+// The six vertices come from `UiCorners`, and the shape is the batch's first one plus `instance`.
 ShapeOut shape_vs(uint vertex : SV_VertexID, uint instance : SV_InstanceID)
 {
     ShapeOut o;
@@ -79,6 +83,10 @@ ShapeOut shape_vs(uint vertex : SV_VertexID, uint instance : SV_InstanceID)
     return o;
 }
 
+// Returns the premultiplied paint of shape `s` at its point `p`: a solid color, or a linear,
+// radial or conic gradient, tiled or repeated if its flags say so. A gradient reads its ramp's row
+// if it has one, or else blends its two colors. It is dithered at `pixel`: by Chrome's ordered
+// table if `lights.paint.x` is set, or else by gradient noise.
 float4 ui_paint(UiShape s, float2 p, float2 pixel)
 {
     uint kind = (s.kind >> 8) & 255u;
@@ -122,7 +130,7 @@ float4 ui_paint(UiShape s, float2 p, float2 pixel)
 }
 
 // One pixel of a shape before its material: where it is, how far it is inside the shape's edge,
-// how big a pixel is there, and the colour the shape gives it.
+// how big a pixel is there, and the color the shape gives it.
 struct UiPixel
 {
     UiShape s;
@@ -135,6 +143,8 @@ struct UiPixel
     float4 values;
 };
 
+// Works out the pixel of a shape before its material: its place, its distance from the edge, the
+// size of a pixel there, and the color that the shape's kind gives it.
 UiPixel ui_shape(ShapeOut i)
 {
     UiPixel q;
@@ -252,9 +262,9 @@ UiPixel ui_shape(ShapeOut i)
             float2 o = float2(p.x - (s.radii.z - p.y) * s.radii.y, p.y);
             float2 t0 = (o - s.rect.xy) / max(s.rect.zw, 1e-6);
             float2 t = saturate(t0);
-            // Effects drawn as CSS draws text shadows read the field no nearer its cell's edge than
-            // half a texel, so it never blends in the page beyond, and past the cell the distance runs
-            // on outward rather than repeating its edge.
+            // Effects drawn as CSS draws text shadows read the field no nearer its cell's edge
+            // than half a texel, so it never blends in the page beyond. Past the cell, the distance
+            // runs on outward rather than repeating its edge.
             bool css = (s.kind & UiFlagCssEffects) != 0u;
             float outside = 0.0;
             if (css)
@@ -268,9 +278,10 @@ UiPixel ui_shape(ShapeOut i)
             float4 m = glyph_page.SampleLevel(glyph_sampler, lerp(s.geo.xy, s.geo.zw, t), 0);
             float range = s.radii.x;
             float blur = s.look.y;
-            // A wide blur reads the plain distance, smooth far from the glyph where the median is not.
+            // A wide blur reads the plain distance, which is smooth far from the glyph where the
+            // median is not.
             float sd = (blur > range * 0.15 ? m.a : max(min(m.r, m.g), min(max(m.r, m.g), m.b))) * range - range * 0.5 - outside;
-            // Bleed roughens the edge outward in soft lobes with fine fibres, and hardly eats in.
+            // Bleed roughens the edge outward in soft lobes with fine fibers, and hardly eats in.
             if (s.radii.w > 0.0)
             {
                 float2 n = o / max(range * 0.5, 1e-4) + s.seed * 7.31;
@@ -283,8 +294,8 @@ UiPixel ui_shape(ShapeOut i)
             color = c * fill;
             if (s.look.x > 0.0)
             {
-                // Rung by the true distance, an outline is round at the glyph's corners as CSS's is,
-                // where the sharp field's corners push spikes out through a wide ring.
+                // Drawn by the true distance, an outline is round at the glyph's corners, as
+                // CSS's is. The sharp field's corners would push spikes out through a wide ring.
                 float edge = css ? m.a * range - range * 0.5 - outside + s.look.z : sd;
                 float ring = saturate((edge + s.look.x) / soft + 0.5);
                 color += ui_premultiply(ui_unpack(s.stroke)) * max(ring - fill, 0.0);
@@ -296,8 +307,9 @@ UiPixel ui_shape(ShapeOut i)
     return q;
 }
 
-// How much of a pixel of a group shows past the scene: all of it, or the group's share where the
-// scene's depth is nearer than the group's own. Depth is reversed, nearer is more.
+// Returns how much of a group's pixel shows past the scene: all of it, or the group's share
+// (`g.z.w`) where the scene's depth is nearer than the group's own. Depth is reversed, so nearer
+// is more.
 float ui_depth_cover(UiGroup g, float2 p, float2 pixel)
 {
     if (g.w.w < 0.5 || lights.scene.x < 0.5)
@@ -308,9 +320,10 @@ float ui_depth_cover(UiGroup g, float2 p, float2 pixel)
     return scene > mine * 1.0005 ? g.z.w : 1.0;
 }
 
-// The finished pixel, cut by its clips and the scene in front, filtered and faded by its group. The
-// backdrop is read under a test that never passes, so every UI shader keeps it and binds its
-// resources in the same slots, as SDL numbers them by how many a shader keeps.
+// Returns the finished pixel: `color` cut by its clips and the scene in front of it, then filtered
+// and faded by its group. The backdrop is read under a test that never passes, so every UI shader
+// keeps it and binds its resources in the same slots, as SDL numbers them by how many a shader
+// keeps.
 float4 ui_finish(UiPixel q, float4 color)
 {
     if (lights.clock.w < -1.0)
