@@ -33,7 +33,7 @@ typedef signed char sn_vi8x64 __attribute__((vector_size(64)));
 // instructions on CPUs without AVX-512. A width with no suitable instruction is computed as two
 // halves of the next narrower width.
 
-// Scalar form, for targets without SSSE3.
+// Computes `dot4` one lane at a time, for targets without SSSE3.
 static inline __attribute__((unused)) void sn_dot4_lanes(int *acc, const unsigned char *a, const signed char *b,
     int lanes)
 {
@@ -132,7 +132,7 @@ typedef short sn_vi16x16 __attribute__((vector_size(32)));
 typedef short sn_vi16x32 __attribute__((vector_size(64)));
 typedef short sn_vi16x64 __attribute__((vector_size(128)));
 
-// Lane i of the result is v[2i] + v[2i + 1].
+// Returns the sums of adjacent pairs: lane i of the result is v[2i] + v[2i + 1].
 SN_INLINE __attribute__((unused)) sn_vi32x4 sn_pairs_8(sn_vi16x8 v)
 {
 #if defined(__SSE2__)
