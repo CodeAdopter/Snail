@@ -33,7 +33,7 @@ alter the generated code.
 | `shaders/`, `shader_lib/`, `shader_space/`, `shared/` | `shader()` with DXC, includes from libraries, register-space errors. |
 | `hlsl_headers/` | HLSL headers written from `@hlsl`, shared by several Snail files. |
 | `names/`, `uses/`, `size/`, `notes/` | The `names`, `uses` and `size` reports, the recursion notes, and the warnings for functions nothing calls. |
-| `editor/` | `snailc analyze` with unsaved text, a `snailc lsp` session (diagnostics, hints, hover, the outline and inlay hints), and the errors of several function bodies reported together. |
+| `editor/` | `snailc analyze` with unsaved text, `snailc lsp` sessions (diagnostics, hints, hover, the outline, inlay hints, completion on lines still being typed, and analyses again when `snail.toml` changes), the errors of several function bodies reported together, and, when `node` is on `PATH`, the VS Code extension's re-indentation of pasted code (`editor/vscode/test/reindent.test.js`). |
 | `cuda/` | `lib/cuda` with C kernels (`kernels.c`) that the runner compiles to PTX with clang. |
 | `gpu/`, `gpu_math/`, `gpu_mma/` | `@kernel` functions written in Snail, the GPU's math against the CPU's C library, and `warp_mma` on the tensor cores, with `shared_copy_async` and `warp_load_matrix` bringing its operands through shared memory. |
 | `gpu_builtins/` | The integer, hint and ordered-atomic built-ins in GPU code, against the CPU's results. |

@@ -12,6 +12,9 @@
 // snail.toml or library.toml that is saved or changed on disk is reported to it, so it analyzes
 // the open files again with the new settings.
 //
+// Paste: Snail code pasted into a .snail file is re-indented to where it lands (reindent.js), on
+// VS Code versions with the paste edit API. snail.formatOnPaste turns it off.
+//
 // Check on save, used when the language server is turned off or cannot start: saving or opening a
 // .snail file or snail.toml runs `snailc check` for its project and shows its errors and notes in
 // the Problems panel, each underlining the name it names.
@@ -25,6 +28,7 @@ const vscode = require('vscode');
 const fs = require('fs');
 const path = require('path');
 const childProcess = require('child_process');
+const { reindentPaste } = require('./reindent');
 
 const Exclude = '**/{node_modules,build,.git}/**';
 
@@ -67,6 +71,7 @@ function activate(context) {
         }
     }
     for (const d of vscode.workspace.textDocuments) scheduleCheck(d, true);
+    registerPaste(context);
     // The button shows in every tab of a Snail workspace (snail.hasProject), and on .snail files
     // anywhere.
     const watcher = vscode.workspace.createFileSystemWatcher('**/snail.toml', false, true, false);
@@ -660,6 +665,70 @@ async function hintsOf(d, range) {
         hint.paddingLeft = true;
         return hint;
     });
+}
+
+// ---- Re-indenting pasted code -------------------------------------------------------------------
+
+// The clipboard entry a copy from a .snail file adds: the white space before the copied text on its
+// first line, when only white space is there, and whether the copy was of a whole line (an empty
+// selection).
+const CopiedIndent = 'application/vnd.snail.copy-indentation';
+
+// Registers the paste edit provider that re-indents multi-line pastes into .snail files. VS Code
+// versions without the paste edit API paste as they always have.
+function registerPaste(context) {
+    const supported = typeof vscode.languages.registerDocumentPasteEditProvider === 'function'
+        && vscode.DocumentDropOrPasteEditKind !== undefined;
+    if (!supported) return;
+    const kind = vscode.DocumentDropOrPasteEditKind.Text.append('snail', 'reindent');
+    context.subscriptions.push(vscode.languages.registerDocumentPasteEditProvider(SnailFiles, {
+        prepareDocumentPaste(document, ranges, dataTransfer) {
+            if (ranges.length !== 1) return;
+            const start = ranges[0].start;
+            const before = document.lineAt(start.line).text.slice(0, start.character);
+            const copied = { indent: /^[ \t]*$/.test(before) ? before : null, wholeLine: ranges[0].isEmpty };
+            dataTransfer.set(CopiedIndent, new vscode.DataTransferItem(JSON.stringify(copied)));
+        },
+        provideDocumentPasteEdits: (document, ranges, dataTransfer) => pasteEdits(document, ranges, dataTransfer, kind),
+    }, { providedPasteEditKinds: [kind], copyMimeTypes: [CopiedIndent], pasteMimeTypes: ['text/plain'] }));
+}
+
+// Returns the paste edit that inserts the clipboard's text re-indented at the one cursor, or
+// undefined to paste it as it is: with several cursors, for one line, for a whole line copied
+// without a selection (which VS Code pastes above the cursor's line), or with snail.formatOnPaste
+// off.
+async function pasteEdits(document, ranges, dataTransfer, kind) {
+    if (ranges.length !== 1 || !vscode.workspace.getConfiguration('snail', document.uri).get('formatOnPaste', true)) {
+        return undefined;
+    }
+    const text = await dataTransfer.get('text/plain')?.asString();
+    if (!text || !/[\r\n]/.test(text)) return undefined;
+    let copied = null;
+    try {
+        copied = JSON.parse(await dataTransfer.get(CopiedIndent)?.asString() ?? 'null');
+    } catch {
+        copied = null;
+    }
+    if (copied?.wholeLine) return undefined;
+    const range = ranges[0];
+    let above;
+    for (let line = range.start.line - 1; line >= 0 && above === undefined; line--) {
+        const code = document.lineAt(line).text;
+        if (code.trim().length > 0 && !code.trim().startsWith('#')) above = code;
+    }
+    const editor = vscode.window.visibleTextEditors.find((e) => e.document === document);
+    const spaces = editor?.options.insertSpaces && typeof editor.options.tabSize === 'number';
+    const tabSize = spaces ? editor.options.tabSize : 4;
+    const insert = reindentPaste(text, {
+        prefix: document.lineAt(range.start.line).text.slice(0, range.start.character),
+        suffix: document.lineAt(range.end.line).text.slice(range.end.character),
+        above,
+        copiedIndent: typeof copied?.indent === 'string' ? copied.indent : undefined,
+        unit: ' '.repeat(tabSize),
+        eol: document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n',
+    });
+    if (insert === undefined) return undefined;
+    return [new vscode.DocumentPasteEdit(insert, 'Paste with Snail indentation', kind)];
 }
 
 function deactivate() {

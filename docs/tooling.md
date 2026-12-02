@@ -451,6 +451,16 @@ itself, the folder holding it, or the folder a release was unpacked into. When n
 found, the warning offers **Snail: Locate snailc...**, which takes any of those from a file dialog,
 checks that it runs and saves it as the setting.
 
+Code of several lines pasted into a `.snail` file is re-indented to where it lands, since Snail
+reads blocks from indentation: tabs become four spaces (Snail allows no tabs in indentation), the
+indentation the lines share is removed, and the first line goes at the cursor's depth with the
+others nested under it as they were. The cursor's depth is its column when only white space is
+before it, and the depth of the code around it otherwise. A copy from a `.snail` file remembers
+how deep its first line was; a first line copied from the middle of its line is placed by the lines
+after it. A whole line copied without a selection is pasted above the cursor's line as VS Code
+does, and VS Code's paste widget offers the plain text instead. `snail.formatOnPaste` turns it off.
+It needs a VS Code with the paste edit API; an older one pastes as it always has.
+
 ### Language server
 
 `snailc lsp` is a language server: it speaks the Language Server Protocol on stdin and stdout, so
