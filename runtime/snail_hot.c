@@ -136,7 +136,7 @@ static void sn_hot_add_copy(const char *name, unsigned char *at)
     sn_hot_copies[sn_hot_copy_count++] = (sn_hot_copy){ name, at };
 }
 
-// Every copy of every function, newest first, for the function values a restore moves
+// Returns every copy of every function, newest first, for the function values a restore moves
 // (runtime/snail_hot_save.c). The caller frees the list.
 static sn_hot_function *sn_hot_functions_newest(int *count)
 {
@@ -147,7 +147,7 @@ static sn_hot_function *sn_hot_functions_newest(int *count)
     return list;
 }
 
-// The name the program or a patch gives the function at, or 0.
+// Returns the name that the program or a patch gives the function at `at`, or 0.
 static const char *sn_hot_name_at(uintptr_t at)
 {
     for (size_t i = 0; i < sn_hot_copy_count; i++)
@@ -157,8 +157,8 @@ static const char *sn_hot_name_at(uintptr_t at)
     return 0;
 }
 
-// Whether the function at from starts as a hot build's functions do: 14 nops and a 2-byte nop, or
-// those already sent elsewhere (2 when so).
+// Returns nonzero if the function at `from` starts as a hot build's functions do: 14 nops and a
+// 2-byte nop, or those already sent elsewhere, which gives 2.
 static int sn_hot_patchable(const unsigned char *from)
 {
     const unsigned char *pad = from - 14;
@@ -322,9 +322,9 @@ typedef struct
 // anything the program uses changes (runtime/snail_hot_coff.c, runtime/snail_hot_elf.c).
 static int sn_hot_place_object(const char *path, sn_hot_object *o, char *error, size_t error_size);
 
-// The address of a global a patch defines when the program or an earlier patch has it already:
-// that one, whose starting value is the patch's own from now on, which a reset goes back to.
-// 0 when it is new.
+// Returns the address of a global that a patch defines if the program or an earlier patch has it
+// already. From now on, that global's starting value is the patch's own, which a reset goes back
+// to. Returns 0 if the global is new.
 static void *sn_hot_existing_global(sn_hot_object *o, const char *name, const unsigned char *own)
 {
     void *at = sn_hot_find(name, strlen(name));
@@ -675,7 +675,7 @@ static void sn_hot_add_message(int number, const char *text)
     snprintf(m->text, sizeof m->text, "%s", text);
 }
 
-// The oldest message not taken yet, or "". Its text lasts until the next call.
+// Returns the oldest message not taken yet, or "". Its text lasts until the next call.
 sn_hot_text sn_hot_message(void)
 {
     if (sn_hot_message_count == 0) return (sn_hot_text){ 0, 0 };
@@ -765,9 +765,9 @@ static uint64_t sn_hot_main_thread;
 static char sn_hot_crash_text[600];
 static int sn_hot_stack_overflow;   // the crash was one, which Windows needs told
 
-// The name of the function pc is in: the name the program or a patch defines nearest below it,
-// among the program's names and every copy of a function a patch brought, without snl_ and its
-// version; "" when none is near.
+// Writes the name of the function that `pc` is in: the name the program or a patch defines nearest
+// below it, among the program's names and every copy of a function a patch brought, without snl_
+// and its version. Writes "" if none is near.
 static void sn_hot_place_name(uintptr_t pc, char *out, size_t size)
 {
     const char *best = 0;
@@ -796,8 +796,8 @@ static void sn_hot_place_name(uintptr_t pc, char *out, size_t size)
     if (v) *v = 0;
 }
 
-// Whether a crash at pc on this thread goes back to the C main: on the main thread, while main
-// runs, in the program's own code or a patch's, and not while the runtime loads a patch.
+// Returns true if a crash at `pc` on this thread goes back to the C main: on the main thread, while
+// main runs, in the program's own code or a patch's, and not while the runtime loads a patch.
 static int sn_hot_takes_crash(uintptr_t pc)
 {
     return sn_hot_state == 1 && sn_hot_guarded && !sn_hot_busy && sn_hot_thread() == sn_hot_main_thread &&
@@ -833,7 +833,7 @@ static void sn_hot_back_to_main(CONTEXT *c)
     memcpy(&c->Xmm6, &j->Xmm6, 10 * sizeof(SETJMP_FLOAT128));
 }
 
-// A crash on the main thread in the program's own code, while main runs, goes back to the C main.
+// Sends a crash on the main thread in the program's own code, while main runs, back to the C main.
 static LONG CALLBACK sn_hot_exception(EXCEPTION_POINTERS *e)
 {
     const char *what = 0;
@@ -861,8 +861,8 @@ static LONG CALLBACK sn_hot_exception(EXCEPTION_POINTERS *e)
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
-// A panic on the main thread while main runs goes back to the C main; elsewhere it ends the
-// program.
+// Sends a panic on the main thread while main runs back to the C main. Elsewhere, the panic ends
+// the program.
 void sn_hot_panicked(void)
 {
     if (sn_hot_state != 1 || !sn_hot_guarded || sn_hot_busy || sn_hot_thread() != sn_hot_main_thread) return;
@@ -904,10 +904,10 @@ static void sn_hot_after_crash(void)
     if (sn_hot_stack_overflow) _resetstkoflw();
 }
 
-// The watchdog: when new code keeps the main thread from every hot point for three seconds, as a
-// loop that never ends does, and the thread is in the program's own code, it is pointed back at the
-// C main as a crash would be, and the program pauses. Only the first few seconds after a patch are
-// watched, so a long job the program does later is left alone.
+// Runs the watchdog. When new code keeps the main thread from every hot point for three seconds, as
+// a loop that never ends does, and the thread is in the program's own code, it is pointed back at
+// the C main as a crash would be, and the program pauses. Only the first few seconds after a patch
+// are watched, so a long job the program does later is left alone.
 static DWORD WINAPI sn_hot_watchdog(void *unused)
 {
     (void)unused;
