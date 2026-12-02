@@ -31,16 +31,16 @@ use base/mem
 # How deep a value may nest, in lists and structs that hold lists, before a read gives up.
 const PackMaxDepth = 256
 
-# Encodes `x`, with `version` first, into a new list that the caller frees.
-fn to_pack[T](x: T, version: int) -> [..]u8
+# Encodes `value`, with `version` first, into a new list that the caller frees.
+fn to_pack[T](value: T, version: int) -> [..]u8
     var out: [..]u8
-    write_pack(&out, x, version)
+    write_pack(&out, value, version)
     return out
 
-# Appends `version`, then `x` encoded, to `out`.
-fn write_pack[T](out: *[..]u8, x: T, version: int)
+# Appends `version`, then `value` encoded, to `out`.
+fn write_pack[T](out: *[..]u8, value: T, version: int)
     pack_count(out, version as u64)
-    pack_value(out, x)
+    pack_value(out, value)
 
 # Decodes the `T` that `to_pack` wrote into `data`, at a version up to `version`. Returns none for
 # data of a later version, data that is cut short or has bytes left over, or anything else that is
@@ -49,74 +49,74 @@ fn from_pack[T](data: str, version: int) -> T?
     var r = PackReader(data: data)
     return r.read[T](version)
 
-# Frees the lists a read made in the value at `p`, in its fields and items at any depth.
-fn free_pack[T](p: *T)
+# Frees the lists a read made in the value at `value`, in its fields and items at any depth.
+fn free_pack[T](value: *T)
     if T is list
-        free_pack_items(p)
+        free_pack_items(value)
     elif T is array
-        free_pack_slots(*p)
+        free_pack_slots(*value)
     elif T is optional
-        free_pack_some(p)
+        free_pack_some(value)
     elif T is struct
-        for f in fields(T)
-            if not f.has("skip"): free_pack(&p.(f))
+        for field in fields(T)
+            if not field.has("skip"): free_pack(&value.(field))
 
-private fn free_pack_items[U](p: *[..]U)
-    for i in 0..p.len
-        free_pack(&p[i])
-    p.free()
+private fn free_pack_items[U](list: *[..]U)
+    for i in 0..list.len
+        free_pack(&list[i])
+    list.free()
 
 private fn free_pack_slots[U](items: []U)
     for i in 0..items.len
         free_pack(&items[i])
 
-private fn free_pack_some[U](p: *(U?))
-    free_pack(p as *U)
+private fn free_pack_some[U](optional: *(U?))
+    free_pack(optional as *U)
 
-# Appends `x` encoded to `out`, without a version.
-fn pack_value[T](out: *[..]u8, x: T)
+# Appends `value` encoded to `out`, without a version.
+fn pack_value[T](out: *[..]u8, value: T)
     if T is bool
-        out.push(x ? 1 : 0)
+        out.push(value ? 1 : 0)
     elif T is integer or T is float
-        var v = x
+        var bits = value
         let at = out.len
         out.resize(at + sizeof(T))
-        copy(&out[at], &v as *u8, sizeof(T))
+        copy(&out[at], &bits as *u8, sizeof(T))
     elif T is enum
-        pack_count(out, x as u64)
+        pack_count(out, value as u64)
     elif T is str
-        pack_count(out, x.len as u64)
-        *out += x
+        pack_count(out, value.len as u64)
+        *out += value
     elif T is [..]u8
-        pack_count(out, x.len as u64)
-        *out += str(x)
+        pack_count(out, value.len as u64)
+        *out += str(value)
     elif T is optional
-        let (v, ok) = x
+        let (inner, ok) = value
         out.push(ok ? 1 : 0)
-        if ok: pack_value(out, v)
+        if ok: pack_value(out, inner)
     elif T is list or T is slice
-        pack_items(out, x, true)
+        pack_items(out, value, true)
     elif T is array
-        pack_items(out, x, false)
+        pack_items(out, value, false)
     elif T is struct
-        for f in fields(T)
-            if not f.has("skip"): pack_value(out, x.(f))
+        for field in fields(T)
+            if not field.has("skip"): pack_value(out, value.(field))
     else
         static_assert(false, "pack holds booleans, numbers, text, enums, lists, arrays, T? and structs of them")
 
-private fn pack_items[U](out: *[..]u8, xs: []U, counted: bool)
-    if counted: pack_count(out, xs.len as u64)
-    for i in 0..xs.len
-        pack_value(out, xs[i])
+private fn pack_items[U](out: *[..]u8, items: []U, counted: bool)
+    if counted: pack_count(out, items.len as u64)
+    for i in 0..items.len
+        pack_value(out, items[i])
 
 # Appends `n` as LEB128: 7 bits a byte, low bits first, with the top bit set on every byte but the
 # last.
 fn pack_count(out: *[..]u8, n: u64)
-    var v = n
-    while v >= 0x80
-        out.push((v & 0x7F | 0x80) as u8)
-        v >>= 7
-    out.push(v as u8)
+    var rest = n
+    while rest >= 0x80
+        out.push((rest & 0x7F | 0x80) as u8)
+        rest >>= 7
+    out.push(rest as u8)
 
 # Reads values that `to_pack` wrote. After a read returns none, `error` says what was wrong.
 struct PackReader
@@ -131,91 +131,92 @@ struct PackReader
         at = 0
         depth = 0
         error = ""
-        var x: T
-        let v = count() or return null
-        if v > newest as u64
+        var result: T
+        let data_version = count() or return null
+        if data_version > newest as u64
             error = "the data is of a later version"
             return null
-        version = v as int
-        if value(&x)
-            if at == data.len: return x
+        version = data_version as int
+        if value(&result)
+            if at == data.len: return result
             failed("bytes are left after the value")
-        free_pack(&x)
+        free_pack(&result)
         return null
 
-    # Decodes one value into `*p`. Returns false and sets `error` if it fails.
-    fn value[T](p: *T) -> bool
+    # Decodes one value into `*out`. Returns false and sets `error` if it fails.
+    fn value[T](out: *T) -> bool
         if T is bool
-            let b = byte() or return false
-            if b > 1: return failed("a bool is 0 or 1")
-            *p = b == 1
+            let flag = byte() or return false
+            if flag > 1: return failed("a bool is 0 or 1")
+            *out = flag == 1
             return true
         elif T is integer or T is float
             if data.len - at < sizeof(T): return failed("the data is cut short")
-            copy(p as *u8, data.ptr + at, sizeof(T))
+            copy(out as *u8, data.ptr + at, sizeof(T))
             at += sizeof(T)
             return true
         elif T is enum
-            let n = count() or return false
-            for m in T
-                if m as u64 == n
-                    *p = m
+            let number = count() or return false
+            for member in T
+                if member as u64 == number
+                    *out = member
                     return true
             return failed("no member has that value")
         elif T is str
-            *p = text() or return false
+            *out = text() or return false
             return true
         elif T is [..]u8
-            let s = text() or return false
-            p.clear()
-            *p += s
+            let bytes = text() or return false
+            out.clear()
+            *out += bytes
             return true
         elif T is optional
-            let b = byte() or return false
-            if b == 0
-                *p = null
+            let flag = byte() or return false
+            if flag == 0
+                *out = null
                 return true
-            if b != 1: return failed("a T? starts with 0 or 1")
-            return some(p)
+            if flag != 1: return failed("a T? starts with 0 or 1")
+            return some(out)
         elif T is list
-            free_pack(p)
-            return items(p)
+            free_pack(out)
+            return items(out)
         elif T is slice
             static_assert(false, "a slice cannot be read, as it owns nothing; read a list")
             return false
         elif T is array
-            return slots(*p)
+            return slots(*out)
         elif T is struct
             depth += 1
             if depth > PackMaxDepth: return failed("the value nests too deep")
-            for f in fields(T)
-                if not f.has("skip") and (f.tag("since").len == 0 or parse_int(f.tag("since")) <= version as i64)
-                    value(&p.(f)) or return false
+            for field in fields(T)
+                if not field.has("skip") and (field.tag("since").len == 0 or
+                    parse_int(field.tag("since")) <= version as i64)
+                    value(&out.(field)) or return false
             depth -= 1
             return true
         else
             static_assert(false, "pack holds booleans, numbers, text, enums, lists, arrays, T? and structs of them")
             return false
 
-    fn some[U](p: *(U?)) -> bool
-        var u: U
-        if not value(&u)
-            free_pack(&u)
+    fn some[U](out: *(U?)) -> bool
+        var item: U
+        if not value(&item)
+            free_pack(&item)
             return false
-        *p = u
+        *out = item
         return true
 
-    fn items[U](p: *[..]U) -> bool
-        let n = count() or return false
+    fn items[U](out: *[..]U) -> bool
+        let item_count = count() or return false
         # Every item takes a byte or more, save an empty struct, so no more items than bytes left.
-        if n > (data.len - at) as u64: return failed("the count is larger than the data")
-        p.reserve(n as i64)
-        for i in 0..n as i64
-            var u: U
-            if not value(&u)
-                free_pack(&u)
+        if item_count > (data.len - at) as u64: return failed("the count is larger than the data")
+        out.reserve(item_count as i64)
+        for i in 0..item_count as i64
+            var item: U
+            if not value(&item)
+                free_pack(&item)
                 return false
-            p.push(u)
+            out.push(item)
         return true
 
     fn slots[U](items: []U) -> bool
@@ -234,19 +235,19 @@ struct PackReader
     # Reads a LEB128 count of at most 64 bits. Returns none if the data is cut short or the count
     # is too large.
     fn count() -> u64?
-        var n: u64 = 0
+        var result: u64 = 0
         var shift: u64 = 0
         loop
             if at >= data.len
                 failed("the data is cut short")
                 return null
-            let b = data[at]
+            let part = data[at]
             at += 1
-            if shift == 63 and b > 1
+            if shift == 63 and part > 1
                 failed("a count is too large")
                 return null
-            n |= (b & 0x7F) as u64 << shift
-            if b < 0x80: return n
+            result |= (part & 0x7F) as u64 << shift
+            if part < 0x80: return result
             shift += 7
             if shift > 63
                 failed("a count is too large")
@@ -254,12 +255,12 @@ struct PackReader
 
     # Reads a length, then that many bytes, as a str that points into the data.
     fn text() -> str?
-        let n = count() or return null
-        if n > (data.len - at) as u64
+        let length = count() or return null
+        if length > (data.len - at) as u64
             failed("the data is cut short")
             return null
-        at += n as i64
-        return data[at - n as i64..at]
+        at += length as i64
+        return data[at - length as i64..at]
 
     # Records `what` as the error, unless an earlier error is recorded, and returns false.
     fn failed(what: str) -> bool
