@@ -37,25 +37,26 @@ fn keepable(e: *Expr) -> bool
     match e.kind
         ENull: return true
         EName
-            let n = e as *NameExpr
-            if n.name_kind == NFunctionValue or n.name_kind == NGlobal or n.name_kind == NSelfField
+            let name = e as *NameExpr
+            if name.name_kind == NFunctionValue or name.name_kind == NGlobal or name.name_kind == NSelfField
                 return true
-            if n.name_kind == NLocal: return (n.target as *LocalSym).free_fn
+            if name.name_kind == NLocal: return (name.target as *LocalSym).free_fn
             return false
         ELambda: return (e as *LambdaExpr).captures.len == 0
         EMember: return (e as *MemberExpr).member_kind == MField
         EIndex: return true
         ETernary
-            let t = e as *TernaryExpr
-            return keepable(t.then) and keepable(t.otherwise)
+            let ternary = e as *TernaryExpr
+            return keepable(ternary.then) and keepable(ternary.otherwise)
         EBinary
-            let b = e as *BinaryExpr
-            return b.tests_value() and keepable(b.left) and (b.tail != null or b.right.ty == ty_void or keepable(b.right))
+            let binary = e as *BinaryExpr
+            return (binary.tests_value() and keepable(binary.left) and
+                (binary.tail != null or binary.right.ty == ty_void or keepable(binary.right)))
         EMatch
-            let me = e as *MatchExpr
-            for a in me.arms
-                if not keepable(a.value): return false
-            return me.else_value == null or keepable(me.else_value)
+            let match_expr = e as *MatchExpr
+            for arm in match_expr.arms
+                if not keepable(arm.value): return false
+            return match_expr.else_value == null or keepable(match_expr.else_value)
         else: return false
 
 # Reports an error if storing the function value `value` into `target` could outlive what it
@@ -64,10 +65,10 @@ fn keepable(e: *Expr) -> bool
 fn require_kept(target: *Expr, value: *Expr)
     if target.ty.kind != KFn: return
     if target.kind == EName
-        let n = target as *NameExpr
-        if n.name_kind == NLocal
-            let l = n.target as *LocalSym
-            if not l.free_fn and not l.is_ref: return
+        let name = target as *NameExpr
+        if name.name_kind == NLocal
+            let local = name.target as *LocalSym
+            if not local.free_fn and not local.is_ref: return
     require_keepable(value)
 
 # Reports an error unless the function value `e` is keepable or names a parameter that can be made
@@ -99,18 +100,18 @@ var kept_marks: int
 # null.
 fn fn_param(e: *Expr) -> *LocalSym
     if e.kind != EName: return null
-    let n = e as *NameExpr
-    if n.name_kind != NLocal: return null
-    let l = n.target as *LocalSym
-    if not l.is_param or l.is_ref or l.ty.kind != KFn: return null
-    return l
+    let name = e as *NameExpr
+    if name.name_kind != NLocal: return null
+    let local = name.target as *LocalSym
+    if not local.is_param or local.is_ref or local.ty.kind != KFn: return null
+    return local
 
 # Makes the parameter that `e` names kept. Returns true if `e` names one.
 fn keep_param(e: *Expr) -> bool
-    let l = fn_param(e)
-    if l == null: return false
-    if not l.kept
-        l.kept = true
+    let param = fn_param(e)
+    if param == null: return false
+    if not param.kept
+        param.kept = true
         kept_marks += 1
     return true
 
@@ -120,12 +121,11 @@ fn note_kept_arg(param: *LocalSym, arg: *Expr, callee: *FnSym)
     if param.ty.kind == KFn and not keepable(arg)
         kept_args.push(KeptArg(param: param, arg: arg, callee: callee))
 
-# Notes the name `n`, which uses the function `f` as a value, if `f` has a parameter of a function
-# type.
-fn note_fn_value(n: *NameExpr, f: *FnSym)
-    for p in f.params
-        if p.ty.kind == KFn
-            kept_fn_values.push(n)
+# Notes `name`, which uses `function` as a value, if `function` has a parameter of a function type.
+fn note_fn_value(name: *NameExpr, function: *FnSym)
+    for param in function.params
+        if param.ty.kind == KFn
+            kept_fn_values.push(name)
             return
 
 # Judges the noted arguments, once every body is checked. A parameter passed on to a kept one is
@@ -134,31 +134,31 @@ fn check_kept_args()
     var changed = true
     while changed
         changed = false
-        for k in kept_args
-            let l = fn_param(k.arg)
-            if k.param.kept and l != null and not l.kept
-                keep_param(k.arg)
+        for entry in kept_args
+            let passed_param = fn_param(entry.arg)
+            if entry.param.kept and passed_param != null and not passed_param.kept
+                keep_param(entry.arg)
                 changed = true
-    for k in kept_args
-        if k.param.kept and fn_param(k.arg) == null
-            fail(k.arg.pos, cat(["'", k.callee.display(), "' keeps '", k.param.name,
+    for entry in kept_args
+        if entry.param.kept and fn_param(entry.arg) == null
+            fail(entry.arg.pos, cat(["'", entry.callee.display(), "' keeps '", entry.param.name,
                 "', so it needs a value that reaches no variables: a function's name or a lambda that uses only its parameters"]))
-    for n in kept_fn_values
-        let f = n.target as *FnSym
-        for p in f.params
-            if p.kept
-                fail(n.pos, cat(["'", f.display(), "' keeps its parameter '", p.name,
+    for name in kept_fn_values
+        let function = name.target as *FnSym
+        for param in function.params
+            if param.kept
+                fail(name.pos, cat(["'", function.display(), "' keeps its parameter '", param.name,
                     "', so it cannot be a function value: only its direct calls can be checked"]))
     kept_args.clear()
     kept_fn_values.clear()
 
-# Returns true if the array literal `al` can be emitted as a nested C brace list. A row that is not
-# itself a literal, as in `[a, b]` with arrays `a` and `b`, is copied in instead, since C cannot
-# initialize an array from another array.
-fn is_plain_array_lit(al: *ListExpr) -> bool
-    if al.ty.kind != KArray or (al.ty as *ArrayTy).elem.kind != KArray: return true
-    for i in al.items
-        if i.kind != EArray or not is_plain_array_lit(i as *ListExpr): return false
+# Returns true if `array_lit` can be emitted as a nested C brace list. A row that is not itself a
+# literal, as in `[a, b]` with arrays `a` and `b`, is copied in instead, since C cannot initialize
+# an array from another array.
+fn is_plain_array_lit(array_lit: *ListExpr) -> bool
+    if array_lit.ty.kind != KArray or (array_lit.ty as *ArrayTy).elem.kind != KArray: return true
+    for item in array_lit.items
+        if item.kind != EArray or not is_plain_array_lit(item as *ListExpr): return false
     return true
 
 # Returns true if `e` is an array that lives only until the end of its statement: one returned by
@@ -168,20 +168,20 @@ fn is_temporary_array(e: *Expr) -> bool
     if e.ty.kind != KArray: return false
     match e.kind
         ECall
-            let c = e as *CallExpr
-            if c.call_kind == CFunction or c.call_kind == CMethod: return true
-            return c.call_kind == CBuiltin and (c.builtin == "list.pop" or c.builtin == "list.remove"
-                or c.builtin == "list.swap_remove")
+            let call = e as *CallExpr
+            if call.call_kind == CFunction or call.call_kind == CMethod: return true
+            return call.call_kind == CBuiltin and (call.builtin == "list.pop" or call.builtin == "list.remove"
+                or call.builtin == "list.swap_remove")
         EMember: return (e as *MemberExpr).member_kind == MMethod
         EBinary: return (e as *BinaryExpr).op_call != null
         EUnary: return (e as *UnaryExpr).op_call != null
         EArray: return not is_plain_array_lit(e as *ListExpr)
         ETernary
-            let t = e as *TernaryExpr
-            return is_temporary_array(t.then) or is_temporary_array(t.otherwise)
+            let ternary = e as *TernaryExpr
+            return is_temporary_array(ternary.then) or is_temporary_array(ternary.otherwise)
         EMatch
-            let m = e as *MatchExpr
-            for a in m.arms
-                if is_temporary_array(a.value): return true
-            return m.else_value != null and is_temporary_array(m.else_value)
+            let match_expr = e as *MatchExpr
+            for arm in match_expr.arms
+                if is_temporary_array(arm.value): return true
+            return match_expr.else_value != null and is_temporary_array(match_expr.else_value)
         else: return false
