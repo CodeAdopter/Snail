@@ -21,8 +21,8 @@ extend SoundGraph
     # Returns false, after printing why, if the graph has a loop.
     fn prepare() -> bool
         var placed: [MaxGraphNodes]bool
-        var n = 0
-        while n < node_count
+        var placed_count = 0
+        while placed_count < node_count
             var found = -1
             for i in 0..node_count
                 if placed[i] or not fed(i, &placed): continue
@@ -32,23 +32,23 @@ extend SoundGraph
                 print("a sound graph has a loop and cannot play")
                 return false
             placed[found] = true
-            order[n] = found as u8
-            n += 1
+            order[placed_count] = found as u8
+            placed_count += 1
         for i in 0..node_count: nodes[i].input_count = 0
         for w in 0..wire_count
             let wire = wires[w]
             if wire.to == GraphOut or wire.to == GraphSend: continue
-            let to = &nodes[wire.to]
+            let target = &nodes[wire.to]
             if wire.slot < 0
-                if to.input_count < MaxNodeInputs
-                    to.inputs[to.input_count] = wire.from
-                    to.input_count += 1
+                if target.input_count < MaxNodeInputs
+                    target.inputs[target.input_count] = wire.from
+                    target.input_count += 1
             else
-                let p = to.param + wire.slot
-                if mod_count[p] < MaxParamInputs
-                    mods[p][mod_count[p]] = wire.from
-                    mod_count[p] += 1
-        for p in 0..param_count: params[p].seek(0)
+                let param_index = target.param + wire.slot
+                if mod_count[param_index] < MaxParamInputs
+                    mods[param_index][mod_count[param_index]] = wire.from
+                    mod_count[param_index] += 1
+        for param_index in 0..param_count: params[param_index].seek(0)
         var ears = 0
         for i in 0..node_count
             if nodes[i].kind == ShaperNode and nodes[i].oversample > 1
@@ -57,34 +57,40 @@ extend SoundGraph
         if oversamplers.len < ears: oversamplers.resize(ears)
         for e in 0..ears: oversamplers[e].clear()
         for i in 0..node_count
-            let d = &nodes[i]
-            d.phase = 0.0
-            d.ended = false
-            d.filter_set = false
-            d.read_frequency = -1.0
-            d.biquad.clear()
-            d.refs = d.input_count + (source(d.kind) and d.start_time >= 0.0 ? 1 : 0)
-            d.off = false
-            d.ringing = false
-            d.off_at = -1
-            d.loud_to = 0
-            d.tail = 0.0
-            d.silent = true
-            d.quiet_in = true
-            d.was_stereo = false
-            d.ever = false
-            if not source(d.kind): continue
-            d.start_frame = d.start_time >= 0.0 ? source_frame_at(d.start_time) : 0x7FFFFFFFFFFFFFFF
-            d.stop_frame = d.stop_time >= 0.0 ? source_frame_at(d.stop_time) : 0x7FFFFFFFFFFFFFFF
+            let node = &nodes[i]
+            node.phase = 0.0
+            node.ended = false
+            node.filter_set = false
+            node.read_frequency = -1.0
+            node.biquad.clear()
+            node.refs = node.input_count + (source(node.kind) and node.start_time >= 0.0 ? 1 : 0)
+            node.off = false
+            node.ringing = false
+            node.off_at = -1
+            node.loud_to = 0
+            node.tail = 0.0
+            node.silent = true
+            node.quiet_in = true
+            node.was_stereo = false
+            node.ever = false
+            if not source(node.kind): continue
+            node.start_frame = node.start_time >= 0.0 ? source_frame_at(node.start_time) : 0x7FFFFFFFFFFFFFFF
+            node.stop_frame = node.stop_time >= 0.0 ? source_frame_at(node.stop_time) : 0x7FFFFFFFFFFFFFFF
             # A source starting between frames is already that far in at its first frame, as Chrome
             # starts them, and a buffer starts on the frame nearest its offset, so at rate 1 and on a
             # frame it plays the samples untouched.
-            let late = d.start_time >= 0.0 ? max(0.0, d.start_frame as f64 - d.start_time * AudioRate as f64) : 0.0
-            if d.kind == BufferNode: d.position = round(d.offset * AudioRate as f64) + late * params[d.param].value
+            let start_at = node.start_time * AudioRate as f64
+            let late = node.start_time >= 0.0 ? max(0.0, node.start_frame as f64 - start_at) : 0.0
+            let initial = params[node.param].value
+            if node.kind == BufferNode: node.position = round(node.offset * AudioRate as f64) + late * initial
             # Chrome's oscillator starts that far into its wave only while its pitch is not
             # scheduled or moved, and at phase 0 when it is.
-            let moved = params[d.param].count > 0 or params[d.param + SlotDetune].count > 0 or mod_count[d.param] > 0 or mod_count[d.param + SlotDetune] > 0
-            if d.kind == OscillatorNode: d.phase = moved ? 0.0 : late * params[d.param].value * PeriodicWaveSize as f64 / AudioRate as f64
+            let pitch_param = node.param
+            let detune_param = node.param + SlotDetune
+            let scheduled = params[pitch_param].count > 0 or params[detune_param].count > 0
+            let moved = scheduled or mod_count[pitch_param] > 0 or mod_count[detune_param] > 0
+            let lead = late * initial * PeriodicWaveSize as f64 / AudioRate as f64
+            if node.kind == OscillatorNode: node.phase = moved ? 0.0 : lead
         find_end()
         age = 0
         return true
@@ -95,12 +101,14 @@ extend SoundGraph
         end = 0
         var forever = false
         for i in 0..node_count
-            let d = &nodes[i]
-            if not source(d.kind) or d.start_time < 0.0: continue
-            var last = d.stop_frame
-            if d.kind == BufferNode and not d.looping
-                let left = d.grain > 0.0 ? d.grain * AudioRate as f64 : d.buffer.frames as f64 - d.offset * AudioRate as f64
-                last = min(last, d.start_frame + ceil(max(left, 0.0) / max(abs(params[d.param].value), 0.0001)) as i64)
+            let node = &nodes[i]
+            if not source(node.kind) or node.start_time < 0.0: continue
+            var last = node.stop_frame
+            if node.kind == BufferNode and not node.looping
+                let rate = AudioRate as f64
+                let remaining = node.grain > 0.0 ? node.grain * rate : node.buffer.frames as f64 - node.offset * rate
+                let speed = max(abs(params[node.param].value), 0.0001)
+                last = min(last, node.start_frame + ceil(max(remaining, 0.0) / speed) as i64)
             if last == 0x7FFFFFFFFFFFFFFF: forever = true
             else: end = max(end, last)
         end = forever ? 0x7FFFFFFFFFFFFFFF : end + (GraphTail * AudioRate as f64) as i64
@@ -108,9 +116,9 @@ extend SoundGraph
     # Stops the source `node` of a playing graph at `at` seconds from the graph's start, as `stop`
     # does once the graph plays.
     fn stop_playing(node: int, at: f64)
-        let d = &nodes[node]
-        d.stop_time = max(at, 0.0)
-        d.stop_frame = source_frame_at(d.stop_time)
+        let stopped = &nodes[node]
+        stopped.stop_time = max(at, 0.0)
+        stopped.stop_frame = source_frame_at(stopped.stop_time)
         find_end()
 
     # Returns the seconds since the graph started playing.
@@ -122,10 +130,10 @@ extend SoundGraph
     # source stops just after.
     fn fade_out(gain_node: int, seconds_long: f64)
         let now = seconds()
-        let p = gain(gain_node)
-        p.seek(age)
-        p.restart(p.now, now)
-        p.linear(0.0, now + seconds_long)
+        let level = gain(gain_node)
+        level.seek(age)
+        level.restart(level.now, now)
+        level.linear(0.0, now + seconds_long)
         for i in 0..node_count
             if source(nodes[i].kind) and not nodes[i].ended and nodes[i].start_time >= 0.0: stop_playing(i, now + seconds_long + 0.02)
 
@@ -139,24 +147,24 @@ extend SoundGraph
     # Writes the values of param `p` for the block's `n` frames into slot `into` of `s.values`: its
     # schedule plus whatever moves it. Returns true if they may change through the block.
     fn fill(p: int, n: int, s: *GraphScratch, into: int = 0) -> bool
-        let sp = &params[p]
+        let schedule = &params[p]
         let values = &s.values[into * GraphBlock]
         var moving = mod_count[p] > 0
-        if sp.count == 0
-            let v = sp.value
-            for f in 0..n: values[f] = v
+        if schedule.count == 0
+            let value = schedule.value
+            for f in 0..n: values[f] = value
         else
-            sp.seek(age)
-            if not sp.settled(): moving = true
-            for f in 0..n: values[f] = sp.next()
+            schedule.seek(age)
+            if not schedule.settled(): moving = true
+            for f in 0..n: values[f] = schedule.next()
         for m in 0..mod_count[p] as int
             let from = mods[p][m] as int
-            let l = &s.outs[from * 2 * GraphBlock]
+            let left = &s.outs[from * 2 * GraphBlock]
             if nodes[from].stereo
-                let r = &s.outs[(from * 2 + 1) * GraphBlock]
-                for f in 0..n: values[f] += 0.5 * (l[f] + r[f]) as f64
+                let right = &s.outs[(from * 2 + 1) * GraphBlock]
+                for f in 0..n: values[f] += 0.5 * (left[f] + right[f]) as f64
             else
-                for f in 0..n: values[f] += l[f] as f64
+                for f in 0..n: values[f] += left[f] as f64
         return moving
 
     # Sums the inputs of `d` that are still on into `s.in_left` and `s.in_right`, in both ears once
@@ -175,19 +183,19 @@ extend SoundGraph
         for c in 0..d.input_count
             let from = d.inputs[c] as int
             if nodes[from].off: continue
-            let l = &s.outs[from * 2 * GraphBlock]
-            let r = nodes[from].stereo ? &s.outs[(from * 2 + 1) * GraphBlock] : l
+            let left = &s.outs[from * 2 * GraphBlock]
+            let right = nodes[from].stereo ? &s.outs[(from * 2 + 1) * GraphBlock] : left
             for f in 0..n
-                s.in_left[f] += l[f]
-                s.in_right[f] += r[f]
+                s.in_left[f] += left[f]
+                s.in_right[f] += right[f]
 
 # Returns the frame that a source starts or stops on at `t` seconds: the first at or after the
 # time, as Chrome takes it. A time less than a 2048th of a frame past one counts as on it, as
 # Chrome rounds.
 fn source_frame_at(t: f64) -> i64
-    let x = t * AudioRate as f64
-    let whole = floor(x)
-    if x - whole < 1.0 / 2048.0: return whole as i64
+    let frames = t * AudioRate as f64
+    let whole = floor(frames)
+    if frames - whole < 1.0 / 2048.0: return whole as i64
     return first_frame_at(t)
 
 # Returns true if `kind` is a source: an oscillator, a buffer player or a constant.
