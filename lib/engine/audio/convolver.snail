@@ -79,16 +79,16 @@ struct Convolver
         var reach = ConvolverHead * 2
         while offset < length
             let parts = size == ConvolverTopPart ? (length - offset + size - 1) / size : min(2, (length - offset + size - 1) / size)
-            let s = stages.add()
-            s.size = size
-            s.offset = offset
-            s.parts = parts
-            s.plan.init(size * 2)
-            s.spectra = alloc[f32](parts * 2 * s.bins())
-            s.seen = alloc[f32](parts * 2 * s.bins())
+            let stage = stages.add()
+            stage.size = size
+            stage.offset = offset
+            stage.parts = parts
+            stage.plan.init(size * 2)
+            stage.spectra = alloc[f32](parts * 2 * stage.bins())
+            stage.seen = alloc[f32](parts * 2 * stage.bins())
             top = max(top, size)
             reach = max(reach, offset + size * 2)
-            fill_stage(s, response, scale, second)
+            fill_stage(stage, response, scale, second)
             offset += parts * size
             made += 1
             if size < ConvolverTopPart: size *= 2
@@ -109,10 +109,10 @@ struct Convolver
     # Frees the stages and buffers. The convolver stays silent until the next `init`.
     fn free_all()
         for i in 0..stages.len
-            let s = &stages[i]
-            s.plan.free_all()
-            free(s.spectra)
-            free(s.seen)
+            let stage = &stages[i]
+            stage.plan.free_all()
+            free(stage.spectra)
+            free(stage.seen)
         stages.free()
         if ready
             free(in_left)
@@ -128,21 +128,22 @@ struct Convolver
     # second.
     fn fill_stage(s: *ConvolverStage, response: *SampleBuffer, scale: f32, second: int)
         let n = s.size * 2
-        let r = alloc[f64](n)
-        let m = alloc[f64](n)
-        for p in 0..s.parts
+        let real = alloc[f64](n)
+        let imag = alloc[f64](n)
+        for part in 0..s.parts
             for c in 0..2
                 for i in 0..n
-                    let at = s.offset + p * s.size + i
-                    r[i] = i < s.size and at < response.frames ? (response.at(at, c == 0 ? 0 : second) * scale) as f64 : 0.0
-                    m[i] = 0.0
-                s.plan.forward(r, m)
-                let into = s.spectra + (p * 2 + c) * s.bins()
+                    let at = s.offset + part * s.size + i
+                    let inside = i < s.size and at < response.frames
+                    real[i] = inside ? (response.at(at, c == 0 ? 0 : second) * scale) as f64 : 0.0
+                    imag[i] = 0.0
+                s.plan.forward(real, imag)
+                let into = s.spectra + (part * 2 + c) * s.bins()
                 for k in 0..s.size + 1
-                    into[k * 2] = r[k] as f32
-                    into[k * 2 + 1] = m[k] as f32
-        free(r)
-        free(m)
+                    into[k * 2] = real[k] as f32
+                    into[k * 2 + 1] = imag[k] as f32
+        free(real)
+        free(imag)
 
     # Returns true if it still has something to say, either fed or ringing out.
     fn ringing() -> bool
@@ -153,32 +154,32 @@ struct Convolver
         if not ready: return
         let frames = block.len as int / 2
         for f in 0..frames
-            let l = block[f * 2]
-            let r = block[f * 2 + 1]
-            quiet = l == 0.0 and r == 0.0 ? quiet + 1 : 0
+            let left = block[f * 2]
+            let right = block[f * 2 + 1]
+            quiet = left == 0.0 and right == 0.0 ? quiet + 1 : 0
             if not ringing()
                 time += 1
                 block[f * 2] = 0.0
                 block[f * 2 + 1] = 0.0
                 continue
             let at = (time & in_mask as i64) as int
-            in_left[at] = l
-            in_right[at] = r
-            for s in 0..stages.len as int
-                let st = &stages[s]
-                if (time + 1) % st.size as i64 == 0: run_stage(st)
-            var yl: f32 = 0.0
-            var yr: f32 = 0.0
+            in_left[at] = left
+            in_right[at] = right
+            for index in 0..stages.len as int
+                let stage = &stages[index]
+                if (time + 1) % stage.size as i64 == 0: run_stage(stage)
+            var sum_left: f32 = 0.0
+            var sum_right: f32 = 0.0
             let n = min(ConvolverHead, length)
             for i in 0..n
                 let back = (at - i) & in_mask
-                yl += head_left[i] * in_left[back]
-                yr += head_right[i] * in_right[back]
-            let o = (time & out_mask as i64) as int
-            block[f * 2] = yl + out_left[o]
-            block[f * 2 + 1] = yr + out_right[o]
-            out_left[o] = 0.0
-            out_right[o] = 0.0
+                sum_left += head_left[i] * in_left[back]
+                sum_right += head_right[i] * in_right[back]
+            let slot = (time & out_mask as i64) as int
+            block[f * 2] = sum_left + out_left[slot]
+            block[f * 2 + 1] = sum_right + out_right[slot]
+            out_left[slot] = 0.0
+            out_right[slot] = 0.0
             time += 1
 
     # Works the partition of input that just completed. Its spectrum goes into the ring, every
@@ -229,12 +230,12 @@ struct Convolver
         s.plan.inverse(re, im)
         let from = start + s.offset as i64
         for i in 0..n - 1
-            let o = ((from + i as i64) & out_mask as i64) as int
-            out_left[o] += re[i] as f32
-            out_right[o] += im[i] as f32
+            let out_at = ((from + i as i64) & out_mask as i64) as int
+            out_left[out_at] += re[i] as f32
+            out_right[out_at] += im[i] as f32
 
 # Returns the smallest power of two that is at least `n`.
 fn power_of_two_over(n: int) -> int
-    var p = 1
-    while p < n: p *= 2
-    return p
+    var power = 1
+    while power < n: power *= 2
+    return power
