@@ -3,23 +3,29 @@ use ui/font_file
 use ui/ui_atlas
 use ui/ui_paint
 
+# Where each line sits across the text's box: at its start, in its centre, at its end, or
+# stretched to fill it.
 enum UiAlign: u8
     AlignStart
     AlignCenter
     AlignEnd
     AlignJustify
 
-# How text looks. Size is the em in the canvas's units and line height a multiple of it. Weight
-# moves the glyph's edge out to embolden it, slant leans it, outline rings it, shadow casts it,
-# bleed lets its edge run into the paper and soft blurs it, all in the canvas's units. Rich text
-# reads tags: [b] [i] [c=#RRGGBB] [size=24] [face=1] [wave] [shake] [icon=0], each closed by
-# [/b] and so on, and [[ for a bracket. Text drawn straight at up to 32 pixels uses coverage glyphs
-# made at its pixel size unless soft is set or an effect needs the distance field. Css effects draw
-# the outline as CSS's text shadows ring a glyph, round at its corners by its true distance where
-# the sharp field's corners would push spikes out through a wide ring, and read each glyph's field
-# only within its own cell, so a ring or shadow reaching its edge never smears past it. An
-# ellipsis ends text cut to its width, or with cut middle stands where the middle of a single line
-# was taken out, so a path keeps its drive and its file's name.
+# How text looks:
+# - `size` is the em in the canvas's units, and `line_height` a multiple of it.
+# - `weight` moves the glyph's edge out to embolden it, `slant` leans it, `outline` rings it,
+#   `shadow` casts it, `bleed` lets its edge run into the paper and `blur` blurs it, all in the
+#   canvas's units.
+# - `rich` text reads tags: [b] [i] [c=#RRGGBB] [size=24] [face=1] [wave] [shake] [icon=0], each
+#   closed by [/b] and so on, and [[ for a bracket.
+# - Text drawn straight at up to 32 pixels uses coverage glyphs made at its pixel size, unless
+#   `soft` is set or an effect needs the distance field.
+# - `css_effects` draws the outline as CSS's text shadows ring a glyph: round at its corners by its
+#   true distance, where the sharp field's corners would push spikes out through a wide ring. It
+#   reads each glyph's field only within its own cell, so a ring or shadow reaching its edge never
+#   smears past it.
+# - An `ellipsis` ends text cut to its width. With `cut_middle`, it stands where the middle of a
+#   single line was taken out, so a path keeps its drive and its file's name.
 struct UiTextStyle
     face: int
     size: f32
@@ -42,10 +48,10 @@ struct UiTextStyle
     rich: bool
     css_effects: bool
 
-# A font with the faces it borrows from: missing characters come from its fallback, or that one's
-# own, a few deep, and [b] text from its bold face, each a face number or -1. A borrowed face is
-# another canvas's, freed there. A face with figures above zero sets each digit in the middle of
-# that width, in font units, the widest digit's, so columns of figures line up.
+# A font with the faces it borrows from, each a face number or -1. Missing characters come from its
+# `fallback`, or that one's own, up to four deep, and [b] text from its `bold` face. A `borrowed`
+# face is another canvas's, freed there. If `figures` is above zero, each digit is set in the
+# middle of that width in font units, the widest digit's, so columns of figures line up.
 struct UiFace
     file: TrueTypeFont
     fallback: int
@@ -53,8 +59,8 @@ struct UiFace
     borrowed: bool
     figures: f32
 
-# One glyph laid out, its pen on the baseline from the text's top left, or an inline icon when
-# glyph is below zero.
+# One glyph laid out, with its pen on the baseline, from the text's top left. A `glyph` below zero
+# is inline icon number -1 - `glyph`.
 struct UiPlaced
     face: int
     glyph: int
@@ -68,6 +74,8 @@ struct UiPlaced
     slant: f32
     motion: int
 
+# One line of laid out text: `count` placed glyphs from `first`, its width, its height with the
+# line spacing, and its baseline. `hard` says a newline ended it.
 struct UiTextLine
     first: int
     count: int
@@ -85,10 +93,14 @@ struct UiTextLayout
     width: f32
     height: f32
 
+    # Frees the glyphs and lines.
     fn free_all()
         placed.free()
         lines.free()
 
+    # Lays out `text` in `style` with the canvas's `faces` and `icons`. Lines wrap at `wrap` wide,
+    # or for vertical text at `tall` high. A limit of 0 never wraps, and neither does a style with
+    # `max_lines` 1.
     fn lay(faces: []UiFace, icons: []UiImage, text: str, style: UiTextStyle, wrap: f32, tall: f32)
         placed.clear()
         lines.clear()
@@ -233,17 +245,20 @@ struct UiTextLayout
             else: cut_to(faces, wrap, dropped)
         finish(faces, style, wrap, spacing)
 
+    # Returns the first glyph of the open line.
     fn open_first() -> int
         return lines[lines.len - 1].first
 
-    # Closes the open line at the end of what is placed.
+    # Closes the open line at the end of what is placed, and opens the next. `hard` says a newline
+    # ended it.
     fn end_line(hard: bool)
         let line = &lines[lines.len - 1]
         line.count = placed.len as int - line.first
         line.hard = hard
         lines.push(UiTextLine(placed.len as int, 0, 0.0, 0.0, 0.0, false))
 
-    # Moves what follows the break to a new line, starting at its left.
+    # Moves the glyphs from `at` on to a new line, starting at its left. `pen_at` is where the break
+    # was, and `pen` moves back by as much.
     fn wrap_line(at: int, pen_at: f32, ref pen: f32)
         let line = &lines[lines.len - 1]
         line.count = at - line.first
@@ -251,8 +266,8 @@ struct UiTextLayout
         for i in at..placed.len as int: placed[i].x -= pen_at
         pen -= pen_at
 
-    # Shortens the last line until it and an ellipsis fit in width, when it runs past it or when
-    # lines after it were dropped.
+    # Shortens the last line until it and an ellipsis fit in `width`, if it runs past it or the
+    # lines after it were `dropped`.
     fn cut_to(faces: []UiFace, width: f32, dropped: bool)
         let line = &lines[lines.len - 1]
         if line.count == 0: return
@@ -275,8 +290,9 @@ struct UiTextLayout
             pen += dot
         line.count = placed.len as int - line.first
 
-    # Takes the middle out of a single line that runs past width, an ellipsis where it was. The end
-    # keeps a little more of the room than the start, as the end of a path or a name tells most.
+    # Takes the middle out of a single line that runs past `width`, and puts an ellipsis where it
+    # was. The end keeps a little more of the room than the start, as the end of a path or a name
+    # tells most.
     fn cut_middle(faces: []UiFace, width: f32)
         let line = &lines[0]
         if line.count == 0: return
@@ -315,7 +331,7 @@ struct UiTextLayout
         kept.free()
         line.count = placed.len as int - line.first
 
-    # Widths, baselines, alignment and the box the text fills.
+    # Works out each line's width and baseline, aligns the lines, and sets the box the text fills.
     fn finish(faces: []UiFace, style: UiTextStyle, wrap: f32, spacing: f32)
         var top: f32 = 0.0
         var widest: f32 = 0.0
@@ -368,8 +384,8 @@ struct UiTextLayout
         width = box
         height = top
 
-    # Vertical text: each line is a column, the first on the right, its glyphs stacked down from
-    # the top and centred across it.
+    # Sets out vertical text: each line is a column, the first on the right, with its glyphs
+    # stacked down from the top and centred across it.
     fn columns(faces: []UiFace, style: UiTextStyle, spacing: f32)
         var right: f32 = 0.0
         for line in lines: right += line.tallest
@@ -394,7 +410,7 @@ struct UiTextLayout
         width = right
         height = tallest
 
-# Whether a line may break between characters a and b.
+# Returns true if a line may break between characters `a` and `b`.
 fn breaks_between(a: u32, b: u32) -> bool
     if a == 0: return false
     if a == 32 or a == 0x3000: return b != 32 and b != 0x3000
@@ -402,10 +418,11 @@ fn breaks_between(a: u32, b: u32) -> bool
     if (is_cjk(a) or is_cjk(b)) and b != 32: return not closes(b) and not opens(a)
     return false
 
+# Returns true if `c` is a Chinese, Japanese or Korean character or a full-width form.
 fn is_cjk(c: u32) -> bool
     return (c >= 0x2E80 and c < 0xA000) or (c >= 0xAC00 and c < 0xD7B0) or (c >= 0xF900 and c < 0xFB00) or (c >= 0xFF00 and c < 0xFFF0)
 
-# Punctuation no line may start with.
+# Returns true if `c` is punctuation that no line may start with.
 fn closes(c: u32) -> bool
     match c
         0x3001, 0x3002, 0xFF0C, 0xFF0E, 0x30FB, 0xFF1A, 0xFF1B, 0xFF1F, 0xFF01, 0x30FC, 0x3005, 0x3009, 0x300B, 0x300D, 0x300F, 0x3011, 0x3015, 0xFF09, 0xFF3D, 0xFF5D: return true
@@ -413,13 +430,14 @@ fn closes(c: u32) -> bool
         41, 93, 125, 44, 46, 33, 63, 58, 59, 0x2019, 0x201D: return true
         else: return false
 
-# Punctuation no line may end with.
+# Returns true if `c` is punctuation that no line may end with.
 fn opens(c: u32) -> bool
     match c
         0x3008, 0x300A, 0x300C, 0x300E, 0x3010, 0x3014, 0xFF08, 0xFF3B, 0xFF5B, 40, 91, 123, 0x2018, 0x201C: return true
         else: return false
 
-# A colour written #RRGGBB or #RRGGBBAA, or otherwise when it cannot be read.
+# Returns the colour that `s` writes as #RRGGBB or #RRGGBBAA, packed, or `otherwise` if `s` is not
+# one.
 fn parse_color(s: str, otherwise: u32) -> u32
     if s.len != 7 and s.len != 9 or s[0] != '#': return otherwise
     let v = parse_hex(s[1..s.len]) as u32
