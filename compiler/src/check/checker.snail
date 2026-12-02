@@ -20,6 +20,7 @@ use check/self_writes
 use check/private_names
 use check/tests
 
+# The checker's state for the program being checked, kept in the global `ck`.
 struct Checker
     files: [..]*SourceFile
     # The maps from names hold a private declaration under name@file (check/private_names.snail).
@@ -74,20 +75,22 @@ struct Checker
     item_methods: Map[str, *FnSym]  # the methods of extend []T blocks
     field_copies: int           # checking a copy of a loop over fields(T) (check/fields_loops.snail)
 
+# A reference from one file to a declaration in another, for `snailc uses`: the first name used.
 struct FileRef
     from: i32
     to: i32
     name: str
 
+# The operator functions declared for one operator.
 struct OperatorList
     fns: [..]*FnSym
 
 var ck: Checker
 
-# The next number for a hidden C name, such as an expansion's suffix or an unnamed with's local,
-# counted in the C function it is written into: the body being checked, or for an expansion the
-# function it is written out in. Counting per function keeps a function's C the same when another
-# function changes, so a split build or a hot patch compiles only what changed.
+# Returns the next number for a hidden C name, such as an expansion's suffix or an unnamed with's
+# local. It counts in the C function the name is written into: the body being checked, or for an
+# expansion the function it is written out in. Counting per function keeps a function's C the same
+# when another function changes, so a split build or a hot patch compiles only what changed.
 fn hidden_name() -> int
     var home = ck.body_of
     while home != null and home.expansion_of != null
@@ -105,10 +108,13 @@ fn refer(at: Pos, declared: Pos, has_declared: bool, name: str)
     if ck.file_refs.add((at.file as i64) << 32 | declared.file as i64)
         ck.file_ref_order.push(FileRef(at.file, declared.file, name))
 
+# Records, for `snailc uses`, that `at` refers to the declared type `t` by `name`.
 fn refer_ty(at: Pos, t: *NamedTy, name: str)
     if t != null and t.decl != null
         refer(at, t.decl.pos, true, name)
 
+# Records that `at` names the function `f` by `name`: it is referenced, and a waiting method of a
+# generic struct's instance is now checked.
 fn refer_fn(at: Pos, f: *FnSym, name: str)
     if f != ck.body_of: f.referenced = true
     # A generic struct instance's method is checked once something names it.
@@ -119,6 +125,8 @@ fn refer_fn(at: Pos, f: *FnSym, name: str)
     if f.decl != null
         refer(at, f.decl.pos, true, name)
 
+# Starts a new check of the parsed `files` with `options`, and records the names of the built-in
+# functions.
 fn new_checker(files: [..]*SourceFile, options: *Options)
     ck.files = files
     ck.options = options != null ? options : new_options()
@@ -140,8 +148,8 @@ fn new_checker(files: [..]*SourceFile, options: *Options)
             "wrapping_add", "wrapping_sub", "wrapping_mul", "checked_add", "checked_sub", "checked_mul"]
         ck.builtin_functions.add(name)
     # GPU built-ins (docs/gpu.md): those that only GPU code (a @kernel and the functions it calls)
-    # may use, the fast approximate math functions, gpu_code and gpu_args, which CPU code uses to
-    # load and launch kernels, and gpu_arch, which both may use.
+    # may use, the fast approximate math functions, `gpu_code` and `gpu_args`, which CPU code uses
+    # to load and launch kernels, and `gpu_arch`, which both may use.
     for name in GpuOnlyBuiltins
         ck.builtin_functions.add(name)
     for name in FastMath
@@ -157,15 +165,20 @@ fn new_checker(files: [..]*SourceFile, options: *Options)
     for name in FastMath
         ck.float_functions.set(name, 1)
 
+# Returns true if `name` is a built-in function.
 fn is_builtin_function(name: str) -> bool
     return ck.builtin_functions.has(name)
 
+# Returns the number of arguments of the float built-in `name`, or 0 if it is not one.
 fn float_arity(name: str) -> int
     return ck.float_functions.get_or(name, 0)
 
+# Returns the declared type filed under `name`, or null.
 fn named_type(name: str) -> *NamedTy
     return ck.types.get_or(name, null)
 
+# Checks the whole program in phases, so declarations may refer to each other in any order.
+# Reports the first error after checking every body.
 fn check_program()
     # 1. Every type name, so declarations may refer to each other in any order.
     for file in ck.files
@@ -173,7 +186,7 @@ fn check_program()
             if not decl.is_type(): continue
             let key = declared_key(decl.name, decl)
             # A generic struct may share its name with a type that is not generic, as C#'s List<T>
-            # does with List: Map[str, int] names the generic one and Map alone the other.
+            # does with List: `Map[str, int]` names the generic one and `Map` alone the other.
             let generic = decl.kind == DStruct and (decl as *StructDecl).tparams.len > 0
             let taken = generic ? ck.struct_templates.has(key) : ck.types.has(key)
             if taken or prim_by_name.has(decl.name)
@@ -231,7 +244,7 @@ fn check_program()
             ck.const_order.push(sym)
 
     # 3. Type bodies, by kind. Enums come first because array lengths and packed field widths
-    # depend on their members and bases; distinct types precede packed types for the same reason.
+    # depend on their members and bases. Distinct types precede packed types for the same reason.
     for kind in [KEnum, KDistinct, KPacked, KStruct]
         for (_, t) in ck.types.items()
             if t.kind == kind
@@ -300,8 +313,8 @@ fn check_program()
                         fail(g.pos, "a @shared global starts undefined in every block; give it no value and fill it in the kernel")
                     g.sym = sym
                     ck.globals.set(key, sym)
-                    # A @shared global exists only in the GPU C, so it is kept out of the program's
-                    # own globals.
+                    # A `@shared` global exists only in the GPU C, so it is kept out of the
+                    # program's own globals.
                     if sym.is_shared
                         ck.shared_order.push(sym)
                     else
@@ -322,13 +335,13 @@ fn check_program()
     # 5. Constant values, global initializers, field defaults, then every body.
     for c in ck.const_order
         resolve_const(c)
-    # Top-level static_asserts, once every constant has its value.
+    # Top-level `static_assert`s, once every constant has its value.
     for file in ck.files
         for decl in file.decls
             if decl.kind == DAssert
                 check_expr((decl as *AssertDecl).call, new_scope(null, null), null)
     phase_end("check: declarations and constants")
-    # Shaders include the HLSL headers, so they are written before any shader() call is compiled.
+    # Shaders include the HLSL headers, so they are written before any `shader()` call is compiled.
     write_gpu_headers()
     phase_end("check: HLSL headers")
     precompute_shader_keys(&ck.files, ck.options.dxc, &ck.options.libraries)
@@ -361,8 +374,8 @@ fn check_program()
     check_kept_args()
     size_returned_storage()
 
-# Where an error in an instance's body comes from: the instance, and the call that made it, since
-# the error's position is in the template that every instance shares.
+# Returns where an error in the body of the instance `f` comes from: the instance, and the call
+# that made it, since the error's position is in the template that every instance shares.
 fn instance_note(f: *FnSym) -> str
     let at = f.called_at
     let where = at.file == error_pos.file ? cat2("line ", int_text(at.line)) : cat3(file_name_of(file_name(at.file)),
@@ -374,15 +387,18 @@ fn instance_note(f: *FnSym) -> str
 # At most this many function bodies that fail are reported together.
 const MaxBodyErrors = 100
 
+# The function whose body one `body_job` checks.
 struct BodyJob
     f: *FnSym
 
+# Checks the body of the function that the `BodyJob` at `env` names.
 fn body_job(env: *void)
     check_body((env as *BodyJob).f)
 
-# Every body depends only on the declarations checked before it, so a body that fails is recorded
-# and the next one is checked, and the program then fails with the first error; report_error
-# prints them all. A failure leaves the state of the body's checking behind, which is reset.
+# Checks every function's body. Every body depends only on the declarations checked before it, so
+# a body that fails is recorded and the next one is checked. The program then fails with the first
+# error, and `report_error` prints them all. A failure leaves the state of the body's checking
+# behind, which is reset.
 fn check_bodies()
     var k: i64 = 0
     while k < ck.all_functions.len
