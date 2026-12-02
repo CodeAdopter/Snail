@@ -19,72 +19,73 @@ struct FieldSpec
     name: str
     ty: *Ty
 
-# Checks the call `c` of the type `t`: a struct or packed-type constructor, or a conversion of one
-# value to str or to a numeric type.
-fn check_constructor(c: *CallExpr, t: *Ty, scope: *Scope, pos: Pos)
-    check_constructor_of(c, t, scope, pos, false)
+# Checks `call`, a call of the type `t`: a struct or packed-type constructor, or a conversion of
+# one value to str or to a numeric type.
+fn check_constructor(call: *CallExpr, t: *Ty, scope: *Scope, pos: Pos)
+    check_constructor_of(call, t, scope, pos, false)
 
 # Checks a constructor as `check_constructor` does. With `prechecked`, the values are already
 # checked, as a generic struct's literal checks them to infer its type arguments.
-fn check_constructor_of(c: *CallExpr, t: *Ty, scope: *Scope, pos: Pos, prechecked: bool)
-    c.constructed_type = is_named(t) ? t as *NamedTy : null
-    refer_ty(pos, c.constructed_type, ty_name(t))
+fn check_constructor_of(call: *CallExpr, t: *Ty, scope: *Scope, pos: Pos, prechecked: bool)
+    call.constructed_type = is_named(t) ? t as *NamedTy : null
+    refer_ty(pos, call.constructed_type, ty_name(t))
     if t.kind == KStruct
-        let st = t as *StructTy
-        c.call_kind = CConstructor
+        let struct_ty = t as *StructTy
+        call.call_kind = CConstructor
         # A last argument `..base` supplies every field not given.
-        if c.args.len > 0 and c.args[c.args.len - 1].is_base
-            let from = c.args[c.args.len - 1]
+        if call.args.len > 0 and call.args[call.args.len - 1].is_base
+            let from = call.args[call.args.len - 1]
             if not prechecked
                 check_expr(from.value, scope, t)
             if from.value.ty != t
-                fail(from.value.pos, cat(["a ", st.type_name, " is built from another ", st.type_name, " with .., not ",
-                    ty_name(from.value.ty)]))
-            c.base = from.value
+                fail(from.value.pos, cat(["a ", struct_ty.type_name, " is built from another ", struct_ty.type_name,
+                    " with .., not ", ty_name(from.value.ty)]))
+            call.base = from.value
         var specs: [..]FieldSpec
-        for f in st.fields
-            specs.push(FieldSpec(f.name, f.ty))
-        bind_fields(c, &specs, scope, ty_name(t), prechecked)
+        for field in struct_ty.fields
+            specs.push(FieldSpec(field.name, field.ty))
+        bind_fields(call, &specs, scope, ty_name(t), prechecked)
         specs.free()
         # A union is built from at most one field and never from a `..base`.
-        if struct_is_union(st)
+        if struct_is_union(struct_ty)
             var given = 0
-            for v in c.ordered
-                if v != null
+            for item in call.ordered
+                if item != null
                     given += 1
-            if c.base != null or given > 1
-                fail(c.pos, cat(["a union holds one field at a time: build it with the one it starts with, as ",
-                    st.type_name, "(", st.fields.len > 0 ? st.fields[0].name : "field", ": value)"]))
+            if call.base != null or given > 1
+                fail(call.pos, cat(["a union holds one field at a time: build it with the one it starts with, as ",
+                    struct_ty.type_name, "(", struct_ty.fields.len > 0 ? struct_ty.fields[0].name : "field",
+                    ": value)"]))
         # A function value stored in a field may outlive the variables it would capture.
-        for i in 0..st.fields.len
-            if st.fields[i].ty.kind == KFn and c.ordered[i] != null
-                require_keepable(c.ordered[i])
-            require_lasting(c.ordered[i], cat3("stored in a ", st.type_name, "'s field"))
-        c.ty = t
+        for i in 0..struct_ty.fields.len
+            if struct_ty.fields[i].ty.kind == KFn and call.ordered[i] != null
+                require_keepable(call.ordered[i])
+            require_lasting(call.ordered[i], cat3("stored in a ", struct_ty.type_name, "'s field"))
+        call.ty = t
         return
     if t.kind == KPacked
-        let pk = t as *PackedTy
-        c.call_kind = CPackedConstructor
+        let packed = t as *PackedTy
+        call.call_kind = CPackedConstructor
         var specs: [..]FieldSpec
-        for f in pk.fields
-            specs.push(FieldSpec(f.name, f.ty))
-        bind_fields(c, &specs, scope, pk.type_name, false)
+        for field in packed.fields
+            specs.push(FieldSpec(field.name, field.ty))
+        bind_fields(call, &specs, scope, packed.type_name, false)
         specs.free()
-        c.ty = t
+        call.ty = t
         return
-    if c.args.len != 1 or not is_null(c.args[0].name)
+    if call.args.len != 1 or not is_null(call.args[0].name)
         fail(pos, cat(["converting to ", ty_name(t), " takes one value"]))
     if t.kind == KVec
         fail(pos, cat(["make a vector with ", ty_name(t), ".splat(x) or ", ty_name(t), ".load(pointer)"]))
-    let value = c.args[0].value
+    let value = call.args[0].value
     check_expr(value, scope, t)
     if t == ty_str and value.ty == ty_cstr
         # `str(cstr)` measures the C string once. A null cstr gives an empty str.
-        c.call_kind = CBuiltin
-        c.builtin = "str_of_cstr"
-        c.ordered.clear()
-        c.ordered.push(value)
-        c.ty = ty_str
+        call.call_kind = CBuiltin
+        call.builtin = "str_of_cstr"
+        call.ordered.clear()
+        call.ordered.push(value)
+        call.ty = ty_str
         return
     let byte_array = value.ty.kind == KArray and (value.ty as *ArrayTy).elem == ty_u8
     if t == ty_str and (is_u8_slice(value.ty) or byte_array or value.ty.kind == KList and is_text_list(value.ty))
@@ -92,36 +93,36 @@ fn check_constructor_of(c: *CallExpr, t: *Ty, scope: *Scope, pos: Pos, prechecke
         # array that a call gives ends with its statement, so the text could not outlive it.
         if byte_array and is_temporary_array(value)
             fail(value.pos, "str of an array a call gives would point at it after its statement; keep the array in a let first")
-        c.call_kind = CBuiltin
-        c.builtin = "str_of_bytes"
-        c.ordered.clear()
-        c.ordered.push(value)
-        c.ty = ty_str
+        call.call_kind = CBuiltin
+        call.builtin = "str_of_bytes"
+        call.ordered.clear()
+        call.ordered.push(value)
+        call.ty = ty_str
         return
     let numeric_from = is_integer_like(value.ty) or is_prim_float(value.ty) or value.ty == ty_bool
     let numeric_to = is_integer_like(t) or is_prim_float(t) or t == ty_bool
     if not (numeric_from and numeric_to)
         fail(pos, cat(["cannot convert ", ty_name(value.ty), " to ", ty_name(t)]))
-    c.call_kind = CCast
-    c.ordered.clear()
-    c.ordered.push(value)
-    c.ty = t
+    call.call_kind = CCast
+    call.ordered.clear()
+    call.ordered.push(value)
+    call.ty = t
 
-# Matches the positional and named arguments of the constructor `c` to `fields`. `c.ordered`
-# receives one value per field, null for a field not given, and `c.written` the source order, as
+# Matches the positional and named arguments of the constructor `call` to `fields`. `call.ordered`
+# receives one value per field, null for a field not given, and `call.written` the source order, as
 # in `bind_call`.
-fn bind_fields(c: *CallExpr, fields: *[..]FieldSpec, scope: *Scope, type_name: str, prechecked: bool)
+fn bind_fields(call: *CallExpr, fields: *[..]FieldSpec, scope: *Scope, type_name: str, prechecked: bool)
     let count = fields.len
     let ordered = take((count + 1) * sizeof(*Expr)) as **Expr
-    c.written.clear()
+    call.written.clear()
     for i in 0..count
-        c.written.push(0x7FFFFFFF)
+        call.written.push(0x7FFFFFFF)
     var position = 0
     var place = 0
     var named = false
-    for k, arg in c.args
+    for arg_index, arg in call.args
         if arg.is_base
-            if k != c.args.len - 1 or c.base == null
+            if arg_index != call.args.len - 1 or call.base == null
                 fail(arg.value.pos, "the value a struct literal is built from with .. comes last")
             continue
         var index = 0
@@ -145,8 +146,8 @@ fn bind_fields(c: *CallExpr, fields: *[..]FieldSpec, scope: *Scope, type_name: s
             check_expr(arg.value, scope, fields[index].ty)
         require_assignable(arg.value, fields[index].ty)
         ordered[index] = arg.value
-        c.written[index] = place
+        call.written[index] = place
         place += 1
-    c.ordered.clear()
+    call.ordered.clear()
     for i in 0..count
-        c.ordered.push(ordered[i])
+        call.ordered.push(ordered[i])
