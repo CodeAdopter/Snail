@@ -27,8 +27,8 @@ struct Project
 
     # Returns the first setting with `key`, or null if there is none.
     fn find(key: str) -> *ProjectValue
-        for v in values
-            if v.key == key: return v
+        for entry in values
+            if entry.key == key: return entry
         return null
 
     # Returns the position of `line` in the file, for errors.
@@ -42,9 +42,9 @@ fn find_project(folder: str) -> *Project
     loop
         let candidate = combine(dir, "snail.toml")
         if file_exists(candidate): return load_project(candidate)
-        let up = directory_name(dir)
-        if is_null(up): return null
-        dir = up
+        let parent = directory_name(dir)
+        if is_null(parent): return null
+        dir = parent
     return null
 
 # Applies the enclosing project's libraries and C settings to a .snail file named by itself.
@@ -55,16 +55,16 @@ fn find_project(folder: str) -> *Project
 # main file reaches it. The project's other settings, such as output and opt, belong to its program
 # and are left out. A file outside that folder, such as an example beside a project, is built by
 # itself.
-fn apply_enclosing_project(entry: str, o: *Options)
-    let p = find_project(directory_name(entry))
-    if p == null: return
-    let main = p.find("main")
+fn apply_enclosing_project(entry: str, options: *Options)
+    let project = find_project(directory_name(entry))
+    if project == null: return
+    let main = project.find("main")
     if main == null: return
-    let root = directory_name(full_path(combine(directory_name(p.path), main.value)))
+    let root = directory_name(full_path(combine(directory_name(project.path), main.value)))
     if not path_starts_with(entry, cat2(root, sep_text())): return
-    for v in p.values
-        apply_library_setting(p, v, o)
-    o.root = root
+    for setting in project.values
+        apply_library_setting(project, setting, options)
+    options.root = root
 
 # Reads the project file at `path` as TOML (base/toml): keys whose values are text, numbers,
 # booleans or arrays of text, and [windows] and [linux] sections. Fails on a file that is not TOML,
@@ -83,82 +83,84 @@ fn load_project(path: str) -> *Project
     if root == null: fail(project.pos(toml.error_line), toml.error)
     for i in 0..root.keys.len
         let key = root.keys[i]
-        let v = root.values[i]
-        if v.kind != TomlTable
-            add_project_value(project, project_value(project, key, v), false)
+        let toml_value = root.values[i]
+        if toml_value.kind != TomlTable
+            add_project_value(project, project_value(project, key, toml_value), false)
             continue
         if key != "windows" and key != "linux"
-            fail(project.pos(v.line), cat3("'", key, "' is a table; a project file has [windows] and [linux] sections and no others"))
-        for k in 0..v.keys.len
-            let pv = project_value(project, v.keys[k], v.values[k])
-            if key == os_name(): add_project_value(project, pv, true)
+            fail(project.pos(toml_value.line),
+                cat3("'", key, "' is a table; a project file has [windows] and [linux] sections and no others"))
+        for index in 0..toml_value.keys.len
+            let setting = project_value(project, toml_value.keys[index], toml_value.values[index])
+            if key == os_name(): add_project_value(project, setting, true)
     return project
 
-# Returns the setting `key` = `v`, with its value as written for a number or boolean. Fails on a
+# Returns the setting `key` = `toml_value`, with its value as written for a number or boolean. Fails on a
 # table, or a list of anything but quoted strings.
-fn project_value(project: *Project, key: str, v: *TomlValue) -> *ProjectValue
-    let pv = take(sizeof(ProjectValue)) as *ProjectValue
-    pv.key = key
-    pv.line = v.line
-    if v.kind == TomlArray
-        pv.has_list = true
-        for item in v.values
+fn project_value(project: *Project, key: str, toml_value: *TomlValue) -> *ProjectValue
+    let setting = take(sizeof(ProjectValue)) as *ProjectValue
+    setting.key = key
+    setting.line = toml_value.line
+    if toml_value.kind == TomlArray
+        setting.has_list = true
+        for item in toml_value.values
             if item.kind != TomlString: fail(project.pos(item.line), "list items must be quoted strings")
-            pv.list.push(item.text)
-    elif v.kind == TomlTable
-        fail(project.pos(v.line), cat3("'", key, "' is a table; a project file's values are text, numbers, booleans and lists"))
+            setting.list.push(item.text)
+    elif toml_value.kind == TomlTable
+        fail(project.pos(toml_value.line),
+            cat3("'", key, "' is a table; a project file's values are text, numbers, booleans and lists"))
     else
-        pv.value = v.text
-    return pv
+        setting.value = toml_value.text
+    return setting
 
-# Adds the setting `v` to `project`. A repeated key replaces the earlier value in place, except
+# Adds the setting `setting` to `project`. A repeated key replaces the earlier value in place, except
 # that a list in a platform section is kept as an entry of its own, so it adds to the earlier list.
-fn add_project_value(project: *Project, v: *ProjectValue, in_section: bool)
-    let existing = project.find(v.key)
-    if existing != null and not (in_section and v.has_list)
-        existing.value = v.value
-        existing.list = v.list
-        existing.has_list = v.has_list
-        existing.line = v.line
+fn add_project_value(project: *Project, setting: *ProjectValue, in_section: bool)
+    let existing = project.find(setting.key)
+    if existing != null and not (in_section and setting.has_list)
+        existing.value = setting.value
+        existing.list = setting.list
+        existing.has_list = setting.has_list
+        existing.line = setting.line
     else
-        project.values.push(v)
+        project.values.push(setting)
 
 # Sets the build options that the file gives and returns the full path of the main file. Fails on
 # an unknown setting, or a missing main file.
-fn project_apply(p: *Project, o: *Options) -> str
-    let dir = directory_name(p.path)
-    for v in p.values
-        if apply_library_setting(p, v, o): continue
-        let key = v.key
+fn project_apply(project: *Project, options: *Options) -> str
+    let dir = directory_name(project.path)
+    for setting in project.values
+        if apply_library_setting(project, setting, options): continue
+        let key = setting.key
         if key == "main"
             continue
-        elif key == "version": o.version = v.value
-        elif key == "output": o.output = full_path(combine(dir, program_file(v.value)))
-        elif key == "pgo": o.pgo_args = v.value.len > 0 ? v.value : null_text()
+        elif key == "version": options.version = setting.value
+        elif key == "output": options.output = full_path(combine(dir, program_file(setting.value)))
+        elif key == "pgo": options.pgo_args = setting.value.len > 0 ? setting.value : null_text()
         elif key == "pgo_input"
-            if not v.has_list
-                fail(p.pos(v.line), "pgo_input is a list of lines: pgo_input = [\"bench\", \"quit\"]")
-            o.pgo_input = v.list
-            o.has_pgo_input = true
-        elif key == "opt": o.opt = v.value
-        elif key == "march": o.march = v.value
-        elif key == "universal": o.universal = v.value == "true"
-        elif key == "tune": o.tune = v.value == "true"
-        elif key == "debug_info": o.debug_info = v.value == "true"
+            if not setting.has_list
+                fail(project.pos(setting.line), "pgo_input is a list of lines: pgo_input = [\"bench\", \"quit\"]")
+            options.pgo_input = setting.list
+            options.has_pgo_input = true
+        elif key == "opt": options.opt = setting.value
+        elif key == "march": options.march = setting.value
+        elif key == "universal": options.universal = setting.value == "true"
+        elif key == "tune": options.tune = setting.value == "true"
+        elif key == "debug_info": options.debug_info = setting.value == "true"
         elif key == "gpu_arch"
             # One architecture or several, as a string ("sm_75,sm_80") or a list.
-            let text = v.has_list ? join_list(",", &v.list) : v.value
+            let text = setting.has_list ? join_list(",", &setting.list) : setting.value
             if gpu_arch_list(text).len == 0
-                fail(p.pos(v.line), "gpu_arch names NVIDIA architectures: gpu_arch = \"sm_75,sm_80\"")
-            o.gpu_arch = text
+                fail(project.pos(setting.line), "gpu_arch names NVIDIA architectures: gpu_arch = \"sm_75,sm_80\"")
+            options.gpu_arch = text
         else
-            fail(p.pos(v.line), cat(["unknown setting '", key,
+            fail(project.pos(setting.line), cat(["unknown setting '", key,
                 "' (main, version, output, pgo, pgo_input, opt, march, universal, tune, debug_info, gpu_arch, libs, include, libpath, link, copy, dxc)"]))
-    let main = p.find("main")
-    if main == null: fail(p.pos(1), "snail.toml needs main = \"path/to/main.snail\"")
+    let main = project.find("main")
+    if main == null: fail(project.pos(1), "snail.toml needs main = \"path/to/main.snail\"")
     let entry = full_path(combine(dir, main.value))
     if not file_exists(entry)
-        fail(p.pos(main.line), cat(["main file '", main.value, "' not found"]))
+        fail(project.pos(main.line), cat(["main file '", main.value, "' not found"]))
     return entry
 
 # Returns the output file `path` for this platform. An output named for Windows, such as
@@ -206,29 +208,30 @@ fn bundled_libraries() -> str
 
 # Applies the settings in a library's library.toml, which every program using the library needs
 # to build. Fails on any setting a library may not give.
-fn project_apply_library(p: *Project, o: *Options)
-    for v in p.values
-        if not apply_library_setting(p, v, o)
-            fail(p.pos(v.line), cat(["a library.toml may only set libs, include, libpath, link, copy and dxc, not '",
-                v.key, "'"]))
+fn project_apply_library(project: *Project, options: *Options)
+    for setting in project.values
+        if not apply_library_setting(project, setting, options)
+            fail(project.pos(setting.line),
+                cat(["a library.toml may only set libs, include, libpath, link, copy and dxc, not '", setting.key,
+                    "'"]))
 
 # Applies a setting that both project and library files may give, and returns false for any other
 # key. Folders and files are relative to the file that names them, and link takes library names.
 # Each list entry is added once, ignoring case.
-fn apply_library_setting(p: *Project, v: *ProjectValue, o: *Options) -> bool
-    let dir = directory_name(p.path)
-    let key = v.key
+fn apply_library_setting(project: *Project, setting: *ProjectValue, options: *Options) -> bool
+    let dir = directory_name(project.path)
+    let key = setting.key
     if key == "dxc"
-        o.dxc = full_path(combine(dir, v.value))
+        options.dxc = full_path(combine(dir, setting.value))
         return true
     if not (key == "libs" or key == "include" or key == "libpath" or key == "link" or key == "copy")
         return false
-    if not v.has_list: fail(p.pos(v.line), cat([key, " takes a list: ", key, " = [\"...\"]"]))
-    for item in v.list
+    if not setting.has_list: fail(project.pos(setting.line), cat([key, " takes a list: ", key, " = [\"...\"]"]))
+    for item in setting.list
         let full = full_path(combine(dir, item))
-        if key == "libs": o.lib_roots.push(library_root(dir, item, p.pos(v.line)))
-        elif key == "include": add_once(&o.include_dirs, full)
-        elif key == "libpath": add_once(&o.lib_dirs, full)
-        elif key == "link": add_once(&o.links, item)
-        elif key == "copy": add_once(&o.copies, full)
+        if key == "libs": options.lib_roots.push(library_root(dir, item, project.pos(setting.line)))
+        elif key == "include": add_once(&options.include_dirs, full)
+        elif key == "libpath": add_once(&options.lib_dirs, full)
+        elif key == "link": add_once(&options.links, item)
+        elif key == "copy": add_once(&options.copies, full)
     return true
