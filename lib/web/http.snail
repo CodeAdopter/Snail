@@ -1,11 +1,12 @@
-# HTTP/1.1 requests and answers: the head read strictly, with Kestrel's limits and stricter rules
-# where a lenient parser is a known risk, chunked bodies undone in place, and answers written with
-# their framing.
+# HTTP/1.1 requests and answers. The head is read strictly, with Kestrel's limits and stricter
+# rules where a lenient parser is a known risk. Chunked bodies are undone in place, and answers are
+# written with their framing.
 
 use web/text
 
-const WebMaxHeaders = 100
+const WebMaxHeaders = 100   # the most headers a request may have; more are answered 431
 
+# One header of a request: its name and value, which point into the connection's buffer.
 struct WebHeader
     name: str
     value: str
@@ -21,8 +22,8 @@ struct WebRequest
     headers: [WebMaxHeaders]WebHeader
     header_count: int
     body: str
-    # The body was larger than the server's limit, or its declared length was; body is then empty
-    # and the connection closes after the answer.
+    # Set if the body, or its declared length, is larger than the server's limit. `body` is then
+    # empty, and the connection closes after the answer.
     too_large: bool
     remote: str
     loopback: bool
@@ -32,18 +33,20 @@ struct WebRequest
     slot: int
     path_buffer: [..]u8
 
-    # The first header of that name, or "" (names compare ignoring case).
+    # Returns the first header named `name`, or "" if there is none. Names compare ignoring case.
     fn header(name: str) -> str
         for i in 0..header_count
             if web_same(headers[i].name, name): return headers[i].value
         return ""
 
+    # Returns true if the request has a header named `name`.
     fn has_header(name: str) -> bool
         for i in 0..header_count
             if web_same(headers[i].name, name): return true
         return false
 
-    # Every header of that name joined by ", ", as ASP.NET's Headers[name].ToString() gives them.
+    # Returns every header named `name`, joined by ",", as ASP.NET's Headers[name].ToString() gives
+    # them.
     fn header_joined(name: str, out: *[..]u8) -> str
         out.clear()
         var n = 0
@@ -54,18 +57,20 @@ struct WebRequest
             n += 1
         return web_text(out)
 
+    # Writes the decoded value of the query parameter `name` to `out`. Returns false if it is
+    # absent.
     fn query_value(name: str, out: *[..]u8) -> bool
         return web_query_value(query, name, out)
 
 # Bytes of an open file, read as they are sent, so an answer can be larger than memory. The file
-# must stay open until the answer is out.
+# must stay open until the answer has gone.
 struct WebPart
     file: *void
     at: i64
     len: i64
 
-# What a handler answers. Headers beyond Content-Type and Content-Length go in head as ready lines.
-# The body is body, then parts.
+# What a handler answers. Headers beyond Content-Type and Content-Length go in `head` as ready
+# lines. The body is `body`, then `parts`.
 struct WebResponse
     status: int = 200
     content_type: str
@@ -76,16 +81,17 @@ struct WebResponse
     no_body: bool
     close: bool
 
-    # Sends len bytes of an open file from at, after body and the parts before.
+    # Adds `len` bytes of an open file, from `at`, to send after `body` and the parts before.
     fn add_file(file: *void, at: i64, len: i64)
         if len > 0: parts.push(WebPart(file: file, at: at, len: len))
 
+    # Returns the total length of the parts.
     fn parts_len() -> i64
         var n: i64 = 0
         for p in parts[0..parts.len]: n += p.len
         return n
 
-    # Keeps count bytes of the parts from first, for a byte range.
+    # Keeps only `count` bytes of the parts, from `first`, for a byte range.
     fn keep_parts(first: i64, count: i64)
         var kept: [..]WebPart
         var at: i64 = 0
@@ -101,22 +107,25 @@ struct WebResponse
         for p in kept[0..kept.len]: parts.push(p)
         kept.free()
 
-    # Whether parts are sent after the head: not for HEAD, nor a status without a body.
+    # Returns true if parts are sent after the head: not for HEAD, nor for a status without a body.
     fn streams() -> bool
         return parts.len > 0 and not no_body and status >= 200 and status != 204 and status != 304
 
+    # Adds the header `name: value` to the answer.
     fn header(name: str, value: str)
         web_add(&head, name)
         web_add(&head, ": ")
         web_add(&head, value)
         web_add(&head, "\r\n")
 
+    # Adds the header `name: value` to the answer, with a whole number as its value.
     fn header_int(name: str, value: i64)
         web_add(&head, name)
         web_add(&head, ": ")
         web_add_int(&head, value)
         web_add(&head, "\r\n")
 
+    # Readies the response for the connection's next request.
     fn reset()
         status = 200
         content_type = ""
@@ -126,11 +135,13 @@ struct WebResponse
         no_body = false
         close = false
 
+    # Frees the response's buffers.
     fn free()
         head.free()
         body.free()
         parts.free()
 
+# Returns the reason phrase for `status`.
 fn web_reason(status: int) -> str
     return match status
         100: "Continue"
@@ -160,8 +171,8 @@ fn web_reason(status: int) -> str
         505: "HTTP Version Not Supported"
         else: "Unknown"
 
-# Writes a whole response: status line, Date, the handler's headers, the server's base headers,
-# framing, then the body. Parts are not written: the connection sends them after.
+# Writes a whole response to `out`: the status line, Date, the handler's headers, the server's base
+# headers, the framing, then the body. Parts are not written; the connection sends them afterward.
 fn web_write_response(out: *[..]u8, res: *WebResponse, date: str, base: str, closing: bool)
     web_add(out, "HTTP/1.1 ")
     web_add_int(out, res.status)
@@ -189,6 +200,7 @@ fn web_write_response(out: *[..]u8, res: *WebResponse, date: str, base: str, clo
 
 # ---- Parsing ----
 
+# What parsing a request found: it needs more bytes, it is done, or it is bad.
 const WebParseMore = 0
 const WebParseDone = 1
 const WebParseBad = 2
@@ -204,13 +216,13 @@ struct WebParse
     close: bool
     error: int
 
-# Token characters (RFC 9110) for methods and header names.
+# Returns true if `c` is a token character (RFC 9110), as methods and header names use.
 fn web_tchar(c: u8) -> bool
     if c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c >= '0' and c <= '9': return true
     return c == '!' or c == '#' or c == '$' or c == '%' or c == '&' or c == '\'' or c == '*' or c == '+' or c == '-' or c == '.' or c == '^' or c == '_' or c == '`' or c == '|' or c == '~'
 
-# Reads the request line and headers of text[0..head_end] into req. Gives 0, or the status to answer
-# with before closing: 400, 414, 431 or 505.
+# Reads the request line and headers of `text[0..head_end]` into `req`. Returns 0, or the status to
+# answer with before closing: 400, 411, 414, 431 or 505.
 fn web_parse_head(text: str, req: *WebRequest, p: *WebParse, max_line: int, max_body: i64) -> int
     var line_end: i64 = 0
     while line_end < p.head_end and text[line_end] != '\r': line_end += 1
@@ -293,6 +305,7 @@ fn web_parse_head(text: str, req: *WebRequest, p: *WebParse, max_line: int, max_
     let q = web_split_target(req)
     return q
 
+# Returns true if the comma-separated `value` holds `token`, ignoring case.
 fn web_has_token(value: str, token: str) -> bool
     var i: i64 = 0
     while i <= value.len
@@ -339,7 +352,7 @@ fn web_split_target(req: *WebRequest) -> int
     req.path = web_text(out)
     return 0
 
-# RFC 3986 dot-segment removal, in place.
+# Removes "." and ".." segments from `path` in place, as RFC 3986 says.
 fn web_remove_dots(path: *[..]u8)
     var segments: [..]i64
     defer segments.free()
@@ -367,9 +380,9 @@ fn web_remove_dots(path: *[..]u8)
     path.clear()
     web_add(path, web_text(&out))
 
-# Undoes chunked framing: given the body's bytes from start, finds where the chunks end, and only
-# once all of them are here moves their data together at start. Gives WebParseMore, WebParseDone
-# (body_len set, or -1 when the data passes max_body) or WebParseBad.
+# Undoes chunked framing. Given the body's bytes from `start`, finds where the chunks end, and only
+# once all of them have arrived moves their data together at `start`. Returns `WebParseMore`,
+# `WebParseDone` (with `body_len` set, or -1 if the data passes `max_body`), or `WebParseBad`.
 fn web_unchunk(buffer: *[..]u8, start: i64, length: i64, p: *WebParse, max_body: i64) -> int
     let end = start + length
     var total: i64 = 0
@@ -413,7 +426,7 @@ fn web_unchunk(buffer: *[..]u8, start: i64, length: i64, p: *WebParse, max_body:
     p.body_len = total
     return WebParseDone
 
-# One chunk-size line at read: its size, and where its data starts.
+# Reads the chunk-size line at `read`, and sets `size` and `data`, where the chunk's data starts.
 fn web_chunk_line(buffer: *[..]u8, read: i64, end: i64, ref size: i64, ref data: i64) -> int
     var line_end = read
     while line_end + 1 < end and not (buffer[line_end] == '\r' and buffer[line_end + 1] == '\n')
@@ -435,4 +448,5 @@ fn web_chunk_line(buffer: *[..]u8, read: i64, end: i64, ref size: i64, ref data:
     data = line_end + 2
     return WebParseDone
 
+# C's memmove: copies `count` bytes between areas that may overlap.
 extern "memmove" fn web_move(to: *void, from: *void, count: u64) -> *void
