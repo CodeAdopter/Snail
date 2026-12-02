@@ -1,10 +1,10 @@
-# Files and child processes read and written in pieces, for data too large to hold in memory at
-# once or arriving over time, such as a month of games or another program's output.
+# Reads and writes files and child processes in pieces, for data too large to hold in memory at
+# once or data that arrives over time, such as a month of games or another program's output.
 #
-# Reads go straight into the caller's buffer and writes straight from it, with no copy in between,
-# so reading or writing a large block costs one system call per gigabyte. map_file gives a whole
-# file as memory, which suits random access to large files. read_file and write_file (base/sys)
-# remain the simplest way to handle a small file whole.
+# Reads go straight into the caller's buffer and writes come straight from it, with no copy in
+# between, so a large block costs one system call per gigabyte. `map_file` maps a whole file into
+# memory, which suits random access to large files. For a small file, `read_file` and `write_file`
+# (base/sys) are the simplest way to handle it whole.
 #
 #   let (games, ok) = open_file("games.bin")
 #   var buffer: [1 << 20]u8
@@ -33,15 +33,15 @@ extern fn snc_wait(process: i64) -> int
 extern fn snc_kill(process: i64)
 extern fn snc_quit(code: int)
 
-# Ends this program at once with exit code, after flushing standard output. Unlike exit, it runs
-# none of the shutdown of the C library and of loaded libraries, which can wait forever when one of
-# them has stopped answering, such as a GPU driver whose kernel never returns. Open files are
-# closed by the system with what was written to them; child processes keep running, so stop them
-# first (Process.stop).
+# Ends this program at once with exit code `code`, after flushing standard output. Unlike `exit`,
+# it skips the shutdown of the C library and of loaded libraries, which can hang when one of them
+# has stopped responding, such as a GPU driver whose kernel never returns. The system closes open
+# files, keeping what was written to them. Child processes keep running, so stop them first with
+# `Process.stop`.
 fn quit(code: int)
     snc_quit(code)
 
-# An open file, or the output of a child process (Process.output). A File that is not open has
+# An open file, or the output of a child process (`Process.output`). A `File` that is not open has
 # handle -1.
 struct File
     handle: i64 = -1
@@ -49,27 +49,29 @@ struct File
     fn is_open() -> bool
         return handle >= 0
 
-    # Reads into buffer until it is full or the stream ends, and returns the number of bytes read:
-    # fewer than buffer.len only at the end, 0 once the end has been reached, -1 on an error. From a
-    # child process, it waits for the process to write that much or to finish.
+    # Reads into `buffer` until it is full or the stream ends, and returns the number of bytes
+    # read. It returns fewer than `buffer.len` only at the end, 0 once the end has been reached,
+    # and -1 on an error. From a child process, it waits until the process has written that much
+    # or has finished.
     fn read(buffer: []u8) -> i64
         return snc_read(handle, buffer.ptr, buffer.len)
 
-    # Writes all of data; false on an error such as a full disk.
+    # Writes all of `data`. Returns false on an error, such as a full disk.
     fn write(data: []u8) -> bool
         return snc_write(handle, data.ptr, data.len) != 0
 
-    # Moves to byte offset from the start of the file, where the next read or write begins.
+    # Moves to byte `offset` from the start of the file, where the next read or write begins.
+    # Returns false on an error.
     fn seek(offset: i64) -> bool
         return snc_seek(handle, offset) != 0
 
-    # The file's size in bytes, or -1 for a child process's output.
+    # Returns the file's size in bytes, or -1 for a child process's output.
     fn size() -> i64
         return snc_size(handle)
 
-    # For a pipe, such as a child process's output or standard input: the bytes it holds, which a
-    # read takes without waiting. 0 while none has come, -1 once the writer has closed its end and
-    # every byte is read.
+    # For a pipe, such as a child process's output or standard input, returns how many bytes a
+    # read can take without waiting. Returns 0 while none have arrived, and -1 once the writer has
+    # closed its end and every byte has been read.
     fn waiting() -> i64
         return snc_waiting(handle)
 
@@ -77,19 +79,20 @@ struct File
         if handle >= 0: snc_close(handle)
         handle = -1
 
-# Opens a file for reading, from its start, or gives none when it cannot. Other programs may read,
-# write or delete it meanwhile.
+# Opens the file at `path` for reading from its start. Returns none if it cannot be opened. Other
+# programs may read, write or delete the file meanwhile.
 #
 #   var f = open_file(path) or return false
 fn open_file(path: str) -> File?
     return opened(snc_open(path.ptr, path.len as int, 0))
 
-# Creates a file for writing, replacing any file of that name.
+# Creates a file at `path` for writing, replacing any file of that name. Returns none if it cannot
+# be created.
 fn create_file(path: str) -> File?
     return opened(snc_open(path.ptr, path.len as int, 1))
 
-# Opens a file for writing at its end, creating it if it does not exist. Each write goes to the
-# end, so several programs can append to one log.
+# Opens the file at `path` for writing at its end, creating it if it does not exist. Every write
+# goes to the end, so several programs can append to one log. Returns none if it cannot be opened.
 fn append_file(path: str) -> File?
     return opened(snc_open(path.ptr, path.len as int, 2))
 
@@ -97,9 +100,9 @@ private fn opened(handle: i64) -> File?
     if handle < 0: return null
     return File(handle: handle)
 
-# A whole file in memory, read-only. The system reads each part from the file when it is first
-# touched, and may drop it again when memory runs short, so even a file larger than memory can be
-# read at random. The data stays valid until close.
+# A whole file mapped into memory, read-only. The system reads each part of the file when it is
+# first touched, and may drop it again when memory runs short, so even a file larger than memory
+# can be read at random. `data` stays valid until `close`.
 struct MappedFile
     data: []u8
 
@@ -107,22 +110,23 @@ struct MappedFile
         snc_unmap(data.ptr, data.len)
         data = data[0..0]
 
+# Maps the file at `path` into memory. Returns none if it cannot be opened.
 fn map_file(path: str) -> MappedFile?
     var size: i64 = 0
     let p = snc_map(path.ptr, path.len as int, &size)
     if p == null: return null
     return MappedFile(data: p[0..size])
 
-# A child program started by start_process or start_piped. Its standard output is read through
-# output, and for start_piped its standard input is written through input.
+# A child program started by `start_process` or `start_piped`. Read its standard output through
+# `output`. For `start_piped`, write its standard input through `input`.
 struct Process
     handle: i64 = -1
     output: File
     input: File
 
-    # Waits for the program to end and returns its exit code; on Linux, 128 plus the signal's
-    # number when a signal ended it. Closes input first, which a program reading it sees as its end,
-    # then output.
+    # Waits for the program to end and returns its exit code. On Linux, a program ended by a signal
+    # returns 128 plus the signal's number. Closes `input` first, which the program sees as the end
+    # of its input, then `output`.
     fn wait() -> int
         input.close()
         output.close()
@@ -131,7 +135,8 @@ struct Process
         handle = -1
         return code
 
-    # Ends the program at once, for when this one has read all it needs, and waits for it.
+    # Ends the program at once and waits for it, for when this program has read all it needs.
+    # Returns its exit code.
     fn stop() -> int
         input.close()
         output.close()
@@ -141,10 +146,10 @@ struct Process
         handle = -1
         return code
 
-# Starts tool with args, each passed to it unchanged (base/process quotes them). Its standard
-# output goes to a 1 MB pipe that the returned Process's output reads; its standard input and error
-# are this program's. On Linux, a tool without a '/' in its name is looked up on PATH; on Windows,
-# as CreateProcess looks it up. None when the program cannot start.
+# Starts `tool` with `args`, each passed to it unchanged (base/process quotes them). Its standard
+# output goes to a 1 MB pipe that the returned `Process`'s `output` reads. Its standard input and
+# error are this program's. On Linux, a tool without a '/' in its name is looked up on `PATH`. On
+# Windows, it is looked up as `CreateProcess` does. Returns none if the program cannot start.
 fn start_process(tool: str, args: []str) -> Process?
     let command = command_line(tool, args)
     var p: Process
@@ -154,10 +159,9 @@ fn start_process(tool: str, args: []str) -> Process?
     p.output = File(handle: out)
     return p
 
-# Starts tool as start_process does, for a program this one talks with: what it writes to its
-# standard output and to its standard error both come through output, and what this one writes
-# through input reaches its standard input, which it reads with standard_input(). Closing input
-# ends that input for it.
+# Starts `tool` as `start_process` does, for a program this one talks with. Its standard output and
+# standard error both come through `output`. What this program writes to `input` reaches its
+# standard input, which it reads with `standard_input()`. Closing `input` ends its input.
 #
 #   var p = start_piped("tool", ["--serve"]) or return false
 #   p.input.write("ask\n" as []u8)
@@ -172,7 +176,7 @@ fn start_piped(tool: str, args: []str) -> Process?
     p.input = File(handle: input)
     return p
 
-# This program's standard input: what is typed in its console, or what the program that started it
-# with start_piped writes. A read waits for the bytes to come.
+# Returns this program's standard input: what is typed in its console, or what the program that
+# started it with `start_piped` writes. A read waits for the bytes to arrive.
 fn standard_input() -> File
     return File(handle: snc_stdin())
