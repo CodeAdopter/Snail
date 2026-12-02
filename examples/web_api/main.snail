@@ -1,0 +1,73 @@
+# A JSON API: a todo list you can read, add to and finish over HTTP.
+#
+# Each route is a function that gets the request and the app's shared state, `Todos`. Bodies are
+# read straight into a struct (`c.body[NewTodo]()`), and structs and lists are written back as
+# JSON (`c.json`). The settings are in app.toml. docs/web.md tells all that lib/web can do.
+#
+# Run it:  snailc run examples/web_api      then try:
+#     curl http://127.0.0.1:8080/todos
+#     curl -d "{\"title\":\"Write the docs\"}" http://127.0.0.1:8080/todos
+#     curl -X PUT -d "" http://127.0.0.1:8080/todos/1/done
+
+use web
+
+struct Todo
+    id: i64
+    title: str
+    done: bool
+
+struct NewTodo
+    title: str
+
+# What the app keeps for its requests. Handlers run on several threads at once, so the list
+# is changed and read under its lock.
+struct Todos
+    list: [..]Todo
+    next: i64
+    lock: int
+
+# Runs once as the app starts, after the settings are read; false stops it.
+fn setup(todos: *Todos, cfg: *Config) -> bool
+    todos.next = 1
+    return true
+
+fn list_todos(c: *Ctx[Todos])
+    let todos = c.app
+    lock(&todos.lock)
+    defer unlock(&todos.lock)
+    c.json(todos.list)
+
+# A body that is not a NewTodo is answered 400, saying what was wrong, and or return leaves.
+fn add_todo(c: *Ctx[Todos])
+    let body = c.body[NewTodo]() or return
+    if body.title.len == 0 or body.title.len > 200
+        c.error(400, "the title must be 1 to 200 bytes")
+        return
+    let todos = c.app
+    lock(&todos.lock)
+    defer unlock(&todos.lock)
+    # The body's text lasts only while the request is answered, so the list keeps a copy.
+    let todo = Todo(id: todos.next, title: own_text(body.title), done: false)
+    todos.next += 1
+    todos.list.push(todo)
+    c.status(201)
+    c.json(todo)
+
+fn finish_todo(c: *Ctx[Todos])
+    let id = c.param_int("id") or return
+    let todos = c.app
+    lock(&todos.lock)
+    defer unlock(&todos.lock)
+    for i in 0..todos.list.len
+        if todos.list[i].id == id
+            todos.list[i].done = true
+            c.json(todos.list[i])
+            return
+    c.error(404, "there is no todo {id}")
+
+fn main()
+    var app = web_app[Todos](setup)
+    app.get("/todos", list_todos)
+    app.post("/todos", add_todo)
+    app.put("/todos/:id/done", finish_todo)
+    app.run()

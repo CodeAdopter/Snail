@@ -129,8 +129,8 @@ fn main()
 
 None of this exists at run time. `shift` is emitted once per axis, `CellSet` is a `u64`, the loop
 is a count-trailing-zeros loop, and `row` and `column` are a shift and a mask. The
-[language reference](docs/language.md) covers the rest, and [examples/](examples/README.md) teaches
-it step by step.
+[language reference](docs/language.md) covers the rest, and [examples/](examples/README.md) has
+small applications to start from: a game window, a web app, a JSON API and a whole game.
 
 ## Install
 
@@ -202,7 +202,7 @@ are embedded in `snailc`, so they always match the compiler you have.
 | [docs/language.md](docs/language.md) | The language reference |
 | [docs/builtins.md](docs/builtins.md) | Every built-in function: arguments, results, folding and GPU use |
 | [docs/queries.md](docs/queries.md) | `base/seq`: LINQ-style queries over arrays, lists and generators, compiled to plain loops |
-| [examples/](examples/README.md) | Example programs for learning Snail, from easy to hard |
+| [examples/](examples/README.md) | Applications to start from: a game window, a web app, a JSON API and a game |
 | [docs/tooling.md](docs/tooling.md) | `snailc` commands, project files, libraries and build options |
 | [docs/hot.md](docs/hot.md) | `snailc run --hot`: changing a program's code while it runs |
 | [docs/c-interop.md](docs/c-interop.md) | Calling C libraries and generating bindings |
@@ -226,7 +226,7 @@ are embedded in `snailc`, so they always match the compiler you have.
 | `lib/` | The libraries that come with Snail, which a program mounts by name |
 | `tools/` | Snail programs that build, test and profile Snail itself |
 | `tests/` | Regression tests |
-| `examples/` | Example programs, from easy to hard |
+| `examples/` | Example applications to start from |
 | `skills/` | Guides for AI agents, which `snailc guide` prints and `snailc setup` installs as skills |
 | `editor/vscode/` | The VS Code extension: syntax highlighting, a Run button and a language server client |
 | `docs/` | Documentation |
