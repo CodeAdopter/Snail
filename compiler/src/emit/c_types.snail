@@ -18,14 +18,14 @@ use emit/defaults
 fn c_type(t: *Ty) -> str
     match t.kind
         KPrim
-            let p = t as *PrimTy
+            let prim = t as *PrimTy
             # cstr's typedef is written only when the C names it.
-            if p.prim == CStr
+            if prim.prim == CStr
                 em.uses_cstr = true
-            if p.prim == UntypedInt: return "i64"
-            if p.prim == UntypedFloat: return "f64"
-            if p.prim == I32: return "i32"
-            return p.named
+            if prim.prim == UntypedInt: return "i64"
+            if prim.prim == UntypedFloat: return "f64"
+            if prim.prim == I32: return "i32"
+            return prim.named
         KEnum, KStruct, KPacked, KDistinct: return (t as *NamedTy).type_name
         KPtr, KArray: return trim_end_text(c_decl(t, ""))
         KSlice: return cat2("Slice_", mangle((t as *SliceTy).elem))
@@ -33,15 +33,15 @@ fn c_type(t: *Ty) -> str
         KCFn: return cat2("CFn_", mangle(t))
         KList: return cat2("List_", mangle((t as *ListTy).elem))
         KTuple
-            var b: Text
-            b.add("Tuple_")
-            for i, e in (t as *TupleTy).elems
+            var out: Text
+            out.add("Tuple_")
+            for i, elem in (t as *TupleTy).elems
                 if i > 0
-                    b.ch('_')
-                b.add(mangle(e))
-            let r = b.done()
-            b.free_all()
-            return r
+                    out.ch('_')
+                out.add(mangle(elem))
+            let name = out.done()
+            out.free_all()
+            return name
         KVec: return ty_name(t)
     panic(cat2("no C type for ", ty_name(t)))
     return ""
@@ -56,28 +56,28 @@ fn mangle(t: *Ty) -> str
         KSlice: return cat2("s", mangle((t as *SliceTy).elem))
         KList: return cat2("l", mangle((t as *ListTy).elem))
         KFn, KCFn
-            let f = t as *FnTy
-            var b: Text
-            b.ch(t.kind == KFn ? 'f' : 'c')
-            for p in f.params
-                b.add(mangle(p))
-            b.ch('_')
-            b.add(mangle(f.ret))
-            let r = b.done()
-            b.free_all()
-            return r
+            let fn_ty = t as *FnTy
+            var out: Text
+            out.ch(t.kind == KFn ? 'f' : 'c')
+            for param in fn_ty.params
+                out.add(mangle(param))
+            out.ch('_')
+            out.add(mangle(fn_ty.ret))
+            let mangled = out.done()
+            out.free_all()
+            return mangled
         KArray
-            let a = t as *ArrayTy
-            return cat3("a", int_text(a.length), mangle(a.elem))
+            let array_ty = t as *ArrayTy
+            return cat3("a", int_text(array_ty.length), mangle(array_ty.elem))
         KTuple
-            var b: Text
-            b.ch('t')
-            for e in (t as *TupleTy).elems
-                b.add(mangle(e))
-            b.ch('e')
-            let r = b.done()
-            b.free_all()
-            return r
+            var out: Text
+            out.ch('t')
+            for elem in (t as *TupleTy).elems
+                out.add(mangle(elem))
+            out.ch('e')
+            let mangled = out.done()
+            out.free_all()
+            return mangled
         KVec: return ty_name(t)
         else: return "x"
 
@@ -85,8 +85,8 @@ fn mangle(t: *Ty) -> str
 # as in i32 (*p)[4]. An empty `inner` gives the type alone, followed by a space.
 fn c_decl(t: *Ty, inner: str) -> str
     if t.kind == KArray
-        let a = t as *ArrayTy
-        return c_decl(a.elem, cat4(inner, "[", int_text(a.length), "]"))
+        let array_ty = t as *ArrayTy
+        return c_decl(array_ty.elem, cat4(inner, "[", int_text(array_ty.length), "]"))
     if t.kind == KPtr
         let elem = (t as *PtrTy).elem
         if elem.kind == KArray: return c_decl(elem, cat3("(*", inner, ")"))
@@ -107,16 +107,16 @@ fn need_type(t: *Ty)
         KSlice: need_type((t as *SliceTy).elem)
         KList: need_type((t as *ListTy).elem)
         KFn, KCFn
-            let f = t as *FnTy
-            for p in f.params
-                need_type(p)
-            need_type(f.ret)
+            let fn_ty = t as *FnTy
+            for param in fn_ty.params
+                need_type(param)
+            need_type(fn_ty.ret)
         KTuple
-            for e in (t as *TupleTy).elems
-                need_type(e)
+            for elem in (t as *TupleTy).elems
+                need_type(elem)
         KStruct
-            for f in (t as *StructTy).fields
-                need_type(f.ty)
+            for field in (t as *StructTy).fields
+                need_type(field.ty)
         # A vector of f16 or bf16 needs runtime/snail_half.h, which its lane type brings in.
         KVec
             if is_half_vec(t)
@@ -135,30 +135,30 @@ fn emit_types(output: *Text)
     # the C readable. Extern types are already defined by their headers. The GPU C has no headers,
     # so it gets only the types its code uses.
     if not em.device
-        for (_, nt) in ck.types.items()
-            need_type(nt as *Ty)
+        for (_, named_ty) in ck.types.items()
+            need_type(named_ty as *Ty)
     if em.uses_cstr or em.needed.has(ty_cstr)
         output.add("typedef const char *cstr;\n")
     # f16 and bf16 with their conversions, before any type that holds them.
     if em.needed.has(ty_f16) or em.needed.has(ty_bf16)
         output.add(half_runtime_text())
 
-    for (_, nt) in ck.types.items()
-        if nt.kind != KEnum or ty_is_extern(nt as *Ty): continue
-        let et = nt as *EnumTy
-        output.add(cat5("typedef ", c_type(et.base), " ", et.type_name, ";\n"))
-        if et.members.len > 0
-            var b: Text
-            for k, m in et.members
-                if k > 0
-                    b.add(", ")
-                b.add(cat5(et.type_name, "_", m.name, " = ", int_text(m.value)))
-            output.add(cat3("enum {{ ", b.done(), " };\n"))
-            b.free_all()
-    for (_, nt) in ck.types.items()
-        if nt.kind != KPacked: continue
-        let pk = nt as *PackedTy
-        output.add(cat5("typedef ", c_type(pk.base), " ", pk.type_name, ";\n"))
+    for (_, named_ty) in ck.types.items()
+        if named_ty.kind != KEnum or ty_is_extern(named_ty as *Ty): continue
+        let enum_ty = named_ty as *EnumTy
+        output.add(cat5("typedef ", c_type(enum_ty.base), " ", enum_ty.type_name, ";\n"))
+        if enum_ty.members.len > 0
+            var out: Text
+            for index, member in enum_ty.members
+                if index > 0
+                    out.add(", ")
+                out.add(cat5(enum_ty.type_name, "_", member.name, " = ", int_text(member.value)))
+            output.add(cat3("enum {{ ", out.done(), " };\n"))
+            out.free_all()
+    for (_, named_ty) in ck.types.items()
+        if named_ty.kind != KPacked: continue
+        let packed = named_ty as *PackedTy
+        output.add(cat5("typedef ", c_type(packed.base), " ", packed.type_name, ";\n"))
 
     # A split build writes the types in name order rather than in the order the bodies first
     # needed them, so its header changes only when the set of types changes.
@@ -175,34 +175,35 @@ fn emit_types(output: *Text)
         let kind = t.kind == KStruct and struct_is_union(t as *StructTy) ? "union" : "struct"
         let name = c_type(t)
         output.add(cat6("typedef ", kind, " ", name, " ", cat2(name, ";\n")))
-    for (_, nt) in ck.types.items()
-        if nt.kind != KDistinct: continue
-        let dt = nt as *DistinctTy
-        if ty_is_extern(nt as *Ty): continue
-        output.add(cat3("typedef ", c_decl(dt.base, dt.type_name), ";\n"))
+    for (_, named_ty) in ck.types.items()
+        if named_ty.kind != KDistinct: continue
+        let distinct = named_ty as *DistinctTy
+        if ty_is_extern(named_ty as *Ty): continue
+        output.add(cat3("typedef ", c_decl(distinct.base, distinct.type_name), ";\n"))
     for t in needed
         if t.kind != KVec: continue
-        let vt = t as *VecTy
+        let vec_ty = t as *VecTy
         if is_half_vec(t)
-            let kind = vt.elem as *Ty == ty_f16 ? "SN_F16_VECTOR(" : "SN_BF16_VECTOR("
-            output.add(cat5(kind, int_text(vt.lanes), ", ", ty_name(t), ")\n"))
+            let kind = vec_ty.elem as *Ty == ty_f16 ? "SN_F16_VECTOR(" : "SN_BF16_VECTOR("
+            output.add(cat5(kind, int_text(vec_ty.lanes), ", ", ty_name(t), ")\n"))
         else
-            output.add(cat7("SN_VECTOR(", c_type(vt.elem as *Ty), ", ", int_text(vt.lanes), ", ", ty_name(t), ")\n"))
+            output.add(cat7("SN_VECTOR(", c_type(vec_ty.elem as *Ty), ", ", int_text(vec_ty.lanes), ", ", ty_name(t),
+                ")\n"))
     var cfns: [..]*Ty
     for t in needed
         if t.kind == KCFn
             cfns.push(t)
     for t in cfns
-        let cf = t as *FnTy
-        var b: Text
-        if cf.params.len == 0
-            b.add("void")
-        for k, p in cf.params
-            if k > 0
-                b.add(", ")
-            b.add(trim_end_text(c_decl(p, "")))
-        output.add(cat7("typedef ", c_type(cf.ret), " (*", c_type(t), ")(", b.done(), ");\n"))
-        b.free_all()
+        let c_fn = t as *FnTy
+        var out: Text
+        if c_fn.params.len == 0
+            out.add("void")
+        for index, param in c_fn.params
+            if index > 0
+                out.add(", ")
+            out.add(trim_end_text(c_decl(param, "")))
+        output.add(cat7("typedef ", c_type(c_fn.ret), " (*", c_type(t), ")(", out.done(), ");\n"))
+        out.free_all()
 
     # Definitions in dependency order: a type that holds another by value is defined after it.
     var done: Set[*Ty]
@@ -212,16 +213,16 @@ fn emit_types(output: *Text)
 
     # Name functions for printing enum values: every non-extern enum, and the extern enums whose
     # names are printed.
-    for (_, nt) in ck.types.items()
-        if nt.kind != KEnum: continue
-        if ty_is_extern(nt as *Ty) and not em.enum_names_used.has(nt as *Ty): continue
-        let et = nt as *EnumTy
-        output.add(cat5("static __attribute__((unused)) const char *", et.type_name, "_name(",
-            et.type_name, " value)\n{{\n    switch (value)\n    {{\n"))
+    for (_, named_ty) in ck.types.items()
+        if named_ty.kind != KEnum: continue
+        if ty_is_extern(named_ty as *Ty) and not em.enum_names_used.has(named_ty as *Ty): continue
+        let enum_ty = named_ty as *EnumTy
+        output.add(cat5("static __attribute__((unused)) const char *", enum_ty.type_name, "_name(",
+            enum_ty.type_name, " value)\n{{\n    switch (value)\n    {{\n"))
         var values: Set[i64]
-        for m in et.members
-            if not values.add(m.value): continue
-            output.add(cat5("        case ", int_text(m.value), ": return \"", m.name, "\";\n"))
+        for member in enum_ty.members
+            if not values.add(member.value): continue
+            output.add(cat5("        case ", int_text(member.value), ": return \"", member.name, "\";\n"))
         output.add("        default: return \"?\";\n    }\n}\n\n")
     composites.free()
     cfns.free()
@@ -262,11 +263,11 @@ fn define_type(output: *Text, t: *Ty, done: *Set[*Ty])
         return
     done.add(t)
     if t.kind == KStruct
-        for f in (t as *StructTy).fields
-            define_type(output, inner_ty(f.ty), done)
+        for field in (t as *StructTy).fields
+            define_type(output, inner_ty(field.ty), done)
     elif t.kind == KTuple
-        for e in (t as *TupleTy).elems
-            define_type(output, inner_ty(e), done)
+        for elem in (t as *TupleTy).elems
+            define_type(output, inner_ty(elem), done)
     # A pointer to an array needs the array's element type complete. In need order the element
     # type happens to be defined first. A split build writes types in name order, so it defines the
     # element type here explicitly. A slice or list points to its items, so only items that are
@@ -274,11 +275,11 @@ fn define_type(output: *Text, t: *Ty, done: *Set[*Ty])
     # kids: [..]Tree does, and the list then comes before it.
     if em.split
         if t.kind == KStruct
-            for f in (t as *StructTy).fields
-                define_type(output, behind_pointers(f.ty), done)
+            for field in (t as *StructTy).fields
+                define_type(output, behind_pointers(field.ty), done)
         elif t.kind == KTuple
-            for e in (t as *TupleTy).elems
-                define_type(output, behind_pointers(e), done)
+            for elem in (t as *TupleTy).elems
+                define_type(output, behind_pointers(elem), done)
         elif t.kind == KSlice
             define_type(output, behind_pointers(ptr_of((t as *SliceTy).elem)), done)
         elif t.kind == KList
@@ -289,24 +290,25 @@ fn define_type(output: *Text, t: *Ty, done: *Set[*Ty])
     output.add(cat4(kind, " ", name, "\n{{\n"))
     match t.kind
         KStruct
-            let st = t as *StructTy
-            for f in st.fields
-                let align = f.align > 0 ? cat3(" __attribute__((aligned(", int_text(f.align), ")))") : ""
-                output.add(cat5("    ", f.is_volatile ? "volatile " : "", c_decl(f.ty, f.cname), align, ";\n"))
-            if st.fields.len == 0
+            let struct_ty = t as *StructTy
+            for field in struct_ty.fields
+                let align = field.align > 0 ? cat3(" __attribute__((aligned(", int_text(field.align), ")))") : ""
+                let qualifier = field.is_volatile ? "volatile " : ""
+                output.add(cat5("    ", qualifier, c_decl(field.ty, field.cname), align, ";\n"))
+            if struct_ty.fields.len == 0
                 output.add("    char sn_empty;\n")
         KTuple
-            for i, e in (t as *TupleTy).elems
-                output.add(cat3("    ", c_decl(e, cat2("_", int_text(i))), ";\n"))
+            for i, elem in (t as *TupleTy).elems
+                output.add(cat3("    ", c_decl(elem, cat2("_", int_text(i))), ";\n"))
         KSlice: output.add(cat3("    ", c_decl(ptr_of((t as *SliceTy).elem), "ptr"), ";\n    i64 len;\n"))
         KList: output.add(cat3("    ", c_decl(ptr_of((t as *ListTy).elem), "ptr"), ";\n    i64 len;\n    i64 cap;\n"))
         KFn
-            let f = t as *FnTy
-            var b: Text
-            b.add("void *")
-            for p in f.params
-                b.add(", ")
-                b.add(trim_end_text(c_decl(p, "")))
-            output.add(cat5("    ", c_type(f.ret), " (*fn)(", b.done(), ");\n    void *env;\n"))
-            b.free_all()
+            let fn_ty = t as *FnTy
+            var params_text: Text
+            params_text.add("void *")
+            for param in fn_ty.params
+                params_text.add(", ")
+                params_text.add(trim_end_text(c_decl(param, "")))
+            output.add(cat5("    ", c_type(fn_ty.ret), " (*fn)(", params_text.done(), ");\n    void *env;\n"))
+            params_text.free_all()
     output.add("};\n\n")
