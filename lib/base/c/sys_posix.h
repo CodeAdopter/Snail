@@ -28,7 +28,7 @@
 
 extern char **environ;
 
-// A malloc'd, zero-terminated copy of len bytes; the caller frees it.
+// Returns a malloc'd, zero-terminated copy of `len` bytes. The caller frees it.
 static char *snc_z(const char *text, int len)
 {
     char *z = (char *)malloc((size_t)(len > 0 ? len : 0) + 1);
@@ -37,7 +37,7 @@ static char *snc_z(const char *text, int len)
     return z;
 }
 
-// A write time as 100 ns ticks since 0001-01-01 UTC, the unit sys_windows.h reports.
+// Returns a write time as 100 ns ticks since 0001-01-01 UTC, the unit sys_windows.h reports.
 // 621355968000000000 ticks lie between 0001-01-01 and 1970-01-01.
 static int64_t snc_ticks(const struct timespec *t)
 {
@@ -119,8 +119,8 @@ static int snc_kind(const char *path, int len)
     return S_ISDIR(st.st_mode) ? 2 : 1;
 }
 
-// A file's size and last write time, as sys_windows.h reports them; returns 0 when nothing is at
-// path, 1 for a file, 2 for a folder, whose size is 0. base/sys.snail takes file stamps from
+// Reads a file's size and last write time, as sys_windows.h reports them. Returns 0 if nothing is
+// at `path`, 1 for a file, 2 for a folder, whose size is 0. base/sys.snail takes file stamps from
 // either this function or snc_list_dir, so both must report identical values.
 static int snc_stat(const char *path, int len, int64_t *size, int64_t *ticks)
 {
@@ -140,11 +140,11 @@ static int snc_stat(const char *path, int len, int64_t *size, int64_t *ticks)
     return dir ? 2 : 1;
 }
 
-// The absolute form of path, as GetFullPathNameW makes it: relative paths are resolved against the
-// current folder, "." and ".." components are applied (".." stops at the root), runs of '/'
-// become one, and a trailing '/' is kept. Symbolic links are not resolved and nothing need exist.
-// Returns the length written to out, or -1 on failure or when the result does not fit in cap or
-// 4096 bytes.
+// Writes the absolute form of `path`, as GetFullPathNameW makes it: relative paths are resolved
+// against the current folder, "." and ".." components are applied (".." stops at the root), runs of
+// '/' become one, and a trailing '/' is kept. Symbolic links are not resolved and nothing need
+// exist. Returns the length written to out, or -1 on failure or when the result does not fit in cap
+// or 4096 bytes.
 static int snc_full_path(const char *path, int len, char *out, int cap)
 {
     if (len <= 0) return -1;
@@ -445,7 +445,7 @@ static int snc_pid(void) { return (int)getpid(); }
 
 // ---- Clock and random bytes --------------------------------------------------------------------
 
-// The wall-clock time in microseconds since 1970-01-01 UTC.
+// Returns the wall-clock time in microseconds since 1970-01-01 UTC.
 static long long snc_wall_us(void)
 {
     struct timespec t;
@@ -496,7 +496,7 @@ static int64_t snc_read_in(unsigned char *buffer, int64_t len)
     }
 }
 
-// Whether standard error is a terminal, which shows ANSI colors; a pipe or file does not.
+// Returns true if standard error is a terminal, which shows ANSI colors. A pipe or file does not.
 static int snc_stderr_colors(void)
 {
     return isatty(2);
@@ -620,8 +620,8 @@ static void *snc_feed(void *p)
     return NULL;
 }
 
-// A pipe whose two ends are closed in children (FD_CLOEXEC); posix_spawn's dup2 onto 0, 1 or 2
-// gives the child its own end without the flag.
+// Makes a pipe whose two ends are closed in children (FD_CLOEXEC). posix_spawn's dup2 onto 0, 1 or
+// 2 gives the child its own end without the flag.
 static void snc_pipe(int fds[2])
 {
     if (pipe(fds) != 0)
@@ -744,7 +744,8 @@ static long long snc_start(const char *command, int command_len)
     return started ? (long long)pid : 0;
 }
 
-// Whether the process has exited, waiting up to ms for it to; its exit code goes to *code.
+// Returns true if the process has exited, waiting up to `ms` for it to. Its exit code goes to
+// `*code`.
 static int snc_ended(long long process, int ms, int *code)
 {
     for (int waited = 0;; waited++)
@@ -827,7 +828,7 @@ static int snc_seek(int64_t handle, int64_t offset)
     return lseek((int)handle, (off_t)offset, SEEK_SET) >= 0 ? 1 : 0;
 }
 
-// The file's size in bytes; -1 for a pipe or on an error.
+// Returns the file's size in bytes, or -1 for a pipe or on an error.
 static int64_t snc_size(int64_t handle)
 {
     struct stat st;
@@ -962,8 +963,8 @@ static int64_t snc_spawn_piped(const char *command, int command_len, int64_t *ou
     return (int64_t)pid;
 }
 
-// The bytes a pipe holds, which a read takes without waiting: 0 while none has come, -1 once its
-// writer has closed it and every byte is read, or on an error.
+// Returns the bytes a pipe holds, which a read takes without waiting: 0 while none has come, -1
+// once its writer has closed it and every byte is read, or on an error.
 static int64_t snc_waiting(int64_t handle)
 {
     int n = 0;

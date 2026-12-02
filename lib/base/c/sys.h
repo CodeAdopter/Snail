@@ -47,7 +47,7 @@ static int snc_os(void)
 
 static int snc_sha_checked, snc_sha_present;
 
-// Whether the CPU has the SHA extensions (CPUID.7.0:EBX bit 29) and the SSSE3 and SSE4.1
+// Returns true if the CPU has the SHA extensions (CPUID.7.0:EBX bit 29) and the SSSE3 and SSE4.1
 // instructions used alongside them (CPUID.1:ECX bits 9 and 19). The result is cached.
 static int snc_has_sha(void)
 {

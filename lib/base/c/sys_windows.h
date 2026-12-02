@@ -127,8 +127,8 @@ __declspec(dllimport) int __stdcall snc_w_QueryPerformanceFrequency(long long *f
 
 // ---- UTF-8 and UTF-16 --------------------------------------------------------------------------
 
-// A malloc'd, zero-terminated UTF-16 copy of len bytes of UTF-8; the caller frees it. 65001 is
-// CP_UTF8.
+// Returns a malloc'd, zero-terminated UTF-16 copy of `len` bytes of UTF-8. The caller frees it.
+// 65001 is CP_UTF8.
 static snc_wchar *snc_wide(const char *text, int len)
 {
     int n = len > 0 ? snc_w_MultiByteToWideChar(65001, 0, text, len, NULL, 0) : 0;
@@ -218,10 +218,10 @@ static int snc_kind(const char *path, int len)
     return (a & 0x10) ? 2 : 1;
 }
 
-// A file's size and last write time; returns 0 when nothing is at path, 1 for a file, 2 for a
-// folder. The time counts 100 ns intervals since 0001-01-01 UTC: the FILETIME count since 1601
-// plus 504911232000000000, the number of intervals between the two epochs. base/sys.snail takes
-// file stamps from either this function or snc_list_dir, so both must report identical values.
+// Reads a file's size and last write time. Returns 0 if nothing is at `path`, 1 for a file, 2 for a
+// folder. The time counts 100 ns intervals since 0001-01-01 UTC: the FILETIME count since 1601 plus
+// 504911232000000000, the number of intervals between the two epochs. base/sys.snail takes file
+// stamps from either this function or snc_list_dir, so both must report identical values.
 static int snc_stat(const char *path, int len, long long *size, long long *ticks)
 {
     snc_wchar *w = snc_wide(path, len);
@@ -239,8 +239,9 @@ static int snc_stat(const char *path, int len, long long *size, long long *ticks
     return (a.attributes & 0x10) ? 2 : 1;
 }
 
-// The absolute form of path, from GetFullPathNameW. Returns the UTF-8 length written to out, or -1
-// on failure, when the result is 4096 UTF-16 units or longer, or when it does not fit in cap bytes.
+// Writes the absolute form of `path`, from GetFullPathNameW. Returns the UTF-8 length written to
+// out, or -1 on failure, when the result is 4096 UTF-16 units or longer, or when it does not fit in
+// cap bytes.
 static int snc_full_path(const char *path, int len, char *out, int cap)
 {
     snc_wchar *w = snc_wide(path, len);
@@ -311,9 +312,9 @@ static int snc_in_use(const char *path, int len)
     return 0;
 }
 
-// The id of a running process whose executable is path, or 0 when there is none. Windows keeps a
-// running executable from being replaced, so this names what holds it. Processes that may not be
-// queried, such as another user's, are passed over.
+// Returns the id of a running process whose executable is `path`, or 0 if there is none. Windows
+// keeps a running executable from being replaced, so this names what holds it. Processes that may
+// not be queried, such as another user's, are passed over.
 static int snc_running_as(const char *path, int len)
 {
     snc_wchar *w = snc_wide(path, len);
@@ -518,8 +519,8 @@ __declspec(dllimport) void __stdcall snc_w_GetSystemTimePreciseAsFileTime(snc_fi
 // RtlGenRandom, in advapi32, which runtime/snail.h links.
 __declspec(dllimport) unsigned char __stdcall snc_w_SystemFunction036(void *buffer, unsigned long length) __asm__("SystemFunction036");
 
-// The wall-clock time in microseconds since 1970-01-01 UTC. 116444736000000000 ticks of 100 ns
-// lie between 1601-01-01, where a FILETIME counts from, and 1970-01-01.
+// Returns the wall-clock time in microseconds since 1970-01-01 UTC. 116444736000000000 ticks of 100
+// ns lie between 1601-01-01, where a FILETIME counts from, and 1970-01-01.
 static long long snc_wall_us(void)
 {
     snc_filetime t;
@@ -577,7 +578,7 @@ static long long snc_read_in(unsigned char *buffer, long long len)
     return n > 0 ? n : 0;
 }
 
-// Whether standard error is a console that shows ANSI colors. A console interprets escape
+// Returns true if standard error is a console that shows ANSI colors. A console interprets escape
 // sequences once ENABLE_VIRTUAL_TERMINAL_PROCESSING (4) is set, which Windows 10 and later allow; a
 // pipe or file, as when an editor or a test runner reads the output, has no console mode.
 static int snc_stderr_colors(void)
@@ -777,7 +778,8 @@ static long long snc_start(const char *command, int command_len)
     return (long long)info.process;
 }
 
-// Whether the process has exited, waiting up to ms for it to; its exit code goes to *code.
+// Returns true if the process has exited, waiting up to `ms` for it to. Its exit code goes to
+// `*code`.
 static int snc_ended(long long process, int ms, int *code)
 {
     if (snc_w_WaitForSingleObject((void *)process, (unsigned long)ms) != 0) return 0;
@@ -863,7 +865,7 @@ static int snc_seek(long long handle, long long offset)
     return snc_w_SetFilePointerEx((void *)handle, offset, &position, 0) ? 1 : 0;
 }
 
-// The file's size in bytes; -1 for a pipe or on an error.
+// Returns the file's size in bytes, or -1 for a pipe or on an error.
 static long long snc_size(long long handle)
 {
     long long n = 0;
@@ -997,8 +999,8 @@ static long long snc_spawn_piped(const char *command, int command_len, long long
     return (long long)info.process;
 }
 
-// The bytes a pipe holds, which a read takes without waiting: 0 while none has come, -1 once its
-// writer has closed it and every byte is read, or on an error.
+// Returns the bytes a pipe holds, which a read takes without waiting: 0 while none has come, -1
+// once its writer has closed it and every byte is read, or on an error.
 static long long snc_waiting(long long handle)
 {
     unsigned long n = 0;
