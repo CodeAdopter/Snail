@@ -7,31 +7,32 @@ use check/types
 use check/symbols
 use syntax/ast_exprs
 
-# Rejects a function type where a value could carry a lambda past the variables it captures: a
-# tuple element, or a parameter of a C function pointer.
+# Reports an error if `t` is a function type in a place where a value could carry a lambda past
+# the variables it captures: a tuple element, or a parameter of a C function pointer. Returns `t`.
 fn not_fn_value(t: *Ty, pos: Pos) -> *Ty
     if t.kind == KFn
         fail(pos, "a function value cannot be a tuple item, as it may reach the variables of the function that made it; keep it in a field, global, array, list or var")
     return t
 
-# Rejects a function value as the result of a function type or a lambda. A named function may
-# return one, as each call gives it storage for what it keeps (check/returned_fns.snail), which a
-# call through a function value cannot size.
+# Reports an error if `t`, the result of a function type or a lambda, is a function type, and
+# returns `t`. A named function may return one, as each call gives it storage for what it keeps
+# (check/returned_fns.snail), which a call through a function value cannot size.
 fn not_fn_result(t: *Ty, pos: Pos) -> *Ty
     if t.kind == KFn
         fail(pos, "a function value or lambda cannot give a function value; a named function can return one")
     return t
 
-# A function value cannot return an array: a named function returns one wrapped in a struct of its
-# own, and a function value's C type has no such wrapper.
+# Reports an error if `t`, the result of a function type, is an array, and returns `t`. A named
+# function returns an array wrapped in a struct of its own, and a function value's C type has no
+# such wrapper.
 fn not_array_result(t: *Ty, pos: Pos) -> *Ty
     if t.kind == KArray
         fail(pos, "a function value cannot give an array; give a struct holding it, or call a named function that returns it")
     return t
 
-# Whether a function value captures no variables, so it may outlive the function that created it:
-# a function name, null, a lambda without captures, or any value read from a field, global,
-# element or var, since only such values are ever stored there.
+# Returns true if the function value `e` captures no variables, so it may outlive the function
+# that created it. That is a function name, null, a lambda without captures, or any value read
+# from a field, global, element or var, since only such values are ever stored there.
 fn keepable(e: *Expr) -> bool
     match e.kind
         ENull: return true
@@ -57,8 +58,9 @@ fn keepable(e: *Expr) -> bool
             return me.else_value == null or keepable(me.else_value)
         else: return false
 
-# A function value stored into a parameter needs no check, as a parameter may already capture
-# variables. A ref parameter or any other target takes only keepable values.
+# Reports an error if storing the function value `value` into `target` could outlive what it
+# captures. A function value stored into a parameter needs no check, as a parameter may already
+# capture variables. A ref parameter or any other target takes only keepable values.
 fn require_kept(target: *Expr, value: *Expr)
     if target.ty.kind != KFn: return
     if target.kind == EName
@@ -68,16 +70,18 @@ fn require_kept(target: *Expr, value: *Expr)
             if not l.free_fn and not l.is_ref: return
     require_keepable(value)
 
+# Reports an error unless the function value `e` is keepable or names a parameter that can be made
+# kept.
 fn require_keepable(e: *Expr)
     if not keepable(e) and not keep_param(e)
         fail(e.pos, "a function value kept in a field, global, array, list or var must reach no variables, as it may outlive them: give a function's name or a lambda that uses only its parameters")
 
 # Kept parameters. A parameter of a function type may hold a lambda that reaches its caller's
-# variables, so a body that keeps one in a field, global, list or var makes it kept: every call must
-# then pass it a value that reaches no variables, a function's name, a lambda that uses only its
-# parameters, or a kept parameter of its own. app.get("/items", list_items) can so keep its
-# handler. Which parameters are kept is known once every body is checked, so the arguments of calls
-# are noted as they are checked and judged then, by check_kept_args.
+# variables, so a body that keeps one in a field, global, list or var makes it kept. Every call must
+# then pass it a value that reaches no variables: a function's name, a lambda that uses only its
+# parameters, or a kept parameter of its own. That is how `app.get("/items", list_items)` can keep
+# its handler. Which parameters are kept is known once every body is checked, so the arguments of
+# calls are noted as they are checked and judged then, by `check_kept_args`.
 struct KeptArg
     param: *LocalSym
     arg: *Expr
@@ -87,10 +91,12 @@ var kept_args: [..]KeptArg
 # Functions named as values that have parameters of function types: one that keeps a parameter
 # cannot be a value, as its calls through the value could not be checked.
 var kept_fn_values: [..]*NameExpr
-# How many parameters have become kept; a hot session's fast patch takes a change as a full compile.
+# How many parameters have become kept. A hot session's fast patch takes a change to it as a full
+# compile.
 var kept_marks: int
 
-# The parameter e names, when it is a function parameter that is not ref; null otherwise.
+# Returns the parameter that `e` names if it is a function parameter that is not ref, or else
+# null.
 fn fn_param(e: *Expr) -> *LocalSym
     if e.kind != EName: return null
     let n = e as *NameExpr
@@ -99,7 +105,7 @@ fn fn_param(e: *Expr) -> *LocalSym
     if not l.is_param or l.is_ref or l.ty.kind != KFn: return null
     return l
 
-# Makes the parameter e names kept, and gives whether e names one.
+# Makes the parameter that `e` names kept. Returns true if `e` names one.
 fn keep_param(e: *Expr) -> bool
     let l = fn_param(e)
     if l == null: return false
@@ -108,18 +114,21 @@ fn keep_param(e: *Expr) -> bool
         kept_marks += 1
     return true
 
-# Notes an argument passed to a parameter of a function type, unless it reaches no variables.
+# Notes `arg`, passed to the parameter `param` of `callee`, if `param` has a function type and the
+# argument may reach variables.
 fn note_kept_arg(param: *LocalSym, arg: *Expr, callee: *FnSym)
     if param.ty.kind == KFn and not keepable(arg)
         kept_args.push(KeptArg(param: param, arg: arg, callee: callee))
 
+# Notes the name `n`, which uses the function `f` as a value, if `f` has a parameter of a function
+# type.
 fn note_fn_value(n: *NameExpr, f: *FnSym)
     for p in f.params
         if p.ty.kind == KFn
             kept_fn_values.push(n)
             return
 
-# Judges the noted arguments, once every body is checked: a parameter passed on to a kept one is
+# Judges the noted arguments, once every body is checked. A parameter passed on to a kept one is
 # kept too, and anything else passed to a kept one is an error.
 fn check_kept_args()
     var changed = true
@@ -143,18 +152,18 @@ fn check_kept_args()
     kept_args.clear()
     kept_fn_values.clear()
 
-# Whether an array literal can be emitted as a nested C brace list. A row that is not itself a
-# literal, as in [a, b] with arrays a and b, is copied in instead, since C cannot initialize an
-# array from another array.
+# Returns true if the array literal `al` can be emitted as a nested C brace list. A row that is not
+# itself a literal, as in `[a, b]` with arrays `a` and `b`, is copied in instead, since C cannot
+# initialize an array from another array.
 fn is_plain_array_lit(al: *ListExpr) -> bool
     if al.ty.kind != KArray or (al.ty as *ArrayTy).elem.kind != KArray: return true
     for i in al.items
         if i.kind != EArray or not is_plain_array_lit(i as *ListExpr): return false
     return true
 
-# Whether e is an array that lives only until the end of its statement: one returned by a call or
-# an operator function, or a literal whose rows are copied in. Nothing may point into it after
-# that statement.
+# Returns true if `e` is an array that lives only until the end of its statement: one returned by
+# a call or an operator function, or a literal whose rows are copied in. Nothing may point into it
+# after that statement.
 fn is_temporary_array(e: *Expr) -> bool
     if e.ty.kind != KArray: return false
     match e.kind
