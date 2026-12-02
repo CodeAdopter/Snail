@@ -428,15 +428,15 @@ struct Renderer
     # Adds a material from a fragment shader written against scene.hlsl's SceneOut, lit like the
     # plain one, and returns its number.
     fn add_material(fragment: ShaderCode) -> int
-        var d = MaterialDesc.of(fragment)
-        return add_material_desc(&d)
+        var desc = MaterialDesc.of(fragment)
+        return add_material_desc(&desc)
 
     # Adds a material as `add_material` does, drawn from both sides. The shader gets SV_IsFrontFace
     # to turn the normal of a back face.
     fn add_two_sided_material(fragment: ShaderCode) -> int
-        var d = MaterialDesc.of(fragment)
-        d.cull = CullNone
-        return add_material_desc(&d)
+        var desc = MaterialDesc.of(fragment)
+        desc.cull = CullNone
+        return add_material_desc(&desc)
 
     # Adds a material drawn as `d` describes, with a vertex shader and vertex layout of its own if
     # it gives them, and returns its number. Ends the program after `MaxMaterials` materials.
@@ -450,10 +450,10 @@ struct Renderer
         desc.depth = d.depth
         desc.depth_bias = d.depth_bias
         desc.slope_bias = d.slope_bias
-        let m = &materials[material_count]
-        m.pipeline = gpu.pipeline(&desc)
-        m.stride = d.layout.stride
-        m.cull = d.cull
+        let material = &materials[material_count]
+        material.pipeline = gpu.pipeline(&desc)
+        material.stride = d.layout.stride
+        material.cull = d.cull
         material_count += 1
         return material_count - 1
 
@@ -462,13 +462,13 @@ struct Renderer
     # its own.
     fn add_material_like(m: int) -> int
         if material_count == MaxMaterials: fatal("too many materials")
-        let c = &materials[material_count]
-        *c = materials[m]
-        c.borrowed = true
-        c.shadow = null
-        c.soft_shadow = null
-        c.depth_alone = null
-        c.holed_shadow = null
+        let copied = &materials[material_count]
+        *copied = materials[m]
+        copied.borrowed = true
+        copied.shadow = null
+        copied.soft_shadow = null
+        copied.depth_alone = null
+        copied.holed_shadow = null
         material_count += 1
         return material_count - 1
 
@@ -586,8 +586,8 @@ struct Renderer
             fit_targets()
             upload(frame)
             frame.lap("upload")
-            let (sw, sh) = scene_size()
-            if upscale.can_make(sw, sh): make_frame(frame, camera)
+            let (scene_width, scene_height) = scene_size()
+            if upscale.can_make(scene_width, scene_height): make_frame(frame, camera)
             else
                 draw_shadows(frame)
                 draw_scene(frame, camera)
@@ -640,8 +640,8 @@ struct Renderer
             # the UI.
             if clip.want and frame.ok
                 fit(&clip.texture, width, height, CaptureFormat)
-                var cp = frame.pass_to(&clip.texture, Color.rgb(0.0, 0.0, 0.0), null)
-                tonemap_into(&cp, capture_output())
+                var clip_pass = frame.pass_to(&clip.texture, Color.rgb(0.0, 0.0, 0.0), null)
+                tonemap_into(&clip_pass, capture_output())
                 if screen: run_screen_posts(frame, &clip.texture, false)
                 clip.copy(frame, gpu)
         clip.want = false
@@ -687,15 +687,15 @@ struct Renderer
     # Makes the scene's targets fit the size it is drawn at, with multisampled ones if it has
     # samples.
     fn fit_targets()
-        let (w, h) = scene_size()
-        fit(&hdr, w, h, target_format)
-        gpu.fit_depth(&depth, w, h)
+        let (scene_width, scene_height) = scene_size()
+        fit(&hdr, scene_width, scene_height, target_format)
+        gpu.fit_depth(&depth, scene_width, scene_height)
         if samples <= 1: return
-        if scene_ms.handle and scene_ms.width == w and scene_ms.height == h: return
+        if scene_ms.handle and scene_ms.width == scene_width and scene_ms.height == scene_height: return
         if scene_ms.handle: gpu.release_texture(&scene_ms)
         if depth_ms.handle: gpu.release_texture(&depth_ms)
-        scene_ms = gpu.multisample_target(w, h, target_format, samples)
-        depth_ms = gpu.depth_target(w, h, samples)
+        scene_ms = gpu.multisample_target(scene_width, scene_height, target_format, samples)
+        depth_ms = gpu.depth_target(scene_width, scene_height, samples)
 
     # Draws with set number `n` of the `KeptSizes` sets of the scene's targets from here on. Each
     # set is fitted to the size it draws at and kept while the others draw. So a renderer drawing at
@@ -777,8 +777,8 @@ struct Renderer
         let parted = not masked and behind_order > 0 and list.count > 0 and (list.keys[list.count - 1] >> 56) as int >= behind_order as int
         let layers_end = behind_order as int + max(behind_layers as int, 1)
         if parted
-            let (w, h) = scene_size()
-            fit(&behind, w, h, target_format)
+            let (scene_width, scene_height) = scene_size()
+            fit(&behind, scene_width, scene_height, target_format)
         # Only one pass is begun at a time, since a pass left open breaks the command buffer.
         var pass: Pass
         if masked
@@ -788,13 +788,14 @@ struct Renderer
             let clear = Vec4(sky.r, sky.g, sky.b, sky.a)
             pass.bind(wipe)
             pass.fragment_uniforms(0, &clear, sizeof(Vec4))
-            var all = part_rects[0]
+            var bounds = part_rects[0]
             for i in 0..part_rects.len
-                let r = part_rects[i]
-                pass.scissor(r.x as int, r.y as int, (r.z - r.x) as int, (r.w - r.y) as int)
+                let rect = part_rects[i]
+                pass.scissor(rect.x as int, rect.y as int, (rect.z - rect.x) as int, (rect.w - rect.y) as int)
                 pass.draw(3)
-                all = Vec4(min(all.x, r.x), min(all.y, r.y), max(all.z, r.z), max(all.w, r.w))
-            pass.scissor(all.x as int, all.y as int, (all.z - all.x) as int, (all.w - all.y) as int)
+                bounds = Vec4(min(bounds.x, rect.x), min(bounds.y, rect.y), max(bounds.z, rect.z),
+                    max(bounds.w, rect.w))
+            pass.scissor(bounds.x as int, bounds.y as int, (bounds.z - bounds.x) as int, (bounds.w - bounds.y) as int)
         elif parted: pass = samples > 1 ? frame.pass_kept(&scene_ms, &behind, sky, &depth_ms) : frame.pass_kept(&hdr, null, sky, &depth)
         elif again: pass = frame.pass_on(&scene_ms, &hdr, &depth_ms)
         elif keeping: pass = frame.pass_kept(&scene_ms, &hdr, sky, &depth_ms)
@@ -835,8 +836,8 @@ struct Renderer
                     split = next < layers_end ? next : 256
                     spared = split < 256 and samples > 1
                     if spared
-                        let (w, h) = scene_size()
-                        fit(&behind_spare, w, h, target_format)
+                        let (scene_width, scene_height) = scene_size()
+                        fit(&behind_spare, scene_width, scene_height, target_format)
                     if split < 256: pass = samples > 1 ? frame.pass_on(&scene_ms, &behind_spare, &depth_ms) : frame.pass_on(&hdr, null, &depth)
                     else: pass = samples > 1 ? frame.pass_again(&scene_ms, &hdr, &depth_ms) : frame.pass_again(&hdr, null, &depth)
                     pass.vertex_uniforms(0, &seen, sizeof(SceneFrame))
@@ -870,12 +871,12 @@ struct Renderer
                         pass.shade(mat.rate)
                         rate = mat.rate
                     bound = run.material
-                let m = meshes[run.mesh]
-                pass.vertices(&m.vertices)
-                pass.indices(&m.indices)
-                pass.draw_indexed_range(m.index_count, run.count as u32, run.first as u32)
+                let mesh = meshes[run.mesh]
+                pass.vertices(&mesh.vertices)
+                pass.indices(&mesh.indices)
+                pass.draw_indexed_range(mesh.index_count, run.count as u32, run.first as u32)
                 draw_calls += 1
-                triangles += (m.index_count / 3) as i64 * run.count as i64
+                triangles += (mesh.index_count / 3) as i64 * run.count as i64
                 start += run.count
             if rate != Shade1x1: pass.shade(Shade1x1)
         if line_count > 0
@@ -907,40 +908,45 @@ struct Renderer
     # Returns what the scene's vertex shaders read this frame: `view_projection`, the eye of
     # `camera`, and the shadow maps' matrices.
     fn frame_values(view_projection: Mat4, camera: *Camera) -> SceneFrame
-        var f: SceneFrame
-        f.view_projection = view_projection
-        f.eye = Vec4.of(camera.position, colors == LinearAces ? 1.0 : 0.0)
-        f.ahead = Vec4.of(camera.forward, 0.0)
+        var scene_frame: SceneFrame
+        scene_frame.view_projection = view_projection
+        scene_frame.eye = Vec4.of(camera.position, colors == LinearAces ? 1.0 : 0.0)
+        scene_frame.ahead = Vec4.of(camera.forward, 0.0)
         for k in 0..MaxShadowMaps
-            let s = &shadows[k]
-            if not s.on: continue
-            f.shadow_matrix[k] = s.texture_matrix()
-            f.shadow_push[k] = Vec4(s.normal_bias, 0.0, 0.0, 1.0)
-        return f
+            let shadow = &shadows[k]
+            if not shadow.on: continue
+            scene_frame.shadow_matrix[k] = shadow.texture_matrix()
+            scene_frame.shadow_push[k] = Vec4(shadow.normal_bias, 0.0, 0.0, 1.0)
+        return scene_frame
 
     # Returns the lighting with this frame's eye, fog and shadow maps in it. The fogs' colors are
     # turned linear where the scene is lit linear.
     fn lighting_values(camera: *Camera) -> Lighting
-        var l = lighting
-        l.eye = Vec4.of(camera.position, 1.0)
-        var c = fog.color
-        if colors == LinearAces: c = Color(srgb_to_linear(c.r), srgb_to_linear(c.g), srgb_to_linear(c.b), c.a)
-        l.fog_color = Vec4(c.r, c.g, c.b, 1.0)
-        l.fog = Vec4(fog.kind as f32, fog.near, fog.far, fog.density)
-        let hf = height_fog
-        var hc = hf.color
-        if colors == LinearAces: hc = Color(srgb_to_linear(hc.r), srgb_to_linear(hc.g), srgb_to_linear(hc.b), hc.a)
-        l.height_fog = Vec4(hf.y, hf.density, hf.h, hf.most)
-        l.height_fog_drift = Vec4(hf.drift_x, hf.drift_z, hf.noise, hf.scale)
-        l.height_fog_color = Vec4(hc.r, hc.g, hc.b, hf.near)
+        var lit = lighting
+        lit.eye = Vec4.of(camera.position, 1.0)
+        var fog_color = fog.color
+        if colors == LinearAces
+            fog_color = Color(srgb_to_linear(fog_color.r), srgb_to_linear(fog_color.g), srgb_to_linear(fog_color.b),
+                fog_color.a)
+        lit.fog_color = Vec4(fog_color.r, fog_color.g, fog_color.b, 1.0)
+        lit.fog = Vec4(fog.kind as f32, fog.near, fog.far, fog.density)
+        let mist = height_fog
+        var mist_color = mist.color
+        if colors == LinearAces
+            mist_color = Color(srgb_to_linear(mist_color.r), srgb_to_linear(mist_color.g),
+                srgb_to_linear(mist_color.b), mist_color.a)
+        lit.height_fog = Vec4(mist.y, mist.density, mist.h, mist.most)
+        lit.height_fog_drift = Vec4(mist.drift_x, mist.drift_z, mist.noise, mist.scale)
+        lit.height_fog_color = Vec4(mist_color.r, mist_color.g, mist_color.b, mist.near)
         for k in 0..MaxShadowMaps
-            let s = &shadows[k]
-            l.shadow[k] = s.on ? Vec4(s.width as f32, s.height as f32, s.bias, s.radius) : Vec4(0.0, 0.0, 0.0, 0.0)
+            let shadow = &shadows[k]
+            lit.shadow[k] = (shadow.on ? Vec4(shadow.width as f32, shadow.height as f32, shadow.bias, shadow.radius)
+                : Vec4(0.0, 0.0, 0.0, 0.0))
         let last = &shadows[MaxShadowMaps - 1]
         if last.on
-            l.last_shadow_matrix = last.texture_matrix()
-            l.last_shadow_push = Vec4(last.normal_bias, 0.0, 0.0, 1.0)
-        return l
+            lit.last_shadow_matrix = last.texture_matrix()
+            lit.last_shadow_push = Vec4(last.normal_bias, 0.0, 0.0, 1.0)
+        return lit
 
     # Binds the images of `mat` to its fragment shader. A shader that samples one image gets the
     # material's. One that samples more gets the material's image, or a white one, at t0, then the
@@ -957,18 +963,21 @@ struct Renderer
         pass.fragment_texture(0, mat.texture ? mat.texture : &blank, mat.texture ? own : nearest)
         for k in 1..count
             if k > BoundShadowMaps and k - 1 - BoundShadowMaps < MaxExtraTextures
-                let e = k - 1 - BoundShadowMaps
-                let t = mat.extras[e]
-                pass.fragment_texture(k as u32, t ? t : &blank, t and mat.extra_samplers[e] ? mat.extra_samplers[e] : (t ? linear : nearest))
+                let extra = k - 1 - BoundShadowMaps
+                let image = mat.extras[extra]
+                pass.fragment_texture(k as u32, image ? image : &blank,
+                    image and mat.extra_samplers[extra] ? mat.extra_samplers[extra] : (image ? linear : nearest))
                 continue
             let at = k > BoundShadowMaps ? k - 1 - MaxExtraTextures : k - 1
             if at >= MaxShadowMaps and at - MaxShadowMaps < MaxMoreTextures
-                let e = at - MaxShadowMaps
-                let t = mat.more[e]
-                pass.fragment_texture(k as u32, t ? t : &blank, t and mat.more_samplers[e] ? mat.more_samplers[e] : (t ? linear : nearest))
+                let extra = at - MaxShadowMaps
+                let image = mat.more[extra]
+                pass.fragment_texture(k as u32, image ? image : &blank,
+                    image and mat.more_samplers[extra] ? mat.more_samplers[extra] : (image ? linear : nearest))
                 continue
-            let s = at < MaxShadowMaps ? &shadows[at] : null
-            pass.fragment_texture(k as u32, s and s.on and s.map.handle ? &s.map : &blank, s and s.soft ? linear : nearest)
+            let shadow = at < MaxShadowMaps ? &shadows[at] : null
+            pass.fragment_texture(k as u32, shadow and shadow.on and shadow.map.handle ? &shadow.map : &blank,
+                shadow and shadow.soft ? linear : nearest)
 
     # Binds the images of `mat` to its vertex shader: the material's own from t0 space0 up, then the
     # shadow maps, as points in the air lit by the sun read them.
@@ -980,20 +989,20 @@ struct Renderer
             if k < own
                 pass.vertex_texture(k as u32, mat.vertex_textures[k], mat.vertex_samplers[k] ? mat.vertex_samplers[k] : nearest)
                 continue
-            let s = k - own < MaxShadowMaps ? &shadows[k - own] : null
-            pass.vertex_texture(k as u32, s and s.on and s.map.handle ? &s.map : &blank, nearest)
+            let shadow = k - own < MaxShadowMaps ? &shadows[k - own] : null
+            pass.vertex_texture(k as u32, shadow and shadow.on and shadow.map.handle ? &shadow.map : &blank, nearest)
 
     # Brings the scene up to the frame's size while it is upscaled: tonemapped first where it is lit
     # linear, then stretched by EASU, which the tonemap's place sharpens.
     fn bring_up(frame: *Frame)
         if not upscale.on: return
-        var src = &hdr
+        var picture = &hdr
         if colors != AsWritten
             upscale.fit(gpu, &upscale.small, hdr.width, hdr.height, CaptureFormat)
             var pass = frame.pass_to(&upscale.small, Color.rgb(0.0, 0.0, 0.0), null)
             tonemap_from(&pass, tonemap_capture)
-            src = &upscale.small
-        upscale.stretch(gpu, frame, src, nearest, hdr.width, hdr.height, width, height, CaptureFormat)
+            picture = &upscale.small
+        upscale.stretch(gpu, frame, picture, nearest, hdr.width, hdr.height, width, height, CaptureFormat)
         frame.lap("upscale")
 
     # Makes this frame from the last real one, by frame generation, into the scene's target as if it
@@ -1010,12 +1019,12 @@ struct Renderer
     # and its depth drawn again alone where the scene's depth is multisampled and cannot be read.
     fn keep_frame(frame: *Frame, camera: *Camera)
         let view_projection = camera.projection(width as f32 / height as f32) * camera.view
-        let (w, h) = scene_size()
-        if samples > 1: draw_depth_alone(frame, camera, view_projection, w, h)
+        let (scene_width, scene_height) = scene_size()
+        if samples > 1: draw_depth_alone(frame, camera, view_projection, scene_width, scene_height)
         upscale.kept_inv = view_projection.inverse()
         upscale.kept = true
-        upscale.kept_width = w
-        upscale.kept_height = h
+        upscale.kept_width = scene_width
+        upscale.kept_height = scene_height
 
     # Draws the depth of everything the scene drew that writes depth, through each material's own
     # vertex shader, into upscale's depth.
@@ -1039,10 +1048,10 @@ struct Renderer
                 if mat.block and mat.pipeline.desc.vertex.uniform_buffers > 2: pass.vertex_uniforms(2, mat.block, mat.block_bytes)
                 bind_vertex_textures(&pass, mat)
                 bound = run.material
-            let m = meshes[run.mesh]
-            pass.vertices(&m.vertices)
-            pass.indices(&m.indices)
-            pass.draw_indexed_range(m.index_count, run.count as u32, run.first as u32)
+            let mesh = meshes[run.mesh]
+            pass.vertices(&mesh.vertices)
+            pass.indices(&mesh.indices)
+            pass.draw_indexed_range(mesh.index_count, run.count as u32, run.first as u32)
         pass.end()
         frame.lap("depth alone")
 
@@ -1068,79 +1077,87 @@ struct Renderer
     # hold its own bit.
     fn draw_shadows(frame: *Frame)
         for k in 0..MaxShadowMaps
-            let s = &shadows[k]
-            if not s.on or not (s.every_frame or s.dirty)
-                s.part_count = 0
+            let shadow = &shadows[k]
+            if not shadow.on or not (shadow.every_frame or shadow.dirty)
+                shadow.part_count = 0
                 continue
-            s.fit(gpu)
+            shadow.fit(gpu)
             var seen: SceneFrame
-            seen.view_projection = s.view_projection()
-            seen.ahead = s.hole
-            if s.soft
-                draw_soft_shadow(frame, s, k, &seen)
+            seen.view_projection = shadow.view_projection()
+            seen.ahead = shadow.hole
+            if shadow.soft
+                draw_soft_shadow(frame, shadow, k, &seen)
                 continue
             let own = (1 << k) as u8
-            let bits = s.casters != 0 ? s.casters : own
+            let bits = shadow.casters != 0 ? shadow.casters : own
             # A map made again this frame is drawn whole, whatever parts were asked for.
-            let part = s.part_count > 0 and not s.dirty
-            let rounds = part ? min(s.part_count, MaxShadowParts) : 1
-            s.part_count = 0
-            var pass = part ? frame.depth_pass_over(&s.map) : frame.depth_pass(&s.map)
+            let part = shadow.part_count > 0 and not shadow.dirty
+            let rounds = part ? min(shadow.part_count, MaxShadowParts) : 1
+            shadow.part_count = 0
+            var pass = part ? frame.depth_pass_over(&shadow.map) : frame.depth_pass(&shadow.map)
             # Each part is wiped, then the casters are drawn once over all of them. Outside the
             # parts, every caster asked for writes the depth already there, so only the parts
             # change. The wipes come before any buffer is bound, since SDL reads each vertex buffer
             # slot below the highest bound at a draw.
             if part
-                var all = [s.parts[0][0], s.parts[0][1], s.parts[0][0] + s.parts[0][2], s.parts[0][1] + s.parts[0][3]]
+                var bounds = [shadow.parts[0][0], shadow.parts[0][1], shadow.parts[0][0] + shadow.parts[0][2],
+                    shadow.parts[0][1] + shadow.parts[0][3]]
                 pass.bind(wipe_depth)
                 for n in 0..rounds
-                    let p = s.parts[n]
-                    pass.scissor(p[0], p[1], p[2], p[3])
+                    let rect = shadow.parts[n]
+                    pass.scissor(rect[0], rect[1], rect[2], rect[3])
                     pass.draw(3)
-                    all = [min(all[0], p[0]), min(all[1], p[1]), max(all[2], p[0] + p[2]), max(all[3], p[1] + p[3])]
-                pass.scissor(all[0], all[1], all[2] - all[0], all[3] - all[1])
+                    bounds = [min(bounds[0], rect[0]), min(bounds[1], rect[1]), max(bounds[2], rect[0] + rect[2]),
+                        max(bounds[3], rect[1] + rect[3])]
+                pass.scissor(bounds[0], bounds[1], bounds[2] - bounds[0], bounds[3] - bounds[1])
             pass.vertex_uniforms(0, &seen, sizeof(SceneFrame))
             if list.count > 0: pass.instances(&list.buffer.buffer)
-            let to_map = s.texture_matrix()
+            let to_map = shadow.texture_matrix()
             var start = 0
             while start < list.count
                 let run = list.run(start)
                 start += run.count
                 if casts[run.mesh] & bits == 0: continue
-                let whole = materials[run.material].cast_whole or (s.casters != 0 and casts[run.mesh] & own != 0)
-                pass.bind(abs(s.hole.w) > 0.5 and not whole ? holed_shadow_pipeline(run.material) : shadow_pipeline(run.material))
-                let m = meshes[run.mesh]
-                pass.vertices(&m.vertices)
-                pass.indices(&m.indices)
-                if not part or m.radius < 0.0
-                    pass.draw_indexed_range(m.index_count, run.count as u32, run.first as u32)
+                let whole = materials[run.material].cast_whole or (shadow.casters != 0 and casts[run.mesh] & own != 0)
+                let holed = abs(shadow.hole.w) > 0.5 and not whole
+                pass.bind(holed ? holed_shadow_pipeline(run.material) : shadow_pipeline(run.material))
+                let mesh = meshes[run.mesh]
+                pass.vertices(&mesh.vertices)
+                pass.indices(&mesh.indices)
+                if not part or mesh.radius < 0.0
+                    pass.draw_indexed_range(mesh.index_count, run.count as u32, run.first as u32)
                     continue
                 # When parts are drawn again, only the draws whose ball reaches one are drawn, in
                 # runs of neighbors.
                 var from = -1
                 for i in run.first..run.first + run.count + 1
-                    let reaches = i < run.first + run.count and shadow_reaches(s, &to_map, m, i, rounds)
+                    let reaches = i < run.first + run.count and shadow_reaches(shadow, &to_map, mesh, i, rounds)
                     if reaches and from < 0: from = i
                     if not reaches and from >= 0
-                        pass.draw_indexed_range(m.index_count, (i - from) as u32, from as u32)
+                        pass.draw_indexed_range(mesh.index_count, (i - from) as u32, from as u32)
                         from = -1
             pass.end()
-            s.dirty = false
+            shadow.dirty = false
         frame.lap("shadows")
 
     # Returns true if draw `i` of mesh `m`, once the list is uploaded, can cast into any of the
     # first `count` parts of map `s`. It tests the ball around the mesh, carried by the draw's place
     # and grown by its largest scale, against each part, in the map's texels.
     fn shadow_reaches(s: *SunShadow, to_map: *Mat4, m: *GpuMesh, i: int, count: int) -> bool
-        let inst = &list.ordered[i * list.stride] as *Instance
-        let at = to_map.project_point(inst.model.transform_point(m.middle))
-        let grow = max(inst.model.transform_direction(Vec3(1.0, 0.0, 0.0)).length, max(inst.model.transform_direction(Vec3(0.0, 1.0, 0.0)).length, inst.model.transform_direction(Vec3(0.0, 0.0, 1.0)).length))
+        let instance = &list.ordered[i * list.stride] as *Instance
+        let projected = to_map.project_point(instance.model.transform_point(m.middle))
+        let grow_x = instance.model.transform_direction(Vec3(1.0, 0.0, 0.0)).length
+        let grow_y = instance.model.transform_direction(Vec3(0.0, 1.0, 0.0)).length
+        let grow_z = instance.model.transform_direction(Vec3(0.0, 0.0, 1.0)).length
+        let grow = max(grow_x, max(grow_y, grow_z))
         let reach = m.radius * grow * s.width as f32 / max(s.right - s.left, 0.0001) + 2.0
-        let x = at.x * s.width as f32
-        let y = at.y * s.height as f32
+        let x = projected.x * s.width as f32
+        let y = projected.y * s.height as f32
         for k in 0..count
-            let p = s.parts[k]
-            if x + reach >= p[0] as f32 and x - reach <= (p[0] + p[2]) as f32 and y + reach >= p[1] as f32 and y - reach <= (p[1] + p[3]) as f32: return true
+            let rect = s.parts[k]
+            if (x + reach >= rect[0] as f32 and x - reach <= (rect[0] + rect[2]) as f32 and y + reach >= rect[1] as f32
+                and y - reach <= (rect[1] + rect[3]) as f32)
+                return true
         return false
 
     # Draws the soft map `s`, shadow map number `k`, from what casts into it, then makes its smaller
@@ -1157,10 +1174,10 @@ struct Renderer
             start += run.count
             if casts[run.mesh] & (1 << k) == 0: continue
             pass.bind(soft_shadow_pipeline(run.material))
-            let m = meshes[run.mesh]
-            pass.vertices(&m.vertices)
-            pass.indices(&m.indices)
-            pass.draw_indexed_range(m.index_count, run.count as u32, run.first as u32)
+            let mesh = meshes[run.mesh]
+            pass.vertices(&mesh.vertices)
+            pass.indices(&mesh.indices)
+            pass.draw_indexed_range(mesh.index_count, run.count as u32, run.first as u32)
         pass.end()
         SDL_GenerateMipmapsForGPUTexture(frame.cmd, s.map.handle)
         s.dirty = false
@@ -1231,15 +1248,15 @@ struct Renderer
     fn tonemap_from(pass: *Pass, pipeline: *Pipeline)
         let settings = Vec4(exposure, post_settings.y, post_settings.z, post_settings.w)
         # A game's finish takes the tonemap's place, into the window and into captures alike.
-        var p = pipeline
-        if pipeline == tonemap and finish_window: p = finish_window
-        elif pipeline == tonemap_capture and finish_capture: p = finish_capture
-        pass.bind(p)
+        var chosen = pipeline
+        if pipeline == tonemap and finish_window: chosen = finish_window
+        elif pipeline == tonemap_capture and finish_capture: chosen = finish_capture
+        pass.bind(chosen)
         pass.fragment_texture(0, &hdr, linear)
-        if p != pipeline
-            if p.desc.fragment.samplers > 1
-                let b = bloom.result()
-                pass.fragment_texture(1, b and bloom_levels > 0 ? b : &blank, linear)
+        if chosen != pipeline
+            if chosen.desc.fragment.samplers > 1
+                let bloomed = bloom.result()
+                pass.fragment_texture(1, bloomed and bloom_levels > 0 ? bloomed : &blank, linear)
             if finish_block: pass.fragment_uniforms(1, finish_block, finish_bytes)
         pass.fragment_uniforms(0, &settings, sizeof(Vec4))
         pass.draw(3)
