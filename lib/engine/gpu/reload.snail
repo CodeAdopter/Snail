@@ -1,11 +1,14 @@
+# Shader reload in dev builds: watching HLSL files, compiling changed shaders again, and making
+# their pipelines again in place.
 use gpu/pipeline
 use gpu/shader_compile
 
 const MaxReloadShaders = 256
 const MaxReloadPipelines = 1024
 const MaxWatchedFiles = 256
-const ReloadCheckNs = 500000000
+const ReloadCheckNs = 500000000     # how often the files are looked at: twice a second
 
+# One HLSL file watched for changes, and when it last changed.
 struct WatchedFile
     path: [512]u8
     modified: i64
@@ -27,11 +30,13 @@ struct ShaderReload
     failures: int
     quiet: bool
 
+    # Frees the shader code that reloads read from files.
     fn free_all()
         for i in 0..shader_count
             if owned[i]: free_file(shaders[i].dxil)
 
-    # The newest code of the same shader, remembered from now on if it is new.
+    # Returns the newest code of the shader that `code` is, and remembers `code` from now on if it
+    # is new.
     fn newest(code: ShaderCode) -> ShaderCode
         for i in 0..shader_count
             if same_shader(shaders[i], code): return shaders[i]
@@ -41,11 +46,13 @@ struct ShaderReload
         watch_folder(code.source)
         return code
 
+    # Adds `p` to the pipelines made again on a reload. Does nothing if the list is full.
     fn add_pipeline(p: *Pipeline)
         if pipeline_count == MaxReloadPipelines: return
         pipelines[pipeline_count] = p
         pipeline_count += 1
 
+    # Removes `p` from the pipelines made again on a reload.
     fn remove_pipeline(p: *Pipeline)
         for i in 0..pipeline_count
             if pipelines[i] == p
@@ -53,7 +60,8 @@ struct ShaderReload
                 pipelines[i] = pipelines[pipeline_count]
                 return
 
-    # Paths are joined with the source's own slash, so they read the same as the source.
+    # Watches every HLSL file in the folder of `source`. Paths are joined with the source's own
+    # slash, so they read the same as the source.
     fn watch_folder(source: cstr)
         let folder = folder_of(str(source))
         let prefix = str(source)[0..min(folder.len + 1, str(source).len)]
@@ -67,6 +75,7 @@ struct ShaderReload
             watch(format(&full, "{prefix}{names[i] as cstr}"))
         SDL_free(names)
 
+    # Watches the file at `path`, unless it is watched already or the list is full.
     fn watch(path: str)
         for i in 0..file_count
             if same_path(file_path(i), path): return
@@ -75,10 +84,11 @@ struct ShaderReload
         files[file_count].modified = modified_time(&files[file_count].path[0] as cstr)
         file_count += 1
 
+    # Returns the path of watched file `i`.
     fn file_path(i: int) -> str
         return str(&files[i].path[0] as cstr)
 
-    # Whether any watched file changed since the last look, marking the ones that did.
+    # Returns true if any watched file changed since the last look, and marks the ones that did.
     fn look() -> bool
         var any = false
         for i in 0..file_count
@@ -88,7 +98,8 @@ struct ShaderReload
             if files[i].changed: any = true
         return any
 
-    # Whether source changed, or includes other files and one in its folder changed.
+    # Returns true if `source` changed, or if it includes other files and one in its folder
+    # changed.
     fn touched(source: cstr) -> bool
         let folder = folder_of(str(source))
         var neighbour = false
@@ -98,33 +109,38 @@ struct ShaderReload
             if same_path(folder_of(file_path(i)), folder): neighbour = true
         return neighbour and includes_files(source)
 
+# Returns true if the file at `path` has an #include.
 fn includes_files(path: cstr) -> bool
     let text = load_file(path)
     let found = find(str(text), "#include") >= 0
     free_file(text)
     return found
 
+# Returns true if `a` and `b` are the same shader: the same stage, entry point and source file.
 fn same_shader(a: ShaderCode, b: ShaderCode) -> bool
     return a.stage == b.stage and SDL_strcmp(a.entry, b.entry) == 0 and SDL_strcmp(a.source, b.source) == 0
 
 extend Gpu
+    # Remembers `p` and its shaders, so a reload can make it again.
     fn track_pipeline(p: *Pipeline)
         if not reload: reload = alloc[ShaderReload](1)
         p.desc.vertex = reload.newest(p.desc.vertex)
         p.desc.fragment = reload.newest(p.desc.fragment)
         reload.add_pipeline(p)
 
+    # Forgets `p`, so a reload no longer makes it again.
     fn untrack_pipeline(p: *Pipeline)
         if reload: reload.remove_pipeline(p)
 
-    # Twice a second, looks for changed HLSL files and makes their shaders and pipelines again.
+    # Twice a second, looks for changed HLSL files, and makes their shaders and pipelines again.
     fn reload_shaders()
         if not reload or now_ns() < reload.next_check: return
         reload.next_check = now_ns() + ReloadCheckNs
         if reload.look(): reload_changed()
 
     # Compiles again every shader from a folder where a watched file changed, then makes each
-    # pipeline that uses one again in place. A pipeline the driver refuses keeps working as it was.
+    # pipeline that uses one again in place. Returns how many shaders were compiled again. A
+    # pipeline the driver refuses keeps working as it was.
     fn reload_changed() -> int
         var stale: [MaxReloadShaders][]u8
         var fresh = 0
@@ -159,7 +175,8 @@ extend Gpu
         if not reload.quiet: print("shader reload: {fresh} shaders compiled again")
         return fresh
 
-# Whether two paths name the same file as Windows reads them, ignoring case and which slash.
+# Returns true if `a` and `b` name the same file as Windows reads them, ignoring case and the kind
+# of slash.
 private fn same_path(a: str, b: str) -> bool
     if a.len != b.len: return false
     for i in 0..a.len
