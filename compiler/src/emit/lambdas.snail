@@ -18,61 +18,61 @@ use emit/functions
 use emit/statements
 use emit/expressions
 
-# Returns the pointer that the by-reference local `r` holds. Inside a lambda that captures the
+# Returns the pointer that the by-reference local `local` holds. Inside a lambda that captures the
 # local, the pointer is read from the environment.
-fn ref_pointer(r: *LocalSym) -> str
-    if em.kept.has(r): return cat3("(&sn_env->", r.cname, ")")
-    return em.reached.has(r) ? cat2("sn_env->", r.cname) : r.cname
+fn ref_pointer(local: *LocalSym) -> str
+    if em.kept.has(local): return cat3("(&sn_env->", local.cname, ")")
+    return em.reached.has(local) ? cat2("sn_env->", local.cname) : local.cname
 
-# Returns the named function `f` as a function value: its thunk, with no environment.
-fn function_value(f: *FnSym, ft: *Ty) -> str
-    need_type(ft)
-    return cat5("((", c_type(ft), "){{ ", function_thunk(f), ", 0 })")
+# Returns the named function `function` as a function value: its thunk, with no environment.
+fn function_value(function: *FnSym, fn_ty: *Ty) -> str
+    need_type(fn_ty)
+    return cat5("((", c_type(fn_ty), "){{ ", function_thunk(function), ", 0 })")
 
-# Returns the thunk through which the named function `f` is called as a value. The thunk takes the
+# Returns the thunk through which the named function `function` is called as a value. The thunk takes the
 # environment pointer, ignores it, and calls the function. It is written once per function.
-fn function_thunk(f: *FnSym) -> str
-    let known = em.function_values.find(f)
+fn function_thunk(function: *FnSym) -> str
+    let known = em.function_values.find(function)
     if known != null: return *known
     var none: []Value
-    let inst = require(f, none)
+    let inst = require(function, none)
     let thunk = cat2(inst.cname, "__value")
     var parms: Text
     parms.add("void *sn_envp")
     var names: Text
-    for i, p in f.params
+    for i, param in function.params
         parms.add(", ")
-        parms.add(c_decl(p.ty, cat2("sn_a", int_text(i))))
+        parms.add(c_decl(param.ty, cat2("sn_a", int_text(i))))
         if i > 0
             names.add(", ")
         names.add(cat2("sn_a", int_text(i)))
     let call = cat4(inst.cname, "(", names.done(), ")")
     # In a split build the thunk has external linkage, so one copy, declared in the header, serves
     # every file.
-    let prototype = cat6(em.split ? "" : "static ", c_type(f.ret), " ", thunk, "(", cat2(parms.done(), ")"))
-    em.thunk_prototypes.set(f, prototype)
+    let prototype = cat6(em.split ? "" : "static ", c_type(function.ret), " ", thunk, "(", cat2(parms.done(), ")"))
+    em.thunk_prototypes.set(function, prototype)
     let text = cat4(prototype, "\n{{\n    (void)sn_envp;\n    ",
-        f.ret == ty_void ? call : cat2("return ", call), ";\n}\n\n")
+        function.ret == ty_void ? call : cat2("return ", call), ";\n}\n\n")
     if em.split
         em.split_thunks.add(text)
         em.split_prototypes.push(prototype)
     else
         em.lambdas.add(text)
-    em.function_values.set(f, thunk)
+    em.function_values.set(function, thunk)
     parms.free_all()
     names.free_all()
     return thunk
 
-# Returns the value that a returned lambda copies for the captured variable `c`, read in the
+# Returns the value that a returned lambda copies for the captured variable `captured`, read in the
 # function returning it.
-fn kept_source(c: *LocalSym) -> str
-    if c.is_ref: return cat3("(*", c.cname, ")")
-    return c.cname
+fn kept_source(captured: *LocalSym) -> str
+    if captured.is_ref: return cat3("(*", captured.cname, ")")
+    return captured.cname
 
-# Returns true if `sym` is a parameter of `f`.
-fn fn_has_param(f: *FnSym, sym: *LocalSym) -> bool
-    for p in f.params
-        if p == sym: return true
+# Returns true if `sym` is a parameter of `function`.
+fn fn_has_param(function: *FnSym, sym: *LocalSym) -> bool
+    for param in function.params
+        if param == sym: return true
     return false
 
 # Writes the C function of the lambda `lam`, and its environment struct, and returns the function
@@ -81,10 +81,10 @@ fn em_lambda(lam: *LambdaExpr) -> str
     if em.device: fail(lam.pos, "GPU code (a @kernel and the functions it calls) has no lambdas")
     # A seq exists only where it is looped over, so a lambda reaching one can only be written out
     # in place (emit/sequences.snail), never made a function value.
-    for c in lam.captures
-        if c.ty.kind == KSeq
-            fail(lam.pos, cat(["this lambda uses the seq '", c.name, "', so it can only be passed to a parameter that a function taking a seq just calls; here it is kept or passed on as a function value"]))
-    let ft = lam.ty as *FnTy
+    for captured in lam.captures
+        if captured.ty.kind == KSeq
+            fail(lam.pos, cat(["this lambda uses the seq '", captured.name, "', so it can only be passed to a parameter that a function taking a seq just calls; here it is kept or passed on as a function value"]))
+    let fn_ty = lam.ty as *FnTy
     need_type(lam.ty)
 
     # A split build names a lambda after the function it is written in and keeps it in that
@@ -108,17 +108,17 @@ fn em_lambda(lam: *LambdaExpr) -> str
     # pointer. An array parameter is a pointer to its first item in C, so it is cast to a pointer
     # to the array instead.
     var inits: [..]str
-    for c in lam.captures
-        if em.reached.has(c)
-            inits.push(cat2("sn_env->", c.cname))
-        elif em.kept.has(c)
-            inits.push(cat3("(&sn_env->", c.cname, ")"))
-        elif c.is_ref
-            inits.push(c.cname)
-        elif c.ty.kind == KArray and em.fn_sym != null and fn_has_param(em.fn_sym, c)
-            inits.push(cat5("((", trim_end_text(c_decl(ptr_of(c.ty), "")), ")", c.cname, ")"))
+    for captured in lam.captures
+        if em.reached.has(captured)
+            inits.push(cat2("sn_env->", captured.cname))
+        elif em.kept.has(captured)
+            inits.push(cat3("(&sn_env->", captured.cname, ")"))
+        elif captured.is_ref
+            inits.push(captured.cname)
+        elif captured.ty.kind == KArray and em.fn_sym != null and fn_has_param(em.fn_sym, captured)
+            inits.push(cat5("((", trim_end_text(c_decl(ptr_of(captured.ty), "")), ")", captured.cname, ")"))
         else
-            inits.push(cat2("&", c.cname))
+            inits.push(cat2("&", captured.cname))
 
     # Inside the body, captured variables are read through sn_env, except self, which is copied
     # into a local of its own. A returned lambda reads its own copies, by value, instead.
@@ -129,10 +129,10 @@ fn em_lambda(lam: *LambdaExpr) -> str
     em.frame = null
     let reached = take(sizeof(Set[*LocalSym])) as *Set[*LocalSym]
     let kept = take(sizeof(Set[*LocalSym])) as *Set[*LocalSym]
-    for c in lam.captures
-        if c.name != "self"
-            if lam.by_value: kept.add(c)
-            else: reached.add(c)
+    for captured in lam.captures
+        if captured.name != "self"
+            if lam.by_value: kept.add(captured)
+            else: reached.add(captured)
     em.reached = reached
     em.kept = kept
     var body = ""
@@ -146,16 +146,16 @@ fn em_lambda(lam: *LambdaExpr) -> str
         em.sb = text
         em.indent = 1
         emit_stmt(lam.assign as *Stmt)
-        var n = text.len
-        while n > 0 and text.ptr[n - 1] == '\n'
-            n -= 1
-        body = keep(text.ptr[0..n] as str)
+        var length = text.len
+        while length > 0 and text.ptr[length - 1] == '\n'
+            length -= 1
+        body = keep(text.ptr[0..length] as str)
         text.free_all()
         em.sb = outer
         em.indent = depth
         em.presumed_line = -1
     else
-        body = em_expr(lam.body, ft.ret == ty_void ? null : ft.ret)
+        body = em_expr(lam.body, fn_ty.ret == ty_void ? null : fn_ty.ret)
     em.reached = saved
     em.kept = saved_kept
     em.frame = saved_frame
@@ -164,29 +164,31 @@ fn em_lambda(lam: *LambdaExpr) -> str
     var text: Text
     if lam.captures.len > 0
         text.add(cat3("struct ", env_name, "\n{{\n"))
-        for c in lam.captures
-            text.add(cat3("    ", c_decl(lam.by_value ? c.ty : ptr_of(c.ty), c.cname), ";\n"))
+        for captured in lam.captures
+            text.add(cat3("    ", c_decl(lam.by_value ? captured.ty : ptr_of(captured.ty), captured.cname), ";\n"))
         text.add("};\n\n")
         # The caller sizes the storage for a returned lambda's copies from the compiler's layout;
         # C checks that the struct fits.
         if lam.by_value
-            let f = em.fn_sym
-            text.add(cat7("_Static_assert(sizeof(struct ", env_name, ") <= ", int_text(f.ret_env_size), " && _Alignof(struct ",
-                env_name, cat3(") <= ", int_text(f.ret_env_align), ", \"the storage for a returned lambda's copies\");\n\n")))
+            let function = em.fn_sym
+            text.add(cat7("_Static_assert(sizeof(struct ", env_name, ") <= ", int_text(function.ret_env_size),
+                " && _Alignof(struct ", env_name, cat3(") <= ", int_text(function.ret_env_align),
+                ", \"the storage for a returned lambda's copies\");\n\n")))
     var parms: Text
     parms.add("void *sn_envp")
-    for p in lam.param_syms
+    for param_sym in lam.param_syms
         parms.add(", ")
-        parms.add(c_decl(p.ty, p.cname))
-    text.add(cat7("static ", c_type(ft.ret), " ", name, "(", parms.done(), ")\n{{\n"))
+        parms.add(c_decl(param_sym.ty, param_sym.cname))
+    text.add(cat7("static ", c_type(fn_ty.ret), " ", name, "(", parms.done(), ")\n{{\n"))
     parms.free_all()
     text.add(lam.captures.len > 0 ? cat3("    struct ", env_name, " *sn_env = sn_envp;\n") : "    (void)sn_envp;\n")
-    for c in lam.captures
-        if c.name == "self"
-            text.add(cat5("    ", c_decl(c.ty, "self"), lam.by_value ? " = sn_env->" : " = *sn_env->", c.cname, ";\n"))
+    for captured in lam.captures
+        if captured.name == "self"
+            text.add(cat5("    ", c_decl(captured.ty, "self"), lam.by_value ? " = sn_env->" : " = *sn_env->",
+                captured.cname, ";\n"))
             # The receiver of a method written out in place has a C name of its own.
-            if c.cname != "self"
-                text.add(cat4("    ", c_decl(c.ty, c.cname), " = self", ";\n"))
+            if captured.cname != "self"
+                text.add(cat4("    ", c_decl(captured.ty, captured.cname), " = self", ";\n"))
             break
     if lam.temp_text
         # The body makes interpolated text as a value, released when the body has run; the
@@ -194,12 +196,12 @@ fn em_lambda(lam: *LambdaExpr) -> str
         em.uses_temp_text = true
         text.add("    sn_temp_mark sn_mark = sn_temp_get();\n")
         if lam.assign != null: text.add(cat2(body, "\n    sn_temp_set(sn_mark);\n}\n\n"))
-        elif ft.ret == ty_void: text.add(cat3("    ", body, ";\n    sn_temp_set(sn_mark);\n}\n\n"))
+        elif fn_ty.ret == ty_void: text.add(cat3("    ", body, ";\n    sn_temp_set(sn_mark);\n}\n\n"))
         else
-            text.add(cat5("    ", c_decl(ft.ret, "sn_result"), " = ", body, ";\n"))
+            text.add(cat5("    ", c_decl(fn_ty.ret, "sn_result"), " = ", body, ";\n"))
             text.add("    sn_temp_set(sn_mark);\n    return sn_result;\n}\n\n")
     elif lam.assign != null: text.add(cat2(body, "\n}\n\n"))
-    elif ft.ret == ty_void: text.add(cat3("    ", body, ";\n}\n\n"))
+    elif fn_ty.ret == ty_void: text.add(cat3("    ", body, ";\n}\n\n"))
     else: text.add(cat3("    return ", body, ";\n}\n\n"))
     if owner != null
         owner.lambdas.add(text.view())
@@ -209,20 +211,23 @@ fn em_lambda(lam: *LambdaExpr) -> str
 
     # The function value: the function, and the environment as a compound literal on the stack, or,
     # for a returned lambda, its copies written into the storage the caller gave.
-    var r = ""
+    var result = ""
     if lam.by_value and lam.captures.len > 0
-        var b: Text
-        b.add(cat5("({{ struct ", env_name, " *sn_kept = (struct ", env_name, " *)sn_ret_env; "))
-        for c in lam.captures
-            let from = kept_source(c)
-            if c.ty.kind == KArray: b.add(cat7("memcpy(sn_kept->", c.cname, ", ", from, ", sizeof(sn_kept->", c.cname, ")); "))
-            else: b.add(cat5("sn_kept->", c.cname, " = ", from, "; "))
-        b.add(cat5("((", c_type(lam.ty), "){{ ", name, ", sn_kept }); })"))
-        r = b.done()
-        b.free_all()
+        var out: Text
+        out.add(cat5("({{ struct ", env_name, " *sn_kept = (struct ", env_name, " *)sn_ret_env; "))
+        for captured in lam.captures
+            let from = kept_source(captured)
+            if captured.ty.kind == KArray
+                out.add(cat7("memcpy(sn_kept->", captured.cname, ", ", from, ", sizeof(sn_kept->", captured.cname,
+                    ")); "))
+            else: out.add(cat5("sn_kept->", captured.cname, " = ", from, "; "))
+        out.add(cat5("((", c_type(lam.ty), "){{ ", name, ", sn_kept }); })"))
+        result = out.done()
+        out.free_all()
     elif lam.captures.len == 0
-        r = cat5("((", c_type(lam.ty), "){{ ", name, ", 0 })")
+        result = cat5("((", c_type(lam.ty), "){{ ", name, ", 0 })")
     else
-        r = cat9("((", c_type(lam.ty), "){{ ", name, ", &(struct ", env_name, "){{ ", join_list(", ", &inits), " } })")
+        result = cat9("((", c_type(lam.ty), "){{ ", name, ", &(struct ", env_name, "){{ ", join_list(", ", &inits),
+            " } })")
     inits.free()
-    return r
+    return result
