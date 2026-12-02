@@ -97,8 +97,8 @@ static int sn_net_address(const char *addr, int addr_len, int port, sn_net_socka
     return 0;
 }
 
-// A listening socket on addr and port, or SN_NET_NO_SOCKET. Port 0 takes a free port, which
-// sn_net_local_port tells.
+// Opens a listening socket on `addr` and `port` and returns it, or SN_NET_NO_SOCKET if it cannot.
+// Port 0 takes a free port, which `sn_net_local_port` tells.
 static sn_net_socket sn_net_listen(const char *addr, int addr_len, int port, int backlog)
 {
     sn_net_sockaddr_in6 where;
@@ -125,7 +125,7 @@ static sn_net_socket sn_net_listen(const char *addr, int addr_len, int port, int
     return s;
 }
 
-// The port a socket is bound to, or -1.
+// Returns the port a socket is bound to, or -1.
 static int sn_net_local_port(sn_net_socket s)
 {
     sn_net_sockaddr_in6 a = {0};
@@ -238,8 +238,8 @@ static void sn_net_abort(sn_net_socket s)
     sn_net_w_closesocket(s);
 }
 
-// The peer's address as text, and whether it is this machine (127.0.0.0/8 or ::1, or an IPv4
-// loopback address carried in IPv6).
+// Writes the peer's address as text to `text` and sets `*loopback` if it is this machine
+// (127.0.0.0/8 or ::1, or an IPv4 loopback address carried in IPv6).
 static int sn_net_peer(sn_net_socket s, char *text, int room, int *loopback)
 {
     sn_net_sockaddr_in6 a = {0};
@@ -274,7 +274,8 @@ static int sn_net_last_error(void) { return sn_net_w_WSAGetLastError(); }
 
 // ---- Blocking client sockets ----
 
-// A connected socket to host (a name or an address) and port, waiting; or SN_NET_NO_SOCKET.
+// Connects to `host` (a name or an address) and `port`, waiting, and returns the socket, or
+// SN_NET_NO_SOCKET.
 static sn_net_socket sn_net_connect(const char *host, int host_len, int port)
 {
     char name[256], service[16];
