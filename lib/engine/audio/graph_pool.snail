@@ -2,15 +2,16 @@ use audio/sound_graph_nodes
 use audio/web_compressor
 use audio/convolver
 
+# The most graphs that can play at once, and the most buses they can go into.
 const MaxGraphs = 96
 const MaxGraphBuses = 12
-# Seconds a bus's level eases over when it is moved, as a slider's gain node is eased.
+# The seconds a bus's level eases over when it is moved, as a slider's gain node is eased.
 const GraphBusEase: f64 = 0.03
 
-# What a bus does to what reaches it before its gain, a Web Audio filter and then a convolver, as a
-# shared reverb's return is built, and then a compressor of its own and a make up gain, as a game
-# glues a pile of small sounds together on their own bus. The convolver it had before rings out its
-# tail beside the new one, so a room changing never cuts a sound short.
+# What a bus does to what reaches it, before its gain. First come a Web Audio filter and then a
+# convolver, as a shared reverb's return is built. Then come a compressor of its own and a make-up
+# gain, as a game glues a pile of small sounds together on their own bus. The convolver it had
+# before rings out its tail beside the new one, so a room changing never cuts a sound short.
 struct BusEffect
     filtering: bool
     kind: WebFilter
@@ -26,6 +27,7 @@ struct BusEffect
     make: f32 = 1.0
     quiet: int
 
+    # Runs a block of interleaved left and right samples through the effect, in place.
     fn process(block: []f32)
         let frames = block.len as int / 2
         if filtering
@@ -52,20 +54,22 @@ struct BusEffect
             block[f * 2] = o.x * make
             block[f * 2 + 1] = o.y * make
 
-    # A compressor goes on hearing silence for a second after its last sound, so the sound held in
-    # its look ahead comes out and its gain comes back up as Web Audio's does.
+    # Returns true if the effect still has something to give when nothing reaches it. A compressor
+    # goes on hearing silence for a second after its last sound, so that the sound held in its
+    # look-ahead comes out and its gain comes back up, as Web Audio's does.
     fn ringing() -> bool
         return (convolving and (room.ringing() or old_room.ready)) or (gluing and quiet < AudioRate)
 
+    # Frees the rooms, the scratch buffer and the compressor.
     fn free_all()
         room.free_all()
         old_room.free_all()
         scratch.free()
         glue.free_all()
 
-# A group of graphs summed and given one gain, an options slider's bus. It goes into another bus,
-# or with no parent through the effects compressor before the master or straight to it. Its gain
-# is a param, eased when a slider moves it and dipped under a big moment. A bus with an effect
+# A group of graphs summed and given one gain: an options slider's bus. It goes into another bus or,
+# with no parent, through the effects compressor before the master or straight to the master. Its
+# gain is a param, eased when a slider moves it and dipped under a big moment. A bus with an effect
 # filters and convolves what reaches it first, as a reverb's return does.
 struct GraphBus
     level: f32
@@ -77,6 +81,7 @@ struct GraphBus
     dip_at: f64
     effect: *BusEffect
 
+    # Returns a bus at `level`, which goes through the effects compressor if `compressed` is true.
     static fn made(level: f32, compressed: bool) -> GraphBus
         var b = GraphBus(level: level, compressed: compressed)
         b.gain.value = level as f64
@@ -84,8 +89,8 @@ struct GraphBus
         b.dip_at = -9.0
         return b
 
-# Every graph's place, kept off the stack since it is large, with the room they render in, each
-# bus's sum, and the two sums at the end, the compressed buses' and the rest.
+# Every graph's place, kept off the stack since it is large, with the scratch space they render in,
+# each bus's sum, and the two sums at the end: the compressed buses' and the rest.
 struct GraphPool
     graphs: [MaxGraphs]SoundGraph
     buses: [MaxGraphBuses]GraphBus
@@ -95,9 +100,10 @@ struct GraphPool
     open: [..]f32
     playing: int
 
-    # Every playing graph rendered into its bus, every bus through its effect and gain into its
-    # parent, deepest first, then the compressed buses through the compressor when one is given.
-    # Clock is the frame the block starts on, which the buses' gains are read at.
+    # Renders `frames` frames. Every playing graph goes into its bus, and every bus goes through its
+    # effect and gain into its parent, deepest first. Then the compressed buses go through
+    # `compressor` if one is given. `clock` is the frame the block starts on, at which the buses'
+    # gains are read.
     fn render(frames: int, compressor: *WebCompressor, clock: i64)
         pressed.resize(frames * 2)
         open.resize(frames * 2)
@@ -152,12 +158,13 @@ struct GraphPool
             level -= 1
         if compressor: compressor.process_all(pressed[0..frames * 2])
 
-    # Whether any bus's effect is still ringing with nothing playing.
+    # Returns true if any bus's effect is still ringing with nothing playing.
     fn ringing() -> bool
         for b in 0..MaxGraphBuses
             if buses[b].effect != null and buses[b].effect.ringing(): return true
         return false
 
+    # Frees the bus sums, the bus effects and the graphs' oversamplers.
     fn free_all()
         for b in 0..MaxGraphBuses
             sums[b].free()
