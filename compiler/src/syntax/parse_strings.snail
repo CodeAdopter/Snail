@@ -7,35 +7,35 @@ use syntax/lexer
 use syntax/ast_exprs
 
 extend Parser
-    # Parses the string token `t` into parts: text with escapes decoded, and interpolated values
+    # Parses the string `token` into parts: text with escapes decoded, and interpolated values
     # written {expr} or {expr:format}. {{ and }} stand for literal braces.
-    fn parse_string_literal(t: *Token) -> *Expr
-        let pos = t.pos(file)
+    fn parse_string_literal(token: *Token) -> *Expr
+        let pos = token.pos(file)
         let lit = new_expr(EStr, sizeof(StrLit), pos) as *StrLit
-        lit.raw = t.text
-        let raw = t.text
+        lit.raw = token.text
+        let raw = token.text
         let mark = stack.mark()
 
         # A literal with no escapes or braces is a single text part, the raw text itself.
         var plain = true
-        for k in 0..raw.len
-            let c = raw[k]
-            if c == '\\' or c == '{' or c == '}'
+        for index in 0..raw.len
+            let ch = raw[index]
+            if ch == '\\' or ch == '{' or ch == '}'
                 plain = false
                 break
         if plain
             stack.push(text_part(raw))
-            let (q, n) = stack.pop_to(mark)
-            lit.parts = (q as **StrPart)[0..n]
+            let (items, count) = stack.pop_to(mark)
+            lit.parts = (items as **StrPart)[0..count]
             return lit as *Expr
 
         var text: Text
         var i: i64 = 0
         while i < raw.len
-            let c = raw[i]
-            if c == '\\'
-                let e = raw[i + 1]
-                match e
+            let ch = raw[i]
+            if ch == '\\'
+                let escaped = raw[i + 1]
+                match escaped
                     'n': text.ch('\n')
                     't': text.ch('\t')
                     'r': text.ch('\r')
@@ -49,13 +49,13 @@ extend Parser
                         let (_, size) = decode_utf8(raw as []u8, i + 1)
                         fail(pos, cat(["unknown escape '\\", raw[i + 1..i + 1 + size], "'"]))
                 i += 2
-            elif c == '{' and i + 1 < raw.len and raw[i + 1] == '{'
+            elif ch == '{' and i + 1 < raw.len and raw[i + 1] == '{'
                 text.ch('{')
                 i += 2
-            elif c == '}' and i + 1 < raw.len and raw[i + 1] == '}'
+            elif ch == '}' and i + 1 < raw.len and raw[i + 1] == '}'
                 text.ch('}')
                 i += 2
-            elif c == '{'
+            elif ch == '{'
                 # Find the closing '}' and the ':' that starts the format specification, at bracket
                 # depth zero. A ':' that completes a ternary's '?' is not a format separator, and
                 # string literals inside the expression are skipped.
@@ -64,8 +64,8 @@ extend Parser
                 var j = i + 1
                 var colon: i64 = -1
                 while j < raw.len
-                    let d = raw[j]
-                    if d == '"'
+                    let inner_byte = raw[j]
+                    if inner_byte == '"'
                         j += 1
                         while j < raw.len and raw[j] != '"'
                             if raw[j] == '\\'
@@ -74,15 +74,15 @@ extend Parser
                         j += 1
                         continue
                     # `a ?? b` has no ':' of its own, so it does not open a ternary.
-                    if d == '?' and j + 1 < raw.len and raw[j + 1] == '?'
+                    if inner_byte == '?' and j + 1 < raw.len and raw[j + 1] == '?'
                         j += 2
                         continue
-                    if d == '(' or d == '[': nesting += 1
-                    elif d == ')' or d == ']': nesting -= 1
-                    elif d == '?' and nesting == 0: ternaries += 1
-                    elif d == ':' and nesting == 0 and ternaries > 0: ternaries -= 1
-                    elif d == ':' and nesting == 0 and colon < 0: colon = j
-                    elif d == '}' and nesting == 0: break
+                    if inner_byte == '(' or inner_byte == '[': nesting += 1
+                    elif inner_byte == ')' or inner_byte == ']': nesting -= 1
+                    elif inner_byte == '?' and nesting == 0: ternaries += 1
+                    elif inner_byte == ':' and nesting == 0 and ternaries > 0: ternaries -= 1
+                    elif inner_byte == ':' and nesting == 0 and colon < 0: colon = j
+                    elif inner_byte == '}' and nesting == 0: break
                     j += 1
                 if j >= raw.len: fail(pos, "unterminated '{{' in string")
                 let expr_text = colon >= 0 ? raw[i + 1..colon] : raw[i + 1..j]
@@ -98,15 +98,15 @@ extend Parser
                 stack.push(part)
                 i = j + 1
             else
-                text.ch(c)
+                text.ch(ch)
                 i += 1
 
         # Every literal has at least one part, if only an empty text.
         if text.len > 0 or stack.mark() == mark
             stack.push(text_part(text.len > 0 ? text.done() : empty_str()))
         text.free_all()
-        let (q, n) = stack.pop_to(mark)
-        lit.parts = (q as **StrPart)[0..n]
+        let (items, count) = stack.pop_to(mark)
+        lit.parts = (items as **StrPart)[0..count]
         return lit as *Expr
 
     # Parses the expression of an interpolation by lexing "(" + `expr_text` + ")". The parentheses
@@ -115,18 +115,18 @@ extend Parser
     # raw text, whose '{' is at `brace`. The raw text is the source between the quotes, with escapes
     # undecoded, so offsets in it are columns, and errors and editors point at the name itself.
     fn parse_interpolated(expr_text: str, pos: Pos, brace: i64) -> *Expr
-        let n = expr_text.len + 2
-        let src = take(n + 16)
+        let length = expr_text.len + 2
+        let src = take(length + 16)
         src[0] = '('
         copy(src + 1, expr_text.ptr, expr_text.len)
-        src[n - 1] = ')'
+        src[length - 1] = ')'
         var tokens: [..]Token
-        lex(file, src[0..n], &tokens)
+        lex(file, src[0..length], &tokens)
         # A token at column c of the lexed text, whose '(' stands where '{' is, sits at
         # pos.col + 1 + brace + (c - 1) in the source.
-        for k in 0..tokens.len
-            tokens[k].line = pos.line
-            tokens[k].col = pos.col + brace as int + tokens[k].col
+        for index in 0..tokens.len
+            tokens[index].line = pos.line
+            tokens[index].col = pos.col + brace as int + tokens[index].col
         var sub = Parser(tokens: tokens[0..tokens.len], file: file, stack: stack)
         let e = sub.parse_expr()
         tokens.free()
