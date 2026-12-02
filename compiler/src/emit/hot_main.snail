@@ -1,18 +1,20 @@
 # main in a hot build (docs/hot.md), written so a change to it takes effect while it runs.
 #
-# A lib/game program is main: its locals, then its frame loop. In a hot build main's top-level
+# A lib/game program is main: its locals, then its frame loop. In a hot build, main's top-level
 # locals live in storage of their own, outside its stack frame, and each loop at main's top level
-# asks at its head whether a patch replaced main. When one did, main returns, and the C main
+# asks at its head whether a patch replaced main. If one did, main returns, and the C main
 # (emit/split.snail) calls main again, which is now the new copy. That copy keeps the locals it
 # finds with their values, runs the declarations of the locals that are new, skips the rest of
 # what ran before the loop, and goes on at the same loop.
 #
-# A local's storage is named after the local and its type, and for a let also after its declaration
-# as written in Snail, so a let written differently is a new local and runs again, while a var
-# keeps its value. When only the type changed, as when a struct got a field, the runtime moves the
-# value to the new storage (runtime/snail_hot_move.c). A let holding a lambda that captures variables stays
-# on the stack and is made again each time main starts, as the lambda's environment is on the
-# stack where it is written; so does a slice of an array literal, whose items are.
+# A local's storage is named after the local and its type, and for a let also after its
+# declaration as written in Snail. So a let written differently is a new local and runs again,
+# while a var keeps its value. If only the type changed, as when a struct got a field, the runtime
+# moves the value to the new storage (runtime/snail_hot_move.c).
+#
+# A let holding a lambda that captures variables stays on the stack and is made again each time
+# main starts, as the lambda's environment is on the stack where it is written. So does a slice of
+# an array literal, whose items are on the stack too.
 
 use base/mem
 use base/text
@@ -28,14 +30,14 @@ use emit/emitter
 use emit/c_types
 use emit/hot_names
 
-# Whether f is the program's main and its top level has a loop to go on at.
+# Returns true if `f` is the program's main and its top level has a loop to go on at.
 fn resumes_main(f: *FnSym) -> bool
     if f.name != "main" or f.owner != null or f.body == null: return false
     for s in f.body.stmts
         if s.kind == SWhile or s.kind == SLoop: return true
     return false
 
-# main's body, as emit_block_body writes a block, with its top level written to resume.
+# Writes main's body as `emit_block_body` writes a block, with its top level written to resume.
 fn emit_hot_main_body(block: *Block)
     let scope = take(sizeof(DeferScope)) as *DeferScope
     scope.frame = em.frame
@@ -89,8 +91,9 @@ fn emit_hot_main_body(block: *Block)
 # The source files main's statements are in, read once: file number -> text.
 var hot_sources: Map[int, str]
 
-# What the statement at pos says in Snail, from its line up to end_line, with comments and spaces
-# left out, so it reads the same whatever C it makes, as when a struct it makes got a field.
+# Returns what the statement at `pos` says in Snail, from its line up to `end_line`, with comments
+# and spaces left out. So it reads the same whatever C it makes, as when a struct it makes got a
+# field.
 fn statement_text(pos: Pos, end_line: int) -> str
     let (s, fresh) = hot_sources.put(pos.file)
     if fresh
@@ -129,9 +132,10 @@ fn statement_text(pos: Pos, end_line: int) -> str
     out.free_all()
     return r
 
-# Loop k of main's top level. It runs from the beginning, or when main goes on at it; the last loop
-# also takes a main that went on at a loop the new main no longer has. Its head returns when main
-# was replaced, before the condition, so the frame the condition starts is the new main's.
+# Writes loop `k` of main's top level. It runs from the beginning, or if main goes on at it. The
+# last loop also takes a main that went on at a loop the new main no longer has. Its head returns
+# if main was replaced, before the condition, so the frame that the condition starts is the new
+# main's.
 fn emit_main_loop(stmt: *Stmt, k: int, last: bool)
     let n = int_text(k)
     line(cat4("if (sn_hot_at == 0 || sn_hot_at ", last ? ">= " : "== ", n, ")"))
@@ -164,9 +168,9 @@ fn emit_main_loop(stmt: *Stmt, k: int, last: bool)
     em.indent -= 1
     line("}")
 
-# A let or var of main's top level: written as always, in a block that runs only when one of its
-# locals has no storage yet, and copied into the storage, which the locals are then named by.
-# snail_text is what the statement says in Snail (statement_text).
+# Writes a let or var of main's top level as always, in a block that runs only if one of its
+# locals has no storage yet. The value is copied into the storage, which the locals are then named
+# by. `snail_text` is what the statement says in Snail (`statement_text`).
 fn emit_main_let(l: *LetStmt, snail_text: str)
     if not fixable(l)
         emit_let(l)
@@ -230,10 +234,10 @@ fn emit_main_let(l: *LetStmt, snail_text: str)
     storage.free()
     flags.free()
 
-# Whether a let's locals can live outside main's frame: each is a variable, none holds a lambda
-# that captures variables, the value is not a slice of an array literal on the stack, and one of
-# them is named. Only a let can hold a capturing lambda, so a var always can: a struct, list or
-# global holds function values that capture nothing.
+# Returns true if a let's locals can live outside main's frame: each is a variable, none holds a
+# lambda that captures variables, the value is not a slice of an array literal on the stack, and
+# one of them is named. Only a let can hold a capturing lambda, so a var always can: a struct, list
+# or global holds function values that capture nothing.
 fn fixable(l: *LetStmt) -> bool
     var named = false
     for i, sym in l.syms
@@ -244,17 +248,18 @@ fn fixable(l: *LetStmt) -> bool
     if l.init != null and l.init.kind == EArray and l.syms[0].ty.kind == KSlice: return false
     return true
 
-# A line of C that leaves the line numbers alone: the next line written restates its own.
+# Writes a line of C that leaves the line numbers alone: the next line written restates its own.
 fn raw_line(text: str)
     for i in 0..em.indent * 4
         em.sb.ch(' ')
     em.sb.add(text)
     em.sb.ch('\n')
 
-# A hash of text as hex digits, for a C name.
+# Returns a hash of `text` as hex digits, for a C name.
 fn hex_hash(text: str) -> str
     let h = hash_bytes(text.ptr, text.len)
     return keep(format(&scratch, "{h:X}"))
 
+# Returns true if `c` can be part of an identifier.
 fn ident_char(c: u8) -> bool
     return c == '_' or is_digit(c) or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
