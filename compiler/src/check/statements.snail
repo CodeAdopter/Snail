@@ -28,15 +28,15 @@ use check/fixes
 fn check_block(block: *Block, scope: *Scope)
     let outer = scope.block
     scope.block = block
-    var k: i64 = 0
-    while k < block.stmts.len
-        let stmt = block.stmts[k]
+    var index: i64 = 0
+    while index < block.stmts.len
+        let stmt = block.stmts[index]
         check_stmt(stmt, scope)
-        k += 1
+        index += 1
         # An if decided to take a branch that returns ends its block: what follows is neither
         # checked nor written, as `if T is str: return ...` leaves the rest to other types.
         if stmt.kind == SIf and (stmt as *IfStmt).taken != null and always_returns((stmt as *IfStmt).taken)
-            block.stmts = block.stmts[0..k]
+            block.stmts = block.stmts[0..index]
             break
     scope.block = outer
 
@@ -71,126 +71,130 @@ fn compound_op(op: Tok) -> Tok
 fn check_stmt(stmt: *Stmt, scope: *Scope)
     match stmt.kind
         SLet
-            let l = stmt as *LetStmt
-            let declared = l.type == null ? null : resolve_type(l.type)
-            if l.init != null
-                check_expr(l.init, scope, declared)
+            let let_stmt = stmt as *LetStmt
+            let declared = let_stmt.type == null ? null : resolve_type(let_stmt.type)
+            if let_stmt.init != null
+                check_expr(let_stmt.init, scope, declared)
                 if declared != null
-                    require_assignable(l.init, declared)
-            let t = declared != null ? declared : landed(l.init)
-            if t == ty_void: fail(l.pos, "this expression has no value")
+                    require_assignable(let_stmt.init, declared)
+            let t = declared != null ? declared : landed(let_stmt.init)
+            if t == ty_void: fail(let_stmt.pos, "this expression has no value")
             # A `let` holding a seq names it: each loop over the name makes the items again.
             if t.kind == KSeq
-                if l.bind != Let or l.names.len > 1 or l.init == null
-                    fail(l.pos, "a seq is not a value; name one with let, and each loop over the name runs it again")
-                let alias = new_local(l.names[0], t)
-                alias.alias = l.init
-                l.syms.push(alias)
-                declare(scope, alias, l.pos)
+                if let_stmt.bind != Let or let_stmt.names.len > 1 or let_stmt.init == null
+                    fail(let_stmt.pos,
+                        "a seq is not a value; name one with let, and each loop over the name runs it again")
+                let alias = new_local(let_stmt.names[0], t)
+                alias.alias = let_stmt.init
+                let_stmt.syms.push(alias)
+                declare(scope, alias, let_stmt.pos)
                 return
             # A `var` counts as keepable (`free_fn`), so its initializer must be keepable.
-            if t.kind == KFn and l.bind == Var and l.init != null
-                require_keepable(l.init)
-            if l.names.len > 1
-                if t.kind != KTuple or (t as *TupleTy).elems.len != l.names.len
-                    fail(l.pos, cat(["cannot unpack ", ty_name(t), " into ", int_text(l.names.len), " names"]))
-                let tt = t as *TupleTy
+            if t.kind == KFn and let_stmt.bind == Var and let_stmt.init != null
+                require_keepable(let_stmt.init)
+            if let_stmt.names.len > 1
+                if t.kind != KTuple or (t as *TupleTy).elems.len != let_stmt.names.len
+                    fail(let_stmt.pos, cat(["cannot unpack ", ty_name(t), " into ", int_text(let_stmt.names.len),
+                        " names"]))
+                let tuple_ty = t as *TupleTy
                 # The flag of a `T?` is what says whether its value is real, so it is not dropped.
-                if tt.optional and l.names[0] != "_" and l.names[1] == "_"
-                    fail(l.pos, cat3("let (value, _) drops whether this ", ty_name(t),
+                if tuple_ty.optional and let_stmt.names[0] != "_" and let_stmt.names[1] == "_"
+                    fail(let_stmt.pos, cat3("let (value, _) drops whether this ", ty_name(t),
                         " has a value; take the value with or instead: let value = f() or fallback, or let value = f() or return"))
-                for i in 0..l.names.len
-                    let sym = new_local(l.names[i], tt.elems[i])
-                    sym.mutable = l.bind == Var
-                    l.syms.push(sym)
-                    if l.names[i] != "_"
-                        declare(scope, sym, l.pos)
+                for i in 0..let_stmt.names.len
+                    let sym = new_local(let_stmt.names[i], tuple_ty.elems[i])
+                    sym.mutable = let_stmt.bind == Var
+                    let_stmt.syms.push(sym)
+                    if let_stmt.names[i] != "_"
+                        declare(scope, sym, let_stmt.pos)
             else
-                let sym = new_local(l.names[0], t)
-                sym.mutable = l.bind == Var
-                sym.free_fn = l.bind == Var or l.init != null and keepable(l.init)
-                if l.bind == Const
-                    if not is_comptime(l.init)
-                        fail(l.init.pos, "a 'const' needs a value known at compile time")
+                let sym = new_local(let_stmt.names[0], t)
+                sym.mutable = let_stmt.bind == Var
+                sym.free_fn = let_stmt.bind == Var or let_stmt.init != null and keepable(let_stmt.init)
+                if let_stmt.bind == Const
+                    if not is_comptime(let_stmt.init)
+                        fail(let_stmt.init.pos, "a 'const' needs a value known at compile time")
                     sym.is_const = true
-                    sym.const_init = l.init
-                l.syms.push(sym)
-                declare(scope, sym, l.pos)
+                    sym.const_init = let_stmt.init
+                let_stmt.syms.push(sym)
+                declare(scope, sym, let_stmt.pos)
 
         SAssign
-            let a = stmt as *AssignStmt
-            check_expr(a.target, scope, null)
+            let assign = stmt as *AssignStmt
+            check_expr(assign.target, scope, null)
             # `text += piece` appends to a `[..]u8` as `push` does: a str's bytes, an interpolated
             # string's formatted text, or one byte. A pointer to the list appends through it, so
             # only a list itself must be assignable. The value is checked without the list's type,
             # so a character constant stays a byte.
-            if a.op == PlusEq and is_text_list(a.target.ty)
-                if a.target.ty.kind != KPtr: require_lvalue(a.target, scope)
-                if a.value.kind == EStr: (a.value as *StrLit).printed = true
-                check_expr(a.value, scope, null)
-                let vt = a.value.ty
-                let is_byte = vt == ty_u8 or a.value.kind == EInt and (a.value as *IntLit).is_char
-                if vt != ty_str and not is_byte
-                    fail(a.value.pos, cat(["+= on a [..]u8 appends text: a str, an interpolated string or a byte such as 'x', not ", ty_name(vt)]))
-                a.text_append = true
+            if assign.op == PlusEq and is_text_list(assign.target.ty)
+                if assign.target.ty.kind != KPtr: require_lvalue(assign.target, scope)
+                if assign.value.kind == EStr: (assign.value as *StrLit).printed = true
+                check_expr(assign.value, scope, null)
+                let value_ty = assign.value.ty
+                let is_byte = value_ty == ty_u8 or assign.value.kind == EInt and (assign.value as *IntLit).is_char
+                if value_ty != ty_str and not is_byte
+                    fail(assign.value.pos,
+                        cat(["+= on a [..]u8 appends text: a str, an interpolated string or a byte such as 'x', not ",
+                        ty_name(value_ty)]))
+                assign.text_append = true
                 return
-            require_lvalue(a.target, scope)
-            if a.target.ty.kind == KTuple and a.op == Assign and a.value.kind == ETuple
+            require_lvalue(assign.target, scope)
+            if assign.target.ty.kind == KTuple and assign.op == Assign and assign.value.kind == ETuple
                 # A tuple literal is checked against the target's item types.
-                check_expr(a.value, scope, a.target.ty)
-                require_assignable(a.value, a.target.ty)
-                if a.target.kind == ETuple
-                    let targets = (a.target as *ListExpr).items
-                    let values = (a.value as *ListExpr).items
+                check_expr(assign.value, scope, assign.target.ty)
+                require_assignable(assign.value, assign.target.ty)
+                if assign.target.kind == ETuple
+                    let targets = (assign.target as *ListExpr).items
+                    let values = (assign.value as *ListExpr).items
                     for i in 0..targets.len
                         require_kept(targets[i], values[i])
                         require_lasting_assign(targets[i], values[i], scope)
                 else
-                    require_lasting_assign(a.target, a.value, scope)
+                    require_lasting_assign(assign.target, assign.value, scope)
                 return
-            check_expr(a.value, scope, a.target.ty)
-            if a.op == Assign
-                require_assignable(a.value, a.target.ty)
-                require_kept(a.target, a.value)
-                require_lasting_assign(a.target, a.value, scope)
+            check_expr(assign.value, scope, assign.target.ty)
+            if assign.op == Assign
+                require_assignable(assign.value, assign.target.ty)
+                require_kept(assign.target, assign.value)
+                require_lasting_assign(assign.target, assign.value, scope)
             else
-                let bin_op = compound_op(a.op)
-                if a.target.ty.kind == KStruct or a.value.ty.kind == KStruct
+                let bin_op = compound_op(assign.op)
+                if assign.target.ty.kind == KStruct or assign.value.ty.kind == KStruct
                     # Calls the operator function. A target containing a call is evaluated once,
                     # into a pointer, so the call runs only once.
-                    var left = a.target
-                    if has_call(a.target)
-                        a.target_pointer = new_local("target", ptr_of(a.target.ty))
-                        let n = new_name("target", a.pos)
-                        n.name_kind = NLocal
-                        n.target = a.target_pointer
-                        n.ty = a.target_pointer.ty
-                        let d = new_expr(EDeref, sizeof(OperandExpr), a.pos) as *OperandExpr
-                        d.operand = n as *Expr
-                        d.ty = a.target.ty
-                        left = d as *Expr
-                    a.op_call = operator_call(op_text(bin_op), two(left, a.value), a.pos)
-                    if not assignable(a.op_call.ty, a.target.ty, a.op_call as *Expr)
-                        fail(a.pos, cat(["operator ", op_text(bin_op), " gives ", ty_name(a.op_call.ty),
-                            ", which cannot be stored in ", ty_name(a.target.ty)]))
+                    var left = assign.target
+                    if has_call(assign.target)
+                        assign.target_pointer = new_local("target", ptr_of(assign.target.ty))
+                        let target_name = new_name("target", assign.pos)
+                        target_name.name_kind = NLocal
+                        target_name.target = assign.target_pointer
+                        target_name.ty = assign.target_pointer.ty
+                        let deref = new_expr(EDeref, sizeof(OperandExpr), assign.pos) as *OperandExpr
+                        deref.operand = target_name as *Expr
+                        deref.ty = assign.target.ty
+                        left = deref as *Expr
+                    assign.op_call = operator_call(op_text(bin_op), two(left, assign.value), assign.pos)
+                    if not assignable(assign.op_call.ty, assign.target.ty, assign.op_call as *Expr)
+                        fail(assign.pos, cat(["operator ", op_text(bin_op), " gives ", ty_name(assign.op_call.ty),
+                            ", which cannot be stored in ", ty_name(assign.target.ty)]))
                     return
-                let result = binary_result(bin_op, a.target, a.value, a.pos)
-                if not assignable(result, a.target.ty, a.value)
-                    fail(a.pos, cat(["cannot store ", ty_name(result), " in ", ty_name(a.target.ty)]))
+                let result = binary_result(bin_op, assign.target, assign.value, assign.pos)
+                if not assignable(result, assign.target.ty, assign.value)
+                    fail(assign.pos, cat(["cannot store ", ty_name(result), " in ", ty_name(assign.target.ty)]))
 
         SExpr
-            let e = stmt as *ExprStmt
-            check_expr(e.expr, scope, null)
-            check_alone(e.expr)
+            let expr_stmt = stmt as *ExprStmt
+            check_expr(expr_stmt.expr, scope, null)
+            check_alone(expr_stmt.expr)
 
         SIf
-            let i = stmt as *IfStmt
+            let if_stmt = stmt as *IfStmt
             # In a generic function's instance or a copy of a fields loop, a branch the condition
             # rules out at compile time is not checked (check/decided_branches.snail).
             let deciding = ck.type_env != null or ck.field_copies > 0
             var taken = false
             var all_decided = deciding
-            for arm in i.arms
+            for arm in if_stmt.arms
                 check_condition(arm.cond, scope)
                 let (known, value) = deciding ? decided(arm.cond, null) : (false, false)
                 if not known: all_decided = false
@@ -198,21 +202,21 @@ fn check_stmt(stmt: *Stmt, scope: *Scope)
                 check_block(arm.body, new_scope(scope, null))
                 if known
                     taken = true
-                    if all_decided: i.taken = arm.body
-            if i.else_body != null and not taken
-                check_block(i.else_body, new_scope(scope, null))
-                if all_decided: i.taken = i.else_body
+                    if all_decided: if_stmt.taken = arm.body
+            if if_stmt.else_body != null and not taken
+                check_block(if_stmt.else_body, new_scope(scope, null))
+                if all_decided: if_stmt.taken = if_stmt.else_body
 
         SFor: check_for(stmt as *ForStmt, scope)
 
         SWhile
-            let w = stmt as *WhileStmt
+            let while_stmt = stmt as *WhileStmt
             ck.loop_header = true
-            check_condition(w.cond, scope)
+            check_condition(while_stmt.cond, scope)
             ck.loop_header = false
             let inner = new_scope(scope, null)
             inner.loop_depth += 1
-            check_block(w.body, inner)
+            check_block(while_stmt.body, inner)
 
         SLoop
             let inner = new_scope(scope, null)
@@ -223,107 +227,111 @@ fn check_stmt(stmt: *Stmt, scope: *Scope)
             if scope.loop_depth == 0: fail(stmt.pos, "'break' and 'continue' must be inside a loop")
 
         SReturn
-            let r = stmt as *ReturnStmt
+            let return_stmt = stmt as *ReturnStmt
             let ret = scope.fn_sym.ret
-            if ret.kind == KSeq and r.value != null
-                fail(r.pos, "a generator gives its items with yield and ends with a plain return")
-            if r.value == null
-                if ret != ty_void and ret.kind != KSeq: fail(r.pos, cat(["this function must return a ", ty_name(ret)]))
+            if ret.kind == KSeq and return_stmt.value != null
+                fail(return_stmt.pos, "a generator gives its items with yield and ends with a plain return")
+            if return_stmt.value == null
+                if ret != ty_void and ret.kind != KSeq: fail(return_stmt.pos, cat(["this function must return a ",
+                    ty_name(ret)]))
             else
-                if ret == ty_void: fail(r.pos, "this function returns nothing")
-                check_expr(r.value, scope, ret)
-                require_assignable(r.value, ret)
-                require_lasting(r.value, "returned", "return a [..]u8 instead, which makes it a new list holding the text, for the caller to free")
+                if ret == ty_void: fail(return_stmt.pos, "this function returns nothing")
+                check_expr(return_stmt.value, scope, ret)
+                require_assignable(return_stmt.value, ret)
+                require_lasting(return_stmt.value, "returned",
+                    "return a [..]u8 instead, which makes it a new list holding the text, for the caller to free")
                 if ret.kind == KFn
-                    check_returned_fn(r.value, scope.fn_sym)
+                    check_returned_fn(return_stmt.value, scope.fn_sym)
 
         SBlock: check_block((stmt as *BlockStmt).body, new_scope(scope, null))
 
         SYield: check_yield(stmt as *YieldStmt, scope)
 
         SDefer
-            let d = stmt as *DeferStmt
-            if d.inner.kind == SLet
-                fail(d.pos, "a deferred statement cannot declare a name, as nothing after it could see one")
-            if defer_forbidden(d.inner, false)
-                fail(d.pos, "a deferred statement cannot return, break, continue or defer, as it runs while the block is being left")
+            let defer_stmt = stmt as *DeferStmt
+            if defer_stmt.inner.kind == SLet
+                fail(defer_stmt.pos, "a deferred statement cannot declare a name, as nothing after it could see one")
+            if defer_forbidden(defer_stmt.inner, false)
+                fail(defer_stmt.pos,
+                    cat2("a deferred statement cannot return, break, continue or defer, as it runs while the block is ",
+                    "being left"))
             let outer_defer = ck.in_defer
             ck.in_defer = true
-            check_stmt(d.inner, new_scope(scope, null))
+            check_stmt(defer_stmt.inner, new_scope(scope, null))
             ck.in_defer = outer_defer
 
         SWith
             # Lowered before checking into a block of `let held = value`, `defer held.end()` and
             # the body, so `end()` runs however the block is left. An unnamed `with` holds the
             # value in a hidden local, _with<n>.
-            let w = stmt as *WithStmt
-            var held = w.name
+            let with_stmt = stmt as *WithStmt
+            var held = with_stmt.name
             if is_null(held)
                 held = cat2("_with", int_text(hidden_name()))
-            let l = new_stmt(SLet, sizeof(LetStmt), w.pos) as *LetStmt
-            l.bind = Let
-            l.init = w.value
+            let let_stmt = new_stmt(SLet, sizeof(LetStmt), with_stmt.pos) as *LetStmt
+            let_stmt.bind = Let
+            let_stmt.init = with_stmt.value
             let names = take(sizeof(str)) as *str
             names[0] = held
-            l.names = names[0..1]
-            let target = new_name(held, w.pos)
-            let member = new_expr(EMember, sizeof(MemberExpr), w.pos) as *MemberExpr
+            let_stmt.names = names[0..1]
+            let target = new_name(held, with_stmt.pos)
+            let member = new_expr(EMember, sizeof(MemberExpr), with_stmt.pos) as *MemberExpr
             member.target = target as *Expr
             member.name = "end"
-            let end = new_expr(ECall, sizeof(CallExpr), w.pos) as *CallExpr
+            let end = new_expr(ECall, sizeof(CallExpr), with_stmt.pos) as *CallExpr
             end.callee = member as *Expr
-            let lowered = new_block(w.pos)
-            let n = w.body.stmts.len + 2
-            let stmts = take(n * sizeof(*Stmt)) as **Stmt
-            stmts[0] = l as *Stmt
-            let x = new_stmt(SExpr, sizeof(ExprStmt), w.pos) as *ExprStmt
-            x.expr = end as *Expr
-            let d = new_stmt(SDefer, sizeof(DeferStmt), w.pos) as *DeferStmt
-            d.inner = x as *Stmt
-            stmts[1] = d as *Stmt
-            for i, s in w.body.stmts
-                stmts[i + 2] = s
-            lowered.stmts = stmts[0..n]
-            let b = new_stmt(SBlock, sizeof(BlockStmt), w.pos) as *BlockStmt
-            b.body = lowered
-            w.lowered = b
+            let lowered = new_block(with_stmt.pos)
+            let count = with_stmt.body.stmts.len + 2
+            let stmts = take(count * sizeof(*Stmt)) as **Stmt
+            stmts[0] = let_stmt as *Stmt
+            let expr_stmt = new_stmt(SExpr, sizeof(ExprStmt), with_stmt.pos) as *ExprStmt
+            expr_stmt.expr = end as *Expr
+            let defer_stmt = new_stmt(SDefer, sizeof(DeferStmt), with_stmt.pos) as *DeferStmt
+            defer_stmt.inner = expr_stmt as *Stmt
+            stmts[1] = defer_stmt as *Stmt
+            for i, inner in with_stmt.body.stmts
+                stmts[i + 2] = inner
+            lowered.stmts = stmts[0..count]
+            let block_stmt = new_stmt(SBlock, sizeof(BlockStmt), with_stmt.pos) as *BlockStmt
+            block_stmt.body = lowered
+            with_stmt.lowered = block_stmt
 
             # The `let` is checked first, so a value with no `end` method is reported as such
             # before the deferred `end()` call is checked.
             let inner = new_scope(scope, null)
             inner.block = lowered
-            check_stmt(l as *Stmt, inner)
-            let held_ty = l.syms[0].ty
-            let st = concrete(held_ty.kind == KPtr ? (held_ty as *PtrTy).elem : held_ty)
-            if st.kind != KStruct
-                fail(w.value.pos, cat(["with needs a value with an end method, not ", ty_name(held_ty)]))
-            for i in 1..n
+            check_stmt(let_stmt as *Stmt, inner)
+            let held_ty = let_stmt.syms[0].ty
+            let held_struct = concrete(held_ty.kind == KPtr ? (held_ty as *PtrTy).elem : held_ty)
+            if held_struct.kind != KStruct
+                fail(with_stmt.value.pos, cat(["with needs a value with an end method, not ", ty_name(held_ty)]))
+            for i in 1..count
                 check_stmt(stmts[i], inner)
 
         SMatch
-            let m = stmt as *MatchStmt
-            check_expr(m.subject, scope, null)
-            let subject = m.subject.ty
+            let match_stmt = stmt as *MatchStmt
+            check_expr(match_stmt.subject, scope, null)
+            let subject = match_stmt.subject.ty
             if not is_integer_like(subject) and subject != ty_str
-                fail(m.subject.pos, "match needs an integer, enum or str value")
+                fail(match_stmt.subject.pos, "match needs an integer, enum or str value")
             var seen: Set[i64]
             var texts: Set[str]
             var ranges: [..]LabelRange
-            for arm in m.arms
+            for arm in match_stmt.arms
                 for label in arm.labels
                     if subject == ty_str: check_text_label(label, scope, &texts)
                     else: check_match_label(label, scope, subject, &seen, &ranges)
                 check_block(arm.body, new_scope(scope, null))
             # Without an `else`, a match on an enum is exhaustive if its labels cover every member.
-            if m.else_body != null
-                check_block(m.else_body, new_scope(scope, null))
+            if match_stmt.else_body != null
+                check_block(match_stmt.else_body, new_scope(scope, null))
             elif subject.kind == KEnum
                 var all = true
-                for e in (subject as *EnumTy).members
-                    if not seen.has(e.value)
+                for member in (subject as *EnumTy).members
+                    if not seen.has(member.value)
                         all = false
                         break
-                m.exhaustive = all
+                match_stmt.exhaustive = all
             seen.free()
             texts.free()
             ranges.free()
@@ -352,11 +360,11 @@ fn check_match_label(label: *Expr, scope: *Scope, subject: *Ty, seen: *Set[i64],
     if label.kind != ERange
         check_expr(label, scope, subject)
         require_assignable(label, subject)
-        let v = eval_required(label, scope).bits
-        for r in ranges
-            if label_within(v, r.lo, r.last, signed)
+        let folded = eval_required(label, scope).bits
+        for range in ranges
+            if label_within(folded, range.lo, range.last, signed)
                 fail(label.pos, "this case is already covered by a range")
-        if not seen.add(v): fail(label.pos, "this case is already covered")
+        if not seen.add(folded): fail(label.pos, "this case is already covered")
         return
     let range = label as *RangeExpr
     if subject.kind == KEnum
@@ -376,182 +384,188 @@ fn check_match_label(label: *Expr, scope: *Scope, subject: *Ty, seen: *Set[i64],
         # `hi` is above `lo`, so it is above the type's smallest value and one below it is in the
         # type.
         last = ((hi as u64) - 1) as i64
-    for r in ranges
-        if not label_before(r.last, lo, signed) and not label_before(last, r.lo, signed)
+    for range in ranges
+        if not label_before(range.last, lo, signed) and not label_before(last, range.lo, signed)
             fail(label.pos, "this range overlaps a range before it")
-    for v in seen.items()
-        if label_within(v, lo, last, signed)
+    for folded in seen.items()
+        if label_within(folded, lo, last, signed)
             fail(label.pos, "this range covers a case already covered")
     ranges.push(LabelRange(lo, last))
     range.ty = subject
 
 # Returns a new slice holding `a` and `b`.
 fn two(a: *Expr, b: *Expr) -> []*Expr
-    let p = take(16) as **Expr
-    p[0] = a
-    p[1] = b
-    return p[0..2]
+    let pair = take(16) as **Expr
+    pair[0] = a
+    pair[1] = b
+    return pair[0..2]
 
 # Returns a new slice holding `a`.
 fn one(a: *Expr) -> []*Expr
-    let p = take(8) as **Expr
-    p[0] = a
-    return p[0..1]
+    let items = take(8) as **Expr
+    items[0] = a
+    return items[0..1]
 
 # Returns true if `e` is a call of the built-in `split`.
 fn is_split(e: *Expr) -> bool
     return e.kind == ECall and (e as *CallExpr).call_kind == CBuiltin and (e as *CallExpr).builtin == "split"
 
-# Checks the for loop `f` and decides how it walks what it loops over.
-fn check_for(f: *ForStmt, scope: *Scope)
+# Checks the for loop `for_stmt` and decides how it walks what it loops over.
+fn check_for(for_stmt: *ForStmt, scope: *Scope)
     # `for f in fields(T)` becomes a loop over a copy of its body for each field
     # (check/fields_loops.snail).
-    if is_fields_loop(f, scope)
-        expand_fields_loop(f)
+    if is_fields_loop(for_stmt, scope)
+        expand_fields_loop(for_stmt)
     let inner = new_scope(scope, null)
     inner.loop_depth += 1
-    if f.iter.kind == ERange
-        let range = f.iter as *RangeExpr
+    if for_stmt.iter.kind == ERange
+        let range = for_stmt.iter as *RangeExpr
         check_expr(range.lo, scope, null)
         check_expr(range.hi, scope, null)
         var t = integer_union(range.lo.ty, range.hi.ty, range.pos)
         if t.kind == KEnum: fail(range.pos, "use integers for a range")
-        f.for_kind = ForRange
+        for_stmt.for_kind = ForRange
         # A range of untyped constants counts in an int, or an i64 if a bound does not fit.
         if t == ty_untyped_int
             t = fits_int(range.lo) and fits_int(range.hi) ? ty_i32 : ty_i64
-        f.sym = new_local(f.var_name, concrete(t))
+        for_stmt.sym = new_local(for_stmt.var_name, concrete(t))
     else
         let outer_sequence = ck.loop_sequence
-        ck.loop_sequence = f.iter
-        check_expr(f.iter, scope, null)
+        ck.loop_sequence = for_stmt.iter
+        check_expr(for_stmt.iter, scope, null)
         ck.loop_sequence = outer_sequence
-        var it = f.iter.ty
+        var iter_ty = for_stmt.iter.ty
         # A pointer to an array, slice or list is iterated through an inserted dereference.
-        if it.kind == KPtr
-            let elem = (it as *PtrTy).elem
+        if iter_ty.kind == KPtr
+            let elem = (iter_ty as *PtrTy).elem
             if elem.kind == KArray or elem.kind == KSlice or elem.kind == KList
-                let d = new_expr(EDeref, sizeof(OperandExpr), f.iter.pos) as *OperandExpr
-                d.operand = f.iter
-                d.ty = elem
-                f.iter = d as *Expr
-                it = elem
+                let deref = new_expr(EDeref, sizeof(OperandExpr), for_stmt.iter.pos) as *OperandExpr
+                deref.operand = for_stmt.iter
+                deref.ty = elem
+                for_stmt.iter = deref as *Expr
+                iter_ty = elem
         # An enum's name loops over its members in declaration order, as an array of them would.
-        if it.kind == KMeta and (it as *MetaTy).type.kind == KEnum
-            f.iter = enum_members_array((it as *MetaTy).type as *EnumTy, f.iter.pos)
-            it = f.iter.ty
-        if is_split(f.iter)
-            f.for_kind = ForSplit
-            f.sym = new_local(f.var_name, ty_str)
-            let c = f.iter as *CallExpr
+        if iter_ty.kind == KMeta and (iter_ty as *MetaTy).type.kind == KEnum
+            for_stmt.iter = enum_members_array((iter_ty as *MetaTy).type as *EnumTy, for_stmt.iter.pos)
+            iter_ty = for_stmt.iter.ty
+        if is_split(for_stmt.iter)
+            for_stmt.for_kind = ForSplit
+            for_stmt.sym = new_local(for_stmt.var_name, ty_str)
+            let call = for_stmt.iter as *CallExpr
             # Pieces from the end match those from the start only if no separator can overlap
             # another: whitespace, or a single byte. A str separator such as "::" overlaps in
             # ":::", where scanning from the end would cut different pieces.
-            if f.reverse and c.args.len == 1 and c.args[0].value.ty == ty_str
-                fail(c.args[0].value.pos, "reverse splits at a byte such as ',' or at whitespace with split(); a str separator can overlap itself, which would cut different pieces from the end")
-        elif is_unsigned_int(it) or it.kind == KDistinct and is_unsigned_int((it as *DistinctTy).base)
+            if for_stmt.reverse and call.args.len == 1 and call.args[0].value.ty == ty_str
+                fail(call.args[0].value.pos,
+                    cat2("reverse splits at a byte such as ',' or at whitespace with split(); a str separator can ",
+                    "overlap itself, which would cut different pieces from the end"))
+        elif is_unsigned_int(iter_ty) or iter_ty.kind == KDistinct and is_unsigned_int((iter_ty as *DistinctTy).base)
             # The positions of the set bits, lowest first: of type T for a `@bits(T)` set, or else
             # int.
-            let index = bit_index_of(it)
-            f.for_kind = ForBits
-            f.sym = new_local(f.var_name, index != null ? index : ty_i32)
-        elif it.kind == KArray
+            let index = bit_index_of(iter_ty)
+            for_stmt.for_kind = ForBits
+            for_stmt.sym = new_local(for_stmt.var_name, index != null ? index : ty_i32)
+        elif iter_ty.kind == KArray
             # Elements are keepable, since only keepable function values are stored in arrays,
             # slices and lists.
-            f.for_kind = ForArray
-            f.sym = new_local(f.var_name, (it as *ArrayTy).elem)
-            f.sym.free_fn = true
-        elif it.kind == KSlice
-            f.for_kind = ForSlice
-            f.sym = new_local(f.var_name, (it as *SliceTy).elem)
-            f.sym.free_fn = true
-        elif it.kind == KList
+            for_stmt.for_kind = ForArray
+            for_stmt.sym = new_local(for_stmt.var_name, (iter_ty as *ArrayTy).elem)
+            for_stmt.sym.free_fn = true
+        elif iter_ty.kind == KSlice
+            for_stmt.for_kind = ForSlice
+            for_stmt.sym = new_local(for_stmt.var_name, (iter_ty as *SliceTy).elem)
+            for_stmt.sym.free_fn = true
+        elif iter_ty.kind == KList
             # A list begins with the fields of a slice, so it is iterated as one.
-            f.for_kind = ForSlice
-            f.sym = new_local(f.var_name, (it as *ListTy).elem)
-            f.sym.free_fn = true
-        elif it == ty_str
+            for_stmt.for_kind = ForSlice
+            for_stmt.sym = new_local(for_stmt.var_name, (iter_ty as *ListTy).elem)
+            for_stmt.sym.free_fn = true
+        elif iter_ty == ty_str
             # A str has the layout of a []u8, so its bytes are iterated as a slice's items.
-            f.for_kind = ForSlice
-            f.sym = new_local(f.var_name, ty_u8)
-        elif it.kind == KSeq
-            f.for_kind = ForSeq
-            f.sym = new_local(f.var_name, (it as *SeqTy).elem)
-            check_seq_loop(f)
-        elif it == ty_cstr
-            fail(f.iter.pos, "cannot loop over a cstr, which is not measured; loop over str(text)")
+            for_stmt.for_kind = ForSlice
+            for_stmt.sym = new_local(for_stmt.var_name, ty_u8)
+        elif iter_ty.kind == KSeq
+            for_stmt.for_kind = ForSeq
+            for_stmt.sym = new_local(for_stmt.var_name, (iter_ty as *SeqTy).elem)
+            check_seq_loop(for_stmt)
+        elif iter_ty == ty_cstr
+            fail(for_stmt.iter.pos, "cannot loop over a cstr, which is not measured; loop over str(text)")
         else
-            fail(f.iter.pos, cat(["cannot loop over ", ty_name(it), "; loop over a range (0..n), the set bits of an unsigned integer, an array, a slice, a list or a str"]))
+            fail(for_stmt.iter.pos, cat(["cannot loop over ", ty_name(iter_ty),
+                "; loop over a range (0..n), the set bits of an unsigned integer, an array, a slice, a list or a str"]))
 
     # An item of an array, slice, list or seq is a copy unless the loop names it by ref.
-    if f.for_kind == ForArray or f.for_kind == ForSlice or f.for_kind == ForSeq
-        f.sym.item_copy = true
-    if f.is_ref: check_ref_items(f, scope)
+    if for_stmt.for_kind == ForArray or for_stmt.for_kind == ForSlice or for_stmt.for_kind == ForSeq
+        for_stmt.sym.item_copy = true
+    if for_stmt.is_ref: check_ref_items(for_stmt, scope)
 
-    if f.step != null
-        if f.for_kind == ForBits
-            fail(f.step.pos, "step applies to ranges, arrays, slices, lists and str, not to the set bits of an integer")
-        if f.for_kind == ForSplit
-            fail(f.step.pos, "step applies to ranges, arrays, slices, lists and str, not to split's pieces")
+    if for_stmt.step != null
+        if for_stmt.for_kind == ForBits
+            fail(for_stmt.step.pos,
+                "step applies to ranges, arrays, slices, lists and str, not to the set bits of an integer")
+        if for_stmt.for_kind == ForSplit
+            fail(for_stmt.step.pos, "step applies to ranges, arrays, slices, lists and str, not to split's pieces")
         # The step is evaluated once, before the loop, so it cannot see the loop's variables.
-        check_expr(f.step, scope, null)
-        let st = f.step.ty
-        if not is_integer_like(st) or st.kind == KEnum
-            fail(f.step.pos, cat(["a step must be an integer, not ", ty_name(st)]))
+        check_expr(for_stmt.step, scope, null)
+        let step_ty = for_stmt.step.ty
+        if not is_integer_like(step_ty) or step_ty.kind == KEnum
+            fail(for_stmt.step.pos, cat(["a step must be an integer, not ", ty_name(step_ty)]))
         # A constant step is checked here. Any other is checked when the loop starts.
-        if is_comptime(f.step)
-            let v = eval(f.step, null, 0)
-            if v.ty != null and (v.bits == 0 or repr(st).is_signed() and v.bits < 0)
-                fail(f.step.pos, "a step must be positive")
+        if is_comptime(for_stmt.step)
+            let step = eval(for_stmt.step, null, 0)
+            if step.ty != null and (step.bits == 0 or repr(step_ty).is_signed() and step.bits < 0)
+                fail(for_stmt.step.pos, "a step must be positive")
 
-    if not is_null(f.index_var)
-        if f.for_kind == ForRange or f.for_kind == ForBits
-            fail(f.pos, "an index variable needs an array or slice loop")
-        f.index_sym = new_local(f.index_var, ty_i64)
-        declare(inner, f.index_sym, f.pos)
-    if f.has_names
-        if f.for_kind == ForRange or f.for_kind == ForBits or f.sym.ty.kind != KTuple
+    if not is_null(for_stmt.index_var)
+        if for_stmt.for_kind == ForRange or for_stmt.for_kind == ForBits
+            fail(for_stmt.pos, "an index variable needs an array or slice loop")
+        for_stmt.index_sym = new_local(for_stmt.index_var, ty_i64)
+        declare(inner, for_stmt.index_sym, for_stmt.pos)
+    if for_stmt.has_names
+        if for_stmt.for_kind == ForRange or for_stmt.for_kind == ForBits or for_stmt.sym.ty.kind != KTuple
             var t: Text
-            for i, n in f.names
+            for i, name in for_stmt.names
                 if i > 0
                     t.add(", ")
-                t.add(n)
-            fail(f.pos, cat(["only tuples unpack into (", t.done(), "), and these are ", ty_name(f.sym.ty)]))
-        let tt = f.sym.ty as *TupleTy
-        if tt.elems.len != f.names.len
-            fail(f.pos, cat(["cannot unpack ", ty_name(tt as *Ty), " into ", int_text(f.names.len), " names"]))
-        for i in 0..f.names.len
-            let part = new_local(f.names[i], tt.elems[i])
+                t.add(name)
+            fail(for_stmt.pos, cat(["only tuples unpack into (", t.done(), "), and these are ",
+                ty_name(for_stmt.sym.ty)]))
+        let tuple_ty = for_stmt.sym.ty as *TupleTy
+        if tuple_ty.elems.len != for_stmt.names.len
+            fail(for_stmt.pos, cat(["cannot unpack ", ty_name(tuple_ty as *Ty), " into ",
+                int_text(for_stmt.names.len), " names"]))
+        for i in 0..for_stmt.names.len
+            let part = new_local(for_stmt.names[i], tuple_ty.elems[i])
             part.item_copy = true
-            f.name_syms.push(part)
-            if f.names[i] != "_"
-                declare(inner, part, f.pos)
+            for_stmt.name_syms.push(part)
+            if for_stmt.names[i] != "_"
+                declare(inner, part, for_stmt.pos)
     else
-        declare(inner, f.sym, f.pos)
+        declare(inner, for_stmt.sym, for_stmt.pos)
     # The `where` condition sees the loop's variables, as the body does.
-    if f.filter != null
+    if for_stmt.filter != null
         ck.loop_header = true
-        check_condition(f.filter, inner)
+        check_condition(for_stmt.filter, inner)
         ck.loop_header = false
     # A copy of a fields loop decides its branches on the field (check/decided_branches.snail).
-    if f.of_fields: ck.field_copies += 1
-    check_block(f.body, inner)
-    if f.of_fields: ck.field_copies -= 1
+    if for_stmt.of_fields: ck.field_copies += 1
+    check_block(for_stmt.body, inner)
+    if for_stmt.of_fields: ck.field_copies -= 1
 
-# Checks that the loop `f`, written `for ref x in xs`, may change its items. Such a loop names each
-# item where it is stored, so it needs items that are stored somewhere and may be changed, the same
-# rule as an assignment to `xs[i]`: those of a slice or list always, those of an array if the array
-# may be changed.
-fn check_ref_items(f: *ForStmt, scope: *Scope)
-    if f.for_kind == ForRange or f.for_kind == ForBits or f.for_kind == ForSplit
-        fail(f.pos, "ref needs stored items to name: loop over an array, a slice or a list")
-    if f.iter.ty == ty_str
-        fail(f.pos, "a str's bytes cannot be changed, so they cannot be named by ref")
-    if f.iter.ty.kind == KArray
-        if is_temporary_array(f.iter) or f.iter.kind == EArray
-            fail(f.iter.pos, "ref needs items that last beyond the loop; this array is a temporary value")
-        require_lvalue(f.iter, scope)
-    f.sym.is_ref = true
+# Checks that the loop `for_stmt`, written `for ref x in xs`, may change its items. Such a loop
+# names each item where it is stored, so it needs items that are stored somewhere and may be
+# changed, the same rule as an assignment to `xs[i]`: those of a slice or list always, those of an
+# array if the array may be changed.
+fn check_ref_items(for_stmt: *ForStmt, scope: *Scope)
+    if for_stmt.for_kind == ForRange or for_stmt.for_kind == ForBits or for_stmt.for_kind == ForSplit
+        fail(for_stmt.pos, "ref needs stored items to name: loop over an array, a slice or a list")
+    if for_stmt.iter.ty == ty_str
+        fail(for_stmt.pos, "a str's bytes cannot be changed, so they cannot be named by ref")
+    if for_stmt.iter.ty.kind == KArray
+        if is_temporary_array(for_stmt.iter) or for_stmt.iter.kind == EArray
+            fail(for_stmt.iter.pos, "ref needs items that last beyond the loop; this array is a temporary value")
+        require_lvalue(for_stmt.iter, scope)
+    for_stmt.sym.is_ref = true
 
 # Checks the condition `cond`, which must be a bool, an integer or a pointer.
 fn check_condition(cond: *Expr, scope: *Scope)
@@ -568,33 +582,34 @@ fn require_condition(cond: *Expr)
 fn require_lvalue(e: *Expr, scope: *Scope)
     match e.kind
         EName
-            let n = e as *NameExpr
-            if n.name_kind == NLocal
-                let l = n.target as *LocalSym
-                if not l.mutable and not l.is_ref
-                    if l.item_copy
-                        fail_fix(e.pos, cat(["'", l.name, "' is a copy of the loop's item; loop with 'for ref' to change the item"]),
-                            ref_item(l.pos, l.name))
-                    fail_fix(e.pos, cat(["'", l.name, "' cannot be changed; declare it with 'var'"]),
-                        l.is_const or l.is_param ? no_fix() : let_to_var(l.pos))
+            let ident = e as *NameExpr
+            if ident.name_kind == NLocal
+                let local = ident.target as *LocalSym
+                if not local.mutable and not local.is_ref
+                    if local.item_copy
+                        fail_fix(e.pos, cat(["'", local.name,
+                            "' is a copy of the loop's item; loop with 'for ref' to change the item"]),
+                            ref_item(local.pos, local.name))
+                    fail_fix(e.pos, cat(["'", local.name, "' cannot be changed; declare it with 'var'"]),
+                        local.is_const or local.is_param ? no_fix() : let_to_var(local.pos))
                 return
-            if n.name_kind == NGlobal or n.name_kind == NSelfField: return
+            if ident.name_kind == NGlobal or ident.name_kind == NSelfField: return
         EMember
-            let m = e as *MemberExpr
+            let member = e as *MemberExpr
             # A field reached through a pointer is assignable wherever the pointer is held.
-            if m.member_kind == MField or m.member_kind == MTupleField
-                if not m.through_pointer
-                    require_lvalue(m.target, scope)
+            if member.member_kind == MField or member.member_kind == MTupleField
+                if not member.through_pointer
+                    require_lvalue(member.target, scope)
                 return
-            if m.member_kind == MPackedField
-                require_lvalue(m.target, scope)
+            if member.member_kind == MPackedField
+                require_lvalue(member.target, scope)
                 return
         EIndex
             # An array element is assignable only if the array is. Slice, list and pointer elements
             # always are.
-            let ix = e as *IndexExpr
-            if ix.target.ty.kind == KArray
-                require_lvalue(ix.target, scope)
+            let index_expr = e as *IndexExpr
+            if index_expr.target.ty.kind == KArray
+                require_lvalue(index_expr.target, scope)
             return
         EDeref: return
         ETuple
@@ -603,21 +618,21 @@ fn require_lvalue(e: *Expr, scope: *Scope)
             return
     fail(e.pos, "cannot assign to this expression")
 
-# Returns the members of the enum `et` as a checked array literal: what a for loop over the enum's
-# name loops over.
-fn enum_members_array(et: *EnumTy, pos: Pos) -> *Expr
-    let n = et.members.len
-    let items = take(n * sizeof(*Expr) + 8) as **Expr
-    for i, m in et.members
-        let name = new_name(m.name, pos)
+# Returns the members of the enum `enum_ty` as a checked array literal: what a for loop over the
+# enum's name loops over.
+fn enum_members_array(enum_ty: *EnumTy, pos: Pos) -> *Expr
+    let ident = enum_ty.members.len
+    let items = take(ident * sizeof(*Expr) + 8) as **Expr
+    for i, member in enum_ty.members
+        let name = new_name(member.name, pos)
         name.name_kind = NEnumMember
-        name.target = m
-        name.ty = et as *Ty
+        name.target = member
+        name.ty = enum_ty as *Ty
         items[i] = name as *Expr
-    let a = new_expr(EArray, sizeof(ListExpr), pos) as *ListExpr
-    a.items = items[0..n]
-    a.ty = array_of(et as *Ty, n, null)
-    return a as *Expr
+    let array = new_expr(EArray, sizeof(ListExpr), pos) as *ListExpr
+    array.items = items[0..ident]
+    array.ty = array_of(enum_ty as *Ty, ident, null)
+    return array as *Expr
 
 # Checks one label of a match on a str: a text known at compile time, a string literal or a string
 # constant, each text once. `seen` holds the texts so far. The arms are tested in turn by comparing
@@ -629,9 +644,9 @@ fn check_text_label(label: *Expr, scope: *Scope, seen: *Set[str])
     if label.kind == EStr and not (label as *StrLit).is_interpolated()
         let parts = (label as *StrLit).parts
         text = parts.len == 0 ? "" : parts[0].text
-    let c = const_sym_of(label)
-    if c != null and c.is_string
-        text = (c.decl.value as *StrLit).parts.len == 0 ? "" : (c.decl.value as *StrLit).parts[0].text
+    let constant = const_sym_of(label)
+    if constant != null and constant.is_string
+        text = (constant.decl.value as *StrLit).parts.len == 0 ? "" : (constant.decl.value as *StrLit).parts[0].text
     if is_null(text)
         fail(label.pos, "a label of a match on a str is a text known at compile time: a string literal or a string constant")
     if not seen.add(text): fail(label.pos, "this case is already covered")
