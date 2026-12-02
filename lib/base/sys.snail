@@ -146,24 +146,24 @@ fn forget_listings()
 
 # Returns what exists at `path`: 0 for nothing, 1 for a file, 2 for a folder.
 fn path_kind(path: str) -> int
-    let (s, answered) = listed_entry(path)
+    let (entry, answered) = listed_entry(path)
     if not answered
         let kind = snc_kind(path.ptr, path.len as int)
         watch_kind(path, kind)
         return kind
-    return s == null ? 0 : s.num as int
+    return entry == null ? 0 : entry.num as int
 
 # Returns a file's size and write time, as `file_stat` does, from its folder's listing when
 # possible. Returns none if the path does not exist or is a folder.
 fn file_stamp(path: str) -> FileStamp?
-    let (s, answered) = listed_entry(path)
+    let (entry, answered) = listed_entry(path)
     if not answered
-        var st: FileStamp
-        let kind = snc_stat(path.ptr, path.len as int, &st.size, &st.ticks)
+        var stamp: FileStamp
+        let kind = snc_stat(path.ptr, path.len as int, &stamp.size, &stamp.ticks)
         if kind != 1: return null
-        return st
-    if s == null or s.num != 1: return null
-    return *(s.ptr as *FileStamp)
+        return stamp
+    if entry == null or entry.num != 1: return null
+    return *(entry.ptr as *FileStamp)
 
 # Looks `path` up in its folder's listing. Returns the entry, or null if the listing has none, and
 # true if the listing could decide. When it returns false, the OS must be queried instead.
@@ -174,38 +174,38 @@ fn listed_entry(path: str) -> (*Slot, bool)
         sep -= 1
     if sep < 0 or not plain_name(path[sep + 1..path.len]): return null, false
     # The folder of C:\x is C:\, since C: alone means the drive's current folder; that of /x is /.
-    let l = listing_of(sep == 0 or windows and path[sep - 1] == ':' ? path[0..sep + 1] : path[0..sep])
-    if not l.listed: return null, false
-    let s = l.names.find(path[sep + 1..path.len])
-    if s != null: return s, true
-    return null, l.ascii or not windows
+    let listing = listing_of(sep == 0 or windows and path[sep - 1] == ':' ? path[0..sep + 1] : path[0..sep])
+    if not listing.listed: return null, false
+    let entry = listing.names.find(path[sep + 1..path.len])
+    if entry != null: return entry, true
+    return null, listing.ascii or not windows
 
 # Returns the listing of `folder`, made the first time it is requested.
 fn listing_of(folder: str) -> *Listing
     listings.fold = on_windows()
-    var l = listings.get(folder) as *Listing
-    if l == null
-        l = take(sizeof(Listing)) as *Listing
-        l.names.fold = on_windows()
-        l.ascii = true
+    var listing = listings.get(folder) as *Listing
+    if listing == null
+        listing = take(sizeof(Listing)) as *Listing
+        listing.names.fold = on_windows()
+        listing.ascii = true
         var (entries, ok) = list_dir(folder)
-        l.hash = listing_hash(entries.ptr[0..entries.len], ok)
+        listing.hash = listing_hash(entries.ptr[0..entries.len], ok)
         # A folder that does not exist lists as empty. One that exists but cannot be listed
         # leaves every lookup to the OS.
-        l.listed = ok or snc_kind(folder.ptr, folder.len as int) != 2
-        for e in entries
-            for i in 0..e.name.len
-                if e.name[i] >= 0x80
-                    l.ascii = false
-            let (s, _) = l.names.put(e.name)
-            s.num = e.is_dir ? 2 : 1
-            let st = take(sizeof(FileStamp)) as *FileStamp
-            st.size = e.size
-            st.ticks = e.ticks
-            s.ptr = st
+        listing.listed = ok or snc_kind(folder.ptr, folder.len as int) != 2
+        for entry in entries
+            for i in 0..entry.name.len
+                if entry.name[i] >= 0x80
+                    listing.ascii = false
+            let (slot, _) = listing.names.put(entry.name)
+            slot.num = entry.is_dir ? 2 : 1
+            let stamp = take(sizeof(FileStamp)) as *FileStamp
+            stamp.size = entry.size
+            stamp.ticks = entry.ticks
+            slot.ptr = stamp
         entries.free()
-        listings.set(keep(folder), l)
-    return l
+        listings.set(keep(folder), listing)
+    return listing
 
 # Records build inputs for manifest.snail, which skips a build when nothing it read changed. While
 # `watching` is set, `watch_lines` records each of these once: every folder listed (a hash of its
@@ -228,8 +228,10 @@ fn watch_once(tag: str, path: str) -> bool
 # Records the file at `path` as a build input.
 fn watch_file(path: str)
     if not watching or not watch_once("F", path): return
-    let (st, ok) = file_stamp(path)
-    watch_lines.add(cat7("F\t", ok ? int_text(st.size) : "-1", "\t", ok ? int_text(st.ticks) : "-1", "\t", path, "\n"))
+    let (stamp, ok) = file_stamp(path)
+    let size = ok ? int_text(stamp.size) : "-1"
+    let ticks = ok ? int_text(stamp.ticks) : "-1"
+    watch_lines.add(cat7("F\t", size, "\t", ticks, "\t", path, "\n"))
 
 # Records the folder at `path` and a hash of its listing as a build input.
 fn watch_folder(path: str, entries: []DirEntry, ok: bool)
@@ -251,11 +253,11 @@ fn watch_env(name: str, value: str, found: bool)
 fn listing_hash(entries: []DirEntry, ok: bool) -> str
     if not ok: return "none"
     let windows = on_windows()
-    var h: u64 = 14695981039346656037
-    for e in entries
-        h = (h ^ (windows ? hash_folded(e.name) : hash_text(e.name))) * 1099511628211
-        h = (h ^ (e.is_dir ? 2 : 1) as u64) * 1099511628211
-    return keep(format(&scratch, "{h:X}"))
+    var hash: u64 = 14695981039346656037
+    for entry in entries
+        hash = (hash ^ (windows ? hash_folded(entry.name) : hash_text(entry.name))) * 1099511628211
+        hash = (hash ^ (entry.is_dir ? 2 : 1) as u64) * 1099511628211
+    return keep(format(&scratch, "{hash:X}"))
 
 # Returns true if the OS resolves `name` literally, so a listing lookup agrees with it. On Windows,
 # that is printable ASCII with no wildcard (* ?), stream separator (:), short-name marker (~) or
@@ -265,8 +267,8 @@ fn plain_name(name: str) -> bool
     if not on_windows(): return name.len > 0 and name != "." and name != ".."
     if name.len == 0 or name[name.len - 1] == '.' or name[name.len - 1] == ' ': return false
     for i in 0..name.len
-        let c = name[i]
-        if c < 0x20 or c >= 0x7F or c == '*' or c == '?' or c == '~' or c == ':' or c == '"' or c == '<' or c == '>' or c == '|'
+        let byte = name[i]
+        if byte < 0x20 or byte >= 0x7F or byte in "*?~:\"<>|"
             return false
     return true
 
@@ -276,9 +278,9 @@ fn plain_name(name: str) -> bool
 #   let size = (file_stat(path) ?? FileStamp()).size      # 0 when it does not exist
 fn file_stat(path: str) -> FileStamp?
     watch_file(path)
-    var st: FileStamp
-    if snc_stat(path.ptr, path.len as int, &st.size, &st.ticks) == 0: return null
-    return st
+    var stamp: FileStamp
+    if snc_stat(path.ptr, path.len as int, &stamp.size, &stamp.ticks) == 0: return null
+    return stamp
 
 # Deletes the file at `path`. Returns false on an error.
 fn delete_file(path: str) -> bool
@@ -309,32 +311,32 @@ var path_buffer: [PathBytes]u8      # where paths and values from the OS are rea
 
 # Returns the current folder, or "" on an error.
 fn current_dir() -> str
-    let n = snc_cwd(&path_buffer[0], PathBytes)
-    if n < 0: return ""
-    return keep(path_buffer[0..n] as str)
+    let length = snc_cwd(&path_buffer[0], PathBytes)
+    if length < 0: return ""
+    return keep(path_buffer[0..length] as str)
 
 # Returns the path of this program's executable, or "" on an error.
 fn self_path() -> str
-    let n = snc_self_path(&path_buffer[0], PathBytes)
-    if n < 0: return ""
-    return keep(path_buffer[0..n] as str)
+    let length = snc_self_path(&path_buffer[0], PathBytes)
+    if length < 0: return ""
+    return keep(path_buffer[0..length] as str)
 
 # Returns the folder for temporary files, or "" on an error.
 fn temp_dir() -> str
-    let n = snc_temp_dir(&path_buffer[0], PathBytes)
-    if n < 0: return ""
-    return keep(path_buffer[0..n] as str)
+    let length = snc_temp_dir(&path_buffer[0], PathBytes)
+    if length < 0: return ""
+    return keep(path_buffer[0..length] as str)
 
 # Returns the value of the environment variable `name` and records it as a build input. Returns
 # none if it is not set.
 #
 #   let home = env_var("HOME") or ""
 fn env_var(name: str) -> str?
-    let n = snc_env(name.ptr, name.len as int, &path_buffer[0], PathBytes)
-    if n < 0
+    let length = snc_env(name.ptr, name.len as int, &path_buffer[0], PathBytes)
+    if length < 0
         watch_env(name, "", false)
         return null
-    let value = keep(path_buffer[0..n] as str)
+    let value = keep(path_buffer[0..length] as str)
     watch_env(name, value, true)
     return value
 
@@ -348,9 +350,9 @@ fn user_env_var(name: str) -> UserEnvVar?
     let cap = 32767 * 3
     let buffer = take(cap)
     var kind = 0
-    let n = snc_user_env(name.ptr, name.len as int, buffer, cap as int, &kind)
-    if n < 0: return null
-    return UserEnvVar(value: buffer[0..n] as str, kind: kind)
+    let length = snc_user_env(name.ptr, name.len as int, buffer, cap as int, &kind)
+    if length < 0: return null
+    return UserEnvVar(value: buffer[0..length] as str, kind: kind)
 
 # A user environment variable's text and its registry type: 1 for plain text, 2 for text whose
 # %NAME% references expand when read. Writing a value back with the same type keeps such
@@ -385,9 +387,9 @@ fn wake_all(address: *int)
 # Returns the absolute form of `path` (`GetFullPathNameW` on Windows, its equivalent in
 # c/sys_posix.h on Linux), or `path` unchanged if the call fails.
 fn os_full_path(path: str) -> str
-    let n = snc_full_path(path.ptr, path.len as int, &path_buffer[0], PathBytes)
-    if n < 0: return path
-    return keep(path_buffer[0..n] as str)
+    let length = snc_full_path(path.ptr, path.len as int, &path_buffer[0], PathBytes)
+    if length < 0: return path
+    return keep(path_buffer[0..length] as str)
 
 # Writes `text` to standard output.
 fn write_stdout(text: str)
@@ -432,15 +434,15 @@ fn list_dir(path: str) -> [..]DirEntry?
     # the kind.
     var i: i64 = 0
     while i < size
-        var j = i
-        while data[j] > 2
-            j += 1
-        let e = entries.add()
-        e.name = keep(data[i..j] as str)
-        e.is_dir = data[j] == 2
-        copy(&e.size as *u8, &data[j + 1], 8)
-        copy(&e.ticks as *u8, &data[j + 9], 8)
-        i = j + 18
+        var name_end = i
+        while data[name_end] > 2
+            name_end += 1
+        let entry = entries.add()
+        entry.name = keep(data[i..name_end] as str)
+        entry.is_dir = data[name_end] == 2
+        copy(&entry.size as *u8, &data[name_end + 1], 8)
+        copy(&entry.ticks as *u8, &data[name_end + 9], 8)
+        i = name_end + 18
     snc_free(data)
     watch_folder(path, entries.ptr[0..entries.len], true)
     return entries
@@ -460,14 +462,14 @@ fn run_command(command: str, capture: int, input: str, has_input: bool) -> RunRe
     var err: *u8 = null
     var out_len: i64 = 0
     var err_len: i64 = 0
-    var r: RunResult
-    r.code = snc_run(command.ptr, command.len as int, capture, has_input ? input.ptr : null, input.len, &out, &out_len,
-        &err, &err_len)
+    var result: RunResult
+    result.code = snc_run(command.ptr, command.len as int, capture, has_input ? input.ptr : null, input.len,
+        &out, &out_len, &err, &err_len)
     forget_listings()
     if out != null
-        r.out = keep(out[0..out_len] as str)
+        result.out = keep(out[0..out_len] as str)
         snc_free(out)
     if err != null
-        r.err = keep(err[0..err_len] as str)
+        result.err = keep(err[0..err_len] as str)
         snc_free(err)
-    return r
+    return result
