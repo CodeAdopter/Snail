@@ -1,10 +1,11 @@
-// sort() for lists, slices and arrays. snailc appends this file after snail.h, whose sn_alloc and
-// sn_free it uses, only when the program sorts.
+// `sort()` for lists, slices and arrays. snailc appends this file after snail.h, whose `sn_alloc`
+// and `sn_free` it uses, only when the program sorts.
 //
-// sn_sort is a macro rather than a function because it is generic over the item type, and so that
-// clang sees the comparison where it is used and can inline it.
+// `sn_sort` is a macro rather than a function because it is generic over the item type, and so
+// that clang sees the comparison where it is used and can inline it.
 
-// Whether a sorts before b: by bytes, so UTF-8 text sorts by code point, and a prefix sorts first.
+// Returns true if `a` sorts before `b`. It compares bytes, so UTF-8 text sorts by code point, and
+// a prefix sorts first.
 static bool sn_str_before(str a, str b)
 {
     size_t n = (size_t)(a.len < b.len ? a.len : b.len);
@@ -12,10 +13,11 @@ static bool sn_str_before(str a, str b)
     return c < 0 || (c == 0 && a.len < b.len);
 }
 
-// A stable sort of the N items at P. BEFORE is an expression in sn_x_ and sn_y_, two items, that
-// is true when sn_x_ must come before sn_y_. An item moves ahead of another only when BEFORE holds,
-// so equal items keep their order. Runs of up to 16 items are insertion sorted in place; longer
-// arrays then merge the runs bottom-up through a buffer from sn_alloc.
+// Sorts the `N` items at `P`, keeping equal items in order. `BEFORE` is an expression in `sn_x_`
+// and `sn_y_`, two items, that is true if `sn_x_` must come before `sn_y_`. An item moves ahead of
+// another only when `BEFORE` holds, which keeps the sort stable. Runs of up to 16 items are
+// insertion sorted in place. Longer arrays then merge the runs bottom-up through a buffer from
+// `sn_alloc`.
 #define sn_sort(P, N, BEFORE) ({ \
     __typeof__(&(P)[0]) sn_sp_ = (P); \
     i64 sn_sn_ = (i64)(N); \
