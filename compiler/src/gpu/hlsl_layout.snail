@@ -12,20 +12,20 @@ use check/symbols
 use syntax/ast_decls
 use check/sizes
 
-# Returns the #define for the numeric `@hlsl` constant `c`. A float always gets a '.' or an
+# Returns the #define for the numeric `@hlsl` `constant`. A float always gets a '.' or an
 # exponent, so HLSL reads it as floating point.
-fn define_text(c: *ConstSym) -> str
-    let v = c.value
-    if v.ty == null or c.is_array or c.is_string or c.is_aggregate
-        fail(c.decl.pos, "@hlsl constants are numbers")
+fn define_text(constant: *ConstSym) -> str
+    let folded = constant.value
+    if folded.ty == null or constant.is_array or constant.is_string or constant.is_aggregate
+        fail(constant.decl.pos, "@hlsl constants are numbers")
     var text = ""
-    if is_prim_float(v.ty)
-        text = v.ty == ty_f32 ? shortest_float_text(v.float) : shortest_double_text(v.float)
+    if is_prim_float(folded.ty)
+        text = folded.ty == ty_f32 ? shortest_float_text(folded.float) : shortest_double_text(folded.float)
         if not contains_char(text, '.') and not contains_char(text, 'E')
             text = cat2(text, ".0")
     else
-        text = int_text(v.bits)
-    return cat(["#define ", c.name, " ", text, "\n"])
+        text = int_text(folded.bits)
+    return cat(["#define ", constant.name, " ", text, "\n"])
 
 # HLSL keywords and type names, which an `@hlsl` struct field may not use as its name.
 const HlslReserved = ["line", "point", "triangle", "sample", "in", "out", "inout", "float", "int", "uint", "bool",
@@ -35,8 +35,8 @@ const HlslReserved = ["line", "point", "triangle", "sample", "in", "out", "inout
 
 # Returns true if `name` is an HLSL keyword or type name.
 fn hlsl_reserved(name: str) -> bool
-    for r in HlslReserved
-        if r == name: return true
+    for word in HlslReserved
+        if word == name: return true
     return false
 
 # Returns the HLSL type for a field's element type `t`, for 4-byte scalars and the vector and
@@ -54,28 +54,28 @@ fn hlsl_shape(t: *Ty) -> (str, i64, bool, bool)
         if name == "Mat4": return "float4x4", 64, true, true
     return "", 0, false, false
 
-# Returns the HLSL declaration of the `@hlsl` struct `st`. Every field must sit at the offset that
-# cbuffer packing gives it:
+# Returns the HLSL declaration of the `@hlsl` struct `struct_ty`, declared by `decl`. Every field
+# must sit at the offset that cbuffer packing gives it:
 # - A field that would cross a 16-byte register boundary starts the next register.
 # - Arrays, matrices and structs always start a register.
 # - Every array element is padded to a whole register.
 #
-# `c` is a field's offset in Snail and `h` its offset in HLSL. Reports an error for a field where
-# they differ.
-fn struct_text(st: *StructTy, sd: *StructDecl) -> str
+# `snail_offset` is a field's offset in Snail and `hlsl_offset` its offset in HLSL. Reports an error
+# for a field where they differ.
+fn struct_text(struct_ty: *StructTy, decl: *StructDecl) -> str
     var text: Text
     text.add("struct ")
-    text.add(st.type_name)
+    text.add(struct_ty.type_name)
     text.add("\n{{\n")
-    var c: i64 = 0
-    var h: i64 = 0
-    for i in 0..st.fields.len
-        let f = st.fields[i]
-        let pos = sd.fields[i].pos
-        if hlsl_reserved(f.name)
-            fail(pos, cat(["'", f.name, "' is a word HLSL keeps for itself; name the field otherwise"]))
-        let elem = f.ty.kind == KArray ? (f.ty as *ArrayTy).elem : f.ty
-        let count: i64 = f.ty.kind == KArray ? (f.ty as *ArrayTy).length : 0
+    var snail_offset: i64 = 0
+    var hlsl_offset: i64 = 0
+    for i in 0..struct_ty.fields.len
+        let field = struct_ty.fields[i]
+        let pos = decl.fields[i].pos
+        if hlsl_reserved(field.name)
+            fail(pos, cat(["'", field.name, "' is a word HLSL keeps for itself; name the field otherwise"]))
+        let elem = field.ty.kind == KArray ? (field.ty as *ArrayTy).elem : field.ty
+        let count: i64 = field.ty.kind == KArray ? (field.ty as *ArrayTy).length : 0
         var (name, size, register, shaped) = hlsl_shape(elem)
         if not shaped
             # A nested struct must itself be marked `@hlsl`. It keeps its Snail size and starts a
@@ -86,39 +86,39 @@ fn struct_text(st: *StructTy, sd: *StructDecl) -> str
                 if inner.decl != null and inner.decl.kind == DStruct and inner.decl.has_attr("hlsl")
                     marked = true
                     name = inner.type_name
-                    let (s, _) = size_of(elem)
-                    size = s
+                    let (inner_size, _) = size_of(elem)
+                    size = inner_size
                     register = true
             if not marked
                 fail(pos, cat(["a cbuffer cannot hold a ", ty_name(elem),
                     ": use f32, i32, u32, Vec2, Vec3, Vec4, Mat4 or a struct marked @hlsl"]))
 
-        let (cs, ca0) = size_of(f.ty)
-        let ca = max(ca0, f.align as i64)
-        c = (c + ca - 1) / ca * ca
+        let (field_size, natural) = size_of(field.ty)
+        let field_align = max(natural, field.align as i64)
+        snail_offset = (snail_offset + field_align - 1) / field_align * field_align
         if count > 0
             if size % 16 != 0
                 fail(pos, cat(["HLSL pads every element of a cbuffer array to sixteen bytes, so [", int_text(count),
                     "]", ty_name(elem), " is read differently; use Vec4 elements"]))
             register = true
-        if register or h % 16 + size > 16
-            h = (h + 15) / 16 * 16
-        if h != c
-            fail(pos, cat(["field '", f.name, "' starts at byte ", int_text(c), " in Snail but at byte ", int_text(h),
-                " in an HLSL cbuffer; reorder the fields or pad to sixteen bytes"]))
+        if register or hlsl_offset % 16 + size > 16
+            hlsl_offset = (hlsl_offset + 15) / 16 * 16
+        if hlsl_offset != snail_offset
+            fail(pos, cat(["field '", field.name, "' starts at byte ", int_text(snail_offset), " in Snail but at byte ",
+                int_text(hlsl_offset), " in an HLSL cbuffer; reorder the fields or pad to sixteen bytes"]))
 
         text.add("    ")
         text.add(name)
         text.ch(' ')
-        text.add(f.name)
+        text.add(field.name)
         if count > 0
             text.ch('[')
             text.add_int(count)
             text.ch(']')
         text.add(";\n")
-        h += count > 0 ? size * count : size
-        c += cs
+        hlsl_offset += count > 0 ? size * count : size
+        snail_offset += field_size
     text.add("};\n")
-    let r = text.done()
+    let result = text.done()
     text.free_all()
-    return r
+    return result
