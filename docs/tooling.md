@@ -504,6 +504,15 @@ with the library mounted, through the library's file of its own name (`game/game
 has one. A change that does not check updates the errors
 but keeps the last index, so hover and go to definition keep working while code is typed.
 
+Saving a file analyzes the project of every open document again, since each analysis reads the
+project's other files from disk. So does a change to a `snail.toml` or `library.toml`, saved or
+made on disk, which the editor reports with `workspace/didChangeWatchedFiles`; each open file's
+project is found again first, since a new or deleted `snail.toml` changes it. Adding
+`libs = ["game"]` to `snail.toml` thus clears the errors of `use game` in the open files without
+reopening them. An editor that takes dynamic registrations is asked to watch `snail.toml`,
+`library.toml` and the `.snail` files, and a reported change to a `.snail` file that is not open
+analyzes the projects again too.
+
 `snailc analyze [target]` prints that analysis as tab-separated lines, for tools; its format is
 described at the top of `compiler/src/tools/analyze.snail`.
 

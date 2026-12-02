@@ -13,6 +13,11 @@
 # the diagnostics but keeps the previous index, so hover and go to definition keep working while
 # code is being typed. References, workspace symbols, completion and parameter hints run analyses
 # of their own (completion and parameter hints in driver/lsp_completion.snail).
+#
+# Saving a file, and a change on disk to a snail.toml, a library.toml or a .snail file that is not
+# open, which the editor reports (workspace/didChangeWatchedFiles), analyze the project of every
+# open document again, since each analysis reads the project's settings and its unopened files
+# from disk.
 
 use base/mem
 use base/text
@@ -48,6 +53,7 @@ const ProgramIndexMs = 2000.0
 
 var lsp_docs: [..]*LspDoc
 var lsp_projects: [..]*LspProject
+var lsp_watch_files: bool   # the editor takes a registration of the files to report changes to
 
 var lsp_in: Text            # bytes read from stdin; those before lsp_in_at are consumed
 var lsp_in_at: i64
@@ -569,6 +575,76 @@ fn lsp_analyze(project: *LspProject)
                 doc.project = alone
                 lsp_analyze(alone)
 
+# Analyzes the project of every open document again, each once, after a change on disk that any of
+# them may read: a saved file, a snail.toml or a library.toml. With `refind` set, each document's
+# project is found again first, since a snail.toml or library.toml that was made or deleted changes
+# which project a file belongs to. The diagnostics of a project that no open document belongs to
+# any more are cleared, unless a current project reports on the same file.
+fn lsp_reanalyze(refind: bool)
+    for project in lsp_projects
+        project.analyzed = false
+    for doc in lsp_docs
+        if doc.open and refind: doc.project = lsp_project_for(doc.path.view())
+    for doc in lsp_docs
+        if doc.open and not doc.project.analyzed: lsp_analyze(doc.project)
+    for project in lsp_projects
+        if project.analyzed or project.reported.len == 0: continue
+        let listed = project.reported.view()
+        var start: i64 = 0
+        for i in 0..listed.len
+            if listed[i] == '\n'
+                if not lsp_reported_now(listed[start..i]): lsp_publish_file(listed[start..i], "")
+                start = i + 1
+        project.reported.clear()
+
+# Returns true if a project analyzed since the last change reports diagnostics for `path`.
+fn lsp_reported_now(path: str) -> bool
+    for project in lsp_projects
+        if project.analyzed and lsp_contains_line(project.reported.view(), path): return true
+    return false
+
+# Returns true if `path` names a file that says how programs are built: a snail.toml or a
+# library.toml.
+fn lsp_is_settings(path: str) -> bool
+    let name = file_name_of(path)
+    return equals_ignore_case(name, "snail.toml") or equals_ignore_case(name, "library.toml")
+
+# Handles workspace/didChangeWatchedFiles: files changed on disk, outside the documents the editor
+# has open. A changed snail.toml or library.toml analyzes every open document's project again,
+# found again. A changed .snail file that is not open analyzes them again too, since a program may
+# read it from disk.
+fn lsp_watched_files_changed(params: str)
+    var settings = false
+    var sources = false
+    let changes = lsp_json_member(params, "changes")
+    var at = lsp_json_space(changes, 0)
+    if at >= changes.len or changes[at] != '[': return
+    at += 1
+    loop
+        at = lsp_json_space(changes, at)
+        if at >= changes.len or changes[at] == ']': break
+        let end = lsp_json_skip(changes, at)
+        lsp_json_decode(lsp_json_member(changes[at..end], "uri"), &lsp_scratch_text)
+        let path = lsp_uri_path(lsp_scratch_text.view())
+        if lsp_is_settings(path): settings = true
+        elif ends_with_ignore_case(path, ".snail") and lsp_doc_for_path(path) == null: sources = true
+        at = lsp_json_space(changes, end)
+        if at < changes.len and changes[at] == ','
+            at += 1
+    if settings or sources: lsp_reanalyze(settings)
+
+# Asks the editor to report changes on disk to every snail.toml, library.toml and .snail file, if
+# it takes such a registration. VS Code's extension watches the settings files itself and does not
+# ask.
+fn lsp_register_watchers()
+    if not lsp_watch_files: return
+    lsp_out.clear()
+    lsp_out.add("{{\"jsonrpc\":\"2.0\",\"id\":\"snail-watch\",\"method\":\"client/registerCapability\",\"params\":")
+    lsp_out.add("{{\"registrations\":[{{\"id\":\"snail-watch\",\"method\":\"workspace/didChangeWatchedFiles\",")
+    lsp_out.add("\"registerOptions\":{{\"watchers\":[{{\"globPattern\":\"**/snail.toml\"}},")
+    lsp_out.add("{{\"globPattern\":\"**/library.toml\"}},{{\"globPattern\":\"**/*.snail\"}}]}}}}]}}}}")
+    lsp_send()
+
 # Publishes the D lines of an analysis per file, and empty lists for the files that the previous
 # analysis reported and this one does not.
 fn lsp_publish_diagnostics(project: *LspProject, text: str)
@@ -1003,8 +1079,11 @@ fn lsp_inlay_hints(id: str, params: str)
     lsp_out.ch(']')
     lsp_end_result()
 
-# Answers the initialize request with what the server can do.
-fn lsp_initialize(id: str)
+# Answers the initialize request with what the server can do, and notes whether the editor takes a
+# registration of files to watch (`lsp_register_watchers`).
+fn lsp_initialize(id: str, params: str)
+    let workspace = lsp_json_member2(params, "capabilities", "workspace")
+    lsp_watch_files = lsp_json_member2(workspace, "didChangeWatchedFiles", "dynamicRegistration") == "true"
     lsp_begin_result(id)
     lsp_out.add("{{\"capabilities\":{{\"textDocumentSync\":{{\"openClose\":true,\"change\":1,\"save\":{{\"includeText\":false}}}},")
     lsp_out.add("\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"inlayHintProvider\":true,")
@@ -1037,7 +1116,8 @@ fn lsp_handle(message: str) -> bool
     let method = format(&method_buffer, "{lsp_scratch_text.view()}")
     let id = lsp_json_member(message, "id")
     let params = lsp_json_member(message, "params")
-    if method == "initialize": lsp_initialize(id)
+    if method == "initialize": lsp_initialize(id, params)
+    elif method == "initialized": lsp_register_watchers()
     elif method == "shutdown": lsp_reply_null(id)
     elif method == "exit": return false
     elif method == "textDocument/didOpen" or method == "textDocument/didChange"
@@ -1046,9 +1126,11 @@ fn lsp_handle(message: str) -> bool
         lsp_json_decode(lsp_changed_text(params, method), &doc.text)
         lsp_analyze(doc.project)
     elif method == "textDocument/didSave"
+        # A saved file may be read from disk by the programs of other open documents, and a saved
+        # snail.toml or library.toml changes how they are built.
         lsp_json_decode(lsp_json_member2(params, "textDocument", "uri"), &lsp_scratch_text)
-        let doc = lsp_doc_for_uri(lsp_scratch_text.view())
-        if doc != null: lsp_analyze(doc.project)
+        lsp_reanalyze(lsp_is_settings(lsp_uri_path(lsp_scratch_text.view())))
+    elif method == "workspace/didChangeWatchedFiles": lsp_watched_files_changed(params)
     elif method == "textDocument/didClose"
         lsp_json_decode(lsp_json_member2(params, "textDocument", "uri"), &lsp_scratch_text)
         let doc = lsp_doc_for_uri(lsp_scratch_text.view())
@@ -1065,7 +1147,8 @@ fn lsp_handle(message: str) -> bool
     elif method == "textDocument/completion": lsp_completion(id, params)
     elif method == "textDocument/signatureHelp": lsp_signature_help(id, params)
     elif method == "textDocument/codeAction": lsp_code_action(id, params)
-    elif id.len > 0 and not starts_with(method, "$/"): lsp_method_not_found(id)
+    # A message with an id and no method answers a request of the server's, and needs no reply.
+    elif id.len > 0 and method.len > 0 and not starts_with(method, "$/"): lsp_method_not_found(id)
     return true
 
 # Runs `snailc lsp`: handles messages until the input ends or the editor says exit.

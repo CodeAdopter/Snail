@@ -4,6 +4,9 @@
 
 use base/mem
 use base/text
+use base/sys
+use base/paths
+use base/stream
 use harness
 
 # Runs every editor test.
@@ -11,6 +14,7 @@ fn run_editor_suites()
     analysis()
     unsaved_error()
     language_server()
+    settings_change()
     many_errors()
 
 # Checks that each function body that fails is reported, by check, by a build and by analyze, and
@@ -187,3 +191,100 @@ fn language_server()
         cat(["\"id\":10,\"result\":[{{\"name\":\"Board\",\"kind\":23,\"location\":{{\"uri\":", uri,
             ",\"range\":{{\"start\":{{\"line\":4,\"character\":7}},\"end\":{{\"line\":4,\"character\":12}}}}}}}}]"]),
         "\"id\":11,\"result\":[{{\"title\":\"use math/vec2", "\"id\":4,\"result\":null"]))
+
+# Reads what `server` writes into `out` until it holds `wanted`. Returns false if its output ends
+# first. A read waits until its buffer is full, so one byte is read, which waits for the server,
+# and then the bytes that have arrived.
+fn read_until(server: *Process, out: *Text, wanted: str) -> bool
+    var buffer: [65536]u8 = undefined
+    while not contains_text(out.view(), wanted)
+        if server.output.read(buffer[0..1]) != 1: return false
+        out.ch(buffer[0])
+        let waiting = min(server.output.waiting(), 65536)
+        if waiting > 0
+            let count = server.output.read(buffer[0..waiting])
+            if count <= 0: return false
+            out.add(buffer[0..count] as str)
+    return true
+
+# Sends `json` to `server`, framed, then a request with `id` that the server does not support,
+# whose error marks where the answers to `json` end. Returns what the server wrote after the
+# previous mark (`out[*from..]`), or "" if it stopped first.
+fn exchange(server: *Process, out: *Text, from: *i64, json: str, id: int) -> str
+    let sync = cat3("{{\"jsonrpc\":\"2.0\",\"id\":", int_text(id), ",\"method\":\"snail/sync\"}}")
+    server.input.write(cat2(json, framed(sync)) as []u8)
+    if not read_until(server, out, cat3("\"id\":", int_text(id), ",\"error\"")): return ""
+    let part = keep(out.view()[from[0]..out.len])
+    from[0] = out.len
+    return part
+
+# Checks that the language server analyzes the open documents again when the files their programs
+# are built from change on disk. A project's main.snail uses lib/math, which its snail.toml does
+# not mount at first:
+# - the editor says it registers watchers, so the server asks for snail.toml, library.toml and
+#   .snail files to be watched, and the editor's answer to that request gets no reply;
+# - main.snail opened: the math file cannot be found;
+# - libs = ["math"] written to snail.toml and reported as a watched change: the error is cleared;
+# - helper.snail, which is not open, given an error on disk and reported: its error is published;
+# - snail.toml saved without libs, reported by didSave: the error is back.
+fn settings_change()
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+    let settings = combine(dir, "snail.toml")
+    let main = combine(dir, "main.snail")
+    let helper = combine(dir, "helper.snail")
+    write_text(settings, "main = \"main.snail\"\n")
+    let text = "use math\nuse helper\n\nfn main()\n    let v = Vec2(1.0, 2.0)\n    print(\"{{v.x}} {{twice(2)}}\")\n"
+    write_text(main, text)
+    write_text(helper, "fn twice(n: int) -> int\n    return n * 2\n")
+    var (server, started) = start_piped(h.snailc, ["lsp"])
+    if not started
+        record("editor/lsp settings", "snailc lsp did not start")
+        return
+    let main_uri = json_quoted(file_uri(main))
+    let settings_uri = json_quoted(file_uri(settings))
+    var out: Text
+    var from: i64 = 0
+    var problem = passed()
+
+    var opening: Text
+    opening.add(framed(cat2("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"capabilities\":",
+        "{{\"workspace\":{{\"didChangeWatchedFiles\":{{\"dynamicRegistration\":true}}}}}}}}}}")))
+    opening.add(framed("{{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{{}}}}"))
+    opening.add(framed("{{\"jsonrpc\":\"2.0\",\"id\":\"snail-watch\",\"result\":null}}"))
+    opening.add(framed(cat(["{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":",
+        main_uri, ",\"languageId\":\"snail\",\"version\":1,\"text\":", json_quoted(text), "}}}}}}"])))
+    var part = exchange(&server, &out, &from, opening.view(), 2)
+    problem = check_contains(part, ["\"method\":\"client/registerCapability\"", "{{\"globPattern\":\"**/snail.toml\"}",
+        "{{\"globPattern\":\"**/library.toml\"}", "{{\"globPattern\":\"**/*.snail\"}", "\"message\":\"cannot find "])
+    if is_null(problem) and contains_text(part, "\"id\":\"snail-watch\",\"error\"")
+        problem = cat2("the editor's answer to the registration got a reply:\n", part)
+
+    if is_null(problem)
+        write_text(settings, "main = \"main.snail\"\nlibs = [\"math\"]\n")
+        part = exchange(&server, &out, &from, framed(cat3(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWatchedFiles\",\"params\":{{\"changes\":[{{\"uri\":",
+            settings_uri, ",\"type\":2}]}}}}")), 3)
+        problem = check_contains(part, [cat3("\"uri\":", main_uri, ",\"diagnostics\":[]")])
+
+    if is_null(problem)
+        write_text(helper, "fn twice(n: int) -> int\n    return n * tw0\n")
+        part = exchange(&server, &out, &from, framed(cat3(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWatchedFiles\",\"params\":{{\"changes\":[{{\"uri\":",
+            json_quoted(file_uri(helper)), ",\"type\":2}]}}}}")), 4)
+        problem = check_contains(part, ["helper.snail\",\"diagnostics\":[{{", "unknown name 'tw0'"])
+
+    if is_null(problem)
+        write_text(helper, "fn twice(n: int) -> int\n    return n * 2\n")
+        write_text(settings, "main = \"main.snail\"\n")
+        part = exchange(&server, &out, &from, framed(cat3(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{{\"textDocument\":{{\"uri\":",
+            settings_uri, "}}}}}}")), 5)
+        problem = check_contains(part, ["\"message\":\"cannot find "])
+
+    server.input.write(cat2(framed("{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"shutdown\",\"params\":null}}"),
+        framed("{{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}}")) as []u8)
+    let code = server.wait()
+    if is_null(problem) and code != 0: problem = cat2("snailc lsp exited with ", int_text(code))
+    record("editor/lsp settings", problem)
+    out.free_all()
