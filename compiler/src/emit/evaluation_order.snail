@@ -16,43 +16,43 @@ use emit/array_values
 # Holds a call's arguments in the order they are written, then passes them in parameter order, so
 # f(a, z: draw(), y: draw()) evaluates z before y. Arguments left to their defaults are evaluated
 # after all written ones. `at` gives each value's parameter index.
-fn hold_as_written(c: *CallExpr, at: *[..]int, values: *[..]*Expr, types: *[..]*Ty, texts: *[..]str, held: *[..]str)
-    let n = values.len
+fn hold_as_written(call: *CallExpr, at: *[..]int, values: *[..]*Expr, types: *[..]*Ty, texts: *[..]str, held: *[..]str)
+    let count = values.len
     # hold_in_order holds nothing unless two or more values are evaluated at run time, so most
     # calls return here, before sorting.
     var runtime = 0
-    for v in values
-        if not is_comptime(v)
+    for item in values
+        if not is_comptime(item)
             runtime += 1
     if runtime < 2: return
     var order: [..]int
     var keys: [..]int
-    for k in 0..n
-        let key = at[k] < c.written.len ? c.written[at[k]] : 0x7FFFFFFF
+    for index in 0..count
+        let key = at[index] < call.written.len ? call.written[at[index]] : 0x7FFFFFFF
         var j = order.len
-        order.push(k as int)
+        order.push(index as int)
         keys.push(key)
         while j > 0 and keys[j - 1] > key
             order[j] = order[j - 1]
             keys[j] = keys[j - 1]
             j -= 1
-        order[j] = k as int
+        order[j] = index as int
         keys[j] = key
-    var v: [..]*Expr
-    var ty: [..]*Ty
-    var t: [..]str
-    for k in order
-        v.push(values[k])
-        ty.push(types[k])
-        t.push(texts[k])
-    hold_in_order(&v, &ty, &t, held)
+    var sorted_values: [..]*Expr
+    var sorted_types: [..]*Ty
+    var sorted_texts: [..]str
+    for index in order
+        sorted_values.push(values[index])
+        sorted_types.push(types[index])
+        sorted_texts.push(texts[index])
+    hold_in_order(&sorted_values, &sorted_types, &sorted_texts, held)
     for j in 0..order.len
-        texts[order[j]] = t[j]
+        texts[order[j]] = sorted_texts[j]
     order.free()
     keys.free()
-    v.free()
-    ty.free()
-    t.free()
+    sorted_values.free()
+    sorted_types.free()
+    sorted_texts.free()
 
 # Makes `values` evaluate left to right, as written, where C does not guarantee it (see the file
 # header). If two or more values are evaluated at run time and one of them calls something, each
@@ -61,17 +61,17 @@ fn hold_as_written(c: *CallExpr, at: *[..]int, values: *[..]*Expr, types: *[..]*
 # declaration is appended to `held`.
 fn hold_in_order(values: *[..]*Expr, types: *[..]*Ty, texts: *[..]str, held: *[..]str)
     var runtime = 0
-    for v in values
-        if not is_comptime(v)
+    for item in values
+        if not is_comptime(item)
             runtime += 1
     if runtime < 2: return
     var last: i64 = -1
-    var k = values.len - 1
-    while k >= 0
-        if calls_something(values[k])
-            last = k
+    var index = values.len - 1
+    while index >= 0
+        if calls_something(values[index])
+            last = index
             break
-        k -= 1
+        index -= 1
     var after = false
     if last >= 0
         for j in last + 1..values.len
@@ -82,16 +82,17 @@ fn hold_in_order(values: *[..]*Expr, types: *[..]*Ty, texts: *[..]str, held: *[.
     var i: i64 = 0
     while i <= upto
         let t = types[i]
-        let v = values[i]
+        let arg = values[i]
         # A temporary array lives only until the end of its statement, so holding it means
         # copying it into a local.
-        if is_temporary_array(v) and v.ty.kind == KArray and (t.kind == KArray or t.kind == KSlice)
-            let made = v.ty as *ArrayTy
-            let copy = copy_temporary(v, made, held)
+        if is_temporary_array(arg) and arg.ty.kind == KArray and (t.kind == KArray or t.kind == KSlice)
+            let made = arg.ty as *ArrayTy
+            let copy = copy_temporary(arg, made, held)
             texts[i] = t.kind == KSlice ? cat7("((", c_type(t), "){{ ", copy, ", ", int_text(made.length), " })") : copy
             i += 1
             continue
-        if is_comptime(v) or t.kind == KArray or t == ty_untyped_int or t == ty_untyped_float or t == ty_null or t == ty_void
+        if (is_comptime(arg) or t.kind == KArray or t == ty_untyped_int or t == ty_untyped_float or t == ty_null or
+                t == ty_void)
             i += 1
             continue
         let name = temp()
@@ -105,54 +106,56 @@ fn hold_in_order(values: *[..]*Expr, types: *[..]*Ty, texts: *[..]str, held: *[.
 fn calls_something(e: *Expr) -> bool
     match e.kind
         ECall
-            let c = e as *CallExpr
-            if c.call_kind == CBuiltin
-                let b = c.builtin
-                if b == "min" or b == "max" or b == "abs" or b == "clamp" or b == "float.from_bits" or float_arity(b) > 0
-                    for a in c.ordered
-                        if a != null and calls_something(a): return true
+            let call = e as *CallExpr
+            if call.call_kind == CBuiltin
+                let builtin = call.builtin
+                if (builtin == "min" or builtin == "max" or builtin == "abs" or builtin == "clamp" or
+                        builtin == "float.from_bits" or float_arity(builtin) > 0)
+                    for arg in call.ordered
+                        if arg != null and calls_something(arg): return true
                     return false
-            if c.call_kind == CCast: return calls_something(c.ordered[0])
+            if call.call_kind == CCast: return calls_something(call.ordered[0])
             return true
         EMember
-            let m = e as *MemberExpr
-            return m.member_kind == MMethod or calls_something(m.target)
+            let member = e as *MemberExpr
+            return member.member_kind == MMethod or calls_something(member.target)
         EIndex
-            let ix = e as *IndexExpr
-            if calls_something(ix.target): return true
-            for i in ix.indices
-                if calls_something(i): return true
+            let index_expr = e as *IndexExpr
+            if calls_something(index_expr.target): return true
+            for index in index_expr.indices
+                if calls_something(index): return true
             return false
         EDeref: return calls_something((e as *OperandExpr).operand)
         EName: return (e as *NameExpr).name_kind == NSelfMethod
         EUnary
-            let u = e as *UnaryExpr
-            return u.op_call != null or calls_something(u.operand)
+            let unary = e as *UnaryExpr
+            return unary.op_call != null or calls_something(unary.operand)
         EChain
-            for o in (e as *ChainExpr).operands
-                if calls_something(o): return true
+            for operand in (e as *ChainExpr).operands
+                if calls_something(operand): return true
             return false
         EBinary
-            let b = e as *BinaryExpr
-            return b.joined != null or b.op_call != null or calls_something(b.left) or calls_something(b.right)
+            let binary = e as *BinaryExpr
+            return (binary.joined != null or binary.op_call != null or calls_something(binary.left) or
+                calls_something(binary.right))
         ECast: return calls_something((e as *CastExpr).value)
         ETernary
-            let t = e as *TernaryExpr
-            return calls_something(t.cond) or calls_something(t.then) or calls_something(t.otherwise)
+            let ternary = e as *TernaryExpr
+            return calls_something(ternary.cond) or calls_something(ternary.then) or calls_something(ternary.otherwise)
         EMatch
-            let me = e as *MatchExpr
-            if calls_something(me.subject): return true
-            for a in me.arms
-                for l in a.labels
-                    if calls_something(l): return true
-                if calls_something(a.value): return true
-            return me.else_value != null and calls_something(me.else_value)
+            let match_expr = e as *MatchExpr
+            if calls_something(match_expr.subject): return true
+            for arm in match_expr.arms
+                for arm_label in arm.labels
+                    if calls_something(arm_label): return true
+                if calls_something(arm.value): return true
+            return match_expr.else_value != null and calls_something(match_expr.else_value)
         ERange
-            let r = e as *RangeExpr
-            return calls_something(r.lo) or calls_something(r.hi)
+            let range_expr = e as *RangeExpr
+            return calls_something(range_expr.lo) or calls_something(range_expr.hi)
         ETuple, EArray
-            for i in (e as *ListExpr).items
-                if calls_something(i): return true
+            for item in (e as *ListExpr).items
+                if calls_something(item): return true
             return false
         EAddrOf: return calls_something((e as *OperandExpr).operand)
         # Interpolated text as a value is formatted into scratch memory, and its values may call
