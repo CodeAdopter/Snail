@@ -28,167 +28,174 @@ use check/gpu_calls
 use emit/places
 use emit/asserts
 
-# Returns the C of the call `c` of a built-in function or method.
-fn builtin_call(c: *CallExpr) -> str
-    let a = c.ordered.ptr[0..c.ordered.len]
-    var name = c.builtin
+# Returns the C of the call `call` of a built-in function or method.
+fn builtin_call(call: *CallExpr) -> str
+    let args = call.ordered.ptr[0..call.ordered.len]
+    var name = call.builtin
     # GPU code has built-ins of its own and lacks the ones that need the operating system
     # (emit/device.snail).
     if em.device
-        let d = device_builtin_call(c, a, name)
-        if not is_null(d): return d
+        let device_text = device_builtin_call(call, args, name)
+        if not is_null(device_text): return device_text
     elif is_gpu_only(name)
-        fail(c.pos, cat(["'", name, "' runs only in GPU code: a @kernel and the functions it calls"]))
-    if name == "gpu_code": return gpu_code_slice(c.pos)
-    if name == "gpu_args": return emit_gpu_args(c)
+        fail(call.pos, cat(["'", name, "' runs only in GPU code: a @kernel and the functions it calls"]))
+    if name == "gpu_code": return gpu_code_slice(call.pos)
+    if name == "gpu_args": return emit_gpu_args(call)
     if name == "gpu_arch": return "0"       # CPU code; GPU code is handled above
     # On the CPU the fast functions are the accurate ones, and rsqrt is 1 / sqrt.
     if is_fast_math(name)
         name = name[5..name.len]
-    if is_half(c.ty)
-        let h = half_builtin(c, a, name)
-        if not is_null(h): return h
+    if is_half(call.ty)
+        let half_text = half_builtin(call, args, name)
+        if not is_null(half_text): return half_text
     # clang has no lane-by-lane builtin for erf or hypot, and none for any function on vectors of
     # f16 or bf16, so those compute lane by lane. rsqrt on a vector is 1 / sqrt.
-    if c.ty.kind == KVec and float_arity(name) > 0
-        if name == "erf" or name == "hypot" or is_half((c.ty as *VecTy).elem as *Ty): return float_lanes(c, a, name, cpu_float_text)
+    if call.ty.kind == KVec and float_arity(name) > 0
+        if name == "erf" or name == "hypot" or is_half((call.ty as *VecTy).elem as *Ty)
+            return float_lanes(call, args, name, cpu_float_text)
         if name == "rsqrt"
-            need_type(c.ty)
-            let one = (c.ty as *VecTy).elem as *Ty == ty_f32 ? "1.0f" : "1.0"
-            return cat5("(", one, " / __builtin_elementwise_sqrt(", em_expr(a[0], c.ty), "))")
-    if is_half_vec(c.ty)
+            need_type(call.ty)
+            let one = (call.ty as *VecTy).elem as *Ty == ty_f32 ? "1.0f" : "1.0"
+            return cat5("(", one, " / __builtin_elementwise_sqrt(", em_expr(args[0], call.ty), "))")
+    if is_half_vec(call.ty)
         if name == "abs" or name == "min" or name == "max" or name == "clamp"
-            return half_vector_builtin(name, c.ty as *VecTy, a)
+            return half_vector_builtin(name, call.ty as *VecTy, args)
         if name == "vec.splat"
-            need_type(c.ty)
-            return half_vector_splat(c.ty as *VecTy, em_expr(a[0], (c.ty as *VecTy).elem as *Ty))
-    if starts_with(name, "atomic_") and a.len > 0 and a[0].ty.kind == KPtr and is_half((a[0].ty as *PtrTy).elem)
-        return half_atomic(name, a)
+            need_type(call.ty)
+            return half_vector_splat(call.ty as *VecTy, em_expr(args[0], (call.ty as *VecTy).elem as *Ty))
+    if (starts_with(name, "atomic_") and args.len > 0 and args[0].ty.kind == KPtr and
+            is_half((args[0].ty as *PtrTy).elem))
+        return half_atomic(name, args)
     if name == "rsqrt"
-        let one = c.ty == ty_f32 ? "1.0f" : "1.0"
-        return cat5("(", one, " / __builtin_sqrt", c.ty == ty_f32 ? "f(" : "(", cat2(em_expr(a[0], c.ty), "))"))
+        let one = call.ty == ty_f32 ? "1.0f" : "1.0"
+        return cat5("(", one, " / __builtin_sqrt", call.ty == ty_f32 ? "f(" : "(",
+            cat2(em_expr(args[0], call.ty), "))"))
     if float_arity(name) > 0
         # On vectors the builtin applies per lane, and a scalar argument is splatted to the vector
         # type. A scalar f32 call uses the f-suffixed builtin so it stays in single precision.
-        if c.ty.kind == KVec
-            let vt = c.ty as *VecTy
-            need_type(c.ty)
-            var b: Text
-            for i, x in a
+        if call.ty.kind == KVec
+            let vec_ty = call.ty as *VecTy
+            need_type(call.ty)
+            var args_text: Text
+            for i, x in args
                 if i > 0
-                    b.add(", ")
+                    args_text.add(", ")
                 if x.ty.kind == KVec
-                    b.add(em_expr(x, c.ty))
+                    args_text.add(em_expr(x, call.ty))
                 else
-                    b.add(cat4("((", ty_name(c.ty), ")", cat2(paren(em_expr(x, vt.elem as *Ty)), ")")))
-            let r = cat5("__builtin_elementwise_", name, "(", b.done(), ")")
-            b.free_all()
-            return r
-        var b: Text
-        for i, x in a
+                    args_text.add(cat4("((", ty_name(call.ty), ")", cat2(paren(em_expr(x, vec_ty.elem as *Ty)), ")")))
+            let result = cat5("__builtin_elementwise_", name, "(", args_text.done(), ")")
+            args_text.free_all()
+            return result
+        var args_text: Text
+        for i, x in args
             if i > 0
-                b.add(", ")
-            b.add(em_expr(x, c.ty))
-        let r = cat5("__builtin_", name, c.ty == ty_f32 ? "f" : "", "(", cat2(b.done(), ")"))
-        b.free_all()
-        return r
-    if is_wrapping(name) or is_checked(name) or name == "rotl" or name == "rotr": return integer_builtin_call(c, a, name)
-    if name == "print" or name == "write": return em_print(c, name == "print")
-    if name == "format": return em_format(c)
+                args_text.add(", ")
+            args_text.add(em_expr(x, call.ty))
+        let result = cat5("__builtin_", name, call.ty == ty_f32 ? "f" : "", "(", cat2(args_text.done(), ")"))
+        args_text.free_all()
+        return result
+    if is_wrapping(name) or is_checked(name) or name == "rotl" or name == "rotr"
+        return integer_builtin_call(call, args, name)
+    if name == "print" or name == "write": return em_print(call, name == "print")
+    if name == "format": return em_format(call)
     if name == "min" or name == "max"
-        if c.ty.kind == KVec
-            return cat6(vector_min_max(c.ty, name), "(", em_expr(a[0], c.ty), ", ", em_expr(a[1], c.ty), ")")
-        return cat6("sn_", name, "(", em_expr(a[0], c.ty), ", ", cat2(em_expr(a[1], c.ty), ")"))
+        if call.ty.kind == KVec
+            return cat6(vector_min_max(call.ty, name), "(", em_expr(args[0], call.ty), ", ", em_expr(args[1], call.ty),
+                ")")
+        return cat6("sn_", name, "(", em_expr(args[0], call.ty), ", ", cat2(em_expr(args[1], call.ty), ")"))
     if name == "abs"
-        if c.ty.kind == KVec: return cat3("__builtin_elementwise_abs(", em_expr(a[0], null), ")")
-        if is_prim_float(c.ty)
-            return cat4("__builtin_fabs", c.ty == ty_f32 ? "f" : "", "(", cat2(em_expr(a[0], null), ")"))
-        return cat3("sn_abs(", em_expr(a[0], c.ty), ")")
+        if call.ty.kind == KVec: return cat3("__builtin_elementwise_abs(", em_expr(args[0], null), ")")
+        if is_prim_float(call.ty)
+            return cat4("__builtin_fabs", call.ty == ty_f32 ? "f" : "", "(", cat2(em_expr(args[0], null), ")"))
+        return cat3("sn_abs(", em_expr(args[0], call.ty), ")")
     if name == "clamp"
-        if c.ty.kind == KVec
-            return cat10(vector_min_max(c.ty, "min"), "(", vector_min_max(c.ty, "max"), "(",
-                em_expr(a[0], c.ty), ", ", em_expr(a[1], c.ty), "), ", em_expr(a[2], c.ty), ")")
-        return cat7("sn_min(sn_max(", em_expr(a[0], c.ty), ", ", em_expr(a[1], c.ty), "), ", em_expr(a[2], c.ty), ")")
+        if call.ty.kind == KVec
+            return cat10(vector_min_max(call.ty, "min"), "(", vector_min_max(call.ty, "max"), "(",
+                em_expr(args[0], call.ty), ", ", em_expr(args[1], call.ty), "), ", em_expr(args[2], call.ty), ")")
+        return cat7("sn_min(sn_max(", em_expr(args[0], call.ty), ", ", em_expr(args[1], call.ty), "), ",
+            em_expr(args[2], call.ty), ")")
     if name == "dot4"
-        let vt = c.ty as *VecTy
-        need_type(c.ty)
-        need_type(a[1].ty)
-        need_type(a[2].ty)
+        let vec_ty = call.ty as *VecTy
+        need_type(call.ty)
+        need_type(args[1].ty)
+        need_type(args[2].ty)
         em.uses_simd = true
-        let lanes = int_text(vt.lanes)
-        let bytes = int_text(4 * vt.lanes)
-        return cat12("__builtin_bit_cast(", ty_name(c.ty), ", sn_dot4_", lanes,
-            "(__builtin_bit_cast(sn_vi32x", lanes, ", ", em_expr(a[0], null),
-            "), __builtin_bit_cast(sn_vi8x", bytes, ", ", cat8(em_expr(a[1], null),
-            "), __builtin_bit_cast(sn_vi8x", bytes, ", ", em_expr(a[2], null), ")))", "", ""))
+        let lanes = int_text(vec_ty.lanes)
+        let bytes = int_text(4 * vec_ty.lanes)
+        return cat12("__builtin_bit_cast(", ty_name(call.ty), ", sn_dot4_", lanes,
+            "(__builtin_bit_cast(sn_vi32x", lanes, ", ", em_expr(args[0], null),
+            "), __builtin_bit_cast(sn_vi8x", bytes, ", ", cat8(em_expr(args[1], null),
+            "), __builtin_bit_cast(sn_vi8x", bytes, ", ", em_expr(args[2], null), ")))", "", ""))
     if name == "mul_high"
-        return cat5("((u64)(((unsigned __int128)(u64)", paren(em_expr(a[0], ty_u64)), " * (u64)",
-            paren(em_expr(a[1], ty_u64)), ") >> 64))")
+        return cat5("((u64)(((unsigned __int128)(u64)", paren(em_expr(args[0], ty_u64)), " * (u64)",
+            paren(em_expr(args[1], ty_u64)), ") >> 64))")
     if name == "now_ms": return "sn_now_ms()"
     if name == "now_ns": return "sn_now_ns()"
-    if name == "prefetch": return cat3("__builtin_prefetch(", em_expr(a[0], null), ")")
+    if name == "prefetch": return cat3("__builtin_prefetch(", em_expr(args[0], null), ")")
     if name == "alloc" or name == "alloc_large"
-        let pt = c.ty as *PtrTy
-        need_type(pt.elem)
-        if has_defaults(pt.elem)
-            return defaulted_memory(cat2("sn_", name), pt.elem, em_expr(a[0], null))
-        return cat8("((", c_type(c.ty), ")sn_", name, "((u64)(", em_expr(a[0], null), ") * sizeof(",
-            cat2(c_type(pt.elem), ")))"))
-    if name == "free": return cat3("sn_free(", em_expr(a[0], null), ")")
-    if name == "free_large": return cat3("sn_free_large(", em_expr(a[0], null), ")")
+        let ptr_ty = call.ty as *PtrTy
+        need_type(ptr_ty.elem)
+        if has_defaults(ptr_ty.elem)
+            return defaulted_memory(cat2("sn_", name), ptr_ty.elem, em_expr(args[0], null))
+        return cat8("((", c_type(call.ty), ")sn_", name, "((u64)(", em_expr(args[0], null), ") * sizeof(",
+            cat2(c_type(ptr_ty.elem), ")))"))
+    if name == "free": return cat3("sn_free(", em_expr(args[0], null), ")")
+    if name == "free_large": return cat3("sn_free_large(", em_expr(args[0], null), ")")
     if name == "large_pages": return "sn_large_pages_active"
-    if name == "assert": return em_assert(a[0], c.pos)
+    if name == "assert": return em_assert(args[0], call.pos)
     # A panic names its place, as a failed assert does.
-    if name == "panic": return cat5("sn_panic_at(", str_const(place_text(c.pos)), ", ", em_expr(a[0], null), ")")
-    if name == "caller": return str_const(place_text(c.pos))
-    if name == "static_assert": return emit_static_assert(c, a)
-    if name == "sort": return emit_sort(c, a)
+    if name == "panic": return cat5("sn_panic_at(", str_const(place_text(call.pos)), ", ", em_expr(args[0], null), ")")
+    if name == "caller": return str_const(place_text(call.pos))
+    if name == "static_assert": return emit_static_assert(call, args)
+    if name == "sort": return emit_sort(call, args)
     if name == "likely" or name == "unlikely"
-        return cat5("((bool)__builtin_expect(!!(", em_cond(a[0]), "), ", name == "likely" ? "1" : "0", "))")
+        return cat5("((bool)__builtin_expect(!!(", em_cond(args[0]), "), ", name == "likely" ? "1" : "0", "))")
     # A debug build reports reaching unreachable() at its Snail line. A release build lets clang
     # assume it never happens, so reaching it is undefined behavior.
     if name == "unreachable"
-        if em.debug: return cat3("sn_panic(", str_const(cat2(place_text(c.pos), ": reached unreachable()")), ")")
+        if em.debug: return cat3("sn_panic(", str_const(cat2(place_text(call.pos), ": reached unreachable()")), ")")
         return "__builtin_unreachable()"
     if name == "cycles": return "((u64)__builtin_readcyclecounter())"
-    if name == "exit": return cat3("sn_exit(", em_expr(a[0], null), ")")
+    if name == "exit": return cat3("sn_exit(", em_expr(args[0], null), ")")
     if name == "copy"
-        return cat9("memmove(", em_expr(a[0], null), ", ", em_expr(a[1], null), ", (u64)(",
-            em_expr(a[2], null), ") * sizeof(*", paren(em_expr(a[0], null)), "))")
+        return cat9("memmove(", em_expr(args[0], null), ", ", em_expr(args[1], null), ", (u64)(",
+            em_expr(args[2], null), ") * sizeof(*", paren(em_expr(args[0], null)), "))")
     if name == "zero"
-        if a.len == 1
-            return cat5("memset(", em_expr(a[0], null), ", 0, sizeof(*", paren(em_expr(a[0], null)), "))")
-        return cat7("memset(", em_expr(a[0], null), ", 0, (u64)(", em_expr(a[1], null),
-            ") * sizeof(*", paren(em_expr(a[0], null)), "))")
-    if name == "parse_int": return cat3("sn_parse_int(", em_expr(a[0], null), ")")
-    if name == "parse_float": return cat3("sn_parse_float(", em_expr(a[0], null), ")")
-    if name == "parse_hex": return cat3("sn_parse_hex(", em_expr(a[0], null), ")")
+        if args.len == 1
+            return cat5("memset(", em_expr(args[0], null), ", 0, sizeof(*", paren(em_expr(args[0], null)), "))")
+        return cat7("memset(", em_expr(args[0], null), ", 0, (u64)(", em_expr(args[1], null),
+            ") * sizeof(*", paren(em_expr(args[0], null)), "))")
+    if name == "parse_int": return cat3("sn_parse_int(", em_expr(args[0], null), ")")
+    if name == "parse_float": return cat3("sn_parse_float(", em_expr(args[0], null), ")")
+    if name == "parse_hex": return cat3("sn_parse_hex(", em_expr(args[0], null), ")")
     if name == "pin"
-        let t = a[0].ty
+        let t = args[0].ty
         if t.kind == KArray or t.kind == KSlice or t.kind == KList
             let slice = slice_of(ty_i32)
             need_type(slice)
-            return cat5("({{ ", c_type(slice), " sn_cpus_ = ", em_expr(a[0], slice), "; sn_pin_cpus(sn_cpus_.ptr, sn_cpus_.len); })")
-        return cat3("sn_pin(", em_expr(a[0], null), ")")
+            return cat5("({{ ", c_type(slice), " sn_cpus_ = ", em_expr(args[0], slice),
+                "; sn_pin_cpus(sn_cpus_.ptr, sn_cpus_.len); })")
+        return cat3("sn_pin(", em_expr(args[0], null), ")")
     # A str? is its tuple (str, bool) in C (emit/optionals.snail).
     if name == "read_line"
-        need_type(c.ty)
-        return cat3("({{ str sn_l_; bool sn_ok_ = sn_read_line_into(&sn_l_); (", c_type(c.ty),
+        need_type(call.ty)
+        return cat3("({{ str sn_l_; bool sn_ok_ = sn_read_line_into(&sn_l_); (", c_type(call.ty),
             "){{ sn_l_, sn_ok_ }; })")
     if name == "arg_count": return "sn_argc"
-    if name == "arg": return cat3("sn_arg(", em_expr(a[0], null), ")")
+    if name == "arg": return cat3("sn_arg(", em_expr(args[0], null), ")")
     if name == "flush": return "sn_flush()"
     # Only a hot build has a runtime to take patches.
     if name == "hot_point": return em.hot ? "sn_hot_point()" : "((void)0)"
     # A message from snailc hot to the running program, and its answer (runtime/snail_hot.c).
     if name == "hot_message": return em.hot ? "sn_hot_message()" : "((str){{ 0 })"
     if name == "hot_reply"
-        let text = em_expr(a[0], ty_str)
+        let text = em_expr(args[0], ty_str)
         return em.hot ? cat3("sn_hot_reply(", text, ")") : cat3("((void)(", text, "))")
-    if name == "sleep_ms": return cat3("sn_sleep_ms(", em_expr(a[0], null), ")")
+    if name == "sleep_ms": return cat3("sn_sleep_ms(", em_expr(args[0], null), ")")
     if name == "cpu_count": return "sn_cpu_count()"
-    if name == "pext": return cat5("sn_pext(", em_expr(a[0], null), ", ", em_expr(a[1], null), ")")
-    if name == "pdep": return cat5("sn_pdep(", em_expr(a[0], null), ", ", em_expr(a[1], null), ")")
+    if name == "pext": return cat5("sn_pext(", em_expr(args[0], null), ", ", em_expr(args[1], null), ")")
+    if name == "pdep": return cat5("sn_pdep(", em_expr(args[0], null), ", ", em_expr(args[1], null), ")")
     if name == "has_pext": return "SN_HAS_PEXT"
     if name == "cpu_variant": return "sn_str(SN_VARIANT)"
     if name == "build_date": return "sn_build_date()"
@@ -200,12 +207,12 @@ fn builtin_call(c: *CallExpr) -> str
         return count
     if name == "tune_name" or name == "tune_default" or name == "tune_integer" or name == "tune_get"
         em.uses_tune = true
-        return cat5("sn_", name, "(", em_expr(a[0], ty_i32), ")")
+        return cat5("sn_", name, "(", em_expr(args[0], ty_i32), ")")
     if name == "tune_set"
         em.uses_tune = true
-        return cat5("sn_tune_set(", em_expr(a[0], ty_i32), ", ", em_expr(a[1], ty_f64), ")")
+        return cat5("sn_tune_set(", em_expr(args[0], ty_i32), ", ", em_expr(args[1], ty_f64), ")")
     if name == "spawn"
-        let target = c.fn_sym
+        let target = call.fn_sym
         var none: []Value
         let inst = require(target, none)
         let trampoline = cat2("sn_thread_", inst.cname)
@@ -216,151 +223,154 @@ fn builtin_call(c: *CallExpr) -> str
                 em.split_prototypes.push(cat3("void ", trampoline, "(void *data)"))
             else
                 em.trampolines.add(cat3("static void ", trampoline, body))
-        return cat5("sn_spawn(", trampoline, ", (void *)(", em_expr(a[1], null), "))")
-    if name == "join": return cat3("sn_join(", em_expr(a[0], null), ")")
-    if name == "lock": return cat3("sn_lock(", em_expr(a[0], null), ")")
-    if name == "unlock": return cat3("sn_unlock(", em_expr(a[0], null), ")")
+        return cat5("sn_spawn(", trampoline, ", (void *)(", em_expr(args[1], null), "))")
+    if name == "join": return cat3("sn_join(", em_expr(args[0], null), ")")
+    if name == "lock": return cat3("sn_lock(", em_expr(args[0], null), ")")
+    if name == "unlock": return cat3("sn_unlock(", em_expr(args[0], null), ")")
     if name == "atomic_load"
-        return cat3("__atomic_load_n(", em_expr(a[0], null), ", __ATOMIC_RELAXED)")
+        return cat3("__atomic_load_n(", em_expr(args[0], null), ", __ATOMIC_RELAXED)")
     # An acquire load sees every write the thread that made a matching release store did before
     # it; atomic_fence orders all of this thread's memory accesses around it, in every direction.
     if name == "atomic_load_acquire"
-        return cat3("__atomic_load_n(", em_expr(a[0], null), ", __ATOMIC_ACQUIRE)")
+        return cat3("__atomic_load_n(", em_expr(args[0], null), ", __ATOMIC_ACQUIRE)")
     if name == "atomic_fence": return "__atomic_thread_fence(__ATOMIC_SEQ_CST)"
     if starts_with(name, "atomic_") and name != "atomic_cas"
-        let elem = (a[0].ty as *PtrTy).elem
-        var call = ""
+        let elem = (args[0].ty as *PtrTy).elem
+        var atomic_builtin = ""
         var order = "__ATOMIC_RELAXED"
-        if name == "atomic_store": call = "__atomic_store_n("
+        if name == "atomic_store": atomic_builtin = "__atomic_store_n("
         elif name == "atomic_store_release"
-            call = "__atomic_store_n("
+            atomic_builtin = "__atomic_store_n("
             order = "__ATOMIC_RELEASE"
-        elif name == "atomic_add": call = "__atomic_fetch_add("
-        elif name == "atomic_or": call = "__atomic_fetch_or("
-        elif name == "atomic_and": call = "__atomic_fetch_and("
-        elif name == "atomic_xor": call = "__atomic_fetch_xor("
-        elif name == "atomic_min": call = "__atomic_fetch_min("
-        elif name == "atomic_max": call = "__atomic_fetch_max("
+        elif name == "atomic_add": atomic_builtin = "__atomic_fetch_add("
+        elif name == "atomic_or": atomic_builtin = "__atomic_fetch_or("
+        elif name == "atomic_and": atomic_builtin = "__atomic_fetch_and("
+        elif name == "atomic_xor": atomic_builtin = "__atomic_fetch_xor("
+        elif name == "atomic_min": atomic_builtin = "__atomic_fetch_min("
+        elif name == "atomic_max": atomic_builtin = "__atomic_fetch_max("
         else
-            call = "__atomic_exchange_n("
+            atomic_builtin = "__atomic_exchange_n("
             order = "__ATOMIC_SEQ_CST"
-        return cat7(call, em_expr(a[0], null), ", ", em_expr(a[1], elem), ", ", order, ")")
+        return cat7(atomic_builtin, em_expr(args[0], null), ", ", em_expr(args[1], elem), ", ", order, ")")
     if name == "atomic_cas"
         # Sequentially consistent, like a lock: writes made before a successful exchange are visible
         # to any thread that reads the new value.
-        let elem = (a[0].ty as *PtrTy).elem
-        return cat9("({{ ", c_type(elem), " sn_expected_ = ", em_expr(a[1], elem),
-            "; __atomic_compare_exchange_n(", em_expr(a[0], null), ", &sn_expected_, ",
-            em_expr(a[2], elem), ", 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); })")
+        let elem = (args[0].ty as *PtrTy).elem
+        return cat9("({{ ", c_type(elem), " sn_expected_ = ", em_expr(args[1], elem),
+            "; __atomic_compare_exchange_n(", em_expr(args[0], null), ", &sn_expected_, ",
+            em_expr(args[2], elem), ", 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); })")
     if name == "embed"
         let slice = slice_of(ty_u8)
         need_type(slice)
-        let path = (c.builtin_data as *str)[0]
+        let path = (call.builtin_data as *str)[0]
         return cat7("((", c_type(slice), "){{ (u8 *)", embed_file(path), ", sizeof(", embed_file(path), ") })")
-    if name == "embed_dir": return embed_dir_value(c.builtin_data as *DirFiles)
-    if name == "shader": return shader_data(c.builtin_data as *ShaderInfo)
+    if name == "embed_dir": return embed_dir_value(call.builtin_data as *DirFiles)
+    if name == "shader": return shader_data(call.builtin_data as *ShaderInfo)
     if name == "str_of_cstr"
         em.uses_cstr = true
-        return cat3("({{ cstr sn_c_ = ", em_expr(a[0], null),
+        return cat3("({{ cstr sn_c_ = ", em_expr(args[0], null),
             "; (str){{ (u8 *)sn_c_, sn_c_ ? (i64)strlen(sn_c_) : 0 }; })")
     if name == "str_of_bytes"
         # An array is viewed through a slice of its bytes.
-        let bytes = em_expr(a[0], a[0].ty.kind == KArray ? slice_of(ty_u8) : null)
+        let bytes = em_expr(args[0], args[0].ty.kind == KArray ? slice_of(ty_u8) : null)
         return cat3("({{ __auto_type sn_s_ = ", bytes, "; (str){{ sn_s_.ptr, sn_s_.len }; })")
     if starts_with(name, "list.")
-        let r = c.receiver
-        need_type(r.ty.kind == KPtr ? (r.ty as *PtrTy).elem : r.ty)
-        let list = r.ty.kind == KPtr ? em_expr(r, null) : cat2("&", paren(em_expr(r, null)))
-        let lt = (r.ty.kind == KPtr ? (r.ty as *PtrTy).elem : r.ty) as *ListTy
-        if lt.elem.kind == KArray and (name == "list.push" or name == "list.pop" or name == "list.remove"
+        let receiver = call.receiver
+        need_type(receiver.ty.kind == KPtr ? (receiver.ty as *PtrTy).elem : receiver.ty)
+        let list = receiver.ty.kind == KPtr ? em_expr(receiver, null) : cat2("&", paren(em_expr(receiver, null)))
+        let list_ty = (receiver.ty.kind == KPtr ? (receiver.ty as *PtrTy).elem : receiver.ty) as *ListTy
+        if list_ty.elem.kind == KArray and (name == "list.push" or name == "list.pop" or name == "list.remove"
                 or name == "list.swap_remove")
-            return array_list_call(c, list, lt.elem as *ArrayTy)
-        if has_defaults(lt.elem) and (name == "list.add" or name == "list.resize")
-            return defaulted_list_call(c, list, lt.elem)
+            return array_list_call(call, list, list_ty.elem as *ArrayTy)
+        if has_defaults(list_ty.elem) and (name == "list.add" or name == "list.resize")
+            return defaulted_list_call(call, list, list_ty.elem)
         if name == "list.push"
-            return cat5("sn_list_push(", list, ", ", em_expr(a[0], lt.elem), ")")
+            return cat5("sn_list_push(", list, ", ", em_expr(args[0], list_ty.elem), ")")
         if name == "list.remove"
-            return cat5("sn_list_remove(", list, ", ", em_expr(a[0], null), ")")
+            return cat5("sn_list_remove(", list, ", ", em_expr(args[0], null), ")")
         if name == "list.swap_remove"
-            return cat5("sn_list_swap_remove(", list, ", ", em_expr(a[0], null), ")")
+            return cat5("sn_list_swap_remove(", list, ", ", em_expr(args[0], null), ")")
         if name == "list.retain"
-            return list_retain(list, a[0])
+            return list_retain(list, args[0])
         if name == "list.reserve"
-            return cat5("sn_list_reserve(", list, ", ", em_expr(a[0], null), ")")
+            return cat5("sn_list_reserve(", list, ", ", em_expr(args[0], null), ")")
         if name == "list.resize"
-            return cat5("sn_list_resize(", list, ", ", em_expr(a[0], null), ")")
+            return cat5("sn_list_resize(", list, ", ", em_expr(args[0], null), ")")
         return cat5("sn_", replace_char(name, '.', '_'), "(", list, ")")
     if name == "pop"
-        let target = cat3("sn_pop(&", paren(em_expr(c.receiver, null)), ")")
-        return c.ty != ty_i32 ? cat4("(", c_type(c.ty), ")", target) : target
+        let target = cat3("sn_pop(&", paren(em_expr(call.receiver, null)), ")")
+        return call.ty != ty_i32 ? cat4("(", c_type(call.ty), ")", target) : target
     if name == "float.from_bits"
-        if c.ty == ty_f32
-            return cat3("__builtin_bit_cast(f32, (u32)", paren(em_expr(a[0], ty_u32)), ")")
-        return cat3("__builtin_bit_cast(f64, (u64)", paren(em_expr(a[0], ty_u64)), ")")
+        if call.ty == ty_f32
+            return cat3("__builtin_bit_cast(f32, (u32)", paren(em_expr(args[0], ty_u32)), ")")
+        return cat3("__builtin_bit_cast(f64, (u64)", paren(em_expr(args[0], ty_u64)), ")")
     if name == "vec.splat"
-        let vt = c.ty as *VecTy
-        need_type(c.ty)
-        return cat4("((", ty_name(c.ty), ")", cat2(paren(em_expr(a[0], vt.elem as *Ty)), ")"))
+        let vec_ty = call.ty as *VecTy
+        need_type(call.ty)
+        return cat4("((", ty_name(call.ty), ")", cat2(paren(em_expr(args[0], vec_ty.elem as *Ty)), ")"))
     if name == "vec.load"
-        need_type(c.ty)
-        return cat5("sn_load_", ty_name(c.ty), "(", em_expr(a[0], null), ")")
+        need_type(call.ty)
+        return cat5("sn_load_", ty_name(call.ty), "(", em_expr(args[0], null), ")")
     if name == "vec.store"
-        need_type(c.receiver.ty)
-        return cat7("sn_store_", ty_name(c.receiver.ty), "(", em_expr(a[0], null), ", ", em_expr(c.receiver, null), ")")
+        need_type(call.receiver.ty)
+        return cat7("sn_store_", ty_name(call.receiver.ty), "(", em_expr(args[0], null), ", ",
+            em_expr(call.receiver, null), ")")
     # The aligned forms assume the pointer is aligned to the vector's size, which debug builds
     # check.
     if name == "vec.load_aligned"
-        need_type(c.ty)
-        return cat5("sn_load_aligned_", ty_name(c.ty), "(", aligned_pointer(em_expr(a[0], null), c.ty), ")")
+        need_type(call.ty)
+        return cat5("sn_load_aligned_", ty_name(call.ty), "(", aligned_pointer(em_expr(args[0], null), call.ty), ")")
     if name == "vec.store_aligned"
-        need_type(c.receiver.ty)
-        let at = aligned_pointer(em_expr(a[0], null), c.receiver.ty)
-        return cat7("sn_store_aligned_", ty_name(c.receiver.ty), "(", at, ", ", em_expr(c.receiver, null), ")")
+        need_type(call.receiver.ty)
+        let pointer = aligned_pointer(em_expr(args[0], null), call.receiver.ty)
+        return cat7("sn_store_aligned_", ty_name(call.receiver.ty), "(", pointer, ", ", em_expr(call.receiver, null),
+            ")")
     if name == "vec.compress_store"
-        let vt = c.receiver.ty as *VecTy
-        need_type(c.receiver.ty)
+        let vec_ty = call.receiver.ty as *VecTy
+        need_type(call.receiver.ty)
         em.uses_simd = true
-        let bits = vt.elem.bits()
-        var call = ""
-        if bits == 32 and (vt.lanes == 4 or vt.lanes == 8 or vt.lanes == 16)
-            call = cat7("sn_compress_32x", int_text(vt.lanes), "(", em_expr(a[0], null),
-                ", &sn_cv_, (u64)(", em_expr(a[1], null), "))")
+        let bits = vec_ty.elem.bits()
+        var store_call = ""
+        if bits == 32 and (vec_ty.lanes == 4 or vec_ty.lanes == 8 or vec_ty.lanes == 16)
+            store_call = cat7("sn_compress_32x", int_text(vec_ty.lanes), "(", em_expr(args[0], null),
+                ", &sn_cv_, (u64)(", em_expr(args[1], null), "))")
         else
-            call = cat9("sn_compress_scalar(", em_expr(a[0], null), ", &sn_cv_, ",
-                int_text(bits / 8), ", ", int_text(vt.lanes), ", (u64)(", em_expr(a[1], null), "))")
-        return cat7("({{ ", ty_name(c.receiver.ty), " sn_cv_ = ", em_expr(c.receiver, null), "; ", call, "; })")
-    fail(c.pos, cat(["cannot emit built-in '", name, "'"]))
+            store_call = cat9("sn_compress_scalar(", em_expr(args[0], null), ", &sn_cv_, ",
+                int_text(bits / 8), ", ", int_text(vec_ty.lanes), ", (u64)(", em_expr(args[1], null), "))")
+        return cat7("({{ ", ty_name(call.receiver.ty), " sn_cv_ = ", em_expr(call.receiver, null), "; ", store_call,
+            "; })")
+    fail(call.pos, cat(["cannot emit built-in '", name, "'"]))
     return ""
 
 # Returns the C of sort (runtime/snail_sort.h) on a list, slice or array, through a pointer or not.
 # The receiver is evaluated once, then the comparison, as written. A list or slice is held by
 # value, since sorting changes its items but not its pointer or length. An array is held by
 # address.
-fn emit_sort(c: *CallExpr, a: []*Expr) -> str
+fn emit_sort(call: *CallExpr, args: []*Expr) -> str
     em.uses_sort = true
-    let r = c.receiver
-    let through = r.ty.kind == KPtr
-    let base = through ? (r.ty as *PtrTy).elem : r.ty
-    let recv = em_expr(r, null)
+    let receiver = call.receiver
+    let through = receiver.ty.kind == KPtr
+    let base = through ? (receiver.ty as *PtrTy).elem : receiver.ty
+    let recv = em_expr(receiver, null)
     var hold = ""
     var ptr = "sn_sq_.ptr"
     var len = "sn_sq_.len"
     var elem: *Ty = null
     if base.kind == KArray
-        let at = base as *ArrayTy
-        elem = at.elem
+        let array_ty = base as *ArrayTy
+        elem = array_ty.elem
         hold = cat3("__auto_type sn_sq_ = ", through ? recv : cat2("&", paren(recv)), "; ")
         ptr = "&(*sn_sq_)[0]"
-        len = int_text(at.length)
+        len = int_text(array_ty.length)
     else
         need_type(base)
         elem = base.kind == KList ? (base as *ListTy).elem : (base as *SliceTy).elem
         hold = cat3("__auto_type sn_sq_ = ", through ? cat2("*", paren(recv)) : recv, "; ")
     var before = "(sn_x_ < sn_y_)"
-    if a.len == 1
-        need_type(a[0].ty)
-        let f = em_expr(a[0], a[0].ty)
-        hold = cat5(hold, c_type(a[0].ty), " sn_sf_ = ", f, "; ")
+    if args.len == 1
+        need_type(args[0].ty)
+        let sort_fn = em_expr(args[0], args[0].ty)
+        hold = cat5(hold, c_type(args[0].ty), " sn_sf_ = ", sort_fn, "; ")
         before = "sn_sf_.fn(sn_sf_.env, sn_x_, sn_y_)"
     elif elem == ty_str
         before = "sn_str_before(sn_x_, sn_y_)"
@@ -370,23 +380,25 @@ fn emit_sort(c: *CallExpr, a: []*Expr) -> str
 # so the items keep their order, each moves at most once, and nothing is allocated.
 fn list_retain(list: str, keep: *Expr) -> str
     need_type(keep.ty)
-    let l = temp()
-    let f = temp()
+    let list_var = temp()
+    let fn_var = temp()
     let kept = temp()
-    let at = temp()
-    let head = cat8("({{ __auto_type ", l, " = ", list, "; ", c_type(keep.ty), " ", f)
+    let index_var = temp()
+    let head = cat8("({{ __auto_type ", list_var, " = ", list, "; ", c_type(keep.ty), " ", fn_var)
     let value = cat4(" = ", em_expr(keep, keep.ty), "; i64 ", kept)
-    let walk = cat12(" = 0; for (i64 ", at, " = 0; ", at, " < ", l, "->len; ", at, "++) if (", f, ".fn(", f)
-    let test = cat12(".env, ", l, "->ptr[", at, "])) ", l, "->ptr[", kept, "++] = ", l, "->ptr[", at)
-    return cat5(head, value, walk, test, cat5("]; ", l, "->len = ", kept, "; })"))
+    let walk = cat12(" = 0; for (i64 ", index_var, " = 0; ", index_var, " < ", list_var, "->len; ", index_var,
+        "++) if (", fn_var, ".fn(", fn_var)
+    let test = cat12(".env, ", list_var, "->ptr[", index_var, "])) ", list_var, "->ptr[", kept, "++] = ", list_var,
+        "->ptr[", index_var)
+    return cat5(head, value, walk, test, cat5("]; ", list_var, "->len = ", kept, "; })"))
 
 # Checks a static_assert, which writes no C. One whose condition depends on compile-time
 # parameters had no value when its function was checked, so it is checked here, for each instance.
 # Fails if it does not hold.
-fn emit_static_assert(c: *CallExpr, a: []*Expr) -> str
-    let v = eval(a[0], em.env, 0)
-    if v.ty == null: fail(a[0].pos, "static_assert needs a condition known at compile time")
-    if v.bits == 0: fail(c.pos, static_assert_failure(a))
+fn emit_static_assert(call: *CallExpr, args: []*Expr) -> str
+    let condition_value = eval(args[0], em.env, 0)
+    if condition_value.ty == null: fail(args[0].pos, "static_assert needs a condition known at compile time")
+    if condition_value.bits == 0: fail(call.pos, static_assert_failure(args))
     return "((void)0)"
 
 # Returns the clang builtin for min or max on vectors of type `t`. Float lanes use the minnum and
@@ -396,7 +408,7 @@ fn vector_min_max(t: *Ty, which: str) -> str
     if (t as *VecTy).elem.is_float(): return cat3("__builtin_elementwise_", which, "num")
     return cat2("__builtin_elementwise_", which)
 
-# Returns the pointer `p` for an aligned load or store of vector type `t`, checked in debug builds.
-fn aligned_pointer(p: str, t: *Ty) -> str
-    if not em.debug: return p
-    return cat5("sn_check_aligned(", p, ", sizeof(", ty_name(t), "))")
+# Returns the pointer `pointer` for an aligned load or store of vector type `t`, checked in debug builds.
+fn aligned_pointer(pointer: str, t: *Ty) -> str
+    if not em.debug: return pointer
+    return cat5("sn_check_aligned(", pointer, ", sizeof(", ty_name(t), "))")
