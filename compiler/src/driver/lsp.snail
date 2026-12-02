@@ -73,9 +73,9 @@ fn lsp_fill() -> bool
         lsp_in.len = rest
         lsp_in_at = 0
     lsp_in.room(65536)
-    let n = snc_read_in(lsp_in.ptr + lsp_in.len, 65536)
-    if n <= 0: return false
-    lsp_in.len += n
+    let read_count = snc_read_in(lsp_in.ptr + lsp_in.len, 65536)
+    if read_count <= 0: return false
+    lsp_in.len += read_count
     return true
 
 # Returns the index of the blank line that ends the headers starting at `lsp_in_at`, or -1 if it
@@ -134,39 +134,40 @@ fn lsp_send()
 # reused buffer, so reading a message allocates nothing.
 
 # Returns the index of the first byte at or after `at` that is not JSON white space.
-fn lsp_json_space(s: str, at: i64) -> i64
+fn lsp_json_space(json: str, at: i64) -> i64
     var i = at
-    while i < s.len and (s[i] == ' ' or s[i] == '\n' or s[i] == '\r' or s[i] == '\t')
+    while i < json.len and (json[i] == ' ' or json[i] == '\n' or json[i] == '\r' or json[i] == '\t')
         i += 1
     return i
 
 # Returns the index just past the JSON value that starts at or after `at`.
-fn lsp_json_skip(s: str, at: i64) -> i64
-    var i = lsp_json_space(s, at)
-    if i >= s.len: return i
-    let c = s[i]
-    if c == '"'
+fn lsp_json_skip(json: str, at: i64) -> i64
+    var i = lsp_json_space(json, at)
+    if i >= json.len: return i
+    let first = json[i]
+    if first == '"'
         i += 1
-        while i < s.len and s[i] != '"'
-            if s[i] == '\\'
+        while i < json.len and json[i] != '"'
+            if json[i] == '\\'
                 i += 1
             i += 1
-        return min(i + 1, s.len)
-    if c == '{' or c == '['
+        return min(i + 1, json.len)
+    if first == '{' or first == '['
         var depth = 0
-        while i < s.len
-            let d = s[i]
-            if d == '"'
-                i = lsp_json_skip(s, i)
+        while i < json.len
+            let current = json[i]
+            if current == '"'
+                i = lsp_json_skip(json, i)
                 continue
-            if d == '{' or d == '['
+            if current == '{' or current == '['
                 depth += 1
-            elif d == '}' or d == ']'
+            elif current == '}' or current == ']'
                 depth -= 1
                 if depth == 0: return i + 1
             i += 1
         return i
-    while i < s.len and s[i] != ',' and s[i] != '}' and s[i] != ']' and s[i] != ' ' and s[i] != '\n' and s[i] != '\r'
+    while (i < json.len and json[i] != ',' and json[i] != '}' and json[i] != ']' and json[i] != ' ' and
+            json[i] != '\n' and json[i] != '\r')
         i += 1
     return i
 
@@ -190,9 +191,9 @@ fn lsp_json_member(obj: str, key: str) -> str
         if i < obj.len and obj[i] == ','
             i += 1
 
-# Returns the member `b` of the member `a` of `obj`, or "" if either is missing.
-fn lsp_json_member2(obj: str, a: str, b: str) -> str
-    return lsp_json_member(lsp_json_member(obj, a), b)
+# Returns the member `inner` of the member `outer` of `obj`, or "" if either is missing.
+fn lsp_json_member2(obj: str, outer: str, inner: str) -> str
+    return lsp_json_member(lsp_json_member(obj, outer), inner)
 
 # Returns the last item of the array `arr`, or "" if it is empty.
 fn lsp_json_last(arr: str) -> str
@@ -213,34 +214,35 @@ fn lsp_json_last(arr: str) -> str
 fn lsp_json_int(value: str) -> i64
     return parse_int(value)
 
-# Returns the value of the hex digit `c`, or 0 if it is not one.
-fn lsp_hex_digit(c: u8) -> int
-    if c >= '0' and c <= '9': return c - '0'
-    if c >= 'a' and c <= 'f': return c - 'a' + 10
-    if c >= 'A' and c <= 'F': return c - 'A' + 10
+# Returns the value of the hex digit `digit`, or 0 if it is not one.
+fn lsp_hex_digit(digit: u8) -> int
+    if digit >= '0' and digit <= '9': return digit - '0'
+    if digit >= 'a' and digit <= 'f': return digit - 'a' + 10
+    if digit >= 'A' and digit <= 'F': return digit - 'A' + 10
     return 0
 
-# Returns the four hex digits at `s[at]` as a number, or 0 if there are fewer than four.
-fn lsp_hex4(s: str, at: i64) -> int
-    if at + 4 > s.len: return 0
-    return lsp_hex_digit(s[at]) << 12 | lsp_hex_digit(s[at + 1]) << 8 | lsp_hex_digit(s[at + 2]) << 4 | lsp_hex_digit(s[at + 3])
+# Returns the four hex digits at `json[at]` as a number, or 0 if there are fewer than four.
+fn lsp_hex4(json: str, at: i64) -> int
+    if at + 4 > json.len: return 0
+    return (lsp_hex_digit(json[at]) << 12 | lsp_hex_digit(json[at + 1]) << 8 | lsp_hex_digit(json[at + 2]) << 4 |
+        lsp_hex_digit(json[at + 3]))
 
-# Adds the code point `cp` to `t` as UTF-8.
-fn lsp_add_utf8(t: *Text, cp: int)
-    if cp < 0x80
-        t.ch(cp as u8)
-    elif cp < 0x800
-        t.ch((0xC0 | cp >> 6) as u8)
-        t.ch((0x80 | cp & 0x3F) as u8)
-    elif cp < 0x10000
-        t.ch((0xE0 | cp >> 12) as u8)
-        t.ch((0x80 | cp >> 6 & 0x3F) as u8)
-        t.ch((0x80 | cp & 0x3F) as u8)
+# Adds the code point `code_point` to `out` as UTF-8.
+fn lsp_add_utf8(out: *Text, code_point: int)
+    if code_point < 0x80
+        out.ch(code_point as u8)
+    elif code_point < 0x800
+        out.ch((0xC0 | code_point >> 6) as u8)
+        out.ch((0x80 | code_point & 0x3F) as u8)
+    elif code_point < 0x10000
+        out.ch((0xE0 | code_point >> 12) as u8)
+        out.ch((0x80 | code_point >> 6 & 0x3F) as u8)
+        out.ch((0x80 | code_point & 0x3F) as u8)
     else
-        t.ch((0xF0 | cp >> 18) as u8)
-        t.ch((0x80 | cp >> 12 & 0x3F) as u8)
-        t.ch((0x80 | cp >> 6 & 0x3F) as u8)
-        t.ch((0x80 | cp & 0x3F) as u8)
+        out.ch((0xF0 | code_point >> 18) as u8)
+        out.ch((0x80 | code_point >> 12 & 0x3F) as u8)
+        out.ch((0x80 | code_point >> 6 & 0x3F) as u8)
+        out.ch((0x80 | code_point & 0x3F) as u8)
 
 # Decodes the JSON string `value` into `into`, replacing what it held.
 fn lsp_json_decode(value: str, into: *Text)
@@ -248,47 +250,48 @@ fn lsp_json_decode(value: str, into: *Text)
     if value.len < 2 or value[0] != '"': return
     var i: i64 = 1
     while i < value.len - 1
-        let c = value[i]
-        if c != '\\'
-            into.ch(c)
+        let current = value[i]
+        if current != '\\'
+            into.ch(current)
             i += 1
             continue
-        let e = value[i + 1]
+        let escape = value[i + 1]
         i += 2
-        match e
+        match escape
             'n': into.ch('\n')
             't': into.ch('\t')
             'r': into.ch('\r')
             'b': into.ch(8)
             'f': into.ch(12)
             'u'
-                var cp = lsp_hex4(value, i)
+                var code_point = lsp_hex4(value, i)
                 i += 4
                 # A character beyond the 16-bit range comes as a surrogate pair.
-                if cp >= 0xD800 and cp < 0xDC00 and i + 6 <= value.len and value[i] == '\\' and value[i + 1] == 'u'
+                let low_follows = i + 6 <= value.len and value[i] == '\\' and value[i + 1] == 'u'
+                if code_point >= 0xD800 and code_point < 0xDC00 and low_follows
                     let low = lsp_hex4(value, i + 2)
                     if low >= 0xDC00 and low < 0xE000
-                        cp = 0x10000 + (cp - 0xD800 << 10) + (low - 0xDC00)
+                        code_point = 0x10000 + (code_point - 0xD800 << 10) + (low - 0xDC00)
                         i += 6
-                lsp_add_utf8(into, cp)
-            else: into.ch(e)
+                lsp_add_utf8(into, code_point)
+            else: into.ch(escape)
 
-# Adds `s` to `t` as a JSON string, with quotes and escapes.
-fn lsp_json_text(t: *Text, s: str)
-    t.ch('"')
-    for i in 0..s.len
-        let c = s[i]
-        if c == '"': t.add("\\\"")
-        elif c == '\\': t.add("\\\\")
-        elif c == '\n': t.add("\\n")
-        elif c == '\r': t.add("\\r")
-        elif c == '\t': t.add("\\t")
-        elif c < 0x20
-            t.add("\\u00")
-            t.ch("0123456789abcdef"[c >> 4])
-            t.ch("0123456789abcdef"[c & 15])
-        else: t.ch(c)
-    t.ch('"')
+# Adds `raw` to `out` as a JSON string, with quotes and escapes.
+fn lsp_json_text(out: *Text, raw: str)
+    out.ch('"')
+    for i in 0..raw.len
+        let current = raw[i]
+        if current == '"': out.add("\\\"")
+        elif current == '\\': out.add("\\\\")
+        elif current == '\n': out.add("\\n")
+        elif current == '\r': out.add("\\r")
+        elif current == '\t': out.add("\\t")
+        elif current < 0x20
+            out.add("\\u00")
+            out.ch("0123456789abcdef"[current >> 4])
+            out.ch("0123456789abcdef"[current & 15])
+        else: out.ch(current)
+    out.ch('"')
 
 # Adds an LSP position to `t`. Both numbers count from 0, and negative ones are written as 0.
 fn lsp_json_position(t: *Text, line: i64, character: i64)
@@ -312,81 +315,81 @@ fn lsp_json_range(t: *Text, line: i64, start: i64, end_line: i64, end: i64)
 # Windows the slash before the drive letter is dropped and '/' turned into '\'.
 fn lsp_uri_path(uri: str) -> str
     lsp_path_text.clear()
-    var s = uri
-    if starts_with(s, "file://")
-        s = s[7..s.len]
+    var rest = uri
+    if starts_with(rest, "file://")
+        rest = rest[7..rest.len]
     var i: i64 = 0
-    if on_windows() and s.len >= 3 and s[0] == '/' and (s[2] == ':' or s[2] == '%')
+    if on_windows() and rest.len >= 3 and rest[0] == '/' and (rest[2] == ':' or rest[2] == '%')
         i = 1
-    while i < s.len
-        let c = s[i]
-        if c == '%' and i + 2 < s.len
-            lsp_path_text.ch((lsp_hex_digit(s[i + 1]) << 4 | lsp_hex_digit(s[i + 2])) as u8)
+    while i < rest.len
+        let current = rest[i]
+        if current == '%' and i + 2 < rest.len
+            lsp_path_text.ch((lsp_hex_digit(rest[i + 1]) << 4 | lsp_hex_digit(rest[i + 2])) as u8)
             i += 3
             continue
-        lsp_path_text.ch(on_windows() and c == '/' ? '\\' : c)
+        lsp_path_text.ch(on_windows() and current == '/' ? '\\' : current)
         i += 1
     return lsp_path_text.view()
 
-# Returns true if `c` is written as it is in a URI, without a percent escape.
-fn lsp_uri_byte_kept(c: u8) -> bool
-    return (c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c >= '0' and c <= '9' or c == '-' or c == '.' or
-        c == '_' or c == '~' or c == '/')
+# Returns true if `letter` is written as it is in a URI, without a percent escape.
+fn lsp_uri_byte_kept(letter: u8) -> bool
+    return (letter >= 'a' and letter <= 'z' or letter >= 'A' and letter <= 'Z' or letter >= '0' and letter <= '9' or
+        letter == '-' or letter == '.' or letter == '_' or letter == '~' or letter == '/')
 
 # Returns the URI for `path`, in `lsp_uri_text`, written as VS Code writes them
 # (file:///c%3A/dir/file.snail). If the editor has the file open, its URI is used as the editor
 # gave it.
 fn lsp_path_uri(path: str) -> str
-    let d = lsp_doc_for_path(path)
-    if d != null: return d.uri.view()
+    let doc = lsp_doc_for_path(path)
+    if doc != null: return doc.uri.view()
     lsp_uri_text.clear()
     lsp_uri_text.add("file://")
-    var s = path
+    var rest = path
     if on_windows()
         lsp_uri_text.ch('/')
-    for i in 0..s.len
-        var c = s[i]
-        if on_windows() and c == '\\'
-            c = '/'
-        if on_windows() and i == 0 and c >= 'A' and c <= 'Z'
-            c = c + 32
-        if lsp_uri_byte_kept(c)
-            lsp_uri_text.ch(c)
+    for i in 0..rest.len
+        var current = rest[i]
+        if on_windows() and current == '\\'
+            current = '/'
+        if on_windows() and i == 0 and current >= 'A' and current <= 'Z'
+            current = current + 32
+        if lsp_uri_byte_kept(current)
+            lsp_uri_text.ch(current)
         else
             lsp_uri_text.ch('%')
-            lsp_uri_text.ch("0123456789ABCDEF"[c >> 4])
-            lsp_uri_text.ch("0123456789ABCDEF"[c & 15])
+            lsp_uri_text.ch("0123456789ABCDEF"[current >> 4])
+            lsp_uri_text.ch("0123456789ABCDEF"[current & 15])
     return lsp_uri_text.view()
 
-# Returns true if the paths `a` and `b` name the same file, ignoring case where the system does.
-fn lsp_same_file(a: str, b: str) -> bool
-    return paths_ignore_case() ? equals_ignore_case(a, b) : a == b
+# Returns true if the paths `first` and `second` name the same file, ignoring case where the system does.
+fn lsp_same_file(first: str, second: str) -> bool
+    return paths_ignore_case() ? equals_ignore_case(first, second) : first == second
 
 # ---- Documents and projects --------------------------------------------------------------------
 
 # Returns the document the editor named `uri`, or null if there is none.
 fn lsp_doc_for_uri(uri: str) -> *LspDoc
-    for d in lsp_docs
-        if d.uri.view() == uri: return d
+    for doc in lsp_docs
+        if doc.uri.view() == uri: return doc
     return null
 
 # Returns the open document of the file at `path`, or null if the editor has none open.
 fn lsp_doc_for_path(path: str) -> *LspDoc
-    for d in lsp_docs
-        if d.open and lsp_same_file(d.path.view(), path): return d
+    for doc in lsp_docs
+        if doc.open and lsp_same_file(doc.path.view(), path): return doc
     return null
 
 # Returns the document `uri`, marked open, and makes it with its project the first time.
 fn lsp_open_doc(uri: str) -> *LspDoc
-    var d = lsp_doc_for_uri(uri)
-    if d == null
-        d = new LspDoc
-        d.uri.add(uri)
-        d.path.add(full_path(lsp_uri_path(uri)))
-        d.project = lsp_project_for(d.path.view())
-        lsp_docs.push(d)
-    d.open = true
-    return d
+    var doc = lsp_doc_for_uri(uri)
+    if doc == null
+        doc = new LspDoc
+        doc.uri.add(uri)
+        doc.path.add(full_path(lsp_uri_path(uri)))
+        doc.project = lsp_project_for(doc.path.view())
+        lsp_docs.push(doc)
+    doc.open = true
+    return doc
 
 # Writes to `into` what analyze is run for to cover `path`: the folder of the nearest snail.toml
 # above it, or the file by itself.
@@ -407,9 +410,9 @@ fn lsp_target_for(path: str, into: *Text, library: *Text)
         if file_exists(combine(dir, "snail.toml"))
             into.add(dir)
             return
-        let up = directory_name(dir)
-        if up.len == 0 or up == dir: break
-        dir = up
+        let parent = directory_name(dir)
+        if parent.len == 0 or parent == dir: break
+        dir = parent
     into.add(path)
 
 # Writes to `into` the folder of the library that `path` belongs to: that of the nearest
@@ -422,67 +425,67 @@ fn lsp_library_for(path: str, into: *Text)
         if file_exists(combine(dir, "library.toml"))
             into.add(dir)
             return
-        let up = directory_name(dir)
-        if up.len == 0 or up == dir: return
-        dir = up
+        let parent = directory_name(dir)
+        if parent.len == 0 or parent == dir: return
+        dir = parent
 
 # Returns the project that the analysis of the file at `path` runs for.
 fn lsp_project_for(path: str) -> *LspProject
     var target: Text
     var library: Text
     lsp_target_for(path, &target, &library)
-    let p = lsp_project_of(target.view(), library.view())
+    let project = lsp_project_of(target.view(), library.view())
     target.free_all()
     library.free_all()
-    return p
+    return project
 
 # Returns the project that analyze is run for with this `target` and `library`, made on first use.
 fn lsp_project_of(target: str, library: str) -> *LspProject
-    for p in lsp_projects
-        if lsp_same_file(p.target.view(), target) and p.library.view() == library: return p
-    let p = new LspProject
-    p.target.add(target)
-    p.library.add(library)
-    lsp_projects.push(p)
-    return p
+    for project in lsp_projects
+        if lsp_same_file(project.target.view(), target) and project.library.view() == library: return project
+    let project = new LspProject
+    project.target.add(target)
+    project.library.add(library)
+    lsp_projects.push(project)
+    return project
 
 # Returns true if an analysis that checked lists `path` among the files its program uses.
 fn lsp_uses(index: str, path: str) -> bool
     var at: i64 = 0
     loop
-        let (u, found) = lsp_next_record(index, &at, 'U')
+        let (used, found) = lsp_next_record(index, &at, 'U')
         if not found: return false
-        if lsp_same_file(lsp_field(u, 1), path): return true
+        if lsp_same_file(lsp_field(used, 1), path): return true
 
 # ---- Analysis ----------------------------------------------------------------------------------
 
-# Returns field `n`, counted from 0, of the tab-separated `line`, or "" if it has fewer fields.
+# Returns field `field_index`, counted from 0, of the tab-separated `line`, or "" if it has fewer fields.
 # The field after the last tab runs to the end of the line.
-fn lsp_field(line: str, n: int) -> str
+fn lsp_field(line: str, field_index: int) -> str
     var start: i64 = 0
-    var k = 0
+    var field_at = 0
     for i in 0..line.len
         if line[i] == '\t'
-            if k == n: return line[start..i]
-            k += 1
+            if field_at == field_index: return line[start..i]
+            field_at += 1
             start = i + 1
-    return k == n ? line[start..line.len] : ""
+    return field_at == field_index ? line[start..line.len] : ""
 
-# Returns field `n` of `line` as an integer.
-fn lsp_field_int(line: str, n: int) -> i64
-    return parse_int(lsp_field(line, n))
+# Returns field `field_index` of `line` as an integer.
+fn lsp_field_int(line: str, field_index: int) -> i64
+    return parse_int(lsp_field(line, field_index))
 
 # Unescapes a text field of analyze's output (\\, \t, \n) into `into`.
-fn lsp_unescape(s: str, into: *Text)
+fn lsp_unescape(escaped: str, into: *Text)
     into.clear()
     var i: i64 = 0
-    while i < s.len
-        if s[i] == '\\' and i + 1 < s.len
-            let e = s[i + 1]
-            into.ch(e == 'n' ? '\n' : e == 't' ? '\t' : e)
+    while i < escaped.len
+        if escaped[i] == '\\' and i + 1 < escaped.len
+            let escape = escaped[i + 1]
+            into.ch(escape == 'n' ? '\n' : escape == 't' ? '\t' : escape)
             i += 2
         else
-            into.ch(s[i])
+            into.ch(escaped[i])
             i += 1
 
 # Returns the next line of `text` from `at[0]` on that starts with `kind` and a tab, and moves
@@ -497,13 +500,13 @@ fn lsp_next_record(text: str, at: *i64, kind: u8) -> (str, bool)
         if line.len > 1 and line[0] == kind and line[1] == '\t': return line, true
     return "", false
 
-# Returns the number of lines in `s`: one more than its line breaks.
-fn lsp_line_count(s: str) -> i64
-    var n: i64 = 1
-    for i in 0..s.len
-        if s[i] == '\n'
-            n += 1
-    return n
+# Returns the number of lines in `content`: one more than its line breaks.
+fn lsp_line_count(content: str) -> i64
+    var count: i64 = 1
+    for i in 0..content.len
+        if content[i] == '\n'
+            count += 1
+    return count
 
 # Adds an unsaved file to the input of an analysis.
 fn lsp_add_file(path: str, text: str)
@@ -518,11 +521,11 @@ fn lsp_add_file(path: str, text: str)
 # Runs `snailc analyze` for the project with `lsp_input` on its stdin, and keeps what it prints in
 # `lsp_output`. A file of a library is analyzed with that library mounted, which mounts the
 # libraries its library.toml names.
-fn lsp_run_analysis(p: *LspProject)
-    let library = p.library.view()
+fn lsp_run_analysis(project: *LspProject)
+    let library = project.library.view()
     var command = ""
-    if library.len > 0: command = command_line(self_path(), ["analyze", "--lib", library, p.target.view()])
-    else: command = command_line(self_path(), ["analyze", p.target.view()])
+    if library.len > 0: command = command_line(self_path(), ["analyze", "--lib", library, project.target.view()])
+    else: command = command_line(self_path(), ["analyze", project.target.view()])
     var result: *u8 = null
     var errors: *u8 = null
     var result_len: i64 = 0
@@ -536,38 +539,38 @@ fn lsp_run_analysis(p: *LspProject)
         snc_free(errors)
 
 # Analyzes the project after a change to an open document, and publishes its diagnostics.
-fn lsp_analyze(p: *LspProject)
+fn lsp_analyze(project: *LspProject)
     # A document changed, so no program's index of all its files is current.
-    for q in lsp_projects
-        q.program_ok = false
+    for other in lsp_projects
+        other.program_ok = false
     lsp_input.clear()
-    for d in lsp_docs
-        if d.open: lsp_add_file(d.path.view(), d.text.view())
-    lsp_run_analysis(p)
-    p.analyzed = true
+    for doc in lsp_docs
+        if doc.open: lsp_add_file(doc.path.view(), doc.text.view())
+    lsp_run_analysis(project)
+    project.analyzed = true
     let text = lsp_output.view()
     let checked = starts_with(text, "OK")
     if checked
-        p.index.clear()
-        p.index.add(text)
-    lsp_publish_diagnostics(p, text)
+        project.index.clear()
+        project.index.add(text)
+    lsp_publish_diagnostics(project, text)
     if not checked: return
     # An open file that the project's program does not use, such as a file no use line names yet,
-    # is analyzed by itself. That analysis reuses `lsp_output`, so `p.index` is read here, not
+    # is analyzed by itself. That analysis reuses `lsp_output`, so `project.index` is read here, not
     # `text`.
-    for d in lsp_docs
-        if d.open and d.project == p and not lsp_uses(p.index.view(), d.path.view())
+    for doc in lsp_docs
+        if doc.open and doc.project == project and not lsp_uses(project.index.view(), doc.path.view())
             var library: Text
-            lsp_library_for(d.path.view(), &library)
-            let alone = lsp_project_of(d.path.view(), library.view())
+            lsp_library_for(doc.path.view(), &library)
+            let alone = lsp_project_of(doc.path.view(), library.view())
             library.free_all()
-            if alone != p
-                d.project = alone
+            if alone != project
+                doc.project = alone
                 lsp_analyze(alone)
 
 # Publishes the D lines of an analysis per file, and empty lists for the files that the previous
 # analysis reported and this one does not.
-fn lsp_publish_diagnostics(p: *LspProject, text: str)
+fn lsp_publish_diagnostics(project: *LspProject, text: str)
     var paths: Text
     var at: i64 = 0
     loop
@@ -584,15 +587,15 @@ fn lsp_publish_diagnostics(p: *LspProject, text: str)
             lsp_publish_file(listed[start..i], text)
             start = i + 1
     # Files that now have no diagnostics are cleared.
-    let before = p.reported.view()
+    let before = project.reported.view()
     start = 0
     for i in 0..before.len
         if before[i] == '\n'
             let path = before[start..i]
             if not lsp_contains_line(listed, path): lsp_publish_file(path, "")
             start = i + 1
-    p.reported.clear()
-    p.reported.add(listed)
+    project.reported.clear()
+    project.reported.add(listed)
     paths.free_all()
 
 # Returns true if one of `lines` names the same file as `path`.
@@ -619,10 +622,10 @@ fn lsp_publish_file(path: str, text: str)
         if not first
             lsp_out.ch(',')
         first = false
-        let l = lsp_field_int(line, 2) - 1
-        let c = lsp_field_int(line, 3) - 1
+        let start_line = lsp_field_int(line, 2) - 1
+        let start_col = lsp_field_int(line, 3) - 1
         lsp_out.add("{{\"range\":")
-        lsp_json_range(&lsp_out, l, c, l, c + lsp_field_int(line, 4))
+        lsp_json_range(&lsp_out, start_line, start_col, start_line, start_col + lsp_field_int(line, 4))
         lsp_out.add(",\"severity\":")
         lsp_out.add_int(lsp_field_int(line, 5))
         lsp_out.add(",\"source\":\"snailc\",\"message\":")
@@ -631,9 +634,9 @@ fn lsp_publish_file(path: str, text: str)
         # The fix the error carries goes back to the server in a code action request's diagnostics.
         if lsp_field(line, 7).len > 0
             lsp_out.add(",\"data\":{{\"fix\":{{\"range\":")
-            let fl = lsp_field_int(line, 7) - 1
-            let fc = lsp_field_int(line, 8) - 1
-            lsp_json_range(&lsp_out, fl, fc, fl, fc + lsp_field_int(line, 9))
+            let fix_at_line = lsp_field_int(line, 7) - 1
+            let fix_at_col = lsp_field_int(line, 8) - 1
+            lsp_json_range(&lsp_out, fix_at_line, fix_at_col, fix_at_line, fix_at_col + lsp_field_int(line, 9))
             lsp_out.add(",\"newText\":")
             lsp_unescape(lsp_field(line, 10), &lsp_scratch_text)
             lsp_json_text(&lsp_out, lsp_scratch_text.view())
@@ -669,93 +672,93 @@ fn lsp_reply_null(id: str)
 # Returns nulls if there is no such document.
 fn lsp_request_doc(params: str) -> (*LspDoc, *LspProject)
     lsp_json_decode(lsp_json_member2(params, "textDocument", "uri"), &lsp_scratch_text)
-    let d = lsp_doc_for_uri(lsp_scratch_text.view())
-    if d == null: return null, null
-    if not d.project.analyzed: lsp_analyze(d.project)
-    return d, d.project
+    let doc = lsp_doc_for_uri(lsp_scratch_text.view())
+    if doc == null: return null, null
+    if not doc.project.analyzed: lsp_analyze(doc.project)
+    return doc, doc.project
 
 # Returns the R line of the project's index at the request's position, or "" if there is none.
 fn lsp_reference_at(params: str) -> str
-    let (d, p) = lsp_request_doc(params)
-    if d == null: return ""
+    let (doc, project) = lsp_request_doc(params)
+    if doc == null: return ""
     let position = lsp_json_member(params, "position")
     let line = lsp_json_int(lsp_json_member(position, "line")) + 1
     let character = lsp_json_int(lsp_json_member(position, "character")) + 1
-    let path = d.path.view()
-    let index = p.index.view()
+    let path = doc.path.view()
+    let index = project.index.view()
     var at: i64 = 0
     loop
-        let (r, found) = lsp_next_record(index, &at, 'R')
+        let (found_ref, found) = lsp_next_record(index, &at, 'R')
         if not found: return ""
-        if lsp_field_int(r, 2) != line or not lsp_same_file(lsp_field(r, 1), path): continue
-        let col = lsp_field_int(r, 3)
-        if character >= col and character < col + lsp_field_int(r, 4): return r
+        if lsp_field_int(found_ref, 2) != line or not lsp_same_file(lsp_field(found_ref, 1), path): continue
+        let col = lsp_field_int(found_ref, 3)
+        if character >= col and character < col + lsp_field_int(found_ref, 4): return found_ref
 
 # Answers a hover request with the text of the name at its position.
 fn lsp_hover(id: str, params: str)
-    let r = lsp_reference_at(params)
-    if r.len == 0
+    let found_ref = lsp_reference_at(params)
+    if found_ref.len == 0
         lsp_reply_null(id)
         return
     lsp_begin_result(id)
     lsp_out.add("{{\"contents\":{{\"kind\":\"markdown\",\"value\":")
-    lsp_unescape(lsp_field(r, 8), &lsp_scratch_text)
+    lsp_unescape(lsp_field(found_ref, 8), &lsp_scratch_text)
     lsp_json_text(&lsp_out, lsp_scratch_text.view())
     lsp_out.add("}},\"range\":")
-    let l = lsp_field_int(r, 2) - 1
-    let c = lsp_field_int(r, 3) - 1
-    lsp_json_range(&lsp_out, l, c, l, c + lsp_field_int(r, 4))
+    let start_line = lsp_field_int(found_ref, 2) - 1
+    let start_col = lsp_field_int(found_ref, 3) - 1
+    lsp_json_range(&lsp_out, start_line, start_col, start_line, start_col + lsp_field_int(found_ref, 4))
     lsp_out.ch('}')
     lsp_end_result()
 
 # Answers a go to definition request with where the name at its position is declared.
 fn lsp_definition(id: str, params: str)
-    let r = lsp_reference_at(params)
-    if r.len == 0 or lsp_field(r, 5).len == 0 or lsp_field_int(r, 6) < 1
+    let found_ref = lsp_reference_at(params)
+    if found_ref.len == 0 or lsp_field(found_ref, 5).len == 0 or lsp_field_int(found_ref, 6) < 1
         lsp_reply_null(id)
         return
     lsp_begin_result(id)
     lsp_out.add("{{\"uri\":")
-    lsp_json_text(&lsp_out, lsp_path_uri(lsp_field(r, 5)))
+    lsp_json_text(&lsp_out, lsp_path_uri(lsp_field(found_ref, 5)))
     lsp_out.add(",\"range\":")
-    let l = lsp_field_int(r, 6) - 1
-    let c = lsp_field_int(r, 7) - 1
-    lsp_json_range(&lsp_out, l, c, l, c)
+    let start_line = lsp_field_int(found_ref, 6) - 1
+    let start_col = lsp_field_int(found_ref, 7) - 1
+    lsp_json_range(&lsp_out, start_line, start_col, start_line, start_col)
     lsp_out.ch('}')
     lsp_end_result()
 
 # Returns the lines of an analysis of every file of the project's program but a library's (an A
 # line), as references and workspace symbols need, or "" if the program does not check. An
 # analysis that checked is reused for `ProgramIndexMs`, unless a document changes before.
-fn lsp_program_index(p: *LspProject) -> str
-    if p.program_ok and now_ms() - p.program_at < ProgramIndexMs: return p.program.view()
+fn lsp_program_index(project: *LspProject) -> str
+    if project.program_ok and now_ms() - project.program_at < ProgramIndexMs: return project.program.view()
     lsp_input.clear()
     lsp_input.add("A\n")
     for doc in lsp_docs
         if doc.open: lsp_add_file(doc.path.view(), doc.text.view())
-    lsp_run_analysis(p)
-    p.program.clear()
-    p.program_ok = starts_with(lsp_output.view(), "OK")
-    if p.program_ok: p.program.add(lsp_output.view())
-    p.program_at = now_ms()
-    return p.program.view()
+    lsp_run_analysis(project)
+    project.program.clear()
+    project.program_ok = starts_with(lsp_output.view(), "OK")
+    if project.program_ok: project.program.add(lsp_output.view())
+    project.program_at = now_ms()
+    return project.program.view()
 
 # Returns true if two R lines lead to the same declaration.
-fn lsp_same_declaration(a: str, b: str) -> bool
-    return (lsp_field(a, 6) == lsp_field(b, 6) and lsp_field(a, 7) == lsp_field(b, 7) and
-        lsp_same_file(lsp_field(a, 5), lsp_field(b, 5)))
+fn lsp_same_declaration(first: str, second: str) -> bool
+    return (lsp_field(first, 6) == lsp_field(second, 6) and lsp_field(first, 7) == lsp_field(second, 7) and
+        lsp_same_file(lsp_field(first, 5), lsp_field(second, 5)))
 
 # Returns an R line without its hover text: the name's file and position, and its declaration's.
 # References and highlights skip a line whose place is the one before it, so a name that the
 # analyzer's walk reached twice is still listed once.
-fn lsp_reference_place(r: str) -> str
-    return r[0..r.len - lsp_field(r, 8).len]
+fn lsp_reference_place(found_ref: str) -> str
+    return found_ref[0..found_ref.len - lsp_field(found_ref, 8).len]
 
 # Writes the range that an R line covers to `lsp_out`, as LSP JSON.
-fn lsp_reference_range(r: str)
-    let l = lsp_field_int(r, 2) - 1
-    let c = lsp_field_int(r, 3) - 1
-    lsp_json_range(&lsp_out, l, c, l, c + lsp_field_int(r, 4))
+fn lsp_reference_range(found_ref: str)
+    let start_line = lsp_field_int(found_ref, 2) - 1
+    let start_col = lsp_field_int(found_ref, 3) - 1
+    lsp_json_range(&lsp_out, start_line, start_col, start_line, start_col + lsp_field_int(found_ref, 4))
 
 # Answers a references request: every name that leads to the same declaration as the name at the
 # position, in the files of the program but a library's and in the files the editor has open. The
@@ -763,14 +766,14 @@ fn lsp_reference_range(r: str)
 # (`lsp_program_index`). A program that does not check has no complete index, so its last one, of
 # the open files, answers instead.
 fn lsp_references(id: str, params: str)
-    let r = lsp_reference_at(params)
-    if r.len == 0 or lsp_field(r, 5).len == 0 or lsp_field_int(r, 6) < 1
+    let found_ref = lsp_reference_at(params)
+    if found_ref.len == 0 or lsp_field(found_ref, 5).len == 0 or lsp_field_int(found_ref, 6) < 1
         lsp_reply_null(id)
         return
-    let (d, p) = lsp_request_doc(params)
+    let (doc, project) = lsp_request_doc(params)
     let declaration = lsp_json_member2(params, "context", "includeDeclaration") != "false"
-    let program = lsp_program_index(p)
-    let index = program.len > 0 ? program : p.index.view()
+    let program = lsp_program_index(project)
+    let index = program.len > 0 ? program : project.index.view()
     lsp_begin_result(id)
     lsp_out.ch('[')
     var first = true
@@ -779,7 +782,7 @@ fn lsp_references(id: str, params: str)
     loop
         let (other, found) = lsp_next_record(index, &at, 'R')
         if not found: break
-        if not lsp_same_declaration(r, other): continue
+        if not lsp_same_declaration(found_ref, other): continue
         let place = lsp_reference_place(other)
         if place == last: continue
         last = place
@@ -808,17 +811,17 @@ fn lsp_workspace_symbols(id: str, params: str)
     lsp_begin_result(id)
     lsp_out.ch('[')
     var first = true
-    for d in lsp_docs
-        if not d.open or lsp_project_listed(&done, d.project): continue
-        done.push(d.project)
-        let index = lsp_program_index(d.project)
+    for doc in lsp_docs
+        if not doc.open or lsp_project_listed(&done, doc.project): continue
+        done.push(doc.project)
+        let index = lsp_program_index(doc.project)
         # The gathered declarations are views into an index, so each index starts them afresh.
         lsp_tops_file.clear()
         var at: i64 = 0
         loop
-            let (s, found) = lsp_next_record(index, &at, 'S')
+            let (entry, found) = lsp_next_record(index, &at, 'S')
             if not found: break
-            lsp_unescape(lsp_field(s, 3), &lsp_scratch_text)
+            lsp_unescape(lsp_field(entry, 3), &lsp_scratch_text)
             if not contains_ignore_case(lsp_scratch_text.view(), query.view()): continue
             if not first
                 lsp_out.ch(',')
@@ -826,16 +829,16 @@ fn lsp_workspace_symbols(id: str, params: str)
             lsp_out.add("{{\"name\":")
             lsp_json_text(&lsp_out, lsp_scratch_text.view())
             lsp_out.add(",\"kind\":")
-            lsp_out.add_int(lsp_field_int(s, 2))
-            let container = lsp_container_name(index, s)
+            lsp_out.add_int(lsp_field_int(entry, 2))
+            let container = lsp_container_name(index, entry)
             if container.len > 0
                 lsp_out.add(",\"containerName\":")
                 lsp_json_text(&lsp_out, container)
             lsp_out.add(",\"location\":{{\"uri\":")
-            lsp_json_text(&lsp_out, lsp_path_uri(lsp_field(s, 1)))
+            lsp_json_text(&lsp_out, lsp_path_uri(lsp_field(entry, 1)))
             lsp_out.add(",\"range\":")
-            let line = lsp_field_int(s, 4) - 1
-            let col = lsp_field_int(s, 5) - 1
+            let line = lsp_field_int(entry, 4) - 1
+            let col = lsp_field_int(entry, 5) - 1
             lsp_json_range(&lsp_out, line, col, line, col + lsp_scratch_text.len)
             lsp_out.add("}}}}")
     lsp_out.ch(']')
@@ -843,10 +846,10 @@ fn lsp_workspace_symbols(id: str, params: str)
     query.free_all()
     done.free()
 
-# Returns true if `list` holds `p`.
-fn lsp_project_listed(list: *[..]*LspProject, p: *LspProject) -> bool
-    for q in list
-        if q == p: return true
+# Returns true if `list` holds `project`.
+fn lsp_project_listed(list: *[..]*LspProject, project: *LspProject) -> bool
+    for listed in list
+        if listed == project: return true
     return false
 
 # A top-level declaration of a file, which members name by its line.
@@ -860,35 +863,35 @@ var lsp_tops_file: Text
 # Returns the name of the declaration that an S line's parent_line names in its file, or "" for a
 # top-level one. The file's top-level declarations are gathered once, when a line of another file
 # comes, so listing a file's symbols reads the index once more rather than once per member.
-fn lsp_container_name(index: str, s: str) -> str
-    let parent = lsp_field_int(s, 7)
+fn lsp_container_name(index: str, entry: str) -> str
+    let parent = lsp_field_int(entry, 7)
     if parent == 0: return ""
-    let path = lsp_field(s, 1)
+    let path = lsp_field(entry, 1)
     if not lsp_same_file(lsp_tops_file.view(), path)
         lsp_tops.clear()
         lsp_tops_file.clear()
         lsp_tops_file.add(path)
         var at: i64 = 0
         loop
-            let (p, found) = lsp_next_record(index, &at, 'S')
+            let (top_entry, found) = lsp_next_record(index, &at, 'S')
             if not found: break
-            if lsp_field_int(p, 7) == 0 and lsp_same_file(lsp_field(p, 1), path)
-                lsp_tops.push(LspTop(lsp_field_int(p, 4), lsp_field(p, 3)))
-    for t in lsp_tops
-        if t.line == parent: return t.name
+            if lsp_field_int(top_entry, 7) == 0 and lsp_same_file(lsp_field(top_entry, 1), path)
+                lsp_tops.push(LspTop(lsp_field_int(top_entry, 4), lsp_field(top_entry, 3)))
+    for top in lsp_tops
+        if top.line == parent: return top.name
     return ""
 
 # Answers a document highlight request: every name in the document that leads to the same
 # declaration as the name at the position, the declaration's own name included, so the editor can
 # mark them all.
 fn lsp_document_highlight(id: str, params: str)
-    let r = lsp_reference_at(params)
-    if r.len == 0 or lsp_field(r, 5).len == 0 or lsp_field_int(r, 6) < 1
+    let found_ref = lsp_reference_at(params)
+    if found_ref.len == 0 or lsp_field(found_ref, 5).len == 0 or lsp_field_int(found_ref, 6) < 1
         lsp_reply_null(id)
         return
-    let (d, p) = lsp_request_doc(params)
-    let path = d.path.view()
-    let index = p.index.view()
+    let (doc, project) = lsp_request_doc(params)
+    let path = doc.path.view()
+    let index = project.index.view()
     lsp_begin_result(id)
     lsp_out.ch('[')
     var first = true
@@ -897,7 +900,7 @@ fn lsp_document_highlight(id: str, params: str)
     loop
         let (other, found) = lsp_next_record(index, &at, 'R')
         if not found: break
-        if not lsp_same_file(lsp_field(other, 1), path) or not lsp_same_declaration(r, other): continue
+        if not lsp_same_file(lsp_field(other, 1), path) or not lsp_same_declaration(found_ref, other): continue
         let place = lsp_reference_place(other)
         if place == last: continue
         last = place
@@ -910,18 +913,18 @@ fn lsp_document_highlight(id: str, params: str)
     lsp_out.ch(']')
     lsp_end_result()
 
-# Writes the document symbol of the S line `s` to `lsp_out`, with the JSON of its `children`.
-fn lsp_add_symbol(s: str, children: str)
-    let line = lsp_field_int(s, 4) - 1
-    let col = lsp_field_int(s, 5) - 1
-    let name = lsp_field(s, 3)
+# Writes the document symbol of the S line `entry` to `lsp_out`, with the JSON of its `children`.
+fn lsp_add_symbol(entry: str, children: str)
+    let line = lsp_field_int(entry, 4) - 1
+    let col = lsp_field_int(entry, 5) - 1
+    let name = lsp_field(entry, 3)
     lsp_unescape(name, &lsp_scratch_text)
     lsp_out.add("{{\"name\":")
     lsp_json_text(&lsp_out, lsp_scratch_text.view())
     lsp_out.add(",\"kind\":")
-    lsp_out.add_int(lsp_field_int(s, 2))
+    lsp_out.add_int(lsp_field_int(entry, 2))
     lsp_out.add(",\"range\":")
-    lsp_json_range(&lsp_out, line, 0, lsp_field_int(s, 6), 0)
+    lsp_json_range(&lsp_out, line, 0, lsp_field_int(entry, 6), 0)
     lsp_out.add(",\"selectionRange\":")
     lsp_json_range(&lsp_out, line, col, line, col + lsp_scratch_text.len)
     lsp_out.add(",\"children\":[")
@@ -931,69 +934,69 @@ fn lsp_add_symbol(s: str, children: str)
 # Answers a document symbols request with the outline: the declarations of the document, with
 # fields, members and methods inside the declaration whose line their parent_line names.
 fn lsp_document_symbols(id: str, params: str)
-    let (d, p) = lsp_request_doc(params)
-    if d == null
+    let (doc, project) = lsp_request_doc(params)
+    if doc == null
         lsp_reply_null(id)
         return
-    let path = d.path.view()
-    let index = p.index.view()
+    let path = doc.path.view()
+    let index = project.index.view()
     var children: Text
     lsp_begin_result(id)
     lsp_out.ch('[')
     var first = true
     var at: i64 = 0
     loop
-        let (s, found) = lsp_next_record(index, &at, 'S')
+        let (entry, found) = lsp_next_record(index, &at, 'S')
         if not found: break
-        if lsp_field_int(s, 7) != 0 or not lsp_same_file(lsp_field(s, 1), path): continue
+        if lsp_field_int(entry, 7) != 0 or not lsp_same_file(lsp_field(entry, 1), path): continue
         # Its children are built first and moved to a buffer of their own, since lsp_add_symbol
         # writes to lsp_out.
-        let line = lsp_field_int(s, 4)
+        let line = lsp_field_int(entry, 4)
         let mark = lsp_out.len
         var inner: i64 = 0
         var first_child = true
         children.clear()
         loop
-            let (c, more) = lsp_next_record(index, &inner, 'S')
+            let (child, more) = lsp_next_record(index, &inner, 'S')
             if not more: break
-            if lsp_field_int(c, 7) != line or not lsp_same_file(lsp_field(c, 1), path): continue
+            if lsp_field_int(child, 7) != line or not lsp_same_file(lsp_field(child, 1), path): continue
             if not first_child
                 lsp_out.ch(',')
             first_child = false
-            lsp_add_symbol(c, "")
+            lsp_add_symbol(child, "")
         children.add(lsp_out.view()[mark..lsp_out.len])
         lsp_out.len = mark
         if not first
             lsp_out.ch(',')
         first = false
-        lsp_add_symbol(s, children.view())
+        lsp_add_symbol(entry, children.view())
     lsp_out.ch(']')
     lsp_end_result()
     children.free_all()
 
 # Answers an inlay hints request with the I lines of the document's last analysis.
 fn lsp_inlay_hints(id: str, params: str)
-    let (d, p) = lsp_request_doc(params)
-    if d == null
+    let (doc, project) = lsp_request_doc(params)
+    if doc == null
         lsp_reply_null(id)
         return
-    let path = d.path.view()
-    let index = p.index.view()
+    let path = doc.path.view()
+    let index = project.index.view()
     lsp_begin_result(id)
     lsp_out.ch('[')
     var first = true
     var at: i64 = 0
     loop
-        let (h, found) = lsp_next_record(index, &at, 'I')
+        let (hint, found) = lsp_next_record(index, &at, 'I')
         if not found: break
-        if not lsp_same_file(lsp_field(h, 1), path): continue
+        if not lsp_same_file(lsp_field(hint, 1), path): continue
         if not first
             lsp_out.ch(',')
         first = false
         lsp_out.add("{{\"position\":")
-        lsp_json_position(&lsp_out, lsp_field_int(h, 2) - 1, lsp_field_int(h, 3) - 1)
+        lsp_json_position(&lsp_out, lsp_field_int(hint, 2) - 1, lsp_field_int(hint, 3) - 1)
         lsp_out.add(",\"label\":")
-        lsp_unescape(lsp_field(h, 4), &lsp_scratch_text)
+        lsp_unescape(lsp_field(hint, 4), &lsp_scratch_text)
         lsp_json_text(&lsp_out, trim(lsp_scratch_text.view()))
         lsp_out.add(",\"paddingLeft\":true}}")
     lsp_out.ch(']')
@@ -1038,19 +1041,19 @@ fn lsp_handle(message: str) -> bool
     elif method == "exit": return false
     elif method == "textDocument/didOpen" or method == "textDocument/didChange"
         lsp_json_decode(lsp_json_member2(params, "textDocument", "uri"), &lsp_scratch_text)
-        let d = lsp_open_doc(lsp_scratch_text.view())
-        lsp_json_decode(lsp_changed_text(params, method), &d.text)
-        lsp_analyze(d.project)
+        let doc = lsp_open_doc(lsp_scratch_text.view())
+        lsp_json_decode(lsp_changed_text(params, method), &doc.text)
+        lsp_analyze(doc.project)
     elif method == "textDocument/didSave"
         lsp_json_decode(lsp_json_member2(params, "textDocument", "uri"), &lsp_scratch_text)
-        let d = lsp_doc_for_uri(lsp_scratch_text.view())
-        if d != null: lsp_analyze(d.project)
+        let doc = lsp_doc_for_uri(lsp_scratch_text.view())
+        if doc != null: lsp_analyze(doc.project)
     elif method == "textDocument/didClose"
         lsp_json_decode(lsp_json_member2(params, "textDocument", "uri"), &lsp_scratch_text)
-        let d = lsp_doc_for_uri(lsp_scratch_text.view())
-        if d != null
-            d.open = false
-            d.text.free_all()
+        let doc = lsp_doc_for_uri(lsp_scratch_text.view())
+        if doc != null
+            doc.open = false
+            doc.text.free_all()
     elif method == "textDocument/hover": lsp_hover(id, params)
     elif method == "textDocument/definition": lsp_definition(id, params)
     elif method == "textDocument/documentHighlight": lsp_document_highlight(id, params)
