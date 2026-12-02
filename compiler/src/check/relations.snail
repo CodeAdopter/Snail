@@ -9,27 +9,34 @@ use check/builtin_types
 use syntax/ast_decls
 use syntax/ast_exprs
 
+# Returns true if `st` is a union.
 fn struct_is_union(st: *StructTy) -> bool
     return st.decl != null and st.decl.kind == DStruct and (st.decl as *StructDecl).is_union
 
+# Returns true if `t` is a C type declared with extern.
 fn ty_is_extern(t: *Ty) -> bool
     if not is_named(t): return false
     let d = (t as *NamedTy).decl
     return d != null and (d as *TypeDecl).is_extern
 
-# Primitive unsigned integers only: a distinct type over one does not count.
+# Returns true if `t` is a primitive unsigned integer type. A distinct type over one does not count.
 fn is_unsigned_int(t: *Ty) -> bool
     let p = as_prim(t)
     return p != null and p.is_int() and not p.is_signed()
 
+# Returns true if a value of type `t` can be tested as a condition: a bool, an integer that is not
+# an enum, or a pointer-like type.
 fn is_condition_type(t: *Ty) -> bool
     return t == ty_bool or is_integer_like(t) and t.kind != KEnum or is_pointer_like(t)
 
-# Pointers, C strings, distinct types over pointers (such as C typedefs of pointers) and C
-# function pointers: the types that compare with null and test as conditions.
+# Returns true if `t` is a pointer, a C string, a distinct type over a pointer (such as a C typedef
+# of a pointer) or a C function pointer. These are the types that compare with null and test as
+# conditions.
 fn is_pointer_like(t: *Ty) -> bool
     return t.kind == KPtr or t == ty_cstr or t.kind == KDistinct and (t as *DistinctTy).base.kind == KPtr or t.kind == KCFn
 
+# Returns true if `t` is stored as an integer: an integer, an enum, a packed type, or a distinct
+# type over one of these.
 fn is_integer_like(t: *Ty) -> bool
     match t.kind
         KPrim: return (t as *PrimTy).is_int()
@@ -37,8 +44,8 @@ fn is_integer_like(t: *Ty) -> bool
         KDistinct: return is_integer_like((t as *DistinctTy).base)
         else: return false
 
-# The primitive type an integer-like type is stored as, which gives its width and signedness. A
-# bool is its own representation; any other type reads as i64.
+# Returns the primitive type that an integer-like type is stored as, which gives its width and
+# signedness. A bool is its own representation. Any other type reads as i64.
 fn repr(t: *Ty) -> *PrimTy
     match t.kind
         KPrim
@@ -49,23 +56,24 @@ fn repr(t: *Ty) -> *PrimTy
         KPacked: return (t as *PackedTy).base as *PrimTy
     return ty_i64 as *PrimTy
 
-# The concrete type of an untyped constant's type: int for an integer constant, f64 for a float
-# constant. Other types are returned unchanged. landed() also widens a constant too big for int.
+# Returns the concrete type of an untyped constant's type: int for an integer constant, f64 for a
+# float constant. Other types are returned unchanged. `landed()` also widens a constant too big for
+# int.
 fn concrete(t: *Ty) -> *Ty
     if t == ty_untyped_int: return ty_i32
     if t == ty_untyped_float: return ty_f64
     return t
 
-# The type a value takes in a variable, tuple or array with no type written. An integer constant
-# becomes int when it fits, else i64 (u64 for a literal above i64's range), so
+# Returns the type that the value `e` takes in a variable, tuple or array with no type written. An
+# integer constant becomes int if it fits, or else i64 (u64 for a literal above i64's range), so
 # `let big = 0x123456789A` keeps every bit.
 fn landed(e: *Expr) -> *Ty
     if e.ty != ty_untyped_int or fits_int(e): return concrete(e.ty)
     return e.kind == EInt and (e as *IntLit).value > 0x7FFFFFFFFFFFFFFF ? ty_u64 : ty_i64
 
-# Whether an untyped integer expression's value fits in an int. A value known only at run time,
-# such as a ternary between constants on a run-time condition, fits when every constant it can
-# take fits. Any other expression not known at compile time is taken to fit.
+# Returns true if the value of the untyped integer expression `e` fits in an int. A value known
+# only at run time, such as a ternary between constants on a run-time condition, fits if every
+# constant it can take fits. Any other expression not known at compile time is taken to fit.
 fn fits_int(e: *Expr) -> bool
     if e.kind == EInt: return (e as *IntLit).value <= 0x7FFFFFFF
     if e.kind == ETernary
@@ -75,26 +83,29 @@ fn fits_int(e: *Expr) -> bool
     let v = eval(e, null, 0)
     return v.ty == null or v.bits >= -2147483648 and v.bits <= 2147483647
 
-# The float type a value of t computes in: t, or a distinct float type's base.
+# Returns the float type that a value of type `t` computes in: `t`, or a distinct float type's
+# base.
 fn float_base(t: *Ty) -> *Ty
     return distinct_over_float(t) ? (t as *DistinctTy).base : t
 
+# Returns true if `t` is a distinct type over a primitive float type.
 fn distinct_over_float(t: *Ty) -> bool
     return t.kind == KDistinct and is_prim_float((t as *DistinctTy).base)
 
+# Returns true if `t` is a distinct type over a primitive integer type.
 fn distinct_over_int(t: *Ty) -> bool
     return t.kind == KDistinct and is_prim_int((t as *DistinctTy).base)
 
-# Whether a value of type `from` converts implicitly to `to`. e is the value's expression when
-# known; converting a str to a cstr depends on it, as only a string literal, interpolated or not, or
-# a string constant converts.
+# Returns true if a value of type `from` converts implicitly to `to`. `e` is the value's expression
+# if it is known. Converting a str to a cstr depends on it, as only a string literal, interpolated
+# or not, or a string constant converts.
 fn assignable(from: *Ty, to: *Ty, e: *Expr) -> bool
     if from == to: return true
-    # A T? takes null, which is none, and what a T takes, which it then holds.
+    # A `T?` takes null, which is none, and what a T takes, which it then holds.
     if is_optional(to): return from == ty_null or assignable(from, optional_elem(to), e)
     if is_prim_int(to) or distinct_over_int(to)
-        # Integers convert freely among themselves, truncating as in C; enums and bools widen
-        # into them.
+        # Integers convert freely among themselves, truncating as in C. Enums and bools widen into
+        # them.
         return is_prim_int(from) or from == ty_bool or from.kind == KEnum or distinct_over_int(from)
     if is_prim_float(to) or distinct_over_float(to)
         # Floats convert freely among themselves and into a distinct float type, as integers do.
@@ -103,7 +114,7 @@ fn assignable(from: *Ty, to: *Ty, e: *Expr) -> bool
     # A cstr converts to a str wherever one is wanted, which measures its length.
     if to == ty_str: return from == ty_cstr
     if to.kind == KPtr
-        # *void takes any pointer; any other pointer type takes only null.
+        # `*void` takes any pointer. Any other pointer type takes only null.
         if (to as *PtrTy).elem == ty_void: return from == ty_null or from.kind == KPtr
         return from == ty_null
     if to == ty_cstr
@@ -113,7 +124,7 @@ fn assignable(from: *Ty, to: *Ty, e: *Expr) -> bool
         if e.kind == EStr: return true
         let c = const_sym_of(e)
         return c != null and c.is_string
-    # A seq[T] takes a seq of the same items, or the items of an array, slice, list or str.
+    # A `seq[T]` takes a seq of the same items, or the items of an array, slice, list or str.
     if to.kind == KSeq
         let elem = (to as *SeqTy).elem
         if from.kind == KSeq: return (from as *SeqTy).elem == elem
@@ -142,24 +153,25 @@ fn assignable(from: *Ty, to: *Ty, e: *Expr) -> bool
         return ta.length == fa.length and assignable(fa.elem, ta.elem, null)
     return false
 
-# As require_argument, and a slice may not point into a temporary array, which ends with its
-# statement.
+# Reports an error unless `e` converts implicitly to `to`, as `require_argument` does. A slice may
+# not point into a temporary array either, since the array ends with its statement.
 fn require_assignable(e: *Expr, to: *Ty)
     require_argument(e, to)
     if to.kind == KSlice and is_temporary_array(e)
         fail(e.pos, "a slice of an array a call gives, or of a literal of rows copied in, would point at it after its statement; keep the array in a let first")
 
-# A call argument may be a slice of a temporary array, as the array lasts until the call returns.
+# Reports an error unless the call argument `e` converts implicitly to `to`. It may be a slice of a
+# temporary array, as the array lasts until the call returns.
 fn require_argument(e: *Expr, to: *Ty)
     if not assignable(e.ty, to, e)
         fail(e.pos, cat(["expected ", ty_name(to), ", found ", ty_name(e.ty)]))
     require_fits(e, to, false)
 
-# An integer constant must fit the integer type it takes, as the C would otherwise keep only its
-# low bits: 3000000000 as an int is -1294967296, and 1980 next to a u8 is 188. A constant written
-# as a pattern of bits, with a hex or binary literal or ~, may use every bit of the type's width,
-# so 0xFFFFFFFF is an i32 and ~7 a u32. 64-bit types take every constant. partner says the type is
-# the other operand's, as in 1980 + b.
+# Reports an error unless the integer constant `e` fits the integer type `to_type` it takes, as the
+# C would otherwise keep only its low bits: 3000000000 as an int is -1294967296, and 1980 next to a
+# u8 is 188. A constant written as a pattern of bits, with a hex or binary literal or ~, may use
+# every bit of the type's width, so 0xFFFFFFFF is an i32 and ~7 a u32. 64-bit types take every
+# constant. `partner` says the type is the other operand's, as in `1980 + b`.
 fn require_fits(e: *Expr, to_type: *Ty, partner: bool)
     let to = is_optional(to_type) ? optional_elem(to_type) : to_type
     if e.ty != ty_untyped_int or not (is_prim_int(to) or distinct_over_int(to)) or not is_comptime(e): return
@@ -180,8 +192,8 @@ fn require_fits(e: *Expr, to_type: *Ty, partner: bool)
         fail(e.pos, cat([int_text(v.bits), " does not fit in ", ty_name(to), ", the other side's type, which it would take; convert that side first, as in x as int, or write a value ", range]))
     fail(e.pos, cat([int_text(v.bits), " does not fit in ", ty_name(to), ", which holds values ", range, "; use a wider type, or write ", int_text(v.bits), " as ", ty_name(to), " to keep its low bits"]))
 
-# Whether an integer constant is written as a pattern of bits: a hex or binary literal, ~, a bit
-# operation on one, or a constant declared so.
+# Returns true if the integer constant `e` is written as a pattern of bits: a hex or binary
+# literal, ~, a bit operation on one, or a constant declared so.
 fn is_bit_pattern(e: *Expr) -> bool
     match e.kind
         EInt: return (e as *IntLit).is_pattern
@@ -195,16 +207,16 @@ fn is_bit_pattern(e: *Expr) -> bool
             return c != null and c.decl != null and c.decl.value != null and is_bit_pattern(c.decl.value)
     return false
 
-# C's integer promotion: anything narrower than 32 bits becomes int. An integer constant stays
-# untyped.
+# Returns `t` after C's integer promotion: anything narrower than 32 bits becomes int. An integer
+# constant stays untyped.
 fn promote(t: *Ty) -> *Ty
     if t == ty_untyped_int: return t
     let r = repr(t)
     return r.bits() < 32 ? ty_i32 : r as *Ty
 
-# The type of a binary arithmetic result, following C's usual arithmetic conversions: both sides
-# are promoted, the wider wins, and at equal width an unsigned side wins. An integer constant takes
-# the other side's type.
+# Returns the type of a binary arithmetic result on `a` and `b`, following C's usual arithmetic
+# conversions: both sides are promoted, the wider wins, and at equal width an unsigned side wins.
+# An integer constant takes the other side's type.
 fn integer_union(a: *Ty, b: *Ty, pos: Pos) -> *Ty
     if not is_integer_like(a) or not is_integer_like(b)
         fail(pos, cat(["expected integers, found ", ty_name(a), " and ", ty_name(b)]))
@@ -218,8 +230,8 @@ fn integer_union(a: *Ty, b: *Ty, pos: Pos) -> *Ty
     if not ra.is_signed(): return pa
     return pb
 
-# The result type of an arithmetic, bitwise or shift operator on operands that are not structs,
-# and of a comparison between vectors.
+# Returns the result type of an arithmetic, bitwise or shift operator on operands that are not
+# structs, and of a comparison between vectors.
 fn binary_result(op: Tok, left: *Expr, right: *Expr, pos: Pos) -> *Ty
     let a = left.ty
     let b = right.ty
@@ -231,8 +243,8 @@ fn binary_result(op: Tok, left: *Expr, right: *Expr, pos: Pos) -> *Ty
             fail(pos, cat(["vector shapes differ: ", ty_name(a), " and ", ty_name(b)]))
         if other.kind != KVec and not (is_prim_int(other) or is_prim_float(other))
             fail(pos, cat(["cannot combine ", ty_name(v), " with ", ty_name(other)]))
-        # Lanes of f16 and bf16 are floats; &, | and ^ combine the bits of two such vectors, as
-        # for the masks that comparisons give.
+        # Lanes of f16 and bf16 are floats. &, | and ^ combine the bits of two such vectors, as for
+        # the masks that comparisons give.
         if is_half_vec(v) and (op == Percent or op == Shl or op == Shr)
             fail(pos, cat(["operator '", op_text(op), "' cannot combine ", ty_name(a), " and ", ty_name(b)]))
         if is_half_vec(v) and (op == Amp or op == Pipe or op == Caret) and other.kind != KVec
@@ -240,7 +252,7 @@ fn binary_result(op: Tok, left: *Expr, right: *Expr, pos: Pos) -> *Ty
         return v
 
     # A distinct float type keeps its type with itself and with a constant, as a distinct integer
-    # type does; with any other float or integer it computes as its base type.
+    # type does. With any other float or integer, it computes as its base type.
     if distinct_over_float(a) or distinct_over_float(b)
         if op == Amp or op == Pipe or op == Caret or op == Shl or op == Shr or op == Percent
             fail(pos, "bit operations need integers")
@@ -290,7 +302,7 @@ fn binary_result(op: Tok, left: *Expr, right: *Expr, pos: Pos) -> *Ty
     if b == ty_untyped_int: require_fits(right, a, true)
 
     # A set of bits combined with any integer stays a set, unless the other side is a different
-    # set; two different sets give a plain integer.
+    # set. Two different sets give a plain integer.
     let a_is_set = bit_index_of(a) != null
     let b_is_set = bit_index_of(b) != null
     if a_is_set and (b == a or not b_is_set): return a
@@ -307,6 +319,7 @@ fn binary_result(op: Tok, left: *Expr, right: *Expr, pos: Pos) -> *Ty
 
     return integer_union(a, b, pos)
 
+# Returns the source text of the operator `op`.
 fn op_text(op: Tok) -> str
     match op
         Plus: return "+"
