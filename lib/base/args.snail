@@ -32,18 +32,18 @@ fn parse_args[T]() -> T
     var args: [..]str
     for i in 1..arg_count()
         args.push(arg(i))
-    var p = ArgParser(program: file_name_without_extension(arg(0)))
-    var o: T
-    if not p.parse(args, &o)
-        if p.help_asked
-            var usage = p.usage[T]()
+    var parser = ArgParser(program: file_name_without_extension(arg(0)))
+    var options: T
+    if not parser.parse(args, &options)
+        if parser.help_asked
+            var usage = parser.usage[T]()
             write(str(usage))
             exit(0)
-        write_stderr("{p.program}: {str(p.error)}\n")
-        write_stderr("run {p.program} --help to see its flags\n")
+        write_stderr("{parser.program}: {str(parser.error)}\n")
+        write_stderr("run {parser.program} --help to see its flags\n")
         exit(2)
     args.free()
-    return o
+    return options
 
 # Parses arguments into a struct's fields. After a parse returns false, `error` says what was
 # wrong, or `help_asked` is set for `-h` and `--help`.
@@ -59,102 +59,103 @@ struct ArgParser
         var only_rest = false
         var i: i64 = 0
         while i < args.len
-            let a = args[i]
+            let arg = args[i]
             i += 1
-            if only_rest or a.len < 2 or a[0] != '-'
-                rest(into, a) or return false
+            if only_rest or arg.len < 2 or arg[0] != '-'
+                rest(into, arg) or return false
                 continue
-            if a == "--"
+            if arg == "--"
                 only_rest = true
                 continue
-            if a == "-h" or a == "--help"
+            if arg == "-h" or arg == "--help"
                 help_asked = true
                 return false
             # --name, --name=value, -n, -nvalue.
-            var name = a[1..2]
+            var name = arg[1..2]
             var value = ""
             var has_value = false
-            let long = a[1] == '-'
+            let long = arg[1] == '-'
             if long
-                name = a[2..a.len]
+                name = arg[2..arg.len]
                 let eq = index_of(name, '=')
                 if eq >= 0
                     value = name[eq + 1..name.len]
                     has_value = true
                     name = name[0..eq]
-            elif a.len > 2
-                value = a[2..a.len]
+            elif arg.len > 2
+                value = arg[2..arg.len]
                 has_value = true
             let shown = long ? "--{name}" : "-{name}"
             var found = false
-            for f in fields(T)
-                if not found and not f.has("rest") and not f.has("skip")
-                    if long and flag_named(name, f.tag("flag").len > 0 ? f.tag("flag") : f.name) or not long and name == f.tag("short")
+            for field in fields(T)
+                if not found and not field.has("rest") and not field.has("skip")
+                    if (long and flag_named(name, field.tag("flag").len > 0 ? field.tag("flag") : field.name)
+                        or not long and name == field.tag("short"))
                         found = true
-                        given |= 1 << (f.index as u64 & 63)
-                        if takes_no_value(into.(f)) and not has_value
-                            set(&into.(f), "true", shown) or return false
+                        given |= 1 << (field.index as u64 & 63)
+                        if takes_no_value(into.(field)) and not has_value
+                            set(&into.(field), "true", shown) or return false
                         else
                             if not has_value
                                 if i >= args.len: return failed("{shown} needs a value")
                                 value = args[i]
                                 i += 1
-                            set(&into.(f), value, shown) or return false
+                            set(&into.(field), value, shown) or return false
             if not found: return failed("there is no flag {shown}")
-        for f in fields(T)
-            if f.has("required") and given & (1 << (f.index as u64 & 63)) == 0
-                return failed("--{flag_text(f.tag("flag").len > 0 ? f.tag("flag") : f.name)} is required")
+        for field in fields(T)
+            if field.has("required") and given & (1 << (field.index as u64 & 63)) == 0
+                return failed("--{flag_text(field.tag("flag").len > 0 ? field.tag("flag") : field.name)} is required")
         return true
 
-    # Stores `a`, an argument that is not a flag, in the field tagged `@rest`. Fails if there is no
-    # such field.
-    fn rest[T](into: *T, a: str) -> bool
-        for f in fields(T)
-            if f.has("rest"): return set(&into.(f), a, "an argument")
-        return failed("{a} is not a flag, and this program takes no other arguments")
+    # Stores `arg`, an argument that is not a flag, in the field tagged `@rest`. Fails if there is
+    # no such field.
+    fn rest[T](into: *T, arg: str) -> bool
+        for field in fields(T)
+            if field.has("rest"): return set(&into.(field), arg, "an argument")
+        return failed("{arg} is not a flag, and this program takes no other arguments")
 
-    # Parses `text` as the value of `flag` and stores it in `*p`. Returns false and sets `error` if
-    # the text does not fit the field's type.
-    fn set[F](p: *F, text: str, flag: str) -> bool
+    # Parses `text` as the value of `flag` and stores it in `*out`. Returns false and sets `error`
+    # if the text does not fit the field's type.
+    fn set[F](out: *F, text: str, flag: str) -> bool
         if F is str
-            *p = text
+            *out = text
             return true
         elif F is bool
-            if text == "true" or text == "yes" or text == "1": *p = true
-            elif text == "false" or text == "no" or text == "0": *p = false
+            if text == "true" or text == "yes" or text == "1": *out = true
+            elif text == "false" or text == "no" or text == "0": *out = false
             else: return failed("{flag} is true or false, not {text}")
             return true
         elif F is integer
-            *p = whole_arg[F](text) or return failed("{flag} needs a whole number that fits, not {text}")
+            *out = whole_arg[F](text) or return failed("{flag} needs a whole number that fits, not {text}")
             return true
         elif F is float
             if not is_number_text(text): return failed("{flag} needs a number, not {text}")
-            *p = parse_float(text)
+            *out = parse_float(text)
             return true
         elif F is enum
-            for m in F
-                if equals_ignore_case("{m}", text)
-                    *p = m
+            for member in F
+                if equals_ignore_case("{member}", text)
+                    *out = member
                     return true
-            return failed("{flag} is one of {members_text(*p)}, not {text}")
+            return failed("{flag} is one of {members_text(*out)}, not {text}")
         elif F is optional
-            return set_some(p, text, flag)
+            return set_some(out, text, flag)
         elif F is list
-            return push_value(p, text, flag)
+            return push_value(out, text, flag)
         else
             static_assert(false, "a flag holds a bool, an integer, a float, a str, an enum, a T? or a list of them")
             return false
 
-    fn set_some[U](p: *(U?), text: str, flag: str) -> bool
-        var u: U
-        set(&u, text, flag) or return false
-        *p = u
+    fn set_some[U](out: *(U?), text: str, flag: str) -> bool
+        var item: U
+        set(&item, text, flag) or return false
+        *out = item
         return true
 
-    fn push_value[U](p: *[..]U, text: str, flag: str) -> bool
-        var u: U
-        set(&u, text, flag) or return false
-        p.push(u)
+    fn push_value[U](out: *[..]U, text: str, flag: str) -> bool
+        var item: U
+        set(&item, text, flag) or return false
+        out.push(item)
         return true
 
     # Records `what` as the error and returns false.
@@ -169,26 +170,26 @@ struct ArgParser
         var lefts: [..][..]u8
         var helps: [..][..]u8
         var rest_name = ""
-        for f in fields(T)
-            if f.has("rest")
-                rest_name = f.name
-            elif not f.has("skip")
+        for field in fields(T)
+            if field.has("rest")
+                rest_name = field.name
+            elif not field.has("skip")
                 var left: [..]u8
                 left += "  "
-                if f.tag("short").len > 0: left += "-{f.tag("short")}, "
-                left += "--{flag_text(f.tag("flag").len > 0 ? f.tag("flag") : f.name)}"
-                if not takes_no_value(defaults.(f)): left += " <{value_text(defaults.(f))}>"
+                if field.tag("short").len > 0: left += "-{field.tag("short")}, "
+                left += "--{flag_text(field.tag("flag").len > 0 ? field.tag("flag") : field.name)}"
+                if not takes_no_value(defaults.(field)): left += " <{value_text(defaults.(field))}>"
                 var help: [..]u8
-                help += f.tag("help")
-                if f.has("required"): help += help.len > 0 ? " (required)" : "(required)"
-                else: default_text(&help, defaults.(f))
+                help += field.tag("help")
+                if field.has("required"): help += help.len > 0 ? " (required)" : "(required)"
+                else: default_text(&help, defaults.(field))
                 lefts.push(left)
                 helps.push(help)
         lefts.push("  -h, --help")
         helps.push("show this help")
         var width: i64 = 0
-        for l in lefts
-            width = max(width, l.len)
+        for entry in lefts
+            width = max(width, entry.len)
         var out: [..]u8
         out += "Usage: {program} [flags]"
         if rest_name.len > 0: out += " [{rest_name}...]"
@@ -220,21 +221,21 @@ fn value_text[F](x: F) -> str
     return "text"
 
 private fn optional_value_text[U](x: U?) -> str
-    var u: U
-    return value_text(u)
+    var item: U
+    return value_text(item)
 
 private fn list_value_text[U](x: [..]U) -> str
-    var u: U
-    return value_text(u)
+    var item: U
+    return value_text(item)
 
 # Returns an enum's members as a|b|c, in lowercase, for the usage and errors. The text lasts for
 # the rest of the run.
 fn members_text[F](x: F) -> str
     var out: [..]u8
-    for m in F
+    for member in F
         if out.len > 0: out.push('|')
-        for c in "{m}"
-            out.push(lower_ascii(c))
+        for byte in "{member}"
+            out.push(lower_ascii(byte))
     return str(out)
 
 # Appends " (default x)" to `help` if `x` is not its type's zero value.
@@ -255,8 +256,8 @@ fn default_text[F](help: *[..]u8, x: F)
     if help.len > 0: help.push(' ')
     *help += "(default "
     if F is enum
-        for c in text
-            help.push(lower_ascii(c))
+        for byte in text
+            help.push(lower_ascii(byte))
     else
         *help += text
     help.push(')')
@@ -266,9 +267,9 @@ fn default_text[F](help: *[..]u8, x: F)
 fn flag_named(name: str, field: str) -> bool
     if name.len != field.len: return false
     for i in 0..name.len
-        let a = name[i] == '_' ? '-' : name[i]
-        let b = field[i] == '_' ? '-' : field[i]
-        if a != b: return false
+        let name_char = name[i] == '_' ? '-' : name[i]
+        let field_char = field[i] == '_' ? '-' : field[i]
+        if name_char != field_char: return false
     return true
 
 # Returns a field's name as its flag is written, with `-` for `_`. The text lasts for the rest of
@@ -276,8 +277,8 @@ fn flag_named(name: str, field: str) -> bool
 fn flag_text(field: str) -> str
     if index_of(field, '_') < 0: return field
     var out: [..]u8
-    for c in field
-        out.push(c == '_' ? '-' : c)
+    for byte in field
+        out.push(byte == '_' ? '-' : byte)
     return str(out)
 
 # Parses `text` as a whole number of type `T`: an optional sign, then digits, within `T`'s range.
@@ -289,26 +290,26 @@ fn whole_arg[T](text: str) -> T?
         negative = text[at] == '-'
         at += 1
     if at >= text.len: return null
-    var n: u64 = 0
+    var magnitude: u64 = 0
     while at < text.len
-        let c = text[at]
-        if not is_digit(c): return null
-        let d = (c - '0') as u64
-        if n > (0xFFFFFFFFFFFFFFFF - d) / 10: return null
-        n = n * 10 + d
+        let byte = text[at]
+        if not is_digit(byte): return null
+        let digit = (byte - '0') as u64
+        if magnitude > (0xFFFFFFFFFFFFFFFF - digit) / 10: return null
+        magnitude = magnitude * 10 + digit
         at += 1
     let minus_one: i64 = -1
     let signed = minus_one as T < 0 as T
     if negative
-        if not signed or n > 0x8000000000000000: return null
-        let v = n == 0x8000000000000000 ? -9223372036854775807 - 1 : -(n as i64)
-        let x = v as T
-        if x as i64 != v: return null
-        return x
-    if signed and n > 0x7FFFFFFFFFFFFFFF: return null
-    let x = n as T
-    if x as u64 != n: return null
-    return x
+        if not signed or magnitude > 0x8000000000000000: return null
+        let signed_value = magnitude == 0x8000000000000000 ? -9223372036854775807 - 1 : -(magnitude as i64)
+        let result = signed_value as T
+        if result as i64 != signed_value: return null
+        return result
+    if signed and magnitude > 0x7FFFFFFFFFFFFFFF: return null
+    let result = magnitude as T
+    if result as u64 != magnitude: return null
+    return result
 
 # Returns true if `text` is a decimal number: an optional sign, digits with an optional point, and
 # an optional exponent.
