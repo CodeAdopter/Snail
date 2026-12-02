@@ -1,4 +1,4 @@
-# Expression emission: operators, members, indexing and conversions.
+# Writes expressions: operators, members, indexing and conversions.
 
 use base/mem
 use base/text
@@ -23,18 +23,18 @@ use emit/defaults
 use emit/optionals
 use emit/membership
 
-# A condition, without the outer parentheses the caller writes itself.
+# Returns the C of the condition `e`, without the outer parentheses that the caller writes itself.
 fn em_cond(e: *Expr) -> str
     return strip_parens(em_expr(e, ty_bool))
 
-# s without its outer parentheses when they enclose all of it. A statement expression, ({ ... }),
-# keeps them, as they are part of its syntax.
+# Returns `s` without its outer parentheses if they enclose all of it. A statement expression,
+# ({ ... }), keeps them, as they are part of its syntax.
 fn strip_parens(s: str) -> str
     if s.len > 1 and s[0] == '(' and not starts_with(s, "({{") and balanced(s)
         return s[1..s.len - 1]
     return s
 
-# Whether the outer parentheses of s enclose all of it.
+# Returns true if the outer parentheses of `s` enclose all of it.
 fn balanced(s: str) -> bool
     var depth = 0
     for i in 0..s.len
@@ -43,12 +43,13 @@ fn balanced(s: str) -> bool
         if depth == 0 and i < s.len - 1: return false
     return true
 
+# Returns true if `e` names an array constant.
 fn is_array_const(e: *Expr) -> bool
     let c = const_sym_of(e)
     return c != null and c.is_array
 
-# Whether e names an extern C constant. Such expressions are not folded, so the C keeps the
-# constant's name and reads like the header.
+# Returns true if `e` names an extern C constant. Such expressions are not folded, so the C keeps
+# the constant's name and reads like the header.
 fn names_extern_const(e: *Expr) -> bool
     match e.kind
         EName
@@ -64,7 +65,7 @@ fn names_extern_const(e: *Expr) -> bool
             return names_extern_const(t.cond) or names_extern_const(t.then) or names_extern_const(t.otherwise)
         else: return false
 
-# Records a C constant's declared value for a _Static_assert. em.extern_checks stays sorted by
+# Records a C constant's declared value for a `_Static_assert`. `em.extern_checks` stays sorted by
 # name, then value, without duplicates.
 fn add_extern_check(name: str, value: str)
     var at = em.extern_checks.len
@@ -84,6 +85,8 @@ fn add_extern_check(name: str, value: str)
         k -= 1
     em.extern_checks[at] = ExternCheck(name, value)
 
+# Returns the C of the expression `e`, converted to `want` if it is not null and C needs the
+# conversion written.
 fn em_expr(e: *Expr, want: *Ty) -> str
     # A T, or null, becomes a T? wherever one is wanted (emit/optionals.snail).
     if want != null and e.ty != want and is_optional(want): return em_wrapped(e, want)
@@ -245,7 +248,7 @@ fn em_expr(e: *Expr, want: *Ty) -> str
                 let to_vec = cast.ty as *VecTy
                 let from_vec = cast.value.ty as *VecTy
                 need_type(cast.value.ty)
-                # With the same lane count each lane is converted; a vector of the same size with
+                # With the same lane count, each lane is converted. A vector of the same size with
                 # a different lane count is reinterpreted bit for bit.
                 if from_vec.lanes == to_vec.lanes
                     return cat5("__builtin_convertvector(", em_expr(cast.value, null), ", ", ty_name(cast.ty), ")")
@@ -282,7 +285,7 @@ fn em_expr(e: *Expr, want: *Ty) -> str
             let at = al.ty as *ArrayTy
             if not is_plain_array_lit(al): return rows_value(al, at)
             # An array of arrays is written with its full C type, Vec3 [4][3], since C puts the
-            # outer length first; a flat array takes its length from the initializer.
+            # outer length first. A flat array takes its length from the initializer.
             if at.elem.kind == KArray
                 return cat4("((", c_type(al.ty), ")", cat2(array_init(al, at), ")"))
             return cat4("((", c_type(at.elem), "[])", cat2(array_init(al, at), ")"))
@@ -301,10 +304,11 @@ fn em_expr(e: *Expr, want: *Ty) -> str
     fail(e.pos, "cannot emit this expression")
     return ""
 
+# Returns true if `c` can be part of a name.
 fn is_word_byte(c: u8) -> bool
     return is_ascii_letter(c) or is_digit(c) or c == '_' or c >= 0x80
 
-# s in parentheses, unless it is a name or member chain (a.b, a->b) or already fully
+# Returns `s` in parentheses, unless it is a name or member chain (a.b, a->b) or already fully
 # parenthesized.
 fn paren(s: str) -> str
     if s.len > 0 and is_word_byte(s[0])
@@ -318,6 +322,8 @@ fn paren(s: str) -> str
     if s.len > 0 and s[0] == '(' and balanced(s): return s
     return cat3("(", s, ")")
 
+# Returns the C of the member access `m`: a field, a tuple's item, a packed field, or a built-in
+# property such as .len or .bits.
 fn em_member(m: *MemberExpr) -> str
     match m.member_kind
         MField: return cat3(em_expr(m.target, null), m.through_pointer ? "->" : ".", (m.info as *FieldInfo).cname)
@@ -331,7 +337,7 @@ fn em_member(m: *MemberExpr) -> str
                 if widened.len > 0: return widened
             let x = em_expr(m.target, null)
             let name = m.name
-            # A float's .bits is its IEEE 754 representation; an untyped float is read as an f64.
+            # A float's .bits is its IEEE 754 representation. An untyped float is read as an f64.
             if is_prim_float(t)
                 if is_half(t): return cat3("(", paren(x), ").bits")
                 if t == ty_f32: return cat3("__builtin_bit_cast(u32, ", strip_parens(x), ")")
@@ -380,10 +386,11 @@ fn em_member(m: *MemberExpr) -> str
     fail(m.pos, "cannot emit this member")
     return ""
 
-# (v as i32xN).sum for an i16xN vector v, N from 8 to 64, as sn_sum_i16_N (runtime/snail_simd.h):
-# pmaddwd against a vector of ones adds adjacent lane pairs into i32 lanes, doing the sign
-# extension and half the additions in one instruction. The sum of two i16 values always fits an
-# i32, so the result equals the widened sum. Returns "" when the pattern does not apply.
+# Returns (v as i32xN).sum for an i16xN vector v, N from 8 to 64, as sn_sum_i16_N
+# (runtime/snail_simd.h). pmaddwd against a vector of ones adds adjacent lane pairs into i32 lanes,
+# doing the sign extension and half the additions in one instruction. The sum of two i16 values
+# always fits an i32, so the result equals the widened sum. Returns "" if the pattern does not
+# apply.
 fn widened_sum(m: *MemberExpr) -> str
     if m.target.kind != ECast or m.target.ty.kind != KVec: return ""
     let cast = m.target as *CastExpr
@@ -399,8 +406,8 @@ fn widened_sum(m: *MemberExpr) -> str
     return cat(["((", c_type(to.elem as *Ty), ")sn_sum_i16_", lanes, "(__builtin_bit_cast(sn_vi16x",
         lanes, ", ", em_expr(cast.value, null), ")))"])
 
-# Reads a packed field by shift and mask. A signed field is shifted to the top of 64 bits and
-# arithmetically shifted back down, which sign-extends it.
+# Returns the C that reads a packed field by shift and mask. A signed field is shifted to the top
+# of 64 bits and arithmetically shifted back down, which sign-extends it.
 fn packed_get(holder: str, f: *PackedFieldInfo) -> str
     let h = paren(holder)
     let mask: u64 = f.width == 64 ? 0xFFFFFFFFFFFFFFFF : (1 << f.width) - 1
@@ -414,6 +421,7 @@ fn packed_get(holder: str, f: *PackedFieldInfo) -> str
     if f.offset == 0: return cat7("((", type, ")(", h, " & ", hex_text(mask), "))")
     return cat9("((", type, ")((", h, " >> ", int_text(f.offset), ") & ", hex_text(mask), "))")
 
+# Returns the C of the index or slice `ix`, with its bounds check.
 fn em_index(ix: *IndexExpr) -> str
     let target = ix.target
     var t = target.ty
@@ -472,8 +480,8 @@ fn em_index(ix: *IndexExpr) -> str
     if is_half_vec(t): return half_vector_lane(t as *VecTy, x, index)
     return cat4(x, "[", index, "]")
 
-# The C test that the held subject t matches a match label: equal to it, or within a range label,
-# lo..hi without hi or lo..=hi with it.
+# Returns the C test that the held subject `t` matches a match label: equal to it, or within a
+# range label, lo..hi without hi or lo..=hi with it.
 fn label_test(t: str, l: *Expr, st: *Ty) -> str
     if st == ty_str: return cat5("sn_str_eq(", t, ", ", em_expr(l, ty_str), ")")
     if l.kind != ERange: return cat3(t, " == ", em_expr(l, st))
@@ -482,7 +490,7 @@ fn label_test(t: str, l: *Expr, st: *Ty) -> str
     let hi = em_expr(r.hi, st)
     return cat9("(", t, " >= ", lo, " && ", t, r.inclusive ? " <= " : " < ", hi, ")")
 
-# Whether a match label holds for a subject whose value v is known at compile time.
+# Returns true if a match label holds for a subject whose value `v` is known at compile time.
 fn label_holds(l: *Expr, v: i64, st: *Ty) -> bool
     if l.kind != ERange: return eval(l, em.env, 0).bits == v
     let r = l as *RangeExpr
@@ -491,6 +499,7 @@ fn label_holds(l: *Expr, v: i64, st: *Ty) -> bool
     let below_hi = r.inclusive ? not label_before(hi, v, signed) : label_before(v, hi, signed)
     return not label_before(v, eval(r.lo, em.env, 0).bits, signed) and below_hi
 
+# Returns the C of the binary operation `b`.
 fn em_binary(b: *BinaryExpr) -> str
     if b.joined != null: return em_expr(b.joined as *Expr, null)
     if b.fieldwise: return fieldwise_text(b)
@@ -506,8 +515,8 @@ fn em_binary(b: *BinaryExpr) -> str
         return em_optional_null_test(b)
     if op == And or op == Or
         return cat5("(", em_expr(b.left, ty_bool), op == And ? " && " : " || ", em_expr(b.right, ty_bool), ")")
-    # a ?? b evaluates a once, and b only when a is null. A pointer uses GNU ?:, which evaluates
-    # its first operand once; a function value is held, since its null test reads the fn field.
+    # a ?? b evaluates a once, and b only if a is null. A pointer uses GNU ?:, which evaluates its
+    # first operand once. A function value is held, since its null test reads the fn field.
     if op == QuestionQuestion
         let l = em_expr(b.left, b.ty)
         let r = em_expr(b.right, b.ty)
@@ -549,18 +558,22 @@ fn em_binary(b: *BinaryExpr) -> str
             return cat5("({{ ", join_list(" ", held), " ", em_binary_text(b, texts[0], texts[1], lt), "; })")
     return em_binary_text(b, l, r, lt)
 
+# Returns true if a value of type `t` is a single C scalar: a number, an enum, a distinct type or a
+# pointer.
 fn is_scalar_operand(t: *Ty) -> bool
     return t.kind == KPrim or t.kind == KEnum or t.kind == KDistinct or t.kind == KPtr
 
-# The type a constant operand is written in: an untyped integer takes the other operand's type
-# (except in a shift), and an untyped float takes the float type the operation uses, so f32
-# arithmetic stays f32 in C.
+# Returns the type that a constant operand is written in. An untyped integer takes the other
+# operand's type (except in a shift), and an untyped float takes the float type the operation uses,
+# so f32 arithmetic stays f32 in C.
 fn constant_want(b: *BinaryExpr, self: *Ty, other: *Ty) -> *Ty
     if self == ty_untyped_int and not (b.op == Shl or b.op == Shr): return concrete(other)
     if self != ty_untyped_float: return null
     if other == ty_f32 or other == ty_f64 or is_half(other): return other
     return b.ty == ty_f32 or b.ty == ty_f64 ? b.ty : null
 
+# Returns the C of the operation `b` on the operands' C `left` and `r`, where `lt` is the left
+# operand's type.
 fn em_binary_text(b: *BinaryExpr, left: str, r: str, lt: *Ty) -> str
     var l = left
     let op = b.op
@@ -574,12 +587,13 @@ fn em_binary_text(b: *BinaryExpr, left: str, r: str, lt: *Ty) -> str
     # type.
     if b.ty.kind == KVec and (op == EqEq or op == NotEq or op == Lt or op == Le or op == Gt or op == Ge)
         return cat9("((", ty_name(b.ty), ")(", l, " ", op_c(op), " ", r, "))")
-    # An untyped constant shifted by a run-time amount is shifted in 64 bits: it is cast to the
+    # An untyped constant shifted by a run-time amount is shifted in 64 bits, so it is cast to the
     # result type, u64, first.
     if (op == Shl or op == Shr) and lt == ty_untyped_int and b.ty != ty_untyped_int
         l = cat4("((", c_type(b.ty), ")", cat2(l, ")"))
     return cat7("(", l, " ", op_c(op), " ", r, ")")
 
+# Returns the C operator of the token `op`, for an operator and its assigning form alike.
 fn op_c(op: Tok) -> str
     match op
         Plus, PlusEq: return "+"
@@ -602,8 +616,9 @@ fn op_c(op: Tok) -> str
             panic(cat2("op_c: ", TokNames[op as int]))
             return ""
 
-# == or != of two values of a struct without its own, field by field. Each side is held once, in
-# order, then every field is compared: a str by its bytes, a nested struct field by field.
+# Returns the C of == or != on two values of a struct without its own, field by field. Each side is
+# held once, in order, then every field is compared: a str by its bytes, a nested struct field by
+# field.
 fn fieldwise_text(b: *BinaryExpr) -> str
     let t = b.left.ty
     need_type(t)
@@ -613,6 +628,7 @@ fn fieldwise_text(b: *BinaryExpr) -> str
     return cat([ "({{ ", c_type(t), " ", x, " = ", em_expr(b.left, null), "; ", c_type(t), " ", y, " = ",
         em_expr(b.right, null), "; ", b.op == NotEq ? "!(" : "(", test, "); })"])
 
+# Returns the C test that `x` and `y`, of type `t`, are equal field by field.
 fn fields_equal(x: str, y: str, t: *Ty) -> str
     if t.kind == KStruct
         let st = t as *StructTy
@@ -626,15 +642,17 @@ fn fields_equal(x: str, y: str, t: *Ty) -> str
     if t == ty_str: return cat5("sn_str_eq(", x, ", ", y, ")")
     return cat5("(", x, " == ", y, ")")
 
-# A chain of comparisons. Each operand that is not a constant is held as it is reached, left to
-# right, and each comparison runs only while the ones before it hold, so a later operand is not
-# evaluated once one fails: ({ T b_ = b; (a < b_) && (b_ < c); }).
+# Returns the C of a chain of comparisons. Each operand that is not a constant is held as it is
+# reached, left to right. Each comparison runs only while the ones before it hold, so a later
+# operand is not evaluated once one fails: ({ T b_ = b; (a < b_) && (b_ < c); }).
 fn em_chain(c: *ChainExpr) -> str
     let first = c.operands[0]
     if is_comptime(first) or c.operands.len == 2: return chain_rest(c, 0, first)
     let (head, held) = held_operand(first)
     return cat5("({{ ", head, " ", chain_rest(c, 0, held), "; })")
 
+# Returns the C of the comparisons of chain `c` from comparison `i` on, where `left` stands for its
+# left operand.
 fn chain_rest(c: *ChainExpr, i: int, left: *Expr) -> str
     let right = c.operands[i + 1]
     if i + 2 == c.operands.len: return compared(c.pairs[i], left, right)
@@ -643,7 +661,8 @@ fn chain_rest(c: *ChainExpr, i: int, left: *Expr) -> str
     let (head, held) = held_operand(right)
     return cat6("({{ ", head, " ", compared(c.pairs[i], left, held), " && ", cat2(chain_rest(c, i + 1, held), "; })"))
 
-# The declaration holding e's value in a temporary, and a name for the temporary.
+# Returns the declaration holding the value of `e` in a temporary, and an expression naming the
+# temporary.
 fn held_operand(e: *Expr) -> (str, *Expr)
     let t = temp()
     need_type(e.ty)
@@ -653,7 +672,7 @@ fn held_operand(e: *Expr) -> (str, *Expr)
     name.ty = e.ty
     return cat5(c_type(e.ty), " ", t, " = ", cat2(em_expr(e, null), ";")), name as *Expr
 
-# One comparison of a chain, of left and right in place of its operands.
+# Returns the C of one comparison of a chain, with `left` and `right` in place of its operands.
 fn compared(pair: *BinaryExpr, left: *Expr, right: *Expr) -> str
     let b = new_expr(EBinary, sizeof(BinaryExpr), pair.pos) as *BinaryExpr
     b.op = pair.op
