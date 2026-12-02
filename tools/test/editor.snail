@@ -74,6 +74,8 @@ fn analysis()
         "```snail\\nstruct Board\\n```\\n\\nWhere the pieces stand and whose move it is.\\n\\n104 bytes, aligned to 8",
         "\t20\t13\t5\t", "```snail\\nfn count(board: Board) -> int\\n```",
         "```snail\\nside: u8\\n```\\n\\noffset 96 in Board, 1 byte",
+        # A field's comment at the end of its line is its documentation.
+        "```snail\\npieces: [12]u64\\n```\\n\\none bitboard for each kind of piece\\n\\noffset 0 in Board, 96 bytes",
         "\t23\tBoard\t5\t8\t7\t0", "\t8\tside\t7\t5\t7\t5",
         "\t5\t13\t 104 bytes, aligned to 8",
         # `n` and `Loose` inside `print("{n} {sizeof(Loose)}")` are references at their own columns.
@@ -173,7 +175,8 @@ fn language_server()
         "\"id\":2,\"result\":{{\"contents\":{{\"kind\":\"markdown\",\"value\":\"```snail\\nfn count(board: Board) -> int\\n```\"}}",
         "\"id\":3,\"error\":{{\"code\":-32601",
         "\"completionProvider\":{{\"triggerCharacters\":[\".\"]}",
-        "\"id\":5,\"result\":{{\"isIncomplete\":false,\"items\":[{{\"label\":\"pieces\",\"kind\":5,\"detail\":\"[12]u64\"},{{\"label\":\"side\",\"kind\":5,\"detail\":\"u8\"}]}",
+        cat2("\"id\":5,\"result\":{{\"isIncomplete\":false,\"items\":[{{\"label\":\"pieces\",\"kind\":5,\"detail\":\"[12]u64\",",
+            "\"documentation\":{{\"kind\":\"markdown\",\"value\":\"one bitboard for each kind of piece\"}}}},{{\"label\":\"side\",\"kind\":5,\"detail\":\"u8\"}]}"),
         "{{\"label\":\"b\",\"kind\":6,\"detail\":\"Board\"}",
         "{{\"label\":\"count\",\"kind\":3,\"detail\":\"fn count(board: Board) -> int\"}",
         "{{\"label\":\"Board\",\"kind\":22,\"detail\":\"Board(pieces: [12]u64, side: u8)\",\"documentation\":{{\"kind\":\"markdown\",\"value\":\"Where the pieces stand and whose move it is.\"}}",
@@ -311,13 +314,19 @@ fn asked_at(uri: str, id: int, method: str, line: int, character: int) -> str
 # - `for i in 0..clock.` and `while clock.:` with nothing after the colon;
 # - `print(clock.` and `if abs(clock.`, with brackets left open;
 # - `while clock.ticking(`, for the parameter hints of a call in a header.
-# Each completion offers `Clock`'s fields, `dt` first.
+# Each completion offers `Clock`'s fields, `dt` first. Then hover and go to definition, on text that
+# does not check, find what completion would offer for the name:
+# - on `dt` in `while clock.dt > 1.0`, its type and comment, and its declaration, with the caret
+#   just after the name;
+# - on `dt` in `print(clock.dt)` above a line that does not parse, where the index of the text
+#   before it, which checked, still holds `dt`; once a line is inserted above, nothing.
 fn unfinished_lines()
     let dir = new_temp_dir()
     defer remove_tree(dir)
     let path = combine(dir, "main.snail")
-    let head = cat(["struct Clock\n    dt: f32\n    running: bool\n\n    fn ticking(limit: f32) -> bool\n",
-        "        return running and dt < limit\n\nfn main()\n    var clock = Clock(0.5, true)\n"])
+    let head = cat(["struct Clock\n    dt: f32     # seconds since the last frame\n    running: bool\n\n",
+        "    fn ticking(limit: f32) -> bool\n        return running and dt < limit\n\nfn main()\n",
+        "    var clock = Clock(0.5, true)\n"])
     write_text(path, cat2(head, "    print(clock.dt)\n"))
     let uri = json_quoted(file_uri(path))
     let lines = [("    while clock.", ""), ("    if clock.", "\n    print(1)\n"),
@@ -340,6 +349,20 @@ fn unfinished_lines()
     session.add(changed_to(uri, hint_id, head, "    while clock.ticking("))
     session.add(asked_at(uri, hint_id, "textDocument/signatureHelp", 9, 24))
     wanted.push(cat3("\"id\":", int_text(hint_id), ",\"result\":{{\"signatures\":[{{\"label\":\"fn Clock.ticking(limit: f32) -> bool\""))
+
+    session.add(changed_to(uri, 30, head, "    while clock.dt > 1.0"))
+    session.add(asked_at(uri, 30, "textDocument/hover", 9, 17))
+    session.add(asked_at(uri, 31, "textDocument/definition", 9, 18))
+    wanted.push(cat2("\"id\":30,\"result\":{{\"contents\":{{\"kind\":\"markdown\",\"value\":",
+        "\"```snail\\ndt: f32\\n```\\n\\nseconds since the last frame\"}}}}"))
+    wanted.push(cat3("\"id\":31,\"result\":{{\"uri\":", uri, ",\"range\":{{\"start\":{{\"line\":1,\"character\":4}}"))
+    session.add(changed_to(uri, 32, head, "    print(clock.dt)\n"))
+    session.add(changed_to(uri, 33, head, "    print(clock.dt)\n    let = 1\n"))
+    session.add(asked_at(uri, 32, "textDocument/hover", 9, 17))
+    wanted.push("\"id\":32,\"result\":{{\"contents\":{{\"kind\":\"markdown\",\"value\":\"```snail\\ndt: f32\\n```\\n\\nseconds since the last frame\\n\\noffset 0 in Clock, 4 bytes\"}}")
+    session.add(changed_to(uri, 34, head, "    print(1)\n    print(clock.dt)\n    let = 1\n"))
+    session.add(asked_at(uri, 33, "textDocument/hover", 10, 17))
+    wanted.push("\"id\":33,\"result\":null")
     session.add(framed("{{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"shutdown\",\"params\":null}}"))
     session.add(framed("{{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}}"))
     let result = run_with_input(h.snailc, ["lsp"], session.done(), true)

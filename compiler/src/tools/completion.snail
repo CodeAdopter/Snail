@@ -10,12 +10,14 @@
 #
 # analyze then prints one line per item:
 #
-#   C label kind detail doc
+#   C label kind detail doc def_path def_line def_col
 #
 # kind is the LSP CompletionItemKind. detail is the item's type or signature (for a struct type,
 # its fields as a constructor takes them: Vec2(x: f32, y: f32)). doc is the declaration's comment,
-# or empty. The language server also reads the signature of a call's function from these lines,
-# for parameter hints.
+# or empty. def_path, def_line and def_col are where the item is declared, or empty and 0 for one
+# declared nowhere. The language server also reads the signature of a call's function from these
+# lines, for parameter hints, and the item named at the cursor, for hover and go to definition
+# where its index has nothing.
 
 use base/mem
 use base/text
@@ -43,25 +45,50 @@ struct CompletionItem
     kind: int
     detail: str
     doc: str
+    def: Pos            # where it is declared, or a zero position
 
 var completion_wanted: bool         # the analysis is for completion (a C record came first)
 var completion_items: [..]CompletionItem
 var completion_labels: Set[str]     # the labels recorded, so a name is offered once
 
-# Records an item to offer, unless an item with the same label was recorded already.
+# Records an item to offer, declared nowhere, unless an item with the same label was recorded
+# already.
 fn offer(label: str, kind: int, detail: str, doc: str = "")
+    var none: Pos
+    offer_at(label, kind, detail, doc, none)
+
+# Records an item to offer, declared at `def`, unless an item with the same label was recorded
+# already.
+fn offer_at(label: str, kind: int, detail: str, doc: str, def: Pos)
     if completion_labels.has(label): return
     completion_labels.add(label)
-    completion_items.push(CompletionItem(label, kind, detail, doc))
+    completion_items.push(CompletionItem(label, kind, detail, doc, def))
 
 # Returns the comment of the function `function`, or "" if it has none.
 fn fn_doc(function: *FnSym) -> str
     return function.decl != null ? doc_comment(function.decl.pos) : ""
 
+# Offers the function `function` as an item of `kind`.
+fn offer_fn(name: str, kind: int, function: *FnSym)
+    var def: Pos
+    if function.decl != null: def = declared_at(function.decl as *Decl)
+    offer_at(name, kind, fn_signature(function), fn_doc(function), def)
+
 # Offers the static methods in `methods` if `statics` is set, or else the other methods.
 fn offer_methods(methods: *Map[str, *FnSym], statics: bool)
     for (_, method) in methods.items()
-        if method.is_static == statics: offer(method.name, KindMethod, fn_signature(method), fn_doc(method))
+        if method.is_static == statics: offer_fn(method.name, KindMethod, method)
+
+# Offers the fields of the struct `st`, each with its comment and declaration.
+fn offer_fields(st: *StructTy)
+    for field in st.fields
+        let field_decl = field_decl_of(st, field.name)
+        var def: Pos
+        var doc = ""
+        if field_decl != null
+            def = name_at(field_decl.pos, field_decl.name)
+            doc = decl_doc(field_decl.pos)
+        offer_at(field.name, KindField, ty_name(field.ty), doc, def)
 
 # Returns a type as completion shows it: a struct by its fields, as its constructor takes them.
 fn type_detail(t: *Ty) -> str
@@ -81,7 +108,13 @@ fn complete_members(t: *Ty)
         let meta = meta_type(t)
         if meta.kind == KEnum
             for member in (meta as *EnumTy).members
-                offer(member.name, KindEnumMember, ty_name(meta))
+                let member_decl = member_decl_of(meta as *EnumTy, member.name)
+                var def: Pos
+                var doc = ""
+                if member_decl != null
+                    def = name_at(member_decl.pos, member_decl.name)
+                    doc = decl_doc(member_decl.pos)
+                offer_at(member.name, KindEnumMember, ty_name(meta), doc, def)
             offer("count", KindConstant, "int")
         if is_named(meta): offer_methods(&(meta as *NamedTy).methods, true)
         if is_prim_int(meta)
@@ -90,8 +123,7 @@ fn complete_members(t: *Ty)
         return
     let value = t.kind == KPtr ? (t as *PtrTy).elem : t
     if value.kind == KStruct
-        for field in (value as *StructTy).fields
-            offer(field.name, KindField, ty_name(field.ty))
+        offer_fields(value as *StructTy)
     elif value.kind == KPacked
         for field in (value as *PackedTy).fields
             offer(field.name, KindField, ty_name(field.ty))
@@ -132,32 +164,35 @@ fn complete_names(scope: *Scope, file: int)
         var i = scope_at.count - 1
         while i >= 0
             let local_name = i < ScopeNames ? scope_at.names[i] : scope_at.more[i - ScopeNames]
-            offer(local_name.name, KindVariable, ty_name(local_name.ty))
+            offer_at(local_name.name, KindVariable, ty_name(local_name.ty), "", name_at(local_name.pos, local_name.name))
             i -= 1
         scope_at = scope_at.parent
     # Inside a method, the struct's fields and methods are named without self.
     let owner = owner_struct(scope)
     if owner != null
-        for field in owner.fields
-            offer(field.name, KindField, ty_name(field.ty))
+        offer_fields(owner)
         offer_methods(&owner.methods, false)
         offer_methods(&owner.methods, true)
     for (key, function) in ck.functions.items()
-        if not is_null(key_seen_from(key, file))
-            offer(key_seen_from(key, file), KindFunction, fn_signature(function), fn_doc(function))
+        if not is_null(key_seen_from(key, file)): offer_fn(key_seen_from(key, file), KindFunction, function)
     for (key, t) in ck.types.items()
         if is_null(key_seen_from(key, file)): continue
         let doc = t.decl != null ? doc_comment(t.decl.pos) : ""
-        offer(key_seen_from(key, file), (t as *Ty).kind == KEnum ? KindEnum : KindStruct, type_detail(t as *Ty), doc)
+        offer_at(key_seen_from(key, file), (t as *Ty).kind == KEnum ? KindEnum : KindStruct, type_detail(t as *Ty), doc,
+            declared_at(t.decl))
     for (key, global_sym) in ck.globals.items()
-        if not is_null(key_seen_from(key, file))
-            offer(key_seen_from(key, file), KindVariable, ty_name(global_sym.ty))
+        if is_null(key_seen_from(key, file)): continue
+        let decl = global_sym.decl as *Decl
+        offer_at(key_seen_from(key, file), KindVariable, ty_name(global_sym.ty), decl != null ? decl_doc(decl.pos) : "",
+            declared_at(decl))
     for (key, const_sym) in ck.consts.items()
-        if not is_null(key_seen_from(key, file))
-            offer(key_seen_from(key, file), KindConstant, const_sym.ty != null ? ty_name(const_sym.ty) : "const")
+        if is_null(key_seen_from(key, file)): continue
+        let decl = const_sym.decl as *Decl
+        offer_at(key_seen_from(key, file), KindConstant, const_sym.ty != null ? ty_name(const_sym.ty) : "const",
+            decl != null ? decl_doc(decl.pos) : "", declared_at(decl))
     for name in ck.builtin_functions.items()
         let doc = builtin_doc(name)
-        if doc != null: offer(name, KindFunction, builtin_signature(doc), doc.notes)
+        if doc != null: offer_at(name, KindFunction, builtin_signature(doc), doc.notes, Pos(doc.file, doc.line, 1))
         else: offer(name, KindFunction, "built-in")
 
 # Adds the C lines of the items recorded to analyze's output.
@@ -168,4 +203,5 @@ fn write_completion()
         add_number(item.kind)
         add_text(item.detail)
         add_text(item.doc)
+        add_pos(item.def)
         analysis.ch('\n')

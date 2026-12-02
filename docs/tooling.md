@@ -471,7 +471,9 @@ any editor with an LSP client can use it, and the VS Code extension starts it it
   the file's other `use` lines, and the library added to `libs` in `snail.toml` when it is not
   there yet (`use math/vec2` for `Vec2`).
 - **Hover**: the declaration of the name under the cursor, its comment, and for types, fields and
-  structs their size, alignment and offset.
+  structs their size, alignment and offset. A field, enum member, global or constant with no
+  comment above it shows the comment at the end of its line (`dt: f32  # seconds since the
+  previous frame`).
 - **Go to definition**, **highlights** of every use in the file of the name under the cursor,
   the **outline** (structs with their fields and methods, enums with their members) and **inlay
   hints** that show each struct's size after its name. A built-in function leads to its row in
@@ -503,8 +505,15 @@ flat however long it runs. A project is the nearest `snail.toml` above the file;
 program does not use yet is analyzed by itself, with its project's libraries as a lone target
 gets them. A file below a `library.toml` that comes first belongs to that library: it is analyzed
 with the library mounted, through the library's file of its own name (`game/game.snail`) when it
-has one. A change that does not check updates the errors
-but keeps the last index, so hover and go to definition keep working while code is typed.
+has one. A change that does not check updates the errors but keeps the last index.
+
+Hover and go to definition read the index on a document it was made from. On one changed since,
+which does not check yet, and on a name the index has nothing on, they look the name up as
+completion does, with the name at the cursor replaced by the marker: so `win.dt` in a
+`while win.dt > 0.0` that has no body yet, or in a function while another one has an error, shows
+`dt`'s type and comment and leads to its line in `lib/game`. Where that finds nothing, as when the
+file does not parse, the last index answers for a name whose text is where it was then. A caret
+just after a name counts as on it.
 
 Saving a file analyzes the project of every open document again, since each analysis reads the
 project's other files from disk. So does a change to a `snail.toml` or `library.toml`, saved or

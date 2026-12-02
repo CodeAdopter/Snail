@@ -11,7 +11,7 @@
 #                                                           the LSP SymbolKind, parent_line the
 #                                                           line of the enclosing one or 0
 #   I path line col label                                   an inlay hint after the position
-#   C label kind detail                                     a completion (tools/completion.snail)
+#   C label kind detail doc def_path def_line def_col      a completion (tools/completion.snail)
 #
 # Fields are separated by tabs. Paths are written as they are. Other text escapes backslash, tab
 # and line break as \\, \t and \n. Lines and columns count from 1, as `Pos` does. R, S and I lines
@@ -182,6 +182,30 @@ fn doc_comment(pos: Pos) -> str
     let doc = out.done()
     out.free_all()
     return doc
+
+# Returns the comment at the end of the line at `pos`, after the code from `pos` on, or "" if it
+# has none.
+fn trailing_comment(pos: Pos) -> str
+    let line = source_line(pos.file, pos.line)
+    var i: i64 = max(0, pos.col - 1)
+    while i < line.len
+        let current = line[i]
+        if current == '"' or current == '\''
+            i += 1
+            while i < line.len and line[i] != current
+                if line[i] == '\\': i += 1
+                i += 1
+        elif current == '#'
+            return trim(line[i + 1..line.len])
+        i += 1
+    return ""
+
+# Returns the documentation of a field, enum member, global or constant declared at `pos`: the
+# comment lines above it, or else the comment at the end of its line, where one is usually
+# explained (`dt: f32  # seconds since the previous frame`).
+fn decl_doc(pos: Pos) -> str
+    let above = doc_comment(pos)
+    return above.len > 0 ? above : trailing_comment(pos)
 
 # ---- Output lines ------------------------------------------------------------------------------
 
@@ -383,7 +407,7 @@ fn field_hover(st: *StructTy, field: *FieldInfo) -> str
         let (size, _) = size_of(field.ty)
         note = cat(["offset ", int_text(at), " in ", ty_name(st as *Ty), ", ", bytes_text(size)])
     let field_decl = field_decl_of(st, field.name)
-    return hover(cat3(field.name, ": ", ty_name(field.ty)), field_decl != null ? doc_comment(field_decl.pos) : "", note)
+    return hover(cat3(field.name, ": ", ty_name(field.ty)), field_decl != null ? decl_doc(field_decl.pos) : "", note)
 
 # Prints the R line of a field named at `at`.
 fn field_ref(at: Pos, st: *StructTy, field: *FieldInfo)
@@ -407,7 +431,7 @@ fn enum_member_ref(at: Pos, member: *EnumMember)
     if member_decl != null
         def = name_at(member_decl.pos, member_decl.name)
     let code = cat([member.owner.type_name, ".", member.name, " = ", int_text(member.value)])
-    reference(at, member.name.len, def, hover(code, member_decl != null ? doc_comment(member_decl.pos) : "", ""))
+    reference(at, member.name.len, def, hover(code, member_decl != null ? decl_doc(member_decl.pos) : "", ""))
 
 # Prints the R line of a function named at `at`.
 fn fn_ref(at: Pos, length: i64, function: *FnSym)
@@ -431,14 +455,14 @@ fn name_ref(ident: *NameExpr)
         NGlobal
             let global_sym = ident.target as *GlobalSym
             let code = cat(["var ", global_sym.name, ": ", ty_name(global_sym.ty)])
-            reference(at, length, declared_at(global_sym.decl as *Decl), hover(code, doc_comment(global_sym.decl.pos),
+            reference(at, length, declared_at(global_sym.decl as *Decl), hover(code, decl_doc(global_sym.decl.pos),
                 ""))
         NConst
             let constant = ident.target as *ConstSym
             var code = cat(["const ", constant.name, ": ", ty_name(constant.ty)])
             if constant.value.ty != null and is_integer_like(constant.value.ty)
                 code = cat3(code, " = ", int_text(constant.value.bits))
-            reference(at, length, declared_at(constant.decl as *Decl), hover(code, doc_comment(constant.decl.pos), ""))
+            reference(at, length, declared_at(constant.decl as *Decl), hover(code, decl_doc(constant.decl.pos), ""))
         NFunction, NFunctionValue: fn_ref(at, length, ident.target as *FnSym)
         NEnumMember: enum_member_ref(at, ident.target as *EnumMember)
         NSelfField: field_ref(at, current_struct, ident.target as *FieldInfo)
@@ -1050,7 +1074,7 @@ fn index_decl(decl: *Decl)
                 var code = cat(["const ", decl.name, ": ", ty_name(const_decl.sym.ty)])
                 if const_decl.sym.value.ty != null and is_integer_like(const_decl.sym.value.ty)
                     code = cat3(code, " = ", int_text(const_decl.sym.value.bits))
-                reference(at, decl.name.len, at, hover(code, doc_comment(decl.pos), ""))
+                reference(at, decl.name.len, at, hover(code, decl_doc(decl.pos), ""))
             symbol(at, SymConstant, decl.name, decl.pos.line, 0)
         DGlobal
             let global_decl = decl as *GlobalDecl
@@ -1058,7 +1082,7 @@ fn index_decl(decl: *Decl)
             walk_expr(global_decl.init)
             if global_decl.sym != null
                 reference(at, decl.name.len, at, hover(cat(["var ", decl.name, ": ", ty_name(global_decl.sym.ty)]),
-                    doc_comment(decl.pos), ""))
+                    decl_doc(decl.pos), ""))
             symbol(at, SymVariable, decl.name, decl.pos.line, 0)
         DInit
             let init_decl = decl as *InitDecl

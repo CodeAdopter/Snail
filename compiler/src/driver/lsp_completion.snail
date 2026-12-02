@@ -4,11 +4,13 @@
 #
 # Completion offers those items. Parameter hints (signature help) find the innermost call open at
 # the cursor, look up the called function's signature among the items, and count the commas typed
-# so far to tell which parameter is next. Positions count bytes, which match the editor's UTF-16
-# columns on ASCII lines.
+# so far to tell which parameter is next. Hover and go to definition take the item named like the
+# name at the cursor where the index has nothing on it (`lsp_item_at`). Positions count bytes,
+# which match the editor's UTF-16 columns on ASCII lines.
 
 use base/mem
 use base/text
+use syntax/tokens
 use driver/lsp
 use tools/completion
 
@@ -203,6 +205,89 @@ fn lsp_add_documentation(escaped: str)
     lsp_unescape(escaped, &lsp_scratch_text)
     lsp_json_text(&lsp_out, lsp_scratch_text.view())
     lsp_out.ch('}')
+
+# Returns true if the cursor at `cursor` is in code on its line, which starts at `line_start`: not
+# in a comment or a string.
+fn lsp_in_code(text: str, line_start: i64, cursor: i64) -> bool
+    var i = line_start
+    while i < cursor
+        let current = text[i]
+        if current == '#': return false
+        if current == '"' or current == '\''
+            i += 1
+            while i < cursor and text[i] != current
+                if text[i] == '\\': i += 1
+                i += 1
+            if i >= cursor: return false
+        i += 1
+    return true
+
+# Returns the C line of the name at the request's position, as a completion analysis with that
+# name replaced by the marker offers it, or "" if there is no name there or nothing is offered by
+# it. Hover and go to definition ask for it where the index has nothing, as on code typed since the
+# last analysis that checked: the analysis has to reach only the name, so an error elsewhere in the
+# program, or a block header with no body yet, does not stop it. A keyword, a number, a comment and
+# a string are not looked up. The line is a view into `lsp_output`.
+fn lsp_item_at(doc: *LspDoc, project: *LspProject, params: str) -> str
+    let text = doc.text.view()
+    let (cursor, line_start, line_end) = lsp_cursor(params, text)
+    var start = cursor
+    while start > line_start and lsp_name_byte(text[start - 1])
+        start -= 1
+    var end = cursor
+    while end < line_end and lsp_name_byte(text[end])
+        end += 1
+    if start == end or text[start] >= '0' and text[start] <= '9': return ""
+    let name = text[start..end]
+    if keyword(name) != Ident or not lsp_in_code(text, line_start, start): return ""
+    lsp_analyze_marked(doc, project, start, end)
+    let result = lsp_output.view()
+    var at: i64 = 0
+    loop
+        let (item, found) = lsp_next_record(result, &at, 'C')
+        if not found: return ""
+        if lsp_field(item, 1) == name: return item
+
+# Answers a hover request with the text of the completion item `item`: its declaration as Snail
+# writes it, worked out from its kind and detail, then its comment.
+fn lsp_hover_item(id: str, item: str)
+    let label = lsp_field(item, 1)
+    var detail: Text
+    lsp_unescape(lsp_field(item, 3), &detail)
+    # The code line is built in a buffer of its own rather than with cat, so a hover adds nothing
+    # to the arena.
+    var code: Text
+    let kind = lsp_field_int(item, 2)
+    if kind == KindMethod or kind == KindFunction
+        code.add(detail.view())
+    elif kind == KindEnumMember
+        code.add(detail.view())
+        code.ch('.')
+        code.add(label)
+    else
+        if kind == KindEnum: code.add("enum ")
+        elif kind == KindConstant: code.add("const ")
+        elif kind == KindStruct: code.add(index_of(detail.view(), '(') >= 0 ? "struct " : "type ")
+        code.add(label)
+        if kind != KindEnum and kind != KindStruct
+            code.add(": ")
+            code.add(detail.view())
+    lsp_unescape(lsp_field(item, 4), &detail)
+    var value: Text
+    value.add("```snail\n")
+    value.add(code.view())
+    value.add("\n```")
+    if detail.len > 0
+        value.add("\n\n")
+        value.add(detail.view())
+    lsp_begin_result(id)
+    lsp_out.add("{{\"contents\":{{\"kind\":\"markdown\",\"value\":")
+    lsp_json_text(&lsp_out, value.view())
+    lsp_out.add("}}}}")
+    lsp_end_result()
+    detail.free_all()
+    code.free_all()
+    value.free_all()
 
 # Answers a parameter hints request at its position.
 #

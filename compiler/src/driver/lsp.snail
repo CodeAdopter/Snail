@@ -10,9 +10,11 @@
 #
 # From each project's last analysis it publishes diagnostics and answers hover, go to definition,
 # document highlights, document symbols and inlay hints. An analysis that does not check updates
-# the diagnostics but keeps the previous index, so hover and go to definition keep working while
-# code is being typed. References, workspace symbols, completion and parameter hints run analyses
-# of their own (completion and parameter hints in driver/lsp_completion.snail).
+# the diagnostics but keeps the previous index. On a document changed since its index was made,
+# hover and go to definition look the name up as completion does, which works on code that does
+# not check yet, and fall back on that index where the name's text has not moved. References,
+# workspace symbols, completion and parameter hints run analyses of their own (completion and
+# parameter hints in driver/lsp_completion.snail).
 #
 # Saving a file, and a change on disk to a snail.toml, a library.toml or a .snail file that is not
 # open, which the editor reports (workspace/didChangeWatchedFiles), analyze the project of every
@@ -33,6 +35,8 @@ struct LspDoc
     path: Text          # the file it is, as a full path
     text: Text
     open: bool
+    indexed: bool          # the project's index was made from this text
+    indexed_text: Text     # the text the project's last index was made from
     project: *LspProject   # found once, when the document is first opened
 
 # What one analysis covers: a project folder or a lone file, and what its last analysis found.
@@ -560,6 +564,11 @@ fn lsp_analyze(project: *LspProject)
     if checked
         project.index.clear()
         project.index.add(text)
+        for doc in lsp_docs
+            if doc.open and doc.project == project
+                doc.indexed = lsp_uses(project.index.view(), doc.path.view())
+                doc.indexed_text.clear()
+                if doc.indexed: doc.indexed_text.add(doc.text.view())
     lsp_publish_diagnostics(project, text)
     if not checked: return
     # An open file that the project's program does not use, such as a file no use line names yet,
@@ -754,7 +763,9 @@ fn lsp_request_doc(params: str) -> (*LspDoc, *LspProject)
     if not doc.project.analyzed: lsp_analyze(doc.project)
     return doc, doc.project
 
-# Returns the R line of the project's index at the request's position, or "" if there is none.
+# Returns the R line of the project's index at the request's position, or "" if there is none. A
+# position just after a name, where the caret stands once it is typed, counts as on it when no
+# name holds the position itself.
 fn lsp_reference_at(params: str) -> str
     let (doc, project) = lsp_request_doc(params)
     if doc == null: return ""
@@ -763,17 +774,65 @@ fn lsp_reference_at(params: str) -> str
     let character = lsp_json_int(lsp_json_member(position, "character")) + 1
     let path = doc.path.view()
     let index = project.index.view()
+    var ending = ""
     var at: i64 = 0
     loop
         let (found_ref, found) = lsp_next_record(index, &at, 'R')
-        if not found: return ""
+        if not found: return ending
         if lsp_field_int(found_ref, 2) != line or not lsp_same_file(lsp_field(found_ref, 1), path): continue
         let col = lsp_field_int(found_ref, 3)
-        if character >= col and character < col + lsp_field_int(found_ref, 4): return found_ref
+        let end = col + lsp_field_int(found_ref, 4)
+        if character >= col and character < end: return found_ref
+        if character == end and ending.len == 0: ending = found_ref
 
-# Answers a hover request with the text of the name at its position.
-fn lsp_hover(id: str, params: str)
+# Returns the R line at the request's position in the index of a document changed since it was
+# made, if the text it covers is the same in both, or "". A line inserted or removed above moves
+# the names below it, which the index then holds at other places.
+fn lsp_stale_reference_at(doc: *LspDoc, params: str) -> str
     let found_ref = lsp_reference_at(params)
+    if found_ref.len == 0: return ""
+    let line = lsp_field_int(found_ref, 2)
+    let col = lsp_field_int(found_ref, 3)
+    let length = lsp_field_int(found_ref, 4)
+    let before = lsp_line_part(doc.indexed_text.view(), line, col, length)
+    if before.len == 0 or before != lsp_line_part(doc.text.view(), line, col, length): return ""
+    return found_ref
+
+# Returns the `length` bytes of `text` from column `col` of line `line`, both counted from 1, or ""
+# if that line is not long enough.
+fn lsp_line_part(text: str, line: i64, col: i64, length: i64) -> str
+    var start: i64 = 0
+    var lines_seen: i64 = 1
+    while lines_seen < line and start < text.len
+        if text[start] == '\n': lines_seen += 1
+        start += 1
+    if lines_seen < line: return ""
+    var end = start
+    while end < text.len and text[end] != '\n'
+        end += 1
+    if col < 1 or start + col - 1 + length > end: return ""
+    return text[start + col - 1..start + col - 1 + length]
+
+# Returns true if the R line `found_ref` names a declaration that go to definition can open.
+fn lsp_has_declaration(found_ref: str) -> bool
+    return found_ref.len > 0 and lsp_field(found_ref, 5).len > 0 and lsp_field_int(found_ref, 6) >= 1
+
+# Answers a hover request with the text of the name at its position. The index answers for a
+# document it was made from. For one changed since, or a name the index has nothing on, the name is
+# looked up as completion looks it up (`lsp_item_at`), which works while code that does not check
+# is typed; failing that, a changed document's last index answers.
+fn lsp_hover(id: str, params: str)
+    let (doc, project) = lsp_request_doc(params)
+    if doc == null
+        lsp_reply_null(id)
+        return
+    var found_ref = doc.indexed ? lsp_reference_at(params) : ""
+    if found_ref.len == 0
+        let item = lsp_item_at(doc, project, params)
+        if item.len > 0
+            lsp_hover_item(id, item)
+            return
+        if not doc.indexed: found_ref = lsp_stale_reference_at(doc, params)
     if found_ref.len == 0
         lsp_reply_null(id)
         return
@@ -788,19 +847,33 @@ fn lsp_hover(id: str, params: str)
     lsp_out.ch('}')
     lsp_end_result()
 
-# Answers a go to definition request with where the name at its position is declared.
+# Answers a go to definition request with where the name at its position is declared, found as
+# `lsp_hover` finds its text.
 fn lsp_definition(id: str, params: str)
-    let found_ref = lsp_reference_at(params)
-    if found_ref.len == 0 or lsp_field(found_ref, 5).len == 0 or lsp_field_int(found_ref, 6) < 1
+    let (doc, project) = lsp_request_doc(params)
+    if doc == null
         lsp_reply_null(id)
         return
+    var found_ref = doc.indexed ? lsp_reference_at(params) : ""
+    if not lsp_has_declaration(found_ref)
+        let item = lsp_item_at(doc, project, params)
+        if item.len > 0 and lsp_field(item, 5).len > 0 and lsp_field_int(item, 6) >= 1
+            lsp_reply_location(id, lsp_field(item, 5), lsp_field_int(item, 6), lsp_field_int(item, 7))
+            return
+        found_ref = doc.indexed ? "" : lsp_stale_reference_at(doc, params)
+    if not lsp_has_declaration(found_ref)
+        lsp_reply_null(id)
+        return
+    lsp_reply_location(id, lsp_field(found_ref, 5), lsp_field_int(found_ref, 6), lsp_field_int(found_ref, 7))
+
+# Answers request `id` with the location of line `line` and column `col` of `path`, both counted
+# from 1.
+fn lsp_reply_location(id: str, path: str, line: i64, col: i64)
     lsp_begin_result(id)
     lsp_out.add("{{\"uri\":")
-    lsp_json_text(&lsp_out, lsp_path_uri(lsp_field(found_ref, 5)))
+    lsp_json_text(&lsp_out, lsp_path_uri(path))
     lsp_out.add(",\"range\":")
-    let start_line = lsp_field_int(found_ref, 6) - 1
-    let start_col = lsp_field_int(found_ref, 7) - 1
-    lsp_json_range(&lsp_out, start_line, start_col, start_line, start_col)
+    lsp_json_range(&lsp_out, line - 1, col - 1, line - 1, col - 1)
     lsp_out.ch('}')
     lsp_end_result()
 
@@ -1124,6 +1197,7 @@ fn lsp_handle(message: str) -> bool
         lsp_json_decode(lsp_json_member2(params, "textDocument", "uri"), &lsp_scratch_text)
         let doc = lsp_open_doc(lsp_scratch_text.view())
         lsp_json_decode(lsp_changed_text(params, method), &doc.text)
+        doc.indexed = false
         lsp_analyze(doc.project)
     elif method == "textDocument/didSave"
         # A saved file may be read from disk by the programs of other open documents, and a saved
@@ -1136,7 +1210,9 @@ fn lsp_handle(message: str) -> bool
         let doc = lsp_doc_for_uri(lsp_scratch_text.view())
         if doc != null
             doc.open = false
+            doc.indexed = false
             doc.text.free_all()
+            doc.indexed_text.free_all()
     elif method == "textDocument/hover": lsp_hover(id, params)
     elif method == "textDocument/definition": lsp_definition(id, params)
     elif method == "textDocument/documentHighlight": lsp_document_highlight(id, params)
