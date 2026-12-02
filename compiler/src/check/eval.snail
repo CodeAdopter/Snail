@@ -56,37 +56,39 @@ fn is_comptime(e: *Expr) -> bool
     match e.kind
         EInt, EBool, EFloat: return true
         ESizeOf
-            let so = e as *TypeOpExpr
-            return so.measure == MeasureIs or so.measure == MeasureIsKind or not has_extern(so.measured)
+            let type_op = e as *TypeOpExpr
+            return type_op.measure == MeasureIs or type_op.measure == MeasureIsKind or not has_extern(type_op.measured)
         EName
-            let n = e as *NameExpr
-            match n.name_kind
+            let ident = e as *NameExpr
+            match ident.name_kind
                 NConst
                     # Array, string, aggregate and `@tune` constants do not fold. An extern
                     # constant folds only if its value is known.
-                    let c = n.target as *ConstSym
+                    let c = ident.target as *ConstSym
                     return not c.is_array and not c.is_string and not c.is_aggregate and not c.is_tuned and (not c.is_extern() or c.value.ty != null)
                 NEnumMember: return true
                 NLocal
-                    let l = n.target as *LocalSym
-                    return l.is_const or ck.comptime_params.has(l)
+                    let local = ident.target as *LocalSym
+                    return local.is_const or ck.comptime_params.has(local)
                 else: return false
         EMember
-            let m = e as *MemberExpr
-            match m.member_kind
+            let member = e as *MemberExpr
+            match member.member_kind
                 MEnumMember, MTypeConst: return true
                 # An array's `len` is known from its type, unless reading the array involves a
                 # call, which must still run. Members of pointers, slices, lists and strings
                 # depend on run-time data.
                 MBuiltin
-                    let tt = m.target.ty
-                    return tt.kind == KArray and m.name == "len" and not has_call(m.target) or is_comptime(m.target) and not (tt.kind == KPtr or tt.kind == KSlice or tt.kind == KList) and tt != ty_str
-                MPackedField: return is_comptime(m.target)
-                MMethod: return is_comptime(m.info as *Expr)
+                    let tt = member.target.ty
+                    return (tt.kind == KArray and member.name == "len" and not has_call(member.target) or
+                        is_comptime(member.target) and
+                        not (tt.kind == KPtr or tt.kind == KSlice or tt.kind == KList) and tt != ty_str)
+                MPackedField: return is_comptime(member.target)
+                MMethod: return is_comptime(member.info as *Expr)
                 else: return false
         EUnary
-            let u = e as *UnaryExpr
-            return u.ty.kind != KVec and u.op_call == null and is_comptime(u.operand)
+            let unary = e as *UnaryExpr
+            return unary.ty.kind != KVec and unary.op_call == null and is_comptime(unary.operand)
         EBinary
             let b = e as *BinaryExpr
             # A search (`x in [a, b]`, `x in items`) is not folded. Clang folds the comparisons.
@@ -179,9 +181,9 @@ fn tuned_const_in(e: *Expr) -> *ConstSym
             return c != null and c.is_tuned ? c : null
         EUnary: return tuned_const_in((e as *UnaryExpr).operand)
         EBinary
-            let b = e as *BinaryExpr
-            let l = tuned_const_in(b.left)
-            return l != null ? l : tuned_const_in(b.right)
+            let binary = e as *BinaryExpr
+            let l = tuned_const_in(binary.left)
+            return l != null ? l : tuned_const_in(binary.right)
         ETernary
             let t = e as *TernaryExpr
             let c = tuned_const_in(t.cond)
@@ -248,35 +250,35 @@ fn eval(e: *Expr, env: *Env, depth: int) -> Value
         EBool: return bool_value((e as *BoolLit).value)
         EFloat: return float_value(e.ty, (e as *FloatLit).value)
         ESizeOf
-            let so = e as *TypeOpExpr
-            if so.measure == MeasureIs: return bool_value(so.measured == so.compared_ty)
-            if so.measure == MeasureIsKind: return bool_value(type_has_kind(so.measured, so.kind_word))
-            let t = so.measured
+            let type_op = e as *TypeOpExpr
+            if type_op.measure == MeasureIs: return bool_value(type_op.measured == type_op.compared_ty)
+            if type_op.measure == MeasureIsKind: return bool_value(type_has_kind(type_op.measured, type_op.kind_word))
+            let t = type_op.measured
             let (size, align) = size_of(t)
             # The alignment and field offsets of a type with C parts are left to C, which knows
             # them from the header. Only its size is taken from the Snail declaration.
-            if so.measure != MeasureSize
+            if type_op.measure != MeasureSize
                 if has_extern(t): return no_value()
-                if so.measure == MeasureAlign: return value(align, ty_i64)
-                return value(field_offset(t as *StructTy, so.field), ty_i64)
+                if type_op.measure == MeasureAlign: return value(align, ty_i64)
+                return value(field_offset(t as *StructTy, type_op.field), ty_i64)
             if has_extern(t): note_extern_size(t, e.pos)
             return value(size, ty_i64)
 
         EName
-            let n = e as *NameExpr
-            match n.name_kind
+            let ident = e as *NameExpr
+            match ident.name_kind
                 NConst
-                    let c = n.target as *ConstSym
+                    let c = ident.target as *ConstSym
                     resolve_const(c)
                     if c.is_tuned
                         var unknown: Value
                         return unknown
                     return c.value
                 NEnumMember
-                    let m = n.target as *EnumMember
+                    let m = ident.target as *EnumMember
                     return value(m.value, m.owner as *Ty)
                 NLocal
-                    let l = n.target as *LocalSym
+                    let l = ident.target as *LocalSym
                     let v = env_get(env, l)
                     if v.ty != null: return v
                     if l.is_const and l.const_init != null
@@ -295,11 +297,11 @@ fn eval(e: *Expr, env: *Env, depth: int) -> Value
                 MTypeConst
                     let t = meta_type(m.target.ty)
                     if t.kind == KEnum: return value((t as *EnumTy).members.len, ty_i32)
-                    let p = t as *PrimTy
-                    let bits = p.bits()
+                    let prim = t as *PrimTy
+                    let bits = prim.bits()
                     var v: i64 = 0
-                    if m.name == "min": v = p.is_signed() ? -1 << (bits - 1) : 0
-                    elif p.is_signed(): v = ((1 << (bits - 1)) - 1) as i64
+                    if m.name == "min": v = prim.is_signed() ? -1 << (bits - 1) : 0
+                    elif prim.is_signed(): v = ((1 << (bits - 1)) - 1) as i64
                     elif bits == 64: v = -1
                     else: v = ((1 << bits) - 1) as i64
                     return value(v, t)
@@ -351,21 +353,21 @@ fn eval(e: *Expr, env: *Env, depth: int) -> Value
             return convert_value(value(~v.bits, ty_i64), u.ty)
 
         EBinary
-            let b = e as *BinaryExpr
+            let binary = e as *BinaryExpr
             # Pointers, function values and `T?` are not folded, so neither is a `??` or an `or` of
             # them.
-            if b.tests_value(): return no_value()
-            if b.op == And or b.op == Or
-                let l = eval(b.left, env, depth + 1)
+            if binary.tests_value(): return no_value()
+            if binary.op == And or binary.op == Or
+                let l = eval(binary.left, env, depth + 1)
                 if l.ty == null: return no_value()
-                if b.op == And and l.bits == 0: return bool_value(false)
-                if b.op == Or and l.bits != 0: return bool_value(true)
-                let r2 = eval(b.right, env, depth + 1)
+                if binary.op == And and l.bits == 0: return bool_value(false)
+                if binary.op == Or and l.bits != 0: return bool_value(true)
+                let r2 = eval(binary.right, env, depth + 1)
                 return r2.ty == null ? no_value() : bool_value(r2.bits != 0)
-            let left = eval(b.left, env, depth + 1)
-            let right = eval(b.right, env, depth + 1)
+            let left = eval(binary.left, env, depth + 1)
+            let right = eval(binary.right, env, depth + 1)
             if left.ty == null or right.ty == null: return no_value()
-            return eval_binary(b, left, right)
+            return eval_binary(binary, left, right)
 
         ETernary
             let t = e as *TernaryExpr
@@ -391,14 +393,14 @@ fn eval_call(call: *CallExpr, env: *Env, depth: int) -> Value
             return v.ty == null ? no_value() : fold_conversion(v, call.ty, call.pos)
 
         CPackedConstructor
-            let pk = call.ty as *PackedTy
+            let packed_ty = call.ty as *PackedTy
             var raw: u64 = 0
-            for i in 0..pk.fields.len
+            for i in 0..packed_ty.fields.len
                 let arg = call.ordered[i]
                 if arg == null: continue
                 let v = eval(arg, env, depth + 1)
                 if v.ty == null: return no_value()
-                let f = pk.fields[i]
+                let f = packed_ty.fields[i]
                 let mask: u64 = f.width == 64 ? 0xFFFFFFFFFFFFFFFF : (1 << f.width) - 1
                 raw |= (v.bits as u64 & mask) << f.offset
             return value(raw as i64, call.ty)
