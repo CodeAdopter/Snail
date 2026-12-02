@@ -2,9 +2,9 @@ use math/vec4
 use ui/glyph_raster
 use ui/msdf
 
-const UiGlyphPageSize = 2048
-const UiCoveragePageSize = 1024
-const UiGlyphSlots = 16384
+const UiGlyphPageSize = 2048        # texels across the distance field page
+const UiCoveragePageSize = 1024     # texels across the coverage page
+const UiGlyphSlots = 16384          # slots in the table that finds a made glyph
 
 # One glyph made into an atlas page. A distance field glyph's box is in ems from the pen on the
 # baseline, y up, and a coverage glyph's in pixels from the pen, y down. Empty glyphs, such as a
@@ -26,6 +26,7 @@ struct UiShelves
     dirty_from: int
     dirty_to: int
 
+    # Empties the page, `page_size` texels square, and marks every row as changed.
     fn reset(page_size: int)
         size = page_size
         shelf_y = 0
@@ -34,7 +35,8 @@ struct UiShelves
         dirty_from = 0
         dirty_to = page_size
 
-    # Where a w by h rect goes, with a texel of space round it, or -1 when the page is full.
+    # Returns where a `w` by `h` rect goes, with a texel of space round it, or -1, -1 if the page is
+    # full.
     fn place(w: int, h: int) -> (int, int)
         if cursor_x + w + 1 > size
             shelf_y += shelf_height
@@ -49,7 +51,7 @@ struct UiShelves
         dirty_to = max(dirty_to, y + h)
         return x, y
 
-    # The rows the rects take, from the top down to the last shelf's foot.
+    # Returns how many rows the rects take, from the top down to the last shelf's foot.
     fn rows() -> int
         return shelf_y + shelf_height
 
@@ -74,6 +76,7 @@ struct UiGlyphs
     waiting: int
     restarts: int
 
+    # Allocates the pages and the table, with 4 ms a frame to make glyphs.
     fn init()
         keys = alloc[u64](UiGlyphSlots)
         index = alloc[i32](UiGlyphSlots)
@@ -82,6 +85,7 @@ struct UiGlyphs
         budget_ns = 4000000
         restart()
 
+    # Frees the pages, the table and the glyphs.
     fn free_all()
         free(keys)
         free(index)
@@ -92,8 +96,9 @@ struct UiGlyphs
         raster.free_all()
         outline.free_all()
 
-    # The old glyphs are wiped from the rows they used, as a new glyph's edge texels blend with the
-    # space round it, and old ink there drew specks by large text once zooming had filled a page.
+    # Forgets every glyph and starts both pages over. The old glyphs are wiped from the rows they
+    # used, as a new glyph's edge texels blend with the space round it, and old ink there drew
+    # specks by large text once zooming had filled a page.
     fn restart()
         for i in 0..UiGlyphSlots: keys[i] = 0
         for i in 0..msdf_shelves.rows() * UiGlyphPageSize: msdf_pixels[i] = 0
@@ -103,11 +108,12 @@ struct UiGlyphs
         coverage_shelves.reset(UiCoveragePageSize)
         restarts += 1
 
-    # Each frame starts with its full time to make glyphs.
+    # Starts a frame with its full time to make glyphs.
     fn begin_frame()
         spent_ns = 0
         waiting = 0
 
+    # Returns the number of the glyph kept under `key`, or -1 if there is none.
     fn find(key: u64) -> int
         var at = (hash_key(key) & (UiGlyphSlots - 1)) as int
         loop
@@ -115,6 +121,7 @@ struct UiGlyphs
             if keys[at] == 0: return -1
             at = (at + 1) & (UiGlyphSlots - 1)
 
+    # Keeps glyph `g` under `key` and returns its number. A table half full starts over first.
     fn keep(key: u64, g: UiGlyph) -> int
         if glyphs.len * 2 > UiGlyphSlots: restart()
         var at = (hash_key(key) & (UiGlyphSlots - 1)) as int
@@ -124,12 +131,15 @@ struct UiGlyphs
         glyphs.push(g)
         return glyphs.len as int - 1
 
+    # Returns true if a glyph may be made: if `now` is set or this frame has time left. Otherwise
+    # counts one more glyph as waiting.
     fn can_make(now: bool) -> bool
         if now or spent_ns < budget_ns: return true
         waiting += 1
         return false
 
-    # The distance field glyph g of font number f, or -1 while it waits for a later frame.
+    # Returns the distance field glyph `g` of font number `f`, made the first time it is asked for,
+    # or -1 while it waits for a later frame. `now` makes it at once.
     fn msdf(font: *TrueTypeFont, f: int, g: int, now: bool = false) -> int
         let key = (1 as u64) << 62 | (f as u64) << 32 | g as u64
         let known = find(key)
@@ -156,8 +166,8 @@ struct UiGlyphs
         made += 1
         return keep(key, made_glyph)
 
-    # The coverage glyph g of font number f at a pixel size, quantised to a quarter pixel, moved
-    # right by phase quarters of a pixel, or -1 while it waits.
+    # Returns the coverage glyph `g` of font number `f` with an em of `quarters` quarter pixels,
+    # moved right by `phase` quarters of a pixel, or -1 while it waits for a later frame.
     fn coverage(font: *TrueTypeFont, f: int, g: int, quarters: int, phase: int, now: bool = false) -> int
         let key = (2 as u64) << 62 | (f as u64) << 48 | (g as u64) << 16 | (quarters as u64) << 2 | phase as u64
         let known = find(key)
@@ -184,6 +194,7 @@ struct UiGlyphs
         made += 1
         return keep(key, made_glyph)
 
+# Returns `key` mixed so that its low bits spread over the table.
 fn hash_key(key: u64) -> u64
     var k = key * 0x9E3779B97F4A7C15
     k ^= k >> 29
