@@ -15,55 +15,55 @@ fn no_fix() -> Fix
 
 # Returns line `line` of the file numbered `file`, as the checker read it, or "".
 fn fix_line(file: i32, line: int) -> str
-    for sf in ck.files
-        if sf.file != file: continue
-        let text = sf.text as str
-        var n = 1
+    for source in ck.files
+        if source.file != file: continue
+        let text = source.text as str
+        var line_number = 1
         var start: i64 = 0
         for i in 0..text.len + 1
             if i == text.len or text[i] == '\n'
-                if n == line: return text[start..i]
-                n += 1
+                if line_number == line: return text[start..i]
+                line_number += 1
                 start = i + 1
         return ""
     return ""
 
-# Returns the fix that turns `let` into `var` for the local declared at `p`. `p` is its let
+# Returns the fix that turns `let` into `var` for the local declared at `pos`. `pos` is its let
 # statement, or its name with the `let` before it on its line, past a ( of names.
-fn let_to_var(p: Pos) -> Fix
-    let line = fix_line(p.file, p.line)
-    let start = p.col - 1
+fn let_to_var(pos: Pos) -> Fix
+    let line = fix_line(pos.file, pos.line)
+    let start = pos.col - 1
     if start >= 0 and start + 3 <= line.len and line[start..start + 3] == "let"
         if start + 3 == line.len or line[start + 3] == ' ' or line[start + 3] == '('
-            return Fix(p, 3, "var")
+            return Fix(pos, 3, "var")
     var at = start - 1
     while at >= 0 and at < line.len and (line[at] == ' ' or line[at] == '(')
         at -= 1
     if at < 2 or at >= line.len or line[at - 2..at + 1] != "let": return no_fix()
     if at > 2 and line[at - 3] != ' ' and line[at - 3] != '	': return no_fix()
-    return Fix(Pos(p.file, p.line, (at - 1) as int), 3, "var")
+    return Fix(Pos(pos.file, pos.line, (at - 1) as int), 3, "var")
 
-# Returns the fix that puts `ref` before a loop's item. The loop is written at `p`, and its item is
-# called `item`.
-fn ref_item(p: Pos, item: str) -> Fix
-    let line = fix_line(p.file, p.line)
-    let from = max(p.col - 1, 0)
-    let k = index_of_text(line[min(from, line.len)..line.len], " in ")
-    if k < 0: return no_fix()
-    let end = from + k
+# Returns the fix that puts `ref` before a loop's item. The loop is written at `pos`, and its item
+# is called `item`.
+fn ref_item(pos: Pos, item: str) -> Fix
+    let line = fix_line(pos.file, pos.line)
+    let from = max(pos.col - 1, 0)
+    let found = index_of_text(line[min(from, line.len)..line.len], " in ")
+    if found < 0: return no_fix()
+    let end = from + found
     let start = end - item.len
     if start < 0 or line[start..end] != item: return no_fix()
-    return Fix(Pos(p.file, p.line, (start + 1) as int), 0, "ref ")
+    return Fix(Pos(pos.file, pos.line, (start + 1) as int), 0, "ref ")
 
-# Returns the fix that puts `let _ =` before a call that stands alone at `p`. The statement must
+# Returns the fix that puts `let _ =` before a call that stands alone at `pos`. The statement must
 # start there.
-fn drop_call(p: Pos) -> Fix
-    let line = fix_line(p.file, p.line)
+fn drop_call(pos: Pos) -> Fix
+    let line = fix_line(pos.file, pos.line)
     var first: i64 = 0
     while first < line.len and (line[first] == ' ' or line[first] == '\t')
         first += 1
-    if first != p.col - 1: return no_fix()
-    return Fix(p, 0, "let _ = ")
+    if first != pos.col - 1: return no_fix()
+    return Fix(pos, 0, "let _ = ")
 
 # Returns the known name within reach of the unknown `name`, the nearest first. It looks among the
 # locals in scope and the program's functions, globals and constants, or with `types` among its
@@ -74,45 +74,46 @@ fn similar_name(name: str, scope: *Scope, types: bool) -> str
     var best = ""
     var reach = name.len <= 5 ? 1 : 2
     if types
-        for (k, _) in ck.types.items()
-            let d = edit_distance(name, k, reach)
-            if d <= reach and not contains_char(k, '@')
-                best = k
-                reach = d - 1
-        for k in ["bool", "int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "str", "cstr"]
-            let d = edit_distance(name, k, reach)
-            if d <= reach
-                best = k
-                reach = d - 1
+        for (candidate, _) in ck.types.items()
+            let edits = edit_distance(name, candidate, reach)
+            if edits <= reach and not contains_char(candidate, '@')
+                best = candidate
+                reach = edits - 1
+        for candidate in ["bool", "int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "str",
+                "cstr"]
+            let edits = edit_distance(name, candidate, reach)
+            if edits <= reach
+                best = candidate
+                reach = edits - 1
         return best
-    var s = scope
-    while s != null
-        for i in 0..s.count
-            let d = edit_distance(name, s.names[i].name, reach)
-            if d <= reach
-                best = s.names[i].name
-                reach = d - 1
-        for l in s.more
-            let d = edit_distance(name, l.name, reach)
-            if d <= reach
-                best = l.name
-                reach = d - 1
-        s = s.parent
-    for (k, _) in ck.functions.items()
-        let d = edit_distance(name, k, reach)
-        if d <= reach and not contains_char(k, '@')
-            best = k
-            reach = d - 1
-    for (k, _) in ck.globals.items()
-        let d = edit_distance(name, k, reach)
-        if d <= reach and not contains_char(k, '@')
-            best = k
-            reach = d - 1
-    for (k, _) in ck.consts.items()
-        let d = edit_distance(name, k, reach)
-        if d <= reach and not contains_char(k, '@')
-            best = k
-            reach = d - 1
+    var current = scope
+    while current != null
+        for i in 0..current.count
+            let edits = edit_distance(name, current.names[i].name, reach)
+            if edits <= reach
+                best = current.names[i].name
+                reach = edits - 1
+        for local in current.more
+            let edits = edit_distance(name, local.name, reach)
+            if edits <= reach
+                best = local.name
+                reach = edits - 1
+        current = current.parent
+    for (candidate, _) in ck.functions.items()
+        let edits = edit_distance(name, candidate, reach)
+        if edits <= reach and not contains_char(candidate, '@')
+            best = candidate
+            reach = edits - 1
+    for (candidate, _) in ck.globals.items()
+        let edits = edit_distance(name, candidate, reach)
+        if edits <= reach and not contains_char(candidate, '@')
+            best = candidate
+            reach = edits - 1
+    for (candidate, _) in ck.consts.items()
+        let edits = edit_distance(name, candidate, reach)
+        if edits <= reach and not contains_char(candidate, '@')
+            best = candidate
+            reach = edits - 1
     return best
 
 # Returns the number of edits between `a` and `b`, a swap of two neighbors counting as one. Returns
@@ -132,11 +133,11 @@ fn edit_distance(a: str, b: str, limit: int) -> int
         var smallest = next[0]
         for j in 1..b.len + 1
             let cost = a[i - 1] == b[j - 1] ? 0 : 1
-            var v = min(min(row[j] + 1, next[j - 1] + 1), row[j - 1] + cost)
+            var edits = min(min(row[j] + 1, next[j - 1] + 1), row[j - 1] + cost)
             if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]
-                v = min(v, before[j - 2] + 1)
-            next[j] = v
-            smallest = min(smallest, v)
+                edits = min(edits, before[j - 2] + 1)
+            next[j] = edits
+            smallest = min(smallest, edits)
         if smallest > limit: return limit + 1
         for j in 0..b.len + 1
             before[j] = row[j]
