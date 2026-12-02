@@ -1,7 +1,8 @@
 # Teaching programs
 
 Programs that teach Snail step by step, from FizzBuzz to a regex engine. They used to be the
-repository's examples; now they are Snoogle's **Example programs** topic, and here they are
+repository's examples; now they are the **Example programs** topic of
+[Snoogle](https://github.com/CodeAdopter/Snoogle), and here they are
 regression tests: `snailc run tools/test` runs every one and compares its output with the
 `name.out` beside it, or the `expected.out` in its folder, exactly.
 

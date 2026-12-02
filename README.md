@@ -23,7 +23,8 @@
     <a href="https://github.com/CodeAdopter/Snail-Chess">Snail Chess</a> ·
     <a href="https://github.com/CodeAdopter/Snail-Chess-Gui">Snail Chess GUI</a> ·
     <a href="https://github.com/CodeAdopter/Snail-Ganglia">Ganglia</a> ·
-    <a href="https://github.com/CodeAdopter/Snail-Db">Snail Db</a>
+    <a href="https://github.com/CodeAdopter/Snail-Db">Snail Db</a> ·
+    <a href="https://github.com/CodeAdopter/Snoogle">Snoogle</a>
   </sub>
 </div>
 

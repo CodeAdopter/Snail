@@ -22,8 +22,9 @@ needed: `snailc init --game`, `--web` and `--api` start the window, the web app 
 
 ## Learning the language
 
-The step-by-step programs that teach Snail, from FizzBuzz to a regex engine, are Snoogle's
-**Example programs** topic, where each one is shown with its real output. They are also kept in
+The step-by-step programs that teach Snail, from FizzBuzz to a regex engine, are the **Example
+programs** topic of [Snoogle](https://github.com/CodeAdopter/Snoogle), the Snail question-and-answer
+site, where each one is shown with its real output. They are also kept in
 [tests/examples](../tests/examples), grouped as `easy`, `medium`, `hard` and `features`, where
 `tools/test` runs every one against its saved output. [docs/language.md](../docs/language.md) is
 the reference.
