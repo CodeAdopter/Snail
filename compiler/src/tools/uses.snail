@@ -41,29 +41,29 @@ struct Uses
 
     # Returns every file reachable from `path` through use lines, computed once per file.
     fn closure(path: str) -> *Set[str]
-        let f = file(path)
-        if f.closure != null: return f.closure
+        let uses_file = file(path)
+        if uses_file.closure != null: return uses_file.closure
         let reached = take(sizeof(Set[str])) as *Set[str]
         reached.map.ignore_case = paths_ignore_case()
-        for u in f.uses
-            reached.add(u)
-            for r in closure(u).items()
-                reached.add(r)
+        for used in uses_file.uses
+            reached.add(used)
+            for further in closure(used).items()
+                reached.add(further)
         let again = file(path)
         again.closure = reached
         return reached
 
 # Returns a file's name in the report: its path from its root, after its library's name if it has
 # one.
-fn shown_name(f: *SourceFile) -> str
-    let relative = replace_char(relative_path(f.root, f.path), '\\', '/')
-    return is_null(f.library) ? relative : cat3(f.library, "/", relative)
+fn shown_name(source: *SourceFile) -> str
+    let relative = replace_char(relative_path(source.root, source.path), '\\', '/')
+    return is_null(source.library) ? relative : cat3(source.library, "/", relative)
 
 # Returns how the file at `path` is written in a use line of `from`: its path from its own root
 # without the extension. Its library's name goes in front if it belongs to a library that `from`
 # does not.
-fn use_name(u: *Uses, from: *SourceFile, path: str) -> str
-    let to = u.file(path).sf
+fn use_name(uses: *Uses, from: *SourceFile, path: str) -> str
+    let to = uses.file(path).sf
     let relative = replace_char(change_extension(relative_path(to.root, path), null_text()), '\\', '/')
     if not is_null(to.library) and not (not is_null(from.library) and equals_ignore_case(to.library, from.library))
         return cat3(to.library, "/", relative)
@@ -80,109 +80,110 @@ fn contains_folded(list: *[..]str, item: str) -> bool
 # library. It is checked but not reported.
 fn uses_run(entry: str, options: *Options, stand_in: str) -> int
     compile_program(entry, false, null_text(), options)
-    var u: Uses
-    u.by_path.ignore_case = paths_ignore_case()
-    for sf in ck.files
-        let f = take(sizeof(UsesFile)) as *UsesFile
-        f.sf = sf
-        u.by_path.set(sf.path, f)
-    for sf in ck.files
-        let f = u.file(sf.path)
-        for p in sf.used_files
-            let target = u.file(p)
+    var uses_state: Uses
+    uses_state.by_path.ignore_case = paths_ignore_case()
+    for source in ck.files
+        let uses_file = take(sizeof(UsesFile)) as *UsesFile
+        uses_file.sf = source
+        uses_state.by_path.set(source.path, uses_file)
+    for source in ck.files
+        let uses_file = uses_state.file(source.path)
+        for used_path in source.used_files
+            let target = uses_state.file(used_path)
             if target != null
-                f.uses.push(target.sf.path)
-    for r in ck.file_ref_order
-        let from = file_name(r.from)
-        let to = file_name(r.to)
-        let ff = u.file(from)
-        let tf = u.file(to)
-        if ff == null or tf == null: continue
+                uses_file.uses.push(target.sf.path)
+    for file_ref in ck.file_ref_order
+        let from = file_name(file_ref.from)
+        let to = file_name(file_ref.to)
+        let from_file = uses_state.file(from)
+        let to_file = uses_state.file(to)
+        if from_file == null or to_file == null: continue
         var listed = false
-        for t in ff.targets
-            if equals_ignore_case(t.path, tf.sf.path)
+        for file_target in from_file.targets
+            if equals_ignore_case(file_target.path, to_file.sf.path)
                 listed = true
         if not listed
-            ff.targets.push(FileTarget(tf.sf.path, r.name))
+            from_file.targets.push(FileTarget(to_file.sf.path, file_ref.name))
 
     let skip = stand_in
     var shown = 0
-    for sf in ck.files
-        if is_null(skip) or not equals_ignore_case(sf.path, skip)
+    for source in ck.files
+        if is_null(skip) or not equals_ignore_case(source.path, skip)
             shown += 1
     var out: Text
     out.add(cat3("snailc uses: ", int_text(shown), " files, checked against what each one refers to\n"))
     var back: [..]str
     var changes = 0
-    for sf in ck.files
-        if not is_null(skip) and equals_ignore_case(sf.path, skip): continue
-        let f = u.file(sf.path)
+    for source in ck.files
+        if not is_null(skip) and equals_ignore_case(source.path, skip): continue
+        let uses_file = uses_state.file(source.path)
         # A target that reaches this file through its own use lines is a back reference.
         var needed: [..]str
-        for t in f.targets
-            if not u.closure(t.path).has(sf.path)
-                needed.push(t.path)
-        for t in f.targets
-            if not contains_folded(&needed, t.path)
-                back.push(cat([" ", " ", file_name_without_extension(sf.path), " -> ",
-                    file_name_without_extension(t.path), " (", t.name, ")"]))
+        for file_target in uses_file.targets
+            if not uses_state.closure(file_target.path).has(source.path)
+                needed.push(file_target.path)
+        for file_target in uses_file.targets
+            if not contains_folded(&needed, file_target.path)
+                back.push(cat([" ", " ", file_name_without_extension(source.path), " -> ",
+                    file_name_without_extension(file_target.path), " (", file_target.name, ")"]))
 
         # The direct dependencies: needed files that no other needed file already reaches.
         var wanted: [..]str
-        for g in needed
+        for needed_path in needed
             var through = false
-            for h in needed
-                if not equals_ignore_case(h, g) and u.closure(h).has(g)
+            for other_path in needed
+                if not equals_ignore_case(other_path, needed_path) and uses_state.closure(other_path).has(needed_path)
                     through = true
                     break
             if not through
-                wanted.push(g)
+                wanted.push(needed_path)
 
         # The lines to add, sorted by their use name in ordinal order, and the lines to remove.
-        let current = &f.uses
+        let current = &uses_file.uses
         var add: [..]str
         var add_names: [..]str
-        for w in wanted
-            if contains_folded(current, w): continue
-            let name = use_name(&u, sf, w)
-            var k = add.len
-            add.push(w)
+        for wanted_path in wanted
+            if contains_folded(current, wanted_path): continue
+            let name = use_name(&uses_state, source, wanted_path)
+            var index = add.len
+            add.push(wanted_path)
             add_names.push(name)
-            while k > 0 and compare_ordinal(add_names[k - 1], name) > 0
-                add[k] = add[k - 1]
-                add_names[k] = add_names[k - 1]
-                k -= 1
-            add[k] = w
-            add_names[k] = name
+            while index > 0 and compare_ordinal(add_names[index - 1], name) > 0
+                add[index] = add[index - 1]
+                add_names[index] = add_names[index - 1]
+                index -= 1
+            add[index] = wanted_path
+            add_names[index] = name
         var remove: [..]str
-        for c in current
-            if not contains_folded(&wanted, c)
-                remove.push(c)
+        for current_path in current
+            if not contains_folded(&wanted, current_path)
+                remove.push(current_path)
         if add.len + remove.len == 0: continue
 
         out.ch('\n')
-        out.add(cat3("  ", shown_name(sf), "\n"))
-        for k, a in add
+        out.add(cat3("  ", shown_name(source), "\n"))
+        for index, added_path in add
             var name = ""
-            for t in f.targets
-                if equals_ignore_case(t.path, a)
-                    name = t.name
+            for file_target in uses_file.targets
+                if equals_ignore_case(file_target.path, added_path)
+                    name = file_target.name
                     break
-            out.add(cat5("    add     use ", pad_right(add_names[k], 14), " it refers to ", name, "\n"))
-        for r in remove
+            out.add(cat5("    add     use ", pad_right(add_names[index], 14), " it refers to ", name, "\n"))
+        for removed_path in remove
             var via = null_text()
-            for w in wanted
-                if u.closure(w).has(r)
-                    via = w
+            for wanted_path in wanted
+                if uses_state.closure(wanted_path).has(removed_path)
+                    via = wanted_path
                     break
             var why = "nothing here refers to it"
             if not is_null(via)
-                why = cat2("already reached through use ", use_name(&u, sf, via))
+                why = cat2("already reached through use ", use_name(&uses_state, source, via))
             else
-                for t in f.targets
-                    if equals_ignore_case(t.path, r)
+                for file_target in uses_file.targets
+                    if equals_ignore_case(file_target.path, removed_path)
                         why = "refers back to this file, so it cannot be a use"
-            out.add(cat5("    remove  use ", pad_right(use_name(&u, sf, r), 14), " ", why, "\n"))
+            let use_text = pad_right(use_name(&uses_state, source, removed_path), 14)
+            out.add(cat5("    remove  use ", use_text, " ", why, "\n"))
         changes += (add.len + remove.len) as int
 
     out.ch('\n')
@@ -193,8 +194,8 @@ fn uses_run(entry: str, options: *Options, stand_in: str) -> int
             "\n"))
     if back.len > 0
         out.add("\nBack references (fine: these files use the one referring to them, so a 'use' would be a cycle):\n")
-        for b in back
-            out.add(b)
+        for back_line in back
+            out.add(back_line)
             out.ch('\n')
     write_stdout(out.view())
     out.free_all()
