@@ -21,20 +21,20 @@ struct PrintfParts
 
 # Returns the C of print and write: one `sn_print` call. print (`newline`) appends a newline to the
 # format.
-fn em_print(c: *CallExpr, newline: bool) -> str
-    if c.ordered.len == 0: return newline ? "sn_print(\"\\n\")" : "((void)0)"
-    var p = printf_parts(c.ordered[0])
-    var b: Text
-    b.add("sn_print(")
-    b.add(c_string(newline ? cat2(p.format, "\n") : p.format))
-    for x in p.args
-        b.add(", ")
-        b.add(x)
-    b.ch(')')
-    let call = b.done()
-    b.free_all()
-    if p.held.len == 0: return call
-    return cat5("({{ ", join_list(" ", &p.held), " ", call, "; })")
+fn em_print(call: *CallExpr, newline: bool) -> str
+    if call.ordered.len == 0: return newline ? "sn_print(\"\\n\")" : "((void)0)"
+    var printf = printf_parts(call.ordered[0])
+    var out: Text
+    out.add("sn_print(")
+    out.add(c_string(newline ? cat2(printf.format, "\n") : printf.format))
+    for x in printf.args
+        out.add(", ")
+        out.add(x)
+    out.ch(')')
+    let print_call = out.done()
+    out.free_all()
+    if printf.held.len == 0: return print_call
+    return cat5("({{ ", join_list(" ", &printf.held), " ", print_call, "; })")
 
 # Returns the printf parts for an interpolated string, or for a single value. Interpolated values
 # are evaluated left to right, as written, which C does not guarantee for call arguments (see
@@ -42,7 +42,7 @@ fn em_print(c: *CallExpr, newline: bool) -> str
 # something, every value up to and including the last call is held first, in order. Later values
 # are evaluated after the held ones in any case.
 fn printf_parts(arg: *Expr) -> PrintfParts
-    var r: PrintfParts
+    var result: PrintfParts
     var format: Text
     var one: [1]StrPart
     var parts: []*StrPart
@@ -65,65 +65,65 @@ fn printf_parts(arg: *Expr) -> PrintfParts
             last_call = count
         count += 1
     let in_order = runtime >= 2 ? last_call + 1 : 0
-    var k = 0
+    var interp_index = 0
     for part in parts
         if not part.is_interp
             format.add(replace_text(part.text, "%", "%%"))
         else
-            format_value(part, k < in_order, &format, &r.args, &r.held)
-            k += 1
-    r.format = format.done()
+            format_value(part, interp_index < in_order, &format, &result.args, &result.held)
+            interp_index += 1
+    result.format = format.done()
     format.free_all()
-    return r
+    return result
 
 # Returns the C of format(buffer, text): snprintf into the buffer, which always ends with a zero
 # byte. The resulting str covers the characters that fit, without the zero byte.
-fn em_format(c: *CallExpr) -> str
-    let buffer = c.ordered[0]
-    var p = printf_parts(c.ordered[1])
+fn em_format(call: *CallExpr) -> str
+    let buffer = call.ordered[0]
+    var printf = printf_parts(call.ordered[1])
     var target = em_expr(buffer, null)
     # The buffer comes first, so a buffer expression that calls something is evaluated before the
     # values, into a temporary held first.
     if calls_something(buffer)
-        let t = temp()
+        let buffer_temp = temp()
         need_type(buffer.ty)
-        p.held.push("")
-        var k = p.held.len - 1
-        while k > 0
-            p.held[k] = p.held[k - 1]
-            k -= 1
-        p.held[0] = cat4(c_decl(buffer.ty, t), " = ", target, ";")
-        target = t
+        printf.held.push("")
+        var slot = printf.held.len - 1
+        while slot > 0
+            printf.held[slot] = printf.held[slot - 1]
+            slot -= 1
+        printf.held[0] = cat4(c_decl(buffer.ty, buffer_temp), " = ", target, ";")
+        target = buffer_temp
     let start = buffer.ty.kind == KSlice ? cat2(paren(target), ".ptr") : cat3("(*", paren(target), ")")
     let capacity = buffer.ty.kind == KSlice ? cat2(paren(target), ".len") : int_text(
         ((buffer.ty as *PtrTy).elem as *ArrayTy).length)
     var args: Text
-    for x in p.args
+    for x in printf.args
         args.add(", ")
         args.add(x)
-    let held = p.held.len > 0 ? cat2(join_list(" ", &p.held), " ") : ""
-    let r = cat12("({{ ", held, "u8 *sn_b_ = (u8 *)", start, "; i64 sn_c_ = ", capacity,
-        "; int sn_n_ = snprintf((char *)sn_b_, (size_t)sn_c_, ", c_string(p.format), args.done(),
+    let held = printf.held.len > 0 ? cat2(join_list(" ", &printf.held), " ") : ""
+    let result = cat12("({{ ", held, "u8 *sn_b_ = (u8 *)", start, "; i64 sn_c_ = ", capacity,
+        "; int sn_n_ = snprintf((char *)sn_b_, (size_t)sn_c_, ", c_string(printf.format), args.done(),
         "); (str){{ sn_b_, sn_n_ < 0 ? 0 : sn_n_ < sn_c_ ? sn_n_ : sn_c_ - 1 }; })", "", "")
     args.free_all()
-    return r
+    return result
 
 # Returns the C of interpolated text as a value. It is formatted into the scratch memory of
 # runtime/snail_temp.h, which the enclosing block releases when it ends (check/temp_text.snail).
-fn em_temp_text(s: *StrLit) -> str
+fn em_temp_text(str_lit: *StrLit) -> str
     em.uses_temp_text = true
-    var p = printf_parts(s as *Expr)
-    var b: Text
-    b.add("sn_temp_format(")
-    b.add(c_string(p.format))
-    for x in p.args
-        b.add(", ")
-        b.add(x)
-    b.ch(')')
-    let call = b.done()
-    b.free_all()
-    if p.held.len == 0: return call
-    return cat5("({{ ", join_list(" ", &p.held), " ", call, "; })")
+    var printf = printf_parts(str_lit as *Expr)
+    var out: Text
+    out.add("sn_temp_format(")
+    out.add(c_string(printf.format))
+    for x in printf.args
+        out.add(", ")
+        out.add(x)
+    out.ch(')')
+    let call = out.done()
+    out.free_all()
+    if printf.held.len == 0: return call
+    return cat5("({{ ", join_list(" ", &printf.held), " ", call, "; })")
 
 # Appends one interpolated value's printf conversion to `format` and its arguments to `args`, and
 # holds the value first if `in_order` is set. The spec is [flags][width][.precision][kind]. A float
@@ -137,17 +137,17 @@ fn format_value(part: *StrPart, in_order: bool, format: *Text, args: *[..]str, h
     while i < spec.len and (spec[i] == '-' or spec[i] == '0' or spec[i] == '+' or spec[i] == ' ')
         i += 1
     let flags = spec[0..i]
-    let w = i
+    let width_start = i
     while i < spec.len and spec[i] >= '0' and spec[i] <= '9'
         i += 1
-    let width = spec[w..i]
+    let width = spec[width_start..i]
     var precision = ""
     if i < spec.len and spec[i] == '.'
-        let p = i
+        let precision_start = i
         i += 1
         while i < spec.len and spec[i] >= '0' and spec[i] <= '9'
             i += 1
-        precision = spec[p..i]
+        precision = spec[precision_start..i]
     let kind = spec[i..spec.len]
     let head = cat3("%", flags, width)
 
@@ -171,14 +171,14 @@ fn format_value(part: *StrPart, in_order: bool, format: *Text, args: *[..]str, h
 fn format_typed(value: str, t: *Ty, head: str, precision: str, kind: str, plain: bool, format: *Text,
         args: *[..]str)
     if t.kind == KStruct
-        let st = t as *StructTy
+        let struct_ty = t as *StructTy
         format.add(replace_text(ty_name(t), "%", "%%"))
         format.ch('(')
-        for i, f in st.fields
+        for i, field in struct_ty.fields
             if i > 0: format.add(", ")
-            format.add(f.name)
+            format.add(field.name)
             format.add(": ")
-            format_typed(cat3(paren(value), ".", f.cname), f.ty, "%", "", "", true, format, args)
+            format_typed(cat3(paren(value), ".", field.cname), field.ty, "%", "", "", true, format, args)
         format.ch(')')
         return
     if t.kind == KTuple
@@ -216,15 +216,16 @@ fn format_typed(value: str, t: *Ty, head: str, precision: str, kind: str, plain:
         format.add("s")
         args.push(cat3("(", paren(value), " ? \"true\" : \"false\")"))
     elif is_prim_float(float_base(t))
-        let ft = float_base(t)
-        let wide = is_half(ft) ? cat5("(double)sn_", half_name(ft), "_f32(", value, ")") : cat2("(double)", paren(value))
+        let float_ty = float_base(t)
+        let wide = (is_half(float_ty) ? cat5("(double)sn_", half_name(float_ty), "_f32(", value, ")") :
+            cat2("(double)", paren(value)))
         # Without a precision or a conversion, the shortest text that reads back as the value:
         # 0.1, 3.5, 100.0. An f32, f16 or bf16 reads back as an f32.
         if plain and precision.len == 0 and kind.len == 0
             format.add(head)
             format.ch('s')
             # A float constant's value is an f64, so it reads back as one.
-            let double = ft == ty_f64 or ft == ty_untyped_float
+            let double = float_ty == ty_f64 or float_ty == ty_untyped_float
             args.push(cat5("sn_float_text((char[32]){{0}, ", wide, ", ", double ? "0" : "1", ")"))
             return
         format.add(head)
@@ -254,21 +255,22 @@ fn format_typed(value: str, t: *Ty, head: str, precision: str, kind: str, plain:
 
 # Returns the C of text made where a [..]u8 is wanted: a new list, formatted into as += formats
 # into one, which the program owns and frees.
-fn em_owned_text(s: *StrLit) -> str
-    need_type(s.ty)
-    let l = temp()
-    var p = printf_parts(s as *Expr)
-    var b: Text
-    b.add("({{ ")
-    for held in p.held
-        b.add(held)
-        b.ch(' ')
-    b.add(cat5(c_type(s.ty), " ", l, " = {{0}; sn_text_appendf(&", cat5(l, ".ptr, &", l, ".len, &", l)))
-    b.add(cat2(".cap, ", c_string(p.format)))
-    for x in p.args
-        b.add(", ")
-        b.add(x)
-    b.add(cat3("); ", l, "; })"))
-    let r = b.done()
-    b.free_all()
-    return r
+fn em_owned_text(str_lit: *StrLit) -> str
+    need_type(str_lit.ty)
+    let list_temp = temp()
+    var printf = printf_parts(str_lit as *Expr)
+    var out: Text
+    out.add("({{ ")
+    for held in printf.held
+        out.add(held)
+        out.ch(' ')
+    out.add(cat5(c_type(str_lit.ty), " ", list_temp, " = {{0}; sn_text_appendf(&",
+        cat5(list_temp, ".ptr, &", list_temp, ".len, &", list_temp)))
+    out.add(cat2(".cap, ", c_string(printf.format)))
+    for x in printf.args
+        out.add(", ")
+        out.add(x)
+    out.add(cat3("); ", list_temp, "; })"))
+    let result = out.done()
+    out.free_all()
+    return result
