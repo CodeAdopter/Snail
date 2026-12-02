@@ -1,21 +1,25 @@
+# Recordings of a run's input, frame by frame, that replay the simulation exactly, and the input
+# since a hot session's checkpoint.
 use platform/input
 use platform/clock
 use platform/files
 
-# Raise it when the file layout changes, so old recordings are refused rather than misread.
+# Marks a recording file and its layout. Change it whenever the layout changes, so old recordings
+# are refused rather than misread.
 const RecordingMagic: u64 = 0x334345524C49414E
 
+# The most events one recorded frame keeps.
 const MaxRecordedEvents = 8
 
 # Something the program did in a frame that a replay must do again whatever the pointer meets,
-# such as a UI button pressed or a slider moved: what it was done to, how and to what value.
+# such as a UI button pressed or a slider moved: what it was done to, how, and to what value.
 struct RecordedEvent
     id: u32
     kind: u32
     value: f32
 
-# What one frame was given and what it did with it, its input, the simulation steps it ran, the
-# alpha it drew at and its events.
+# What one frame was given and what it did with it: its input, the simulation steps it ran, the
+# alpha it drew at, and its events.
 struct RecordedFrame
     input: Input
     alpha: f64
@@ -23,6 +27,7 @@ struct RecordedFrame
     events: [MaxRecordedEvents]RecordedEvent
     event_count: int
 
+# The start of a recording file. `frame_size` refuses frames of another layout.
 struct RecordingHeader
     magic: u64
     frame_size: i64
@@ -39,23 +44,28 @@ struct Recording
     position: int
     first_step: i64
 
+    # Allocates room for `max_frames` frames, and starts empty.
     fn init(max_frames: int)
         frames = alloc[RecordedFrame](max_frames)
         capacity = max_frames
         count = 0
         position = 0
 
+    # Frees the frames.
     fn free_all()
         free(frames)
 
+    # Removes every frame, keeping the memory.
     fn clear()
         count = 0
         position = 0
 
+    # Returns true if there is no room for another frame.
     fn full() -> bool
         return count == capacity
 
-    # Begins a frame with its input. The gamepad's handle belongs to this run only, so it is not kept.
+    # Begins a frame with `input`, unless the recording is full. The gamepad's handle belongs to
+    # this run only, so it is not kept.
     fn capture(input: *Input)
         if count == capacity: return
         frames[count].input = *input
@@ -65,7 +75,7 @@ struct Recording
         frames[count].event_count = 0
         count += 1
 
-    # Keeps an event with the frame begun last, as many as there is room for.
+    # Adds `e` to the frame begun last, if the frame has room for it.
     fn keep_event(e: RecordedEvent)
         if count == 0: return
         let f = &frames[count - 1]
@@ -73,23 +83,24 @@ struct Recording
         f.events[f.event_count] = e
         f.event_count += 1
 
-    # The events of the frame played last.
+    # Returns the events of the frame played last.
     fn played_events() -> []RecordedEvent
         if position == 0: return frames[0].events[0..0]
         let f = &frames[position - 1]
         return f.events[0..f.event_count]
 
-    # Ends the frame begun last with what the clock did in it.
+    # Ends the frame begun last with the steps and alpha that `clock` ran in it.
     fn close_frame(clock: *Clock)
         if count == 0: return
         frames[count - 1].alpha = clock.alpha
         frames[count - 1].steps = clock.steps_this_frame
 
+    # Returns true if every frame has been played.
     fn finished() -> bool
         return position >= count
 
-    # Gives the next frame's input, keeping the live gamepad's handle, and has the clock run that
-    # frame's steps. Call it after the clock's tick.
+    # Puts the next frame's recorded input in `input`, keeping the live gamepad's handle, and has
+    # `clock` run that frame's steps. Call it after the clock's `tick`.
     fn play(input: *Input, clock: *Clock)
         let handle = input.pad.handle
         *input = frames[position].input
@@ -97,9 +108,11 @@ struct Recording
         clock.replay(frames[position].steps, frames[position].alpha)
         position += 1
 
+    # Makes the next `play` start from the first frame.
     fn rewind()
         position = 0
 
+    # Writes the recording to the file at `path`. Returns false if it cannot be written.
     fn save(path: cstr) -> bool
         var header = RecordingHeader(RecordingMagic, sizeof(RecordedFrame), count, first_step)
         let head = sizeof(RecordingHeader)
@@ -111,6 +124,8 @@ struct Recording
         free(bytes)
         return ok
 
+    # Reads a recording from the file at `path`, making room for its frames if needed. Returns
+    # false if the file cannot be read or holds another layout of frames.
     fn load(path: cstr) -> bool
         let data = load_file(path)
         let head = sizeof(RecordingHeader)
@@ -130,13 +145,14 @@ struct Recording
         free_file(data)
         return true
 
-# The input since a hot session's checkpoint (docs/hot.md), recorded so that a loop can play it
-# again once the checkpoint comes back under new code, and the change is seen in the same moments
-# of play. The hot runtime tells App of each checkpoint with a message that comes before the next
-# frame (App.take_message). Marked @keep, so the checkpoint coming back leaves it as it is: it holds
-# the run that came after the checkpoint.
+# The most frames a `HotTake` keeps.
 const HotTakeFrames = 18000     # five minutes at 60 frames a second
 
+# The input since a hot session's checkpoint (docs/hot.md), recorded so that a loop can play it
+# again once the checkpoint comes back under new code, and the change shows in the same moments of
+# play. The hot runtime tells `App` of each checkpoint with a message that comes before the next
+# frame (`App.take_message`). It is marked @keep, so the checkpoint coming back leaves it as it is:
+# it holds the run that came after the checkpoint.
 @keep
 struct HotTake
     recording: Recording
@@ -146,8 +162,9 @@ struct HotTake
     replaying: bool
     captured: bool      # the frame begun last was recorded, so its end is kept too
 
-    # A checkpoint of the hot runtime: "saved" or "restored" records from this frame on, and
-    # "replay" plays what was recorded since the checkpoint name, then goes on recording.
+    # Handles the hot runtime's checkpoint called `named`. `what` "saved" or "restored" records
+    # from this frame on, and "replay" plays what was recorded since that checkpoint, then goes on
+    # recording.
     fn checkpoint(what: str, named: str, clock: *Clock)
         let same = named.len == name_len and named == name[0..name_len] as str
         captured = false
@@ -165,15 +182,17 @@ struct HotTake
         on = true
         replaying = false
 
+    # Records `input` as the next frame, while recording and not replaying.
     fn capture(input: *Input)
         captured = on and not replaying and not recording.full()
         if captured: recording.capture(input)
 
+    # Ends the frame recorded last with what `clock` did in it.
     fn close_frame(clock: *Clock)
         if captured: recording.close_frame(clock)
 
-    # Gives the next frame's input from the recording; the recording goes on from where the replay
-    # ends.
+    # Puts the next frame's input from the recording in `input`. Recording goes on from where the
+    # replay ends.
     fn play(input: *Input, clock: *Clock)
         recording.play(input, clock)
         if recording.finished(): replaying = false
