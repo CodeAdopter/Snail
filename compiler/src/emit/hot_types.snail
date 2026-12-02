@@ -44,32 +44,32 @@ const HotFn = 12
 # named `table`. The build's table is sn_data.c's, which declares the storage of main's locals
 # first (`declare`). A patch's table is static, as each patch has one of the same name.
 fn hot_tables(roots: *[..]HotRoot, table: str, declare: bool) -> str
-    var w: HotWriter
-    for r in roots
-        w.describe(r.ty)
+    var writer: HotWriter
+    for root in roots
+        writer.describe(root.ty)
     var out: Text
     out.add("\n// What the data looks like, for the runtime (emit/hot_types.snail).\n")
-    for i in 0..w.count
+    for i in 0..writer.count
         out.add(cat3("static const sn_hot_type sn_ht_", int_text(i), ";\n"))
-    out.add(w.defs.view())
+    out.add(writer.defs.view())
     if declare
-        for r in roots
-            if r.kind == RootGlobal or r.kind == RootKept: continue
-            out.add(cat3("extern ", c_decl(r.ty, r.name), ";\n"))
-            if r.flag.len > 0
-                out.add(cat3("extern bool ", r.flag, ";\n"))
+        for root in roots
+            if root.kind == RootGlobal or root.kind == RootKept: continue
+            out.add(cat3("extern ", c_decl(root.ty, root.name), ";\n"))
+            if root.flag.len > 0
+                out.add(cat3("extern bool ", root.flag, ";\n"))
     let linkage = declare ? "const sn_hot_root " : "static const sn_hot_root "
     out.add(cat3(linkage, table, "[] __attribute__((used)) =\n{{\n"))
-    for r in roots
-        let flag = r.flag.len > 0 ? cat2("&", r.flag) : "0"
-        let ty = int_text(w.index_of(r.ty))
-        out.add(cat(["    {{ \"", r.name, "\", (void *)&", r.name, ", &sn_ht_", ty, ", ", flag, ", ", int_text(r.kind),
-            r.plain ? ", 1" : ", 0", " },\n"]))
+    for root in roots
+        let flag = root.flag.len > 0 ? cat2("&", root.flag) : "0"
+        let type_index = int_text(writer.index_of(root.ty))
+        out.add(cat(["    {{ \"", root.name, "\", (void *)&", root.name, ", &sn_ht_", type_index, ", ", flag, ", ",
+            int_text(root.kind), root.plain ? ", 1" : ", 0", " },\n"]))
     out.add("    {{ 0, 0, 0, 0, 0, 0 }\n};\n")
-    let r = keep(out.view())
+    let result = keep(out.view())
     out.free_all()
-    w.defs.free_all()
-    return r
+    writer.defs.free_all()
+    return result
 
 # Returns the C of `sn_hot_reinit`, which computes the starting values of the program's globals
 # again as the program started, for a reset (runtime/snail_hot.c). It runs the lines of `sn_init`
@@ -77,8 +77,8 @@ fn hot_tables(roots: *[..]HotRoot, table: str, declare: bool) -> str
 # program it holds.
 fn hot_reinit_text() -> str
     var kept: Set[str]
-    for g in ck.global_order
-        if g.is_kept: kept.add(g.cname)
+    for global_sym in ck.global_order
+        if global_sym.is_kept: kept.add(global_sym.cname)
     var out: Text
     out.add("\n// The starting values computed again, for a reset (emit/hot_types.snail).\n")
     out.add("static void sn_hot_reinit(void)\n{{\n")
@@ -88,9 +88,9 @@ fn hot_reinit_text() -> str
     for init in ck.inits
         out.add(cat3("    ", init.cname, "();\n"))
     out.add("}\n")
-    let r = keep(out.view())
+    let result = keep(out.view())
     out.free_all()
-    return r
+    return result
 
 # Returns the C of the table of the functions marked @on_reset, which a reset calls before it puts
 # anything back (runtime/snail_hot.c). The table is named `table`. The build's is in sn_data.c, and
@@ -101,9 +101,9 @@ fn hot_resetters_text(table: str, declare: bool) -> str
     for inst in em.hot_resetters
         out.add(cat2(inst.cname, ", "))
     out.add("0 };\n")
-    let r = keep(out.view())
+    let result = keep(out.view())
     out.free_all()
-    return r
+    return result
 
 # Writes the descriptions, each type once, numbered in the order first reached.
 struct HotWriter
@@ -118,19 +118,19 @@ struct HotWriter
     # Returns the number of the description of `t`, and writes it with those of the types it holds
     # the first time.
     fn describe(t: *Ty) -> i64
-        let d = described(t)
-        let found = known.find(d)
+        let description = described(t)
+        let found = known.find(description)
         if found != null: return *found
-        let n = count
+        let index = count
         count += 1
-        known.set(d, n)
-        write(d, n)
-        return n
+        known.set(description, index)
+        write(description, index)
+        return index
 
-    # Writes the description of `t` as number `n`.
-    fn write(t: *Ty, n: i64)
-        let name = cat2("sn_ht_", int_text(n))
-        let c = trim_end_text(c_decl(t, ""))
+    # Writes the description of `t` as number `index`.
+    fn write(t: *Ty, index: i64)
+        let name = cat2("sn_ht_", int_text(index))
+        let c_name = trim_end_text(c_decl(t, ""))
         var kind = HotBytes
         var elem = "0"
         var length: i64 = 0
@@ -142,53 +142,53 @@ struct HotWriter
             KPrim: kind = prim_kind(t as *PrimTy)
             KPacked: kind = HotUint
             KEnum
-                let et = t as *EnumTy
+                let enum_ty = t as *EnumTy
                 kind = HotEnum
-                items = et.members.len
+                items = enum_ty.members.len
                 if items > 0
-                    var b: Text
-                    for m in et.members
-                        b.add(cat5("{{ \"", m.name, "\", ", int_text(m.value), " }, "))
-                    members = cat2("sn_hm_", int_text(n))
-                    defs.add(cat5("static const sn_hot_member ", members, "[] = {{ ", b.view(), "};\n"))
-                    b.free_all()
+                    var out: Text
+                    for member in enum_ty.members
+                        out.add(cat5("{{ \"", member.name, "\", ", int_text(member.value), " }, "))
+                    members = cat2("sn_hm_", int_text(index))
+                    defs.add(cat5("static const sn_hot_member ", members, "[] = {{ ", out.view(), "};\n"))
+                    out.free_all()
             KStruct
-                let st = t as *StructTy
+                let struct_ty = t as *StructTy
                 if ty_is_extern(t)
                     kind = HotBytes
                 else
-                    kind = struct_is_union(st) ? HotUnion : HotStruct
-                    items = st.fields.len
-                    var b: Text
-                    for f in st.fields
-                        let ft = describe(f.ty)
-                        b.add(cat7("{{ \"", f.name, "\", __builtin_offsetof(", c, ", ", f.cname, "), "))
-                        b.add(cat3("&sn_ht_", int_text(ft), " }, "))
+                    kind = struct_is_union(struct_ty) ? HotUnion : HotStruct
+                    items = struct_ty.fields.len
+                    var out: Text
+                    for field in struct_ty.fields
+                        let field_index = describe(field.ty)
+                        out.add(cat7("{{ \"", field.name, "\", __builtin_offsetof(", c_name, ", ", field.cname, "), "))
+                        out.add(cat3("&sn_ht_", int_text(field_index), " }, "))
                     if items > 0
-                        fields = cat2("sn_hf_", int_text(n))
-                        defs.add(cat5("static const sn_hot_field ", fields, "[] = {{ ", b.view(), "};\n"))
-                    b.free_all()
+                        fields = cat2("sn_hf_", int_text(index))
+                        defs.add(cat5("static const sn_hot_field ", fields, "[] = {{ ", out.view(), "};\n"))
+                    out.free_all()
                     let init = default_init(t)
                     if not is_null(init)
-                        start = cat2("&sn_hs_", int_text(n))
-                        defs.add(cat6("static const ", c, " sn_hs_", int_text(n), " = ", cat2(init, ";\n")))
+                        start = cat2("&sn_hs_", int_text(index))
+                        defs.add(cat6("static const ", c_name, " sn_hs_", int_text(index), " = ", cat2(init, ";\n")))
             KTuple
-                let tt = t as *TupleTy
+                let tuple_ty = t as *TupleTy
                 kind = HotStruct
-                items = tt.elems.len
-                var b: Text
-                for i, e in tt.elems
-                    let et = describe(e)
-                    b.add(cat7("{{ \"", int_text(i), "\", __builtin_offsetof(", c, ", _", int_text(i), "), "))
-                    b.add(cat3("&sn_ht_", int_text(et), " }, "))
-                fields = cat2("sn_hf_", int_text(n))
-                defs.add(cat5("static const sn_hot_field ", fields, "[] = {{ ", b.view(), "};\n"))
-                b.free_all()
+                items = tuple_ty.elems.len
+                var out: Text
+                for i, elem in tuple_ty.elems
+                    let elem_index = describe(elem)
+                    out.add(cat7("{{ \"", int_text(i), "\", __builtin_offsetof(", c_name, ", _", int_text(i), "), "))
+                    out.add(cat3("&sn_ht_", int_text(elem_index), " }, "))
+                fields = cat2("sn_hf_", int_text(index))
+                defs.add(cat5("static const sn_hot_field ", fields, "[] = {{ ", out.view(), "};\n"))
+                out.free_all()
             KArray
-                let a = t as *ArrayTy
+                let array_ty = t as *ArrayTy
                 kind = HotArray
-                length = a.length
-                elem = cat2("&sn_ht_", int_text(describe(a.elem)))
+                length = array_ty.length
+                elem = cat2("&sn_ht_", int_text(describe(array_ty.elem)))
             KList
                 kind = HotList
                 elem = cat2("&sn_ht_", int_text(describe((t as *ListTy).elem)))
@@ -208,7 +208,8 @@ struct HotWriter
         defs.add(cat7("static const sn_hot_type ", name, " = {{ \"", type_label(t), "\", ", int_text(kind), ", "))
         # A struct marked @keep is left as it is by a reset, such as a library's open GPU device.
         let kept = t.kind == KStruct and (t as *StructTy).decl != null and (t as *StructTy).decl.has_attr("keep")
-        defs.add(cat9(int_text(items), kept ? ", 1" : ", 0", ", sizeof(", c, "), _Alignof(", c, "), ", elem, ""))
+        defs.add(cat9(int_text(items), kept ? ", 1" : ", 0", ", sizeof(", c_name, "), _Alignof(", c_name, "), ", elem,
+            ""))
         defs.add(cat9(", ", int_text(length), ", ", fields, ", ", members, ", ", start, " };\n"))
 
 # Returns the type that a description of `t` stands for. A distinct type is described as the type
@@ -219,9 +220,9 @@ fn described(t: *Ty) -> *Ty
         x = (x as *DistinctTy).base
     return x
 
-# Returns the kind that the runtime gives a value of the primitive type `p`.
-fn prim_kind(p: *PrimTy) -> int
-    match p.prim
+# Returns the kind that the runtime gives a value of the primitive type `prim`.
+fn prim_kind(prim: *PrimTy) -> int
+    match prim.prim
         I8, I16, I32, I64: return HotInt
         U8, U16, U32, U64: return HotUint
         F32, F64: return HotFloat
@@ -235,6 +236,6 @@ fn type_label(t: *Ty) -> str
     match t.kind
         KPtr: return cat2("*", type_label((t as *PtrTy).elem))
         KArray
-            let a = t as *ArrayTy
-            return cat4("[", int_text(a.length), "]", type_label(a.elem))
+            let array_ty = t as *ArrayTy
+            return cat4("[", int_text(array_ty.length), "]", type_label(array_ty.elem))
         else: return c_type(t)
