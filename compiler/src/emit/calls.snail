@@ -1,4 +1,4 @@
-# Call emission: functions, methods, constructors, compile-time dispatch and argument coercion.
+# Writes calls: functions, methods, constructors, compile-time dispatch and argument coercion.
 
 use base/mem
 use base/text
@@ -20,16 +20,17 @@ use emit/defaults
 use emit/expressions
 use emit/hot_names
 
+# Returns the C of the call `c`, whatever it calls.
 fn em_call(c: *CallExpr) -> str
     match c.call_kind
         CFunction, CMethod
             # A function marked @when(cond) is called, its arguments evaluated, only while cond
-            # holds; a call evaluates them inside its own expression.
+            # holds. A call evaluates them inside its own expression.
             if c.fn_sym.when_cond != null
                 return cat5("((", em_expr(c.fn_sym.when_cond, ty_bool), ") ? (void)", paren(fn_call(c, c.fn_sym)),
                     " : (void)0)")
-            # C cannot return an array, so the function returns its box; the array is read from
-            # .items.
+            # C cannot return an array, so the function returns its box, and the array is read
+            # from .items.
             if c.ty.kind == KArray: return cat2(fn_call(c, c.fn_sym), ".items")
             return fn_call(c, c.fn_sym)
 
@@ -87,7 +88,7 @@ fn em_call(c: *CallExpr) -> str
                 texts.push(coerce(c.ordered[i], ft.params[i]))
             var held: [..]str
             hold_in_order(&values, &types, &texts, &held)
-            # The callee is evaluated before the arguments: when it and an argument both call
+            # The callee is evaluated before the arguments. If it and an argument both call
             # something, the callee is held first.
             var any_calls = false
             for v in values
@@ -137,10 +138,12 @@ fn em_call(c: *CallExpr) -> str
     fail(c.pos, "cannot emit this call")
     return ""
 
+# An array field of a constructor that is copied in with memcpy after the struct is built.
 struct FieldCopy
     field: str
     value: str
 
+# Returns the C of a struct's constructor call, T(x: 1) or T(x: 1, ..base).
 fn em_constructor(c: *CallExpr) -> str
     let st = c.ty as *StructTy
     need_type(c.ty)
@@ -231,7 +234,8 @@ struct CallLists
 var call_lists: [..]*CallLists
 var call_depth: i64
 
-# The cleared scratch lists for the next call depth. The caller decrements call_depth when done.
+# Returns the cleared scratch lists for the next call depth. The caller decrements `call_depth`
+# when done.
 fn enter_call_lists() -> *CallLists
     if call_depth == call_lists.len
         call_lists.push(take(sizeof(CallLists)) as *CallLists)
@@ -246,6 +250,8 @@ fn enter_call_lists() -> *CallLists
     f.held.clear()
     return f
 
+# Returns the C of the call `c` of the function or method `target`, with its receiver and its
+# arguments in parameter order.
 fn fn_call(c: *CallExpr, target: *FnSym) -> str
     let f = enter_call_lists()
     defer call_depth -= 1
@@ -323,19 +329,21 @@ fn fn_call(c: *CallExpr, target: *FnSym) -> str
     let call = dispatch(c, target, known[0..c.cargs.len], 0, arg_list)
     return is_null(holder) ? call : cat5("({{ ", holder, " ", call, "; })")
 
-# The storage a call of a function that returns a function value passes for the copies the value
-# keeps: a zeroed block on the stack, which lasts until the end of the enclosing C block, as a
-# lambda's environment does; the caller's own storage when the caller returns the value; nothing
-# when no returned value keeps anything.
+# Returns the storage that a call of a function returning a function value passes for the copies
+# the value keeps:
+# - a zeroed block on the stack, which lasts until the end of the enclosing C block, as a lambda's
+#   environment does;
+# - the caller's own storage, if the caller returns the value;
+# - nothing, if no returned value keeps anything.
 fn returned_storage(c: *CallExpr, target: *FnSym) -> str
     if c.forwards_env: return "sn_ret_env"
     if target.ret_env_size == 0: return "(void *)0"
     return cat5("(void *)&(struct {{ _Alignas(", int_text(target.ret_env_align), ") unsigned char b[",
         int_text(target.ret_env_size), "]; }){{ {{ 0 } }")
 
-# A split build calls an extern through a wrapper defined in sn_data.c. Every C file includes the
-# headers, and a static function in a header gets its own copy, with its own static variables, in
-# each file that calls it; the wrapper routes all calls to a single copy.
+# Returns the name that a split build calls the extern `f` by: a wrapper defined in sn_data.c.
+# Every C file includes the headers, and a static function in a header gets its own copy, with its
+# own static variables, in each file that calls it. The wrapper routes all calls to a single copy.
 fn extern_wrapper(f: *FnSym) -> str
     if em.wrappers.add(f)
         em.wrapper_list.push(f)
@@ -343,8 +351,8 @@ fn extern_wrapper(f: *FnSym) -> str
             need_type(p.ty)
     return wrapper_name(f)
 
-# The wrapper's name: sn_x_ and the C function's, in a hot build also a hash of its parameters as
-# the Snail binding declares them (emit/hot_names.snail).
+# Returns the wrapper's name: sn_x_ and the C function's, and in a hot build also a hash of its
+# parameters as the Snail binding declares them (emit/hot_names.snail).
 fn wrapper_name(f: *FnSym) -> str
     if not em.hot: return cat2("sn_x_", f.cname)
     var key: Text
@@ -355,9 +363,10 @@ fn wrapper_name(f: *FnSym) -> str
     key.free_all()
     return r
 
-# The call of the instance chosen by the compile-time argument values. An argument whose value is
-# not known here (its ty is null) must be a bool or an enum: the call becomes a ?: chain that
-# compares the argument with each possible value, the last value taking the final branch.
+# Returns the call of the instance chosen by the compile-time argument values. An argument whose
+# value is not known here (its ty is null) must be a bool or an enum. The call then becomes a ?:
+# chain that compares the argument with each possible value, the last value taking the final
+# branch.
 fn dispatch(c: *CallExpr, target: *FnSym, values: []Value, index: i64, arg_list: str) -> str
     if index == values.len
         let cargs = take(values.len * sizeof(Value) + 8) as *Value
@@ -385,7 +394,7 @@ fn dispatch(c: *CallExpr, target: *FnSym, values: []Value, index: i64, arg_list:
             "' must be known here; only bools and enums can be chosen at run time"]))
 
     # The chain repeats the argument in every comparison, so an argument that calls something is
-    # held in a temporary first: it is evaluated once, before the chosen call, as written.
+    # held in a temporary first. It is then evaluated once, before the chosen call, as written.
     var subject = em_expr(c.cargs[index], null)
     var held = ""
     if calls_something(c.cargs[index])
@@ -415,8 +424,8 @@ fn dispatch(c: *CallExpr, target: *FnSym, values: []Value, index: i64, arg_list:
     b.free_all()
     return r
 
-# An argument converted to its parameter type where C has no implicit conversion: an array or a
-# list passed as a slice.
+# Returns `arg` converted to its parameter type `to` where C has no implicit conversion: an array
+# or a list passed as a slice.
 fn coerce(arg: *Expr, to: *Ty) -> str
     if to.kind == KSlice and arg.ty.kind == KArray
         need_type(to)
