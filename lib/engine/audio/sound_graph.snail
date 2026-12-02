@@ -5,13 +5,15 @@ use audio/web_filter
 use audio/sample_buffer
 use audio/oversampler
 
+# The most nodes, params, wires and curve points that a graph holds, and the most inputs that a
+# node or a param takes.
 const MaxGraphNodes = 48
 const MaxGraphParams = 112
 const MaxGraphWires = 80
 const MaxNodeInputs = 48
 const MaxParamInputs = 4
 const MaxGraphCurve = 320
-# A wire to GraphOut is the graph's output, and one to GraphSend its send to another bus.
+# A wire to `GraphOut` is the graph's output, and one to `GraphSend` is its send to another bus.
 const GraphOut = 255
 const GraphSend = 254
 
@@ -25,8 +27,8 @@ enum SoundNodeKind: u8
     ShaperNode
     ConstantNode
 
-# The params of each kind of node by slot. An oscillator's frequency and detune, a buffer's
-# playback rate and detune, a filter's frequency, Q, gain and detune, a gain's gain, a panner's pan
+# The params of each kind of node, by slot: an oscillator's frequency and detune, a buffer's
+# playback rate and detune, a filter's frequency, Q, gain and detune, a gain's gain, a panner's pan,
 # and a constant's offset.
 const SlotFrequency = 0
 const SlotRate = 0
@@ -38,12 +40,14 @@ const SlotQ = 1
 const SlotFilterGain = 2
 const SlotFilterDetune = 3
 
-# One node, a source, an oscillator on a periodic wave, a buffer played at a rate or a constant,
-# started and stopped at times, or something its inputs pass through, a filter, a gain, an equal
-# power panner or a wave shaper's curve. Then how it lives as Chrome's nodes live, the feeds it has,
-# whether its outputs are off, whether it rings on to let go at off_at, the frame its feed was last
-# heard to, its tail in frames, whether its output was silent this block and its feeds were, and
-# whether it was stereo the block before.
+# One node. It is either a source started and stopped at times (an oscillator on a periodic wave, a
+# buffer played at a rate, or a constant), or something its inputs pass through (a filter, a gain,
+# an equal-power panner or a wave shaper's curve).
+#
+# The rest is how it lives, as Chrome's nodes live: the feeds it has, whether its outputs are off,
+# whether it rings on to let go at `off_at`, the frame its feed was last heard to, its tail in
+# frames, whether its output was silent this block and its feeds were, and whether it was stereo the
+# block before.
 struct SoundNode
     kind: SoundNodeKind
     wave: *PeriodicWave
@@ -91,8 +95,8 @@ struct GraphWire
     to: u8
     slot: i8
 
-# A sound built as Web Audio builds one, nodes wired together with their params scheduled in
-# seconds from the moment it plays, then played by the mixer as a whole, a block at a time. A graph
+# A sound built as Web Audio builds one: nodes wired together, with their params scheduled in
+# seconds from the moment it plays. The mixer then plays it as a whole, a block at a time. A graph
 # is built where it will play and never copied, since its curves are kept inside it.
 struct SoundGraph
     nodes: [MaxGraphNodes]SoundNode
@@ -115,6 +119,7 @@ struct SoundGraph
     active: bool
     serial: u32
 
+    # Empties the graph for building a new sound.
     fn clear()
         node_count = 0
         param_count = 0
@@ -126,6 +131,8 @@ struct SoundGraph
         building = true
         send_bus = -1
 
+    # Adds a node of `kind` with `slots` params and returns its number. Ends the program if the
+    # graph is full.
     fn add_node(kind: SoundNodeKind, slots: int) -> int
         if node_count == MaxGraphNodes: fatal("too many nodes in a sound graph")
         if param_count + slots > MaxGraphParams: fatal("too many params in a sound graph")
@@ -138,19 +145,19 @@ struct SoundGraph
         param_count += slots
         return i
 
-    # An oscillator of one of Web Audio's four shapes.
+    # Adds an oscillator of one of Web Audio's four shapes and returns its number.
     fn oscillator(shape: Wave) -> int
         return oscillator_on(basic_wave(shape))
 
-    # An oscillator on a wave of its own, createPeriodicWave's.
+    # Adds an oscillator on a wave of its own, as createPeriodicWave makes, and returns its number.
     fn oscillator_on(wave: *PeriodicWave) -> int
         let i = add_node(OscillatorNode, 2)
         nodes[i].wave = wave
         params[nodes[i].param].value = 440.0
         return i
 
-    # A buffer player, AudioBufferSourceNode, looping from loop_start to loop_end seconds, or all of
-    # it when both are 0.
+    # Adds a buffer player, an AudioBufferSourceNode, and returns its number. If `looping` is true,
+    # it loops from `loop_start` to `loop_end` seconds, or all of the buffer if both are 0.
     fn player(buffer: *SampleBuffer, looping: bool = false, loop_start: f64 = 0.0, loop_end: f64 = 0.0) -> int
         let i = add_node(BufferNode, 2)
         nodes[i].buffer = buffer
@@ -160,6 +167,7 @@ struct SoundGraph
         params[nodes[i].param].value = 1.0
         return i
 
+    # Adds a Web Audio filter of `kind` at 350 Hz and returns its number.
     fn filter(kind: WebFilter) -> int
         let i = add_node(FilterNode, 4)
         nodes[i].filter = kind
@@ -167,80 +175,98 @@ struct SoundGraph
         params[nodes[i].param + SlotQ].value = 1.0
         return i
 
+    # Adds a gain node at `value` and returns its number.
     fn amp(value: f64 = 1.0) -> int
         let i = add_node(GainNode, 1)
         params[nodes[i].param].value = value
         return i
 
+    # Adds an equal-power panner at `pan` and returns its number.
     fn panner(pan: f64 = 0.0) -> int
         let i = add_node(PannerNode, 1)
         params[nodes[i].param].value = pan
         return i
 
-    # A wave shaper, read at the rate or at twice it as Chrome oversamples, which delays it by
-    # OversampleLatency frames. The curve stays with whoever made it.
+    # Adds a wave shaper and returns its number. It reads `curve` at the rate, or at twice the rate
+    # if `oversample` is 2, as Chrome oversamples, which delays it by `OversampleLatency` frames.
+    # The curve stays with whoever made it.
     fn shaper(curve: []f32, oversample: int = 1) -> int
         let i = add_node(ShaperNode, 0)
         nodes[i].curve = curve
         nodes[i].oversample = oversample >= 2 ? 2 : 1
         return i
 
+    # Adds a constant source at `value` and returns its number.
     fn constant(value: f64 = 1.0) -> int
         let i = add_node(ConstantNode, 1)
         params[nodes[i].param].value = value
         return i
 
+    # Wires node `from` into `to`, which is a node, `GraphOut` or `GraphSend`. With a `slot` other
+    # than -1, it feeds that param of node `to` instead. Ends the program if the graph has no wires
+    # left.
     fn wire(from: int, to: int, slot: int)
         if wire_count == MaxGraphWires: fatal("too many wires in a sound graph")
         wires[wire_count] = GraphWire(from as u8, to as u8, slot as i8)
         wire_count += 1
 
+    # Feeds node `from` into node `to`.
     fn connect(from: int, to: int)
         wire(from, to, -1)
 
-    # Moves a param of another node by this node's signal.
+    # Moves the param in `slot` of node `to` by the signal of node `from`.
     fn modulate(from: int, to: int, slot: int)
         wire(from, to, slot)
 
+    # Feeds node `from` into the graph's output.
     fn output(from: int)
         wire(from, GraphOut, -1)
 
-    # Feeds a node into the send bus, a reverb shared by many graphs.
+    # Feeds node `from` into the send bus, a reverb shared by many graphs.
     fn send(from: int)
         wire(from, GraphSend, -1)
 
+    # Returns the param in `slot` of `node`.
     fn param(node: int, slot: int) -> *SoundParam
         return &params[nodes[node].param + slot]
 
+    # Returns the frequency param of `node`.
     fn frequency(node: int) -> *SoundParam
         return param(node, SlotFrequency)
 
+    # Returns the detune param of `node`.
     fn detune(node: int) -> *SoundParam
         return param(node, nodes[node].kind == FilterNode ? SlotFilterDetune : SlotDetune)
 
+    # Returns the Q param of the filter `node`.
     fn q(node: int) -> *SoundParam
         return param(node, SlotQ)
 
+    # Returns the gain param of `node`.
     fn gain(node: int) -> *SoundParam
         return param(node, nodes[node].kind == FilterNode ? SlotFilterGain : SlotGain)
 
+    # Returns the pan param of the panner `node`.
     fn pan(node: int) -> *SoundParam
         return param(node, SlotPan)
 
+    # Returns the playback rate param of the buffer player `node`.
     fn rate(node: int) -> *SoundParam
         return param(node, SlotRate)
 
-    # A source starts at a time, a buffer from offset seconds into it and for grain seconds of it
-    # when grain is given, as start takes a time, an offset and a duration.
+    # Starts the source `node` at `at` seconds. A buffer starts `offset` seconds into it, and plays
+    # `grain` seconds of it if `grain` is given, as start takes a time, an offset and a duration.
     fn start(node: int, at: f64, offset: f64 = 0.0, grain: f64 = 0.0)
         nodes[node].start_time = max(at, 0.0)
         nodes[node].offset = offset
         nodes[node].grain = grain
 
+    # Stops the source `node` at `at` seconds.
     fn stop(node: int, at: f64)
         nodes[node].stop_time = max(at, 0.0)
 
-    # setValueCurveAtTime, the points kept inside the graph.
+    # Moves `p` along `values` from `at` over `seconds`, as setValueCurveAtTime does, with the
+    # points kept inside the graph. Ends the program if the graph has no room for them.
     fn curve(p: *SoundParam, values: []f32, at: f64, seconds: f64)
         let n = values.len as int
         if curve_used + n > MaxGraphCurve: fatal("too many curve points in a sound graph")
