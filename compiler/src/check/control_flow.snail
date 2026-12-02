@@ -12,54 +12,55 @@ use syntax/ast_exprs
 use check/scopes
 use check/relations
 
-# Checks the body of `f`, once. It may run nested inside another body's check, when compile-time
-# evaluation needs a body early, so it restores the scope stack to where it found it.
-fn check_body(f: *FnSym)
-    if f.checked or f.body == null: return
-    f.checked = true
+# Checks the body of `function`, once. It may run nested inside another body's check, when
+# compile-time evaluation needs a body early, so it restores the scope stack to where it found it.
+fn check_body(function: *FnSym)
+    if function.checked or function.body == null: return
+    function.checked = true
     let mark = scope_top
     let outer = ck.body_of
     let outer_env = ck.type_env
     let outer_suffix = ck.local_suffix
-    ck.body_of = f
-    ck.type_env = f.type_env
-    ck.local_suffix = f.local_suffix
-    let scope = new_scope(null, f)
-    if f.self != null
-        scope.set("self", f.self)
-    for cp in f.cparams
-        scope.set(cp.name, cp)
-    for pa in f.params
-        if scope.has(pa.name)
-            fail(pa.pos, twice_message(cat3("parameter '", pa.name, "' is declared twice"), scope.get(pa.name).pos))
-        scope.set(pa.name, pa)
+    ck.body_of = function
+    ck.type_env = function.type_env
+    ck.local_suffix = function.local_suffix
+    let scope = new_scope(null, function)
+    if function.self != null
+        scope.set("self", function.self)
+    for cparam in function.cparams
+        scope.set(cparam.name, cparam)
+    for param in function.params
+        if scope.has(param.name)
+            let first = scope.get(param.name).pos
+            fail(param.pos, twice_message(cat3("parameter '", param.name, "' is declared twice"), first))
+        scope.set(param.name, param)
     # Default arguments are checked in an empty scope, so they cannot refer to parameters, and so is
     # a `@when` condition, which a call tests before it evaluates any argument.
-    for i in 0..f.params.len
-        let d = f.defaults[i]
-        if d != null
-            check_expr(d, new_scope(null, null), f.params[i].ty)
-            require_assignable(d, f.params[i].ty)
-    if f.when_cond != null
-        check_expr(f.when_cond, new_scope(null, null), ty_bool)
-        require_condition(f.when_cond)
-    check_block(f.body, new_scope(scope, f))
+    for i in 0..function.params.len
+        let default_value = function.defaults[i]
+        if default_value != null
+            check_expr(default_value, new_scope(null, null), function.params[i].ty)
+            require_assignable(default_value, function.params[i].ty)
+    if function.when_cond != null
+        check_expr(function.when_cond, new_scope(null, null), ty_bool)
+        require_condition(function.when_cond)
+    check_block(function.body, new_scope(scope, function))
     # A generator ends when its body does.
-    if f.ret != ty_void and f.ret.kind != KSeq and not always_returns(f.body)
-        let at = f.decl != null ? f.decl.pos : f.body.pos
-        fail(at, cat(["'", f.display(), "' can reach its end without returning a value"]))
+    if function.ret != ty_void and function.ret.kind != KSeq and not always_returns(function.body)
+        let at = function.decl != null ? function.decl.pos : function.body.pos
+        fail(at, cat(["'", function.display(), "' can reach its end without returning a value"]))
     scope_top = mark
     ck.body_of = outer
     ck.type_env = outer_env
     ck.local_suffix = outer_suffix
 
-# Returns true if `s` is a call to `panic`, `exit` or `unreachable`, none of which returns.
-fn never_returns(s: *Stmt) -> bool
-    if s.kind != SExpr: return false
-    let e = (s as *ExprStmt).expr
+# Returns true if `stmt` is a call to `panic`, `exit` or `unreachable`, none of which returns.
+fn never_returns(stmt: *Stmt) -> bool
+    if stmt.kind != SExpr: return false
+    let e = (stmt as *ExprStmt).expr
     if e.kind != ECall: return false
-    let b = (e as *CallExpr).builtin
-    return not is_null(b) and (b == "panic" or b == "exit" or b == "unreachable")
+    let builtin = (e as *CallExpr).builtin
+    return not is_null(builtin) and (builtin == "panic" or builtin == "exit" or builtin == "unreachable")
 
 # Returns true if every path through `block` ends in a return, a call to `panic`, `exit` or
 # `unreachable`, or a loop that no break leaves.
@@ -69,137 +70,137 @@ fn always_returns(block: *Block) -> bool
     match last.kind
         SReturn: return true
         SIf
-            let i = last as *IfStmt
-            if i.taken != null: return always_returns(i.taken)
-            if i.else_body == null or not always_returns(i.else_body): return false
-            for a in i.arms
-                if not always_returns(a.body): return false
+            let if_stmt = last as *IfStmt
+            if if_stmt.taken != null: return always_returns(if_stmt.taken)
+            if if_stmt.else_body == null or not always_returns(if_stmt.else_body): return false
+            for arm in if_stmt.arms
+                if not always_returns(arm.body): return false
             return true
         SMatch: return match_returns(last as *MatchStmt)
         SLoop: return not contains_break((last as *LoopStmt).body)
         SBlock: return always_returns((last as *BlockStmt).body)
         SWith
-            let w = last as *WithStmt
-            return w.lowered != null and always_returns(w.lowered.body)
+            let with_stmt = last as *WithStmt
+            return with_stmt.lowered != null and always_returns(with_stmt.lowered.body)
         SExpr: return never_returns(last)
         else: return false
 
-# Returns true if the match `m` returns on every path: every arm returns, and either its `else`
-# returns or, without an `else`, it names every member of its enum. Such a match is marked to
-# close, so a value outside the enum takes the last arm.
-fn match_returns(m: *MatchStmt) -> bool
-    for a in m.arms
-        if not always_returns(a.body): return false
-    if m.else_body != null: return always_returns(m.else_body)
-    if not m.exhaustive or m.arms.len == 0: return false
-    m.closes = true
+# Returns true if `match_stmt` returns on every path: every arm returns, and either its `else`
+# returns or, without an `else`, it names every member of its enum. Such a match is marked to close,
+# so a value outside the enum takes the last arm.
+fn match_returns(match_stmt: *MatchStmt) -> bool
+    for arm in match_stmt.arms
+        if not always_returns(arm.body): return false
+    if match_stmt.else_body != null: return always_returns(match_stmt.else_body)
+    if not match_stmt.exhaustive or match_stmt.arms.len == 0: return false
+    match_stmt.closes = true
     return true
 
 # Returns true if a break in any of `arms` leaves the loop around it.
 fn arms_break(arms: []*IfArm) -> bool
-    for a in arms
-        if contains_break(a.body): return true
+    for arm in arms
+        if contains_break(arm.body): return true
     return false
 
 # Returns true if a break in `block` leaves the loop around it. Nested loops are not searched, as a
 # break inside one leaves only that loop.
 fn contains_break(block: *Block) -> bool
-    for s in block.stmts
-        match s.kind
+    for stmt in block.stmts
+        match stmt.kind
             SBreak: return true
             SIf
-                let i = s as *IfStmt
-                if arms_break(i.arms) or i.else_body != null and contains_break(i.else_body)
+                let if_stmt = stmt as *IfStmt
+                if arms_break(if_stmt.arms) or if_stmt.else_body != null and contains_break(if_stmt.else_body)
                     return true
             SMatch
-                let m = s as *MatchStmt
-                for a in m.arms
-                    if contains_break(a.body): return true
-                if m.else_body != null and contains_break(m.else_body): return true
+                let match_stmt = stmt as *MatchStmt
+                for arm in match_stmt.arms
+                    if contains_break(arm.body): return true
+                if match_stmt.else_body != null and contains_break(match_stmt.else_body): return true
             SBlock
-                if contains_break((s as *BlockStmt).body): return true
+                if contains_break((stmt as *BlockStmt).body): return true
             SWith
-                if contains_break((s as *WithStmt).body): return true
+                if contains_break((stmt as *WithStmt).body): return true
     return false
 
 # Returns true if any of `stmts` could leave its block by return, break or continue.
 fn any_jumps(stmts: []*Stmt) -> bool
-    for s in stmts
-        if jumps(s): return true
+    for stmt in stmts
+        if jumps(stmt): return true
     return false
 
 # Returns true if any of `stmts` contains a return at any depth.
 fn any_returns(stmts: []*Stmt) -> bool
-    for s in stmts
-        if returns(s): return true
+    for stmt in stmts
+        if returns(stmt): return true
     return false
 
-# Returns true if `s` could leave the block it is in by return, break or continue. Inside a nested
-# loop only a return counts, as break and continue stay within that loop.
-fn jumps(s: *Stmt) -> bool
-    match s.kind
+# Returns true if `stmt` could leave the block it is in by return, break or continue. Inside a
+# nested loop only a return counts, as break and continue stay within that loop.
+fn jumps(stmt: *Stmt) -> bool
+    match stmt.kind
         SReturn, SBreak, SContinue: return true
         SIf
-            let i = s as *IfStmt
-            for a in i.arms
-                if any_jumps(a.body.stmts): return true
-            return i.else_body != null and any_jumps(i.else_body.stmts)
+            let if_stmt = stmt as *IfStmt
+            for arm in if_stmt.arms
+                if any_jumps(arm.body.stmts): return true
+            return if_stmt.else_body != null and any_jumps(if_stmt.else_body.stmts)
         SMatch
-            let m = s as *MatchStmt
-            for a in m.arms
-                if any_jumps(a.body.stmts): return true
-            return m.else_body != null and any_jumps(m.else_body.stmts)
-        SBlock: return any_jumps((s as *BlockStmt).body.stmts)
-        SFor: return any_returns((s as *ForStmt).body.stmts)
-        SWhile: return any_returns((s as *WhileStmt).body.stmts)
-        SLoop: return any_returns((s as *LoopStmt).body.stmts)
+            let match_stmt = stmt as *MatchStmt
+            for arm in match_stmt.arms
+                if any_jumps(arm.body.stmts): return true
+            return match_stmt.else_body != null and any_jumps(match_stmt.else_body.stmts)
+        SBlock: return any_jumps((stmt as *BlockStmt).body.stmts)
+        SFor: return any_returns((stmt as *ForStmt).body.stmts)
+        SWhile: return any_returns((stmt as *WhileStmt).body.stmts)
+        SLoop: return any_returns((stmt as *LoopStmt).body.stmts)
         else: return false
 
-# Returns true if the deferred statement `s` holds what may not run while a block is being left: a
-# return, a break or continue that leaves `s` (one inside a loop of `s` stays in it), or a defer or
-# with, which defers in turn, at any depth.
-fn defer_forbidden(s: *Stmt, in_loop: bool) -> bool
-    match s.kind
+# Returns true if the deferred statement `stmt` holds what may not run while a block is being left:
+# a return, a break or continue that leaves `stmt` (one inside a loop of `stmt` stays in it), or a
+# defer or with, which defers in turn, at any depth.
+fn defer_forbidden(stmt: *Stmt, in_loop: bool) -> bool
+    match stmt.kind
         SReturn, SDefer, SWith: return true
         SBreak, SContinue: return not in_loop
         SIf
-            let i = s as *IfStmt
-            for a in i.arms
-                if any_defer_forbidden(a.body.stmts, in_loop): return true
-            return i.else_body != null and any_defer_forbidden(i.else_body.stmts, in_loop)
+            let if_stmt = stmt as *IfStmt
+            for arm in if_stmt.arms
+                if any_defer_forbidden(arm.body.stmts, in_loop): return true
+            return if_stmt.else_body != null and any_defer_forbidden(if_stmt.else_body.stmts, in_loop)
         SMatch
-            let m = s as *MatchStmt
-            for a in m.arms
-                if any_defer_forbidden(a.body.stmts, in_loop): return true
-            return m.else_body != null and any_defer_forbidden(m.else_body.stmts, in_loop)
-        SBlock: return any_defer_forbidden((s as *BlockStmt).body.stmts, in_loop)
-        SFor: return any_defer_forbidden((s as *ForStmt).body.stmts, true)
-        SWhile: return any_defer_forbidden((s as *WhileStmt).body.stmts, true)
-        SLoop: return any_defer_forbidden((s as *LoopStmt).body.stmts, true)
+            let match_stmt = stmt as *MatchStmt
+            for arm in match_stmt.arms
+                if any_defer_forbidden(arm.body.stmts, in_loop): return true
+            return match_stmt.else_body != null and any_defer_forbidden(match_stmt.else_body.stmts, in_loop)
+        SBlock: return any_defer_forbidden((stmt as *BlockStmt).body.stmts, in_loop)
+        SFor: return any_defer_forbidden((stmt as *ForStmt).body.stmts, true)
+        SWhile: return any_defer_forbidden((stmt as *WhileStmt).body.stmts, true)
+        SLoop: return any_defer_forbidden((stmt as *LoopStmt).body.stmts, true)
         else: return false
 
 # Returns true if `defer_forbidden` holds for any of `stmts`.
 fn any_defer_forbidden(stmts: []*Stmt, in_loop: bool) -> bool
-    for s in stmts
-        if defer_forbidden(s, in_loop): return true
+    for stmt in stmts
+        if defer_forbidden(stmt, in_loop): return true
     return false
 
-# Returns true if `s` contains a return at any depth.
-fn returns(s: *Stmt) -> bool
-    match s.kind
+# Returns true if `stmt` contains a return at any depth.
+fn returns(stmt: *Stmt) -> bool
+    match stmt.kind
         SReturn: return true
         SIf
-            let i = s as *IfStmt
-            for a in i.arms
-                if any_returns(a.body.stmts): return true
-            return i.else_body != null and any_returns(i.else_body.stmts)
+            let if_stmt = stmt as *IfStmt
+            for arm in if_stmt.arms
+                if any_returns(arm.body.stmts): return true
+            return if_stmt.else_body != null and any_returns(if_stmt.else_body.stmts)
         SMatch
-            let m = s as *MatchStmt
-            for a in m.arms
-                if any_returns(a.body.stmts): return true
-            return m.else_body != null and any_returns(m.else_body.stmts)
-        SBlock: return any_returns((s as *BlockStmt).body.stmts)
-        SFor: return any_returns((s as *ForStmt).body.stmts)
-        SWhile: return any_returns((s as *WhileStmt).body.stmts)
-        SLoop: return any_returns((s as *LoopStmt).body.stmts)
+            let match_stmt = stmt as *MatchStmt
+            for arm in match_stmt.arms
+                if any_returns(arm.body.stmts): return true
+            return match_stmt.else_body != null and any_returns(match_stmt.else_body.stmts)
+        SBlock: return any_returns((stmt as *BlockStmt).body.stmts)
+        SFor: return any_returns((stmt as *ForStmt).body.stmts)
+        SWhile: return any_returns((stmt as *WhileStmt).body.stmts)
+        SLoop: return any_returns((stmt as *LoopStmt).body.stmts)
         else: return false
