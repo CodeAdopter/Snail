@@ -1,14 +1,14 @@
 use audio/sound_graph
 
-# Frames a graph renders at once, Web Audio's render quantum.
+# The frames a graph renders at once: Web Audio's render quantum.
 const GraphBlock = 128
-# Seconds a graph goes on after its last source stops, for its filters to ring out.
+# The seconds a graph goes on after its last source stops, for its filters to ring out.
 const GraphTail: f64 = 0.1
-# A moving filter works out its coefficients again every this many frames.
+# How many frames apart a moving filter works out its coefficients again.
 const GraphFilterEvery = 8
 
-# Room for one graph's block, every node's two ears and the values of a node's params, shared by
-# all graphs since they render one at a time.
+# Room for one graph's block: every node's two ears and the values of a node's params. It is
+# shared by all graphs, since they render one at a time.
 struct GraphScratch
     outs: [MaxGraphNodes * 2 * GraphBlock]f32
     values: [4 * GraphBlock]f64
@@ -16,8 +16,9 @@ struct GraphScratch
     in_right: [GraphBlock]f32
 
 extend SoundGraph
-    # Ready to play, every node after what feeds it, each node's inputs and each param's movers
-    # gathered from the wires, the sources' frames set, and when it ends.
+    # Gets the graph ready to play. Puts every node after what feeds it, gathers each node's inputs
+    # and each param's movers from the wires, sets the sources' frames, and finds when it ends.
+    # Returns false, after printing why, if the graph has a loop.
     fn prepare() -> bool
         var placed: [MaxGraphNodes]bool
         var n = 0
@@ -88,8 +89,8 @@ extend SoundGraph
         age = 0
         return true
 
-    # The frame it falls silent on, once its last source has stopped and its filters rung out, or
-    # never while a started source has no end.
+    # Sets `end` to the frame the graph falls silent on, once its last source has stopped and its
+    # filters have rung out. While a started source has no end, the graph never ends.
     fn find_end()
         end = 0
         var forever = false
@@ -104,19 +105,21 @@ extend SoundGraph
             else: end = max(end, last)
         end = forever ? 0x7FFFFFFFFFFFFFFF : end + (GraphTail * AudioRate as f64) as i64
 
-    # Stops a source of a playing graph at seconds from its start, as stop does once it plays.
+    # Stops the source `node` of a playing graph at `at` seconds from the graph's start, as `stop`
+    # does once the graph plays.
     fn stop_playing(node: int, at: f64)
         let d = &nodes[node]
         d.stop_time = max(at, 0.0)
         d.stop_frame = source_frame_at(d.stop_time)
         find_end()
 
-    # Seconds since it started playing.
+    # Returns the seconds since the graph started playing.
     fn seconds() -> f64
         return age as f64 / AudioRate as f64
 
-    # Fades a playing graph out from where it is: the gain node's schedule cut at now and ramped
-    # to silence over seconds, and every source stopped just after, as a game hushes a voice.
+    # Fades a playing graph out from where it is, as a game hushes a voice. The schedule of the gain
+    # node `gain_node` is cut at now and ramped to silence over `seconds_long` seconds, and every
+    # source stops just after.
     fn fade_out(gain_node: int, seconds_long: f64)
         let now = seconds()
         let p = gain(gain_node)
@@ -126,14 +129,15 @@ extend SoundGraph
         for i in 0..node_count
             if source(nodes[i].kind) and not nodes[i].ended and nodes[i].start_time >= 0.0: stop_playing(i, now + seconds_long + 0.02)
 
+    # Returns true if every node that feeds node `i` is already in `placed`.
     fn fed(i: int, placed: *[MaxGraphNodes]bool) -> bool
         for w in 0..wire_count
             let wire = wires[w]
             if wire.to == i and not placed[wire.from]: return false
         return true
 
-    # A param's values for the block into values, its schedule plus whatever moves it. Says
-    # whether they may change through the block.
+    # Writes the values of param `p` for the block's `n` frames into slot `into` of `s.values`: its
+    # schedule plus whatever moves it. Returns true if they may change through the block.
     fn fill(p: int, n: int, s: *GraphScratch, into: int = 0) -> bool
         let sp = &params[p]
         let values = &s.values[into * GraphBlock]
@@ -155,8 +159,8 @@ extend SoundGraph
                 for f in 0..n: values[f] += l[f] as f64
         return moving
 
-    # The node's inputs that are still on summed, both ears once any of them has two, and whether
-    # every one of them was silent.
+    # Sums the inputs of `d` that are still on into `s.in_left` and `s.in_right`, in both ears once
+    # any of them has two, and notes whether every one of them was silent.
     fn gather(d: *SoundNode, n: int, s: *GraphScratch)
         d.stereo = false
         d.quiet_in = true
@@ -177,17 +181,19 @@ extend SoundGraph
                 s.in_left[f] += l[f]
                 s.in_right[f] += r[f]
 
-# The frame a source starts or stops on, the first at or after the time as Chrome takes it, but a
-# time less than a 2048th of a frame past one counts as on it, as Chrome rounds.
+# Returns the frame that a source starts or stops on at `t` seconds: the first at or after the
+# time, as Chrome takes it. A time less than a 2048th of a frame past one counts as on it, as
+# Chrome rounds.
 fn source_frame_at(t: f64) -> i64
     let x = t * AudioRate as f64
     let whole = floor(x)
     if x - whole < 1.0 / 2048.0: return whole as i64
     return first_frame_at(t)
 
+# Returns true if `kind` is a source: an oscillator, a buffer player or a constant.
 fn source(kind: SoundNodeKind) -> bool
     return kind == OscillatorNode or kind == BufferNode or kind == ConstantNode
 
-# Whether a source sounds at a frame, started and not yet stopped.
+# Returns true if the source `d` sounds at `frame`: started and not yet stopped.
 fn sounding(d: *SoundNode, frame: i64) -> bool
     return frame >= d.start_frame and frame < d.stop_frame
