@@ -126,9 +126,9 @@ struct UiRenderer
         gpu.release_sampler(linear)
         gpu.release_sampler(nearest)
         if backdrop.handle: gpu.release_texture(&backdrop)
-        for m in custom
-            if m.window: gpu.release_pipeline(m.window)
-            gpu.release_pipeline(m.capture)
+        for material in custom
+            if material.window: gpu.release_pipeline(material.window)
+            gpu.release_pipeline(material.capture)
         custom.free()
         children.free()
         for i in 0..isolated.len
@@ -142,13 +142,13 @@ struct UiRenderer
         desc.vertex = shader("../shaders/ui_shapes.hlsl", vertex: "shape_vs")
         desc.fragment = fragment
         desc.blend = Premultiplied
-        var m: UiCustomMaterial
-        m.id = UiMatCustom + custom.len as u32
-        if gpu.window: m.window = gpu.pipeline(&desc)
+        var made: UiCustomMaterial
+        made.id = UiMatCustom + custom.len as u32
+        if gpu.window: made.window = gpu.pipeline(&desc)
         desc.color_format = capture_format
-        m.capture = gpu.pipeline(&desc)
-        custom.push(m)
-        return m.id
+        made.capture = gpu.pipeline(&desc)
+        custom.push(made)
+        return made.id
 
     # Takes the finished frame for glass to show blurred, copied into a texture with a chain of
     # ever smaller mip levels. Call it after the frame is drawn and before the UI is.
@@ -168,12 +168,12 @@ struct UiRenderer
     # Sends the frame's canvas up, after drawing the children that changed into their textures.
     # Call it before the frame's first pass.
     fn upload(frame: *Frame)
-        for c in children
-            if not *c.dirty: continue
-            c.renderer.upload(frame)
-            c.renderer.draw_into(frame, c.texture, c.clear, true)
-            c.renderer.finish_frame()
-            *c.dirty = false
+        for child in children
+            if not *child.dirty: continue
+            child.renderer.upload(frame)
+            child.renderer.draw_into(frame, child.texture, child.clear, true)
+            child.renderer.finish_frame()
+            *child.dirty = false
         let ui = canvas
         gpu.update(frame, &shape_buffer, ui.shapes, (ui.shape_count * sizeof(UiShape)) as u32)
         gpu.update(frame, &group_buffer, ui.groups, (ui.group_count * sizeof(UiGroup)) as u32)
@@ -205,12 +205,12 @@ struct UiRenderer
         draw_calls = 0
         if ui.batches.len == 0: return
         fit_isolated(ui.isolations, width, height)
-        var k = ui.isolations
-        while k >= 1
-            var inside = begin_pass(frame.cmd, isolated[k - 1].handle, Color(0.0, 0.0, 0.0, 0.0), null)
-            draw_batches(&inside, k, true, width, height)
+        var isolation = ui.isolations
+        while isolation >= 1
+            var inside = begin_pass(frame.cmd, isolated[isolation - 1].handle, Color(0.0, 0.0, 0.0, 0.0), null)
+            draw_batches(&inside, isolation, true, width, height)
             inside.end()
-            k -= 1
+            isolation -= 1
         var pass = begin_pass_over(frame.cmd, target)
         draw_batches(&pass, 0, capture, width, height)
         pass.end()
@@ -237,13 +237,13 @@ struct UiRenderer
         let depth = scene_depth ? scene_depth : &atlas.texture
         var bound: i64 = -1
         for layer in 0..UiLayers
-            for b in ui.batches
-                if b.layer != layer or b.count == 0 or b.isolation != isolation: continue
-                var screen = Vec4(2.0 / width as f32, 2.0 / height as f32, b.first as f32, 0.0)
-                if b.mesh
-                    let key: i64 = b.lighter ? -3 : -2
+            for batch in ui.batches
+                if batch.layer != layer or batch.count == 0 or batch.isolation != isolation: continue
+                var screen = Vec4(2.0 / width as f32, 2.0 / height as f32, batch.first as f32, 0.0)
+                if batch.mesh
+                    let key: i64 = batch.lighter ? -3 : -2
                     if bound != key
-                        if b.lighter: pass.bind(capture ? lit_mesh_capture : lit_mesh_window)
+                        if batch.lighter: pass.bind(capture ? lit_mesh_capture : lit_mesh_window)
                         else: pass.bind(capture ? mesh_capture : mesh_window)
                         pass.vertex_storage(0, shape_reads[1..2])
                         pass.fragment_storage(0, mesh_reads)
@@ -252,20 +252,21 @@ struct UiRenderer
                         pass.fragment_uniforms(0, &lights, sizeof(UiLights))
                         bound = key
                     pass.vertex_uniforms(0, &screen, sizeof(Vec4))
-                    SDL_DrawGPUPrimitives(pass.handle, b.count as u32, 1, b.first as u32, 0)
+                    SDL_DrawGPUPrimitives(pass.handle, batch.count as u32, 1, batch.first as u32, 0)
                 else
                     # a lighter batch of the built in shapes adds its light, a game's own material does not
-                    let lit = b.lighter and b.material == 0
-                    let key = b.material as i64 * 2 + (lit ? 1 : 0)
+                    let lit = batch.lighter and batch.material == 0
+                    let key = batch.material as i64 * 2 + (lit ? 1 : 0)
                     if bound != key
                         if lit: pass.bind(capture ? lit_shapes_capture : lit_shapes_window)
-                        else: pass.bind(shape_pipeline(b.material, capture))
+                        else: pass.bind(shape_pipeline(batch.material, capture))
                         pass.vertex_storage(0, shape_reads[0..2])
                         pass.fragment_storage(0, shape_reads)
                         bound = key
-                    let t = b.shows > 0 ? &isolated[b.shows - 1] : (b.texture ? b.texture : &atlas.texture)
-                    pass.fragment_texture(0, t, linear)
-                    pass.fragment_texture(1, t, nearest)
+                    let own_texture = batch.texture ? batch.texture : &atlas.texture
+                    let texture = batch.shows > 0 ? &isolated[batch.shows - 1] : own_texture
+                    pass.fragment_texture(0, texture, linear)
+                    pass.fragment_texture(1, texture, nearest)
                     pass.fragment_texture(2, &ramps.texture, linear)
                     pass.fragment_texture(3, &glyph_page.texture, linear)
                     pass.fragment_texture(4, &coverage_page.texture, nearest)
@@ -273,7 +274,7 @@ struct UiRenderer
                     pass.fragment_texture(6, depth, nearest)
                     pass.vertex_uniforms(0, &screen, sizeof(Vec4))
                     pass.fragment_uniforms(0, &lights, sizeof(UiLights))
-                    pass.draw_instanced(6, b.count as u32)
+                    pass.draw_instanced(6, batch.count as u32)
                 draw_calls += 1
 
     # Draws the canvas into `target`, a texture of the capture format cleared to `clear`, such as a
@@ -301,6 +302,6 @@ struct UiRenderer
 
     # Returns the shape pipeline for `material`, the one for screenshots if `capture` is set.
     fn shape_pipeline(material: u32, capture: bool) -> *Pipeline
-        for m in custom
-            if m.id == material: return capture ? m.capture : m.window
+        for own in custom
+            if own.id == material: return capture ? own.capture : own.window
         return capture ? shapes_capture : shapes_window
