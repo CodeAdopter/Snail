@@ -48,17 +48,17 @@ fn self_cname() -> str
 
 # Writes for x in s, with s a seq: the code that makes the items, each running the body. break
 # leaves for the label after it all.
-fn emit_for_seq(f: *ForStmt)
+fn emit_for_seq(for_stmt: *ForStmt)
     let consumer = take(sizeof(Consumer)) as *Consumer
-    consumer.loop = f
+    consumer.loop = for_stmt
     consumer.frame = em.frame
     consumer.break_label = label()
     consumer.defer_depth = em.defer_scopes.len
     line("{{")
     em.indent += 1
-    if f.index_sym != null
-        line(cat3("i64 ", f.index_sym.cname, " = -1;"))
-    emit_seq(f.iter, em.frame, consumer)
+    if for_stmt.index_sym != null
+        line(cat3("i64 ", for_stmt.index_sym.cname, " = -1;"))
+    emit_seq(for_stmt.iter, em.frame, consumer)
     em.indent -= 1
     line("}")
     put_label(consumer.break_label)
@@ -67,14 +67,14 @@ fn emit_for_seq(f: *ForStmt)
 # running `consumer`.
 fn emit_seq(e: *Expr, frame: *SeqFrame, consumer: *Consumer)
     if e.ty.kind == KSeq and e.kind == EName and (e as *NameExpr).name_kind == NLocal
-        let l = (e as *NameExpr).target as *LocalSym
+        let local = (e as *NameExpr).target as *LocalSym
         # A let naming a seq makes it again here.
-        if l.alias != null
-            emit_seq(l.alias, frame, consumer)
+        if local.alias != null
+            emit_seq(local.alias, frame, consumer)
             return
         # A seq parameter is the argument its call gave, written in the frame of the call.
         if frame != null
-            let arg = frame.args.get_or(l, null)
+            let arg = frame.args.get_or(local, null)
             if arg != null
                 emit_seq(arg, frame.parent, consumer)
                 return
@@ -86,30 +86,30 @@ fn emit_seq(e: *Expr, frame: *SeqFrame, consumer: *Consumer)
 
 # Writes out a generator's call: its parameters as locals, then its body, whose yields run
 # `consumer` and whose return goes to the end.
-fn emit_generator(c: *CallExpr, frame: *SeqFrame, consumer: *Consumer)
+fn emit_generator(call: *CallExpr, frame: *SeqFrame, consumer: *Consumer)
     let saved = em.frame
-    let g = new_frame(c, frame)
-    g.consumer = consumer
+    let gen_frame = new_frame(call, frame)
+    gen_frame.consumer = consumer
     line("{{")
     em.indent += 1
     em.frame = frame
-    bind_frame(g)
-    em.frame = g
-    g.defer_depth = em.defer_scopes.len
-    emit_block_body(g.fn_sym.body)
+    bind_frame(gen_frame)
+    em.frame = gen_frame
+    gen_frame.defer_depth = em.defer_scopes.len
+    emit_block_body(gen_frame.fn_sym.body)
     em.frame = saved
     em.indent -= 1
     line("}")
-    put_label(g.end_label)
+    put_label(gen_frame.end_label)
 
-# Returns a new frame for the call `c`, written inside the frame `parent`.
-fn new_frame(c: *CallExpr, parent: *SeqFrame) -> *SeqFrame
-    let g = take(sizeof(SeqFrame)) as *SeqFrame
-    g.fn_sym = c.fn_sym
-    g.call = c
-    g.parent = parent
-    g.end_label = label()
-    return g
+# Returns a new frame for the call `call`, written inside the frame `parent`.
+fn new_frame(call: *CallExpr, parent: *SeqFrame) -> *SeqFrame
+    let gen_frame = take(sizeof(SeqFrame)) as *SeqFrame
+    gen_frame.fn_sym = call.fn_sym
+    gen_frame.call = call
+    gen_frame.parent = parent
+    gen_frame.end_label = label()
+    return gen_frame
 
 # Writes the items of an array, slice, list or str in a plain loop, each running `consumer`.
 fn emit_items(e: *Expr, frame: *SeqFrame, consumer: *Consumer)
@@ -121,18 +121,18 @@ fn emit_items(e: *Expr, frame: *SeqFrame, consumer: *Consumer)
     var items = ""
     var elem: *Ty = null
     if t.kind == KArray
-        let at = t as *ArrayTy
-        elem = at.elem
+        let array_ty = t as *ArrayTy
+        elem = array_ty.elem
         var copied: [..]str
         var value = ""
-        if is_temporary_array(e): value = copy_temporary(e, at, &copied)
+        if is_temporary_array(e): value = copy_temporary(e, array_ty, &copied)
         else: value = em_expr(e, null)
         for held in copied
             line(held)
         copied.free()
         if elem.kind == KArray: line(cat4(c_decl(ptr_of(elem), seq), " = ", value, ";"))
         else: line(cat6(c_type(elem), " *", seq, " = ", value, ";"))
-        count = int_text(at.length)
+        count = int_text(array_ty.length)
         items = seq
     else
         need_type(t)
@@ -154,27 +154,28 @@ fn emit_items(e: *Expr, frame: *SeqFrame, consumer: *Consumer)
 # Writes one item for `consumer`: its loop variables take the item, held in a C name of its own,
 # and its body runs in its own frame. continue goes to the label after the body.
 fn run_consumer(consumer: *Consumer, item: str, elem: *Ty)
-    let f = consumer.loop
+    let for_stmt = consumer.loop
     let saved = em.frame
     em.frame = consumer.frame
     let next = label()
     line("{{")
     em.indent += 1
-    if f.index_sym != null
-        line(cat2(f.index_sym.cname, " += 1;"))
-    let each = not f.has_names ? f.sym.cname : temp()
+    if for_stmt.index_sym != null
+        line(cat2(for_stmt.index_sym.cname, " += 1;"))
+    let each = not for_stmt.has_names ? for_stmt.sym.cname : temp()
     if elem.kind == KArray
         line(cat5(c_decl(elem, each), "; memcpy(", each, cat3(", ", item, ", sizeof("), cat2(each, "));")))
     else
-        line(cat4(c_decl(f.sym.ty, each), " = ", item, ";"))
-    for i in 0..f.name_syms.len
-        if f.names[i] != "_"
-            line(cat5(c_decl(f.name_syms[i].ty, f.name_syms[i].cname), " = ", each, "._", cat2(int_text(i), ";")))
-    if f.filter != null
-        line(cat5("if (!(", em_cond(f.filter), ")) goto ", next, ";"))
+        line(cat4(c_decl(for_stmt.sym.ty, each), " = ", item, ";"))
+    for i in 0..for_stmt.name_syms.len
+        if for_stmt.names[i] != "_"
+            line(cat5(c_decl(for_stmt.name_syms[i].ty, for_stmt.name_syms[i].cname), " = ", each, "._",
+                cat2(int_text(i), ";")))
+    if for_stmt.filter != null
+        line(cat5("if (!(", em_cond(for_stmt.filter), ")) goto ", next, ";"))
     em.loops.push(LoopTarget(true, consumer.break_label, next, consumer.defer_depth, em.defer_scopes.len))
     em.next_is_loop_body = true
-    emit_block_body(f.body)
+    emit_block_body(for_stmt.body)
     em.loops.pop()
     em.indent -= 1
     line("}")
@@ -182,107 +183,112 @@ fn run_consumer(consumer: *Consumer, item: str, elem: *Ty)
     em.frame = saved
 
 # Writes yield value: the value, held in a C name of its own, runs the frame's consumer.
-fn emit_yield(y: *YieldStmt)
-    let g = em.frame
-    if g == null or g.consumer == null: fail(y.pos, "internal: a yield outside a written-out generator")
-    let elem = (g.fn_sym.ret as *SeqTy).elem
+fn emit_yield(yield_stmt: *YieldStmt)
+    let gen_frame = em.frame
+    if gen_frame == null or gen_frame.consumer == null
+        fail(yield_stmt.pos, "internal: a yield outside a written-out generator")
+    let elem = (gen_frame.fn_sym.ret as *SeqTy).elem
     need_type(elem)
     let held = temp()
     if elem.kind == KArray
-        line(cat6(c_decl(elem, held), "; memcpy(", held, ", ", em_expr(y.value, elem), cat3(", sizeof(", held, "));")))
+        line(cat6(c_decl(elem, held), "; memcpy(", held, ", ", em_expr(yield_stmt.value, elem),
+            cat3(", sizeof(", held, "));")))
     else
-        line(cat4(c_decl(elem, held), " = ", coerce(y.value, elem), ";"))
-    run_consumer(g.consumer, held, elem)
+        line(cat4(c_decl(elem, held), " = ", coerce(yield_stmt.value, elem), ";"))
+    run_consumer(gen_frame.consumer, held, elem)
 
 # Writes the parameters of a frame's function as C locals, from its call's arguments in the order
 # they are written, with `em.frame` the frame of the call. A seq parameter, and a function
 # parameter given a lambda that the body only calls, stay bound to their arguments instead.
-fn bind_frame(g: *SeqFrame)
-    let x = g.fn_sym
-    let c = g.call
+fn bind_frame(gen_frame: *SeqFrame)
+    let function = gen_frame.fn_sym
+    let call = gen_frame.call
     # A seq method's receiver is its seq, bound to the receiver as written.
-    if x.self != null and x.self.ty.kind == KSeq
-        g.args.set(x.self, c.receiver)
-    elif x.self != null and x.owner == null
+    if function.self != null and function.self.ty.kind == KSeq
+        gen_frame.args.set(function.self, call.receiver)
+    elif function.self != null and function.owner == null
         # A method of extend []T takes its receiver's items as a slice.
-        need_type(x.self.ty)
-        line(cat4(c_decl(x.self.ty, x.self.cname), " = ", coerce(c.receiver, x.self.ty), ";"))
-    elif x.self != null
-        let recv = c.receiver
-        need_type(x.self.ty)
-        if x.owner.kind == KStruct
+        need_type(function.self.ty)
+        line(cat4(c_decl(function.self.ty, function.self.cname), " = ", coerce(call.receiver, function.self.ty), ";"))
+    elif function.self != null
+        let recv = call.receiver
+        need_type(function.self.ty)
+        if function.owner.kind == KStruct
             if recv.ty.kind == KPtr
-                line(cat4(c_decl(x.self.ty, x.self.cname), " = ", em_expr(recv, null), ";"))
+                line(cat4(c_decl(function.self.ty, function.self.cname), " = ", em_expr(recv, null), ";"))
             elif recv.kind == EName and (recv as *NameExpr).name_kind == NLocal and ((recv as *NameExpr).target as *LocalSym).is_ref
-                line(cat4(c_decl(x.self.ty, x.self.cname), " = ", ref_pointer((recv as *NameExpr).target as *LocalSym), ";"))
+                line(cat4(c_decl(function.self.ty, function.self.cname), " = ",
+                    ref_pointer((recv as *NameExpr).target as *LocalSym), ";"))
             elif is_addressable(recv)
-                line(cat4(c_decl(x.self.ty, x.self.cname), " = &", paren(em_expr(recv, null)), ";"))
+                line(cat4(c_decl(function.self.ty, function.self.cname), " = &", paren(em_expr(recv, null)), ";"))
             else
                 let held = temp()
                 need_type(recv.ty)
                 line(cat4(c_decl(recv.ty, held), " = ", em_expr(recv, null), ";"))
-                line(cat4(c_decl(x.self.ty, x.self.cname), " = &", held, ";"))
+                line(cat4(c_decl(function.self.ty, function.self.cname), " = &", held, ";"))
         else
-            line(cat4(c_decl(x.self.ty, x.self.cname), " = ", em_expr(recv, x.owner as *Ty), ";"))
+            line(cat4(c_decl(function.self.ty, function.self.cname), " = ", em_expr(recv, function.owner as *Ty), ";"))
     # Arguments in written order; defaults, numbered after them, come last.
     var order: [..]int
-    for i in 0..x.params.len
+    for i in 0..function.params.len
         order.push(i as int)
     for i in 1..order.len
-        var k = i
-        while k > 0 and c.written[order[k - 1]] > c.written[order[k]]
-            let t = order[k]
-            order[k] = order[k - 1]
-            order[k - 1] = t
-            k -= 1
+        var slot = i
+        while slot > 0 and call.written[order[slot - 1]] > call.written[order[slot]]
+            let swapped = order[slot]
+            order[slot] = order[slot - 1]
+            order[slot - 1] = swapped
+            slot -= 1
     for i in order
-        let p = x.params[i]
-        let arg = c.ordered[i]
-        if p.ty.kind == KSeq or is_inlined_lambda(p, arg)
-            g.args.set(p, arg)
+        let param = function.params[i]
+        let arg = call.ordered[i]
+        if param.ty.kind == KSeq or is_inlined_lambda(param, arg)
+            gen_frame.args.set(param, arg)
             continue
-        need_type(p.ty)
-        if p.is_ref
+        need_type(param.ty)
+        if param.is_ref
             if arg.kind == EName and (arg as *NameExpr).name_kind == NLocal and ((arg as *NameExpr).target as *LocalSym).is_ref
-                line(cat4(c_decl(ptr_of(p.ty), p.cname), " = ", ref_pointer((arg as *NameExpr).target as *LocalSym), ";"))
+                line(cat4(c_decl(ptr_of(param.ty), param.cname), " = ",
+                    ref_pointer((arg as *NameExpr).target as *LocalSym), ";"))
             else
-                line(cat4(c_decl(ptr_of(p.ty), p.cname), " = &", paren(em_expr(arg, null)), ";"))
-        elif p.ty.kind == KArray
-            line(cat6(c_decl(p.ty, p.cname), "; memcpy(", p.cname, ", ", em_expr(arg, p.ty), cat3(", sizeof(", p.cname, "));")))
+                line(cat4(c_decl(ptr_of(param.ty), param.cname), " = &", paren(em_expr(arg, null)), ";"))
+        elif param.ty.kind == KArray
+            line(cat6(c_decl(param.ty, param.cname), "; memcpy(", param.cname, ", ", em_expr(arg, param.ty),
+                cat3(", sizeof(", param.cname, "));")))
         else
-            line(cat4(c_decl(p.ty, p.cname), " = ", coerce(arg, p.ty), ";"))
+            line(cat4(c_decl(param.ty, param.cname), " = ", coerce(arg, param.ty), ";"))
     order.free()
 
-# Returns true if the lambda `arg` given for the parameter `p` is written out at each call of `p`,
-# rather than made a function value. That is so if the body only calls `p`, no lambda of the body
+# Returns true if the lambda `arg` given for the parameter `param` is written out at each call of `param`,
+# rather than made a function value. That is so if the body only calls `param`, no lambda of the body
 # captures it, and the lambda makes no interpolated text of its own to release.
-fn is_inlined_lambda(p: *LocalSym, arg: *Expr) -> bool
-    if p.ty.kind != KFn or arg.kind != ELambda: return false
-    return not p.used_as_value and not p.captured and not (arg as *LambdaExpr).temp_text
+fn is_inlined_lambda(param: *LocalSym, arg: *Expr) -> bool
+    if param.ty.kind != KFn or arg.kind != ELambda: return false
+    return not param.used_as_value and not param.captured and not (arg as *LambdaExpr).temp_text
 
-# Returns the lambda that the function parameter called by `c` is bound to in the frame being
+# Returns the lambda that the function parameter called by `call` is bound to in the frame being
 # written, or null if it is not bound to one.
-fn bound_lambda(c: *CallExpr) -> *LambdaExpr
-    if em.frame == null or c.callee.kind != EName: return null
-    let n = c.callee as *NameExpr
-    if n.name_kind != NLocal: return null
-    return em.frame.args.get_or(n.target as *LocalSym, null) as *LambdaExpr
+fn bound_lambda(call: *CallExpr) -> *LambdaExpr
+    if em.frame == null or call.callee.kind != EName: return null
+    let name_expr = call.callee as *NameExpr
+    if name_expr.name_kind != NLocal: return null
+    return em.frame.args.get_or(name_expr.target as *LocalSym, null) as *LambdaExpr
 
 # Returns the C of a call of a lambda written out in place: the arguments held in order, the
 # lambda's parameters taking them, then its body, written in the frame where the lambda was
 # written.
-fn em_inline_lambda(c: *CallExpr, lam: *LambdaExpr) -> str
-    let ft = lam.ty as *FnTy
-    var b: Text
-    b.add("({{ ")
+fn em_inline_lambda(call: *CallExpr, lam: *LambdaExpr) -> str
+    let fn_ty = lam.ty as *FnTy
+    var out: Text
+    out.add("({{ ")
     var held: [..]str
-    for i in 0..c.ordered.len
-        let t = temp()
-        need_type(ft.params[i])
-        b.add(cat4(c_decl(ft.params[i], t), " = ", coerce(c.ordered[i], ft.params[i]), "; "))
-        held.push(t)
-    for i, p in lam.param_syms
-        b.add(cat4(c_decl(p.ty, p.cname), " = ", held[i], "; "))
+    for i in 0..call.ordered.len
+        let arg_temp = temp()
+        need_type(fn_ty.params[i])
+        out.add(cat4(c_decl(fn_ty.params[i], arg_temp), " = ", coerce(call.ordered[i], fn_ty.params[i]), "; "))
+        held.push(arg_temp)
+    for i, param in lam.param_syms
+        out.add(cat4(c_decl(param.ty, param.cname), " = ", held[i], "; "))
     held.free()
     let saved = em.frame
     em.frame = em.frame.parent
@@ -296,25 +302,25 @@ fn em_inline_lambda(c: *CallExpr, lam: *LambdaExpr) -> str
         em.sb = outer
         em.indent = depth
         em.presumed_line = -1
-        b.add(text.view())
-        b.add(" })")
+        out.add(text.view())
+        out.add(" })")
         text.free_all()
     else
-        b.add(em_expr(lam.body, ft.ret == ty_void ? null : ft.ret))
-        b.add("; })")
+        out.add(em_expr(lam.body, fn_ty.ret == ty_void ? null : fn_ty.ret))
+        out.add("; })")
     em.frame = saved
-    let r = b.done()
-    b.free_all()
-    return r
+    let result = out.done()
+    out.free_all()
+    return result
 
 # Returns the C of a call of a function taking a seq that gives a value, or nothing, written out as
 # a statement expression: its parameters, its body, whose return stores the result and goes to the
 # end, then the result.
-fn em_inline_call(c: *CallExpr) -> str
-    let x = c.fn_sym
-    if x.ret.kind == KSeq
-        fail(c.pos, "a seq is not a value: loop over it with for, or pass it to a function that takes a seq")
-    let g = new_frame(c, em.frame)
+fn em_inline_call(call: *CallExpr) -> str
+    let function = call.fn_sym
+    if function.ret.kind == KSeq
+        fail(call.pos, "a seq is not a value: loop over it with for, or pass it to a function that takes a seq")
+    let gen_frame = new_frame(call, em.frame)
     let saved = em.frame
     let outer = em.sb
     let depth = em.indent
@@ -322,35 +328,36 @@ fn em_inline_call(c: *CallExpr) -> str
     em.sb = text
     em.indent = 1
     em.presumed_line = -1
-    bind_frame(g)
-    if x.ret != ty_void
-        need_type(x.ret)
-        g.result = temp()
-        line(cat2(c_decl(x.ret, g.result), " = {{0};"))
-    em.frame = g
-    g.defer_depth = em.defer_scopes.len
-    emit_block_body(x.body)
-    put_label(g.end_label)
+    bind_frame(gen_frame)
+    if function.ret != ty_void
+        need_type(function.ret)
+        gen_frame.result = temp()
+        line(cat2(c_decl(function.ret, gen_frame.result), " = {{0};"))
+    em.frame = gen_frame
+    gen_frame.defer_depth = em.defer_scopes.len
+    emit_block_body(function.body)
+    put_label(gen_frame.end_label)
     em.frame = saved
     em.sb = outer
     em.indent = depth
     em.presumed_line = -1
-    let r = cat5("({{\n", text.view(), g.result.len > 0 ? cat2(g.result, ";") : "(void)0;", " })", "")
+    let result = cat5("({{\n", text.view(), gen_frame.result.len > 0 ? cat2(gen_frame.result, ";") : "(void)0;", " })",
+        "")
     text.free_all()
-    return r
+    return result
 
 # Writes return in a frame's body: the result, if any, into the frame's result, then the deferred
 # statements of the frame's blocks, then a jump to the end of the frame.
-fn emit_frame_return(r: *ReturnStmt)
-    let g = em.frame
-    if r.value != null
-        line(cat4(g.result, " = ", coerce(r.value, g.fn_sym.ret), ";"))
-    run_defers_from(g.defer_depth)
-    line(cat3("goto ", g.end_label, ";"))
+fn emit_frame_return(return_stmt: *ReturnStmt)
+    let gen_frame = em.frame
+    if return_stmt.value != null
+        line(cat4(gen_frame.result, " = ", coerce(return_stmt.value, gen_frame.fn_sym.ret), ";"))
+    run_defers_from(gen_frame.defer_depth)
+    line(cat3("goto ", gen_frame.end_label, ";"))
 
 # Writes the deferred statements of the blocks from the innermost down to `depth`.
 fn run_defers_from(depth: i64)
-    var k = em.defer_scopes.len - 1
-    while k >= depth
-        run_defers(em.defer_scopes[k])
-        k -= 1
+    var index = em.defer_scopes.len - 1
+    while index >= depth
+        run_defers(em.defer_scopes[index])
+        index -= 1
