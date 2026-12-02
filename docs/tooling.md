@@ -486,10 +486,11 @@ any editor with an LSP client can use it, and the VS Code extension starts it it
   constants of the same files whose names hold the text typed, ignoring case.
 - **Completion**: after a dot, the fields and methods of the value's type (or the members and
   static functions of a type named before it); elsewhere, the locals in scope, the fields and
-  methods of the method's struct, and every function, type, global, constant and built-in. Each
-  item shows its type or signature, a struct its fields, and the declaration's comment. In VS Code,
-  choosing a function inserts it with a placeholder for each argument, named as its parameter,
-  which Tab moves between.
+  methods of the method's struct, every function, type, global, constant and built-in, the
+  keywords `true`, `false` and `null`, and `undefined` as the whole value of a `var` with a type
+  (whose hover says what it does). Each item shows its type or signature, a struct its fields,
+  and the declaration's comment. In VS Code, choosing a function inserts it with a placeholder for
+  each argument, named as its parameter, which Tab moves between.
 - **Parameter hints** while a call is typed: the called function's signature, its comment, and
   the parameter the cursor is at, which moves on at each comma; inside a nested call, that call's.
 - For both, the server analyzes the document with one name replaced by a marker the checker
