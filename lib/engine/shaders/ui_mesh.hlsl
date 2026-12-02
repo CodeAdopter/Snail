@@ -36,6 +36,8 @@ struct MeshOut
     float2 local : TEXCOORD2;
 };
 
+// Places a path's vertex through its group's matrix. It passes on the group and clip in `meta`,
+// and the vertex's point in the group for the depth test.
 MeshOut mesh_vs(MeshIn v)
 {
     MeshOut o;
@@ -50,6 +52,9 @@ MeshOut mesh_vs(MeshIn v)
     return o;
 }
 
+// Returns a path's premultiplied color, filtered by its group, cut by its clips and faded by the
+// group's opacity. If the group is tested against the scene's depth (`g.w.w`) and a scene is drawn,
+// only `g.z.w` of the path shows where the scene lies in front of it.
 float4 mesh_ps(MeshOut i) : SV_Target0
 {
     UiGroup g = groups[i.meta.x];
