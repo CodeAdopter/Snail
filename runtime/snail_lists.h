@@ -1,15 +1,15 @@
-// Growable lists. snailc appends this file after snail.h, whose sn_alloc, sn_free and sn_check it
-// uses, only when the program uses a list type.
+// Growable lists. snailc appends this file after snail.h, whose `sn_alloc`, `sn_free` and
+// `sn_check` it uses, only when the program uses a list type.
 //
-// A list is a struct { T *ptr; i64 len; i64 cap; } that the emitter declares for each element
+// A list is a `struct { T *ptr; i64 len; i64 cap; }` that the emitter declares for each element
 // type. The operations are C statement-expression macros because they are generic over the
-// element type: through __typeof__ and __auto_type one definition serves every list type, with no
-// per-type code from snailc, and each macro argument is evaluated exactly once.
+// element type. Through `__typeof__` and `__auto_type`, one definition serves every list type with
+// no per-type code from snailc, and each macro argument is evaluated exactly once.
 
-// Grows the buffer to hold at least need items. Capacity doubles (minimum 8), so a sequence of
-// pushes costs amortized constant time. It allocates, copies and frees instead of calling realloc
-// because sn_alloc memory is 64-byte aligned and zeroed and realloc preserves neither; the new
-// slots therefore start zeroed.
+// Grows the buffer to hold at least `need` items. Capacity doubles (minimum 8), so a sequence of
+// pushes costs amortized constant time. It allocates, copies and frees instead of calling
+// `realloc`, because `sn_alloc` memory is 64-byte aligned and zeroed and `realloc` preserves
+// neither. The new slots therefore start zeroed.
 static __attribute__((unused)) void sn_list_grow(void **ptr, i64 *cap, i64 size, i64 need)
 {
     i64 c = *cap < 8 ? 8 : *cap * 2;
@@ -24,8 +24,8 @@ static __attribute__((unused)) void sn_list_grow(void **ptr, i64 *cap, i64 size,
     *cap = c;
 }
 
-// text += piece on a [..]u8: appends the bytes of s. s may view this list's own bytes, which
-// growing moves, so its offset is kept across the growth and the copy may overlap.
+// Appends the bytes of `s` to a `[..]u8`, for `text += piece`. `s` may view this list's own bytes,
+// which growing moves, so its offset is kept across the growth and the copy may overlap.
 static __attribute__((unused)) void sn_text_append(u8 **ptr, i64 *len, i64 *cap, str s)
 {
     if (s.len <= 0) return;
@@ -40,9 +40,9 @@ static __attribute__((unused)) void sn_text_append(u8 **ptr, i64 *len, i64 *cap,
     *len += s.len;
 }
 
-// text += "...{x}..." on a [..]u8: appends what print would write. It formats into the spare
-// capacity first and, when that is too small, grows to fit and formats again. vsnprintf writes a
-// zero byte after the text, inside the capacity but past the length.
+// Appends to a `[..]u8` what `print` would write, for `text += "...{x}..."`. It formats into the
+// spare capacity first. If that is too small, it grows to fit and formats again. `vsnprintf`
+// writes a zero byte after the text, inside the capacity but past the length.
 static __attribute__((unused)) void sn_text_appendf(u8 **ptr, i64 *len, i64 *cap, const char *format, ...)
 {
     va_list args;
@@ -61,7 +61,7 @@ static __attribute__((unused)) void sn_text_appendf(u8 **ptr, i64 *len, i64 *cap
     *len += n;
 }
 
-// Panic for pop() on an empty list; never returns.
+// Panics for `pop()` on an empty list. Never returns.
 static __attribute__((unused)) i64 sn_list_empty(void)
 {
     fflush(stdout);
@@ -70,31 +70,31 @@ static __attribute__((unused)) i64 sn_list_empty(void)
     exit(1);
 }
 
-// push: the value is evaluated into a temporary before the list grows, so pushing an item of the
-// same list (l.push(l[0])) never reads the freed buffer.
+// Appends `v`. The value is evaluated into a temporary before the list grows, so pushing an item
+// of the same list (`l.push(l[0])`) never reads the freed buffer.
 #define sn_list_push(l, v) ({ __auto_type sn_l_ = (l); __typeof__(*sn_l_->ptr) sn_v_ = (v); if (sn_l_->len == sn_l_->cap) sn_list_grow((void **)&sn_l_->ptr, &sn_l_->cap, (i64)sizeof(*sn_l_->ptr), sn_l_->len + 1); sn_l_->ptr[sn_l_->len++] = sn_v_; (void)0; })
 
-// add: appends a zeroed item and yields a pointer to it, valid until the list next grows.
+// Appends a zeroed item and yields a pointer to it, valid until the list next grows.
 #define sn_list_add(l) ({ __auto_type sn_l_ = (l); if (sn_l_->len == sn_l_->cap) sn_list_grow((void **)&sn_l_->ptr, &sn_l_->cap, (i64)sizeof(*sn_l_->ptr), sn_l_->len + 1); memset(&sn_l_->ptr[sn_l_->len], 0, sizeof(*sn_l_->ptr)); &sn_l_->ptr[sn_l_->len++]; })
 
-// pop: removes and yields the last item; panics when the list is empty.
+// Removes and yields the last item. Panics if the list is empty.
 #define sn_list_pop(l) ({ __auto_type sn_l_ = (l); if (sn_l_->len <= 0) sn_list_empty(); sn_l_->ptr[--sn_l_->len]; })
 
-// remove: removes item i, shifting the later items down, and yields it. The index is checked in
-// every build.
+// Removes item `i`, shifting the later items down, and yields it. The index is checked in every
+// build.
 #define sn_list_remove(l, i) ({ __auto_type sn_l_ = (l); i64 sn_at_ = sn_check((i), sn_l_->len); __typeof__(*sn_l_->ptr) sn_r_ = sn_l_->ptr[sn_at_]; memmove(&sn_l_->ptr[sn_at_], &sn_l_->ptr[sn_at_ + 1], (size_t)(sn_l_->len - sn_at_ - 1) * sizeof(*sn_l_->ptr)); sn_l_->len--; sn_r_; })
 
-// swap_remove: removes item i by moving the last item into its place, and yields it. Constant
+// Removes item `i` by moving the last item into its place, and yields it. This takes constant
 // time, but the order of the items changes. The index is checked in every build.
 #define sn_list_swap_remove(l, i) ({ __auto_type sn_l_ = (l); i64 sn_at_ = sn_check((i), sn_l_->len); __typeof__(*sn_l_->ptr) sn_r_ = sn_l_->ptr[sn_at_]; sn_l_->ptr[sn_at_] = sn_l_->ptr[sn_l_->len - 1]; sn_l_->len--; sn_r_; })
 
-// reserve: ensures capacity for n items without changing the length.
+// Ensures capacity for `n` items without changing the length.
 #define sn_list_reserve(l, n) ({ __auto_type sn_l_ = (l); i64 sn_need_ = (i64)(n); if (sn_need_ > sn_l_->cap) sn_list_grow((void **)&sn_l_->ptr, &sn_l_->cap, (i64)sizeof(*sn_l_->ptr), sn_need_); (void)0; })
 
-// resize: sets the length to n (a negative n counts as 0). Items past the old length are zeroed
+// Sets the length to `n` (a negative `n` counts as 0). Items past the old length are zeroed
 // explicitly even without reallocation, since shrinking leaves stale values in the buffer.
 #define sn_list_resize(l, n) ({ __auto_type sn_l_ = (l); i64 sn_want_ = (i64)(n); if (sn_want_ < 0) sn_want_ = 0; if (sn_want_ > sn_l_->cap) sn_list_grow((void **)&sn_l_->ptr, &sn_l_->cap, (i64)sizeof(*sn_l_->ptr), sn_want_); if (sn_want_ > sn_l_->len) memset(&sn_l_->ptr[sn_l_->len], 0, (size_t)(sn_want_ - sn_l_->len) * sizeof(*sn_l_->ptr)); sn_l_->len = sn_want_; (void)0; })
 
-// clear keeps the buffer for reuse; free releases it and leaves an empty, reusable list.
+// `clear` keeps the buffer for reuse. `free` releases it and leaves an empty, reusable list.
 #define sn_list_clear(l) ((void)((l)->len = 0))
 #define sn_list_free(l) ({ __auto_type sn_l_ = (l); sn_free(sn_l_->ptr); sn_l_->ptr = 0; sn_l_->len = 0; sn_l_->cap = 0; (void)0; })
