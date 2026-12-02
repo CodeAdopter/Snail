@@ -1,9 +1,9 @@
 # Reading source files ahead of the loader on worker threads.
 #
 # Opening a file costs much more than reading it, partly because antivirus software inspects each
-# file opened, so files are opened and read in parallel while the loader parses. The loader still
-# processes files in its usual order, and reads a file itself when it needs the file before a
-# worker reaches it.
+# file opened. So files are opened and read in parallel while the loader parses. The loader still
+# processes files in its usual order, and reads a file itself if it needs the file before a worker
+# reaches it.
 #
 # The files the current file uses are needed next, in order, so workers take them from the top of
 # a stack. The other .snail files in each folder a `use` reads from are queued behind them as a
@@ -17,12 +17,14 @@ use base/paths
 
 const AheadSlots = 65536
 
+# One file to read ahead, and what was read.
 struct Ahead
     path: str
     data: *u8
     size: i64
     state: i32      # 0 waiting, 1 being read, 2 read
 
+# The reader threads and the files they read.
 struct ReadAhead
     lock: i32           # guards the slots' states and results, count, next, urgent, stop and work
     work: int           # raised when work is queued or the readers are stopped; idle readers wait on it
@@ -37,6 +39,8 @@ struct ReadAhead
 
 var ahead: ReadAhead
 
+# Starts the reader threads, one to four of them, after stopping any that are left from an earlier
+# load.
 fn ahead_start()
     # A load that failed inside try_call leaves its readers running, so they are stopped first.
     ahead_stop()
@@ -47,6 +51,7 @@ fn ahead_start()
     for t in 0..n
         ahead.readers.push(spawn(ahead_reader, &ahead))
 
+# Stops the reader threads, waits for them, and forgets every slot. Does nothing if none run.
 fn ahead_stop()
     if ahead.slots == null: return
     lock(&ahead.lock)
@@ -65,10 +70,11 @@ fn ahead_stop()
     ahead.index.clear()
     ahead.folders.clear()
 
-# Runs on reader threads and must not allocate from the arena, which is not thread-safe. Urgent
-# slots are served before guesses; the file is read outside the lock. A reader with nothing to do
-# sleeps until the work counter changes, which it reads under the lock, so a change made after
-# that read wakes it at once. The wait's time limit is only a safeguard.
+# Reads files for the slots of `r` until it is stopped. Runs on reader threads, so it must not
+# allocate from the arena, which is not thread-safe. Urgent slots are served before guesses, and
+# the file is read outside the lock. A reader with nothing to do sleeps until the work counter
+# changes. It reads the counter under the lock, so a change made after that read wakes it at once.
+# The wait's time limit is only a safeguard.
 fn ahead_reader(r: *ReadAhead)
     loop
         lock(&r.lock)
@@ -124,7 +130,8 @@ fn ahead_queue(paths: []str)
             if not e.is_dir and ends_with_ignore_case(e.name, ".snail")
                 ahead_slot(combine(folder, e.name))
 
-# The slot that reads path, made when there is none yet; -1 when the slots ran out.
+# Returns the slot that reads `path`, and makes one if there is none yet. Returns -1 if the slots
+# ran out.
 fn ahead_slot(path: str) -> i64
     let (s, fresh) = ahead.index.put(path)
     if not fresh: return *s
@@ -142,8 +149,8 @@ fn ahead_slot(path: str) -> i64
     wake_all(&ahead.work)
     return *s
 
-# read_file, using what a reader read when one did. A slot no reader has taken yet is claimed and
-# read here; one being read is waited for.
+# Reads the file at `path` as `read_file` does, using what a reader read if one did. A slot that no
+# reader has taken yet is claimed and read here. One being read is waited for.
 fn ahead_read(path: str) -> []u8?
     let found = ahead.slots == null ? null : ahead.index.find(path)
     if found == null or *found < 0: return read_file(path)
