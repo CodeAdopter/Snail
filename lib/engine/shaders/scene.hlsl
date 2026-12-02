@@ -1,7 +1,7 @@
-// The renderer's scene pass. Colours arrive as sRGB, as they are written, and are lit in linear
-// light into a half float target that the tonemap pass maps to the screen.
+// The renderer's scene pass. Colors arrive as sRGB, as they are written, and are lit in linear
+// light into a half-float target that the tone map pass maps to the screen.
 
-// The start of SceneFrame. Eye's w is 1 when colours arrive as sRGB to be lit linear, 0 when they
+// The start of `SceneFrame`. `eye.w` is 1 if colors arrive as sRGB to be lit linear, and 0 if they
 // are lit as written.
 cbuffer FrameUniforms : register(b0, space1)
 {
@@ -9,6 +9,7 @@ cbuffer FrameUniforms : register(b0, space1)
     float4 eye;
 };
 
+// Returns color `c` as it is lit: decoded from sRGB to linear if `eye.w` says so, else as written.
 float3 scene_color(float3 c)
 {
     return eye.w > 0.5 ? select(c <= 0.04045, c / 12.92, pow((c + 0.055) / 1.055, 2.4)) : c;
@@ -22,6 +23,7 @@ cbuffer Lighting : register(b0, space3)
     float4 ground_color;
 };
 
+// Returns the sRGB color `c` decoded to linear.
 float3 srgb_to_linear(float3 c)
 {
     return select(c <= 0.04045, c / 12.92, pow((c + 0.055) / 1.055, 2.4));
@@ -48,7 +50,8 @@ struct SceneOut
     float2 uv : TEXCOORD2;
 };
 
-// The instance's model matrix arrives as four columns, so a point is the columns weighted by its coordinates.
+// Places a vertex of an instance in the world and on screen. The instance's model matrix arrives as
+// four columns, so a point is the columns weighted by its coordinates.
 SceneOut scene_vs(InstancedIn i)
 {
     SceneOut o;
@@ -60,7 +63,8 @@ SceneOut scene_vs(InstancedIn i)
     return o;
 }
 
-// Sunlight plus light from the sky above and the ground below, blended by where the surface faces.
+// Returns the plain material's color: sunlight plus light from the sky above and the ground below,
+// blended by where the surface faces.
 float4 scene_ps(SceneOut i) : SV_Target0
 {
     float3 n = normalize(i.normal);
@@ -69,7 +73,8 @@ float4 scene_ps(SceneOut i) : SV_Target0
     return float4(i.color.rgb * (ambient + sun_color.rgb * sun), i.color.a);
 }
 
-// Lit like the plain material from either side, for cloth and leaves. A back face turns its normal round.
+// Returns the color of a surface lit like the plain material from either side, for cloth and
+// leaves. A back face turns its normal around.
 float4 two_sided_ps(SceneOut i, bool front : SV_IsFrontFace) : SV_Target0
 {
     float3 n = normalize(i.normal) * (front ? 1.0 : -1.0);
@@ -90,6 +95,7 @@ struct LineOut
     float4 color : TEXCOORD0;
 };
 
+// Places a line's vertex on screen, with its color as it is lit.
 LineOut line_vs(LineIn i)
 {
     LineOut o;
@@ -98,6 +104,7 @@ LineOut line_vs(LineIn i)
     return o;
 }
 
+// Returns a line's color, unlit.
 float4 line_ps(LineOut i) : SV_Target0
 {
     return i.color;
@@ -109,7 +116,8 @@ cbuffer MaterialUniforms : register(b1, space3)
     float4 material[4];
 };
 
-// A material that bands the light into steps, as a cartoon does, and shows how materials plug in.
+// Returns the color of a material that bands the light into steps, as a cartoon does. It also
+// shows how materials plug in. `material[0].x` is the number of steps.
 float4 toon_ps(SceneOut i) : SV_Target0
 {
     float3 n = normalize(i.normal);
@@ -120,9 +128,9 @@ float4 toon_ps(SceneOut i) : SV_Target0
     return float4(i.color.rgb * (ambient + sun_color.rgb * banded), i.color.a);
 }
 
-// Plain clay that shows a form as a sculptor checks it, lit from the view, so every angle of a
-// model sheet is lit alike. The first material row is the way to the eye, the second the way to
-// the key light.
+// Returns the color of plain clay that shows a form as a sculptor checks it. It is lit from the
+// view, so every angle of a model sheet is lit alike. The first material row is the direction to
+// the eye, and the second the direction to the key light.
 float4 clay_ps(SceneOut i) : SV_Target0
 {
     float3 n = normalize(i.normal);
@@ -140,8 +148,8 @@ float4 clay_ps(SceneOut i) : SV_Target0
 Texture2D<float4> material_texture : register(t0, space2);
 SamplerState material_sampler : register(s0, space2);
 
-// A texture on the surface as its sRGB colour, such as UI drawn into one, lit like the plain
-// material as much as material[0].x says and glowing as itself for the rest.
+// Returns a texture's sRGB color on the surface, such as UI drawn into one. It is lit like the
+// plain material as much as `material[0].x` says, and glows as itself for the rest.
 float4 textured_ps(SceneOut i) : SV_Target0
 {
     float4 t = material_texture.Sample(material_sampler, i.uv);
