@@ -129,20 +129,24 @@ struct SoundParam
             let (t0, v0) = ramp_start(j)
             if t >= t0: return ramp_value(events[j], t0, v0, t)
         if j == 0: return value
-        let p = &events[j - 1]
-        match p.kind
-            SetTarget: return p.value + (value_at(p.time, j - 1) - p.value) * exp(-(t - p.time) / p.length)
-            ValueCurve: return curve_value(p, t)
-            else: return p.value
+        let previous = &events[j - 1]
+        match previous.kind
+            SetTarget
+                let start = value_at(previous.time, j - 1)
+                return previous.value + (start - previous.value) * exp(-(t - previous.time) / previous.length)
+            ValueCurve: return curve_value(previous, t)
+            else: return previous.value
 
     # Returns where ramp `j` starts from, as a time and a value: the end of the change before it.
     fn ramp_start(j: int) -> (f64, f64)
         if j == 0: return 0.0, value
-        let p = &events[j - 1]
-        match p.kind
-            SetTarget: return p.time, value_at(p.time, j - 1)
-            ValueCurve: return p.time + p.length, p.count > 0 ? p.points[p.count - 1] as f64 : value
-            else: return p.time, p.value
+        let previous = &events[j - 1]
+        match previous.kind
+            SetTarget: return previous.time, value_at(previous.time, j - 1)
+            ValueCurve
+                let last = previous.count > 0 ? previous.points[previous.count - 1] as f64 : value
+                return previous.time + previous.length, last
+            else: return previous.time, previous.value
 
     # Returns the value at `t` seconds of the ramp `e`, which starts from the value `v0` at time
     # `t0`.
@@ -157,13 +161,13 @@ struct SoundParam
     # Returns the value of the curve `e` at `t` seconds, between its points.
     fn curve_value(e: *ParamEvent, t: f64) -> f64
         if e.count == 0: return value
-        let n = e.count
-        if t >= e.time + e.length or e.length <= 0.0: return e.points[n - 1] as f64
-        let x = (n - 1) as f64 * (t - e.time) / e.length
-        let k = floor(x) as int
-        if k >= n - 1: return e.points[n - 1] as f64
-        let a = e.points[k] as f64
-        return a + (e.points[k + 1] as f64 - a) * (x - k as f64)
+        let total = e.count
+        if t >= e.time + e.length or e.length <= 0.0: return e.points[total - 1] as f64
+        let position = (total - 1) as f64 * (t - e.time) / e.length
+        let index = floor(position) as int
+        if index >= total - 1: return e.points[total - 1] as f64
+        let before = e.points[index] as f64
+        return before + (e.points[index + 1] as f64 - before) * (position - index as f64)
 
     # Starts reading at frame `at`, working out its exact value and how the piece it is in moves.
     fn seek(at: i64)
@@ -178,30 +182,30 @@ struct SoundParam
         if j < count and (events[j].kind == LinearRamp or events[j].kind == ExponentialRamp)
             let (t0, v0) = ramp_start(j)
             if t >= t0
-                let e = events[j]
-                let frames = (e.time - t0) * rate
-                until = first_frame_at(e.time)
+                let ramp = events[j]
+                let frames = (ramp.time - t0) * rate
+                until = first_frame_at(ramp.time)
                 if frames > 0.0
-                    if e.kind == LinearRamp
+                    if ramp.kind == LinearRamp
                         piece = Straight
-                        step = (e.value - v0) / frames
-                    elif v0 != 0.0 and v0 * e.value > 0.0
+                        step = (ramp.value - v0) / frames
+                    elif v0 != 0.0 and v0 * ramp.value > 0.0
                         piece = Ratio
-                        step = pow(e.value / v0, 1.0 / frames)
+                        step = pow(ramp.value / v0, 1.0 / frames)
                 return
             until = first_frame_at(t0)
             curve_piece(j)
             return
         if j < count: until = first_frame_at(events[j].time)
         if j == 0: return
-        let p = &events[j - 1]
-        if p.kind == SetTarget
+        let previous = &events[j - 1]
+        if previous.kind == SetTarget
             piece = Easing
-            goal = p.value
-            step = exp(-1.0 / (p.length * rate))
-        elif p.kind == ValueCurve and t < p.time + p.length
+            goal = previous.value
+            step = exp(-1.0 / (previous.length * rate))
+        elif previous.kind == ValueCurve and t < previous.time + previous.length
             curve_piece(j)
-            until = min(until, first_frame_at(p.time + p.length))
+            until = min(until, first_frame_at(previous.time + previous.length))
 
     # Reads the curve that comes before change `j`, if that change is a curve.
     fn curve_piece(j: int)
@@ -212,15 +216,15 @@ struct SoundParam
     # Returns this frame's value and moves on to the next frame.
     fn next() -> f64
         if frame >= until: seek(frame)
-        let v = now
+        let current = now
         frame += 1
         match piece
             Straight: now += step
             Ratio: now *= step
             Easing: now = goal + (now - goal) * step
             Curving: now = curve_value(&events[curve], frame as f64 / AudioRate as f64)
-            else: return v
-        return v
+            else: return current
+        return current
 
 # Returns the first frame at or after `t` seconds. Infinity, NaN and times past any run give a frame
 # that no sound reaches, where the loops below would never end.
@@ -228,7 +232,7 @@ fn first_frame_at(t: f64) -> i64
     if t != t or t >= 1.0e15: return 0x7FFFFFFFFFFFFFFF
     if t <= -1.0e15: return -0x7FFFFFFFFFFFFFFF
     let rate = AudioRate as f64
-    var n = ceil(t * rate) as i64
-    while n > 0 and (n - 1) as f64 / rate >= t: n -= 1
-    while n as f64 / rate < t: n += 1
-    return n
+    var frame = ceil(t * rate) as i64
+    while frame > 0 and (frame - 1) as f64 / rate >= t: frame -= 1
+    while frame as f64 / rate < t: frame += 1
+    return frame
