@@ -24,99 +24,100 @@ use check/checker
 use check/scopes
 use check/relations
 
-# Checks the test `x in c` that `b` holds, and records in `b.in_test` how the emitter writes it.
-fn check_in(b: *BinaryExpr, scope: *Scope)
-    b.ty = ty_bool
-    b.in_test = null
-    b.op_call = null
+# Checks the test `x in c` that `binary` holds, and records in `binary.in_test` how the emitter
+# writes it.
+fn check_in(binary: *BinaryExpr, scope: *Scope)
+    binary.ty = ty_bool
+    binary.in_test = null
+    binary.op_call = null
     # A list or range written in place is never made: its items are compared one by one.
-    if b.right.kind == EArray and (b.right as *ListExpr).keys.len == 0
-        check_in_listed(b, b.right as *ListExpr, scope)
+    if binary.right.kind == EArray and (binary.right as *ListExpr).keys.len == 0
+        check_in_listed(binary, binary.right as *ListExpr, scope)
         return
-    if b.right.kind == ERange
-        check_in_range(b, b.right as *RangeExpr, scope)
+    if binary.right.kind == ERange
+        check_in_range(binary, binary.right as *RangeExpr, scope)
         return
 
-    check_expr(b.right, scope, null)
-    var rt = b.right.ty
+    check_expr(binary.right, scope, null)
+    var right_ty = binary.right.ty
     # A pointer to an array, slice or list is searched through an inserted dereference, as a for
     # loop iterates one.
-    if rt.kind == KPtr
-        let elem = (rt as *PtrTy).elem
+    if right_ty.kind == KPtr
+        let elem = (right_ty as *PtrTy).elem
         if elem.kind == KArray or elem.kind == KSlice or elem.kind == KList
-            let d = new_expr(EDeref, sizeof(OperandExpr), b.right.pos) as *OperandExpr
-            d.operand = b.right
-            d.ty = elem
-            b.right = d as *Expr
-            rt = elem
+            let deref = new_expr(EDeref, sizeof(OperandExpr), binary.right.pos) as *OperandExpr
+            deref.operand = binary.right
+            deref.ty = elem
+            binary.right = deref as *Expr
+            right_ty = elem
 
-    if is_integer_like(rt)
-        check_expr(b.left, scope, null)
-        if not is_integer_like(b.left.ty)
-            fail(b.pos, cat(["'in' with an integer on the right tests a bit, as in i in bits, so the left side ",
-                "must be an integer, not ", ty_name(b.left.ty),
+    if is_integer_like(right_ty)
+        check_expr(binary.left, scope, null)
+        if not is_integer_like(binary.left.ty)
+            fail(binary.pos, cat(["'in' with an integer on the right tests a bit, as in i in bits, so the left side ",
+                "must be an integer, not ", ty_name(binary.left.ty),
                 "; to search, put the items on the right: x in [a, b] or x in items"]))
         return
 
-    if rt.kind == KArray or rt.kind == KSlice or rt.kind == KList or rt == ty_str
-        let elem = seq_item_type(rt)
-        check_expr(b.left, scope, rt == ty_str ? null : elem)
-        if rt == ty_str and is_text(b.left.ty)
-            if b.left.ty != ty_str
-                fail(b.left.pos, "a cstr is not measured; search for str(text)")
-            new_in_test(b, InText)
-            in_subject(b, ty_str)
+    if right_ty.kind == KArray or right_ty.kind == KSlice or right_ty.kind == KList or right_ty == ty_str
+        let elem = seq_item_type(right_ty)
+        check_expr(binary.left, scope, right_ty == ty_str ? null : elem)
+        if right_ty == ty_str and is_text(binary.left.ty)
+            if binary.left.ty != ty_str
+                fail(binary.left.pos, "a cstr is not measured; search for str(text)")
+            new_in_test(binary, InText)
+            in_subject(binary, ty_str)
             return
-        check_in_items(b, elem)
+        check_in_items(binary, elem)
         return
 
-    let value = rt.kind == KPtr ? (rt as *PtrTy).elem : rt
+    let value = right_ty.kind == KPtr ? (right_ty as *PtrTy).elem : right_ty
     let has_method = is_named(value) and (value as *NamedTy).methods.has("contains")
-    if has_method or rt.kind == KSeq and ck.seq_methods.has("contains")
-        check_in_contains(b, rt, scope)
+    if has_method or right_ty.kind == KSeq and ck.seq_methods.has("contains")
+        check_in_contains(binary, right_ty, scope)
         return
     if value.kind == KSeq
-        fail(b.pos, "x in a seq calls its contains method, which base/seq gives: add use base/seq")
+        fail(binary.pos, "x in a seq calls its contains method, which base/seq gives: add use base/seq")
     if value.kind == KStruct
-        fail(b.pos, cat(["x in c calls c.contains(x), and ", ty_name(value),
+        fail(binary.pos, cat(["x in c calls c.contains(x), and ", ty_name(value),
             " has no contains method; declare fn contains(x: ...) -> bool in it"]))
-    fail(b.pos, cat(["cannot search ", ty_name(rt), " with 'in': search a list written in place as in ",
+    fail(binary.pos, cat(["cannot search ", ty_name(right_ty), " with 'in': search a list written in place as in ",
         "x in [a, b], a range lo..hi, an array, slice, list or str, or a type with a contains method"]))
 
-# Returns a new test of the form `form` for `b`, kept in `b.in_test`.
-fn new_in_test(b: *BinaryExpr, form: InForm) -> *InTest
-    let t = take(sizeof(InTest)) as *InTest
-    t.form = form
-    b.in_test = t
-    return t
+# Returns a new test of the form `form` for `binary`, kept in `binary.in_test`.
+fn new_in_test(binary: *BinaryExpr, form: InForm) -> *InTest
+    let in_test = take(sizeof(InTest)) as *InTest
+    in_test.form = form
+    binary.in_test = in_test
+    return in_test
 
 # Returns `x` as the comparisons read it: `x` itself if it is a constant, or else a temporary of
 # type `ty` holding it, which the emitter declares and fills before `c` is evaluated.
-fn in_subject(b: *BinaryExpr, ty: *Ty) -> *Expr
-    if is_comptime(b.left): return b.left
-    let t = b.in_test
-    t.held = new_local("x", concrete(ty))
-    return in_local_name(t.held, b.left.pos)
+fn in_subject(binary: *BinaryExpr, ty: *Ty) -> *Expr
+    if is_comptime(binary.left): return binary.left
+    let in_test = binary.in_test
+    in_test.held = new_local("x", concrete(ty))
+    return in_local_name(in_test.held, binary.left.pos)
 
 # Returns a name expression at `pos` that reads the local `sym`.
 fn in_local_name(sym: *LocalSym, pos: Pos) -> *Expr
-    let n = new_name(sym.name, pos)
-    n.name_kind = NLocal
-    n.target = sym
-    n.ty = sym.ty
-    return n as *Expr
+    let name = new_name(sym.name, pos)
+    name.name_kind = NLocal
+    name.target = sym
+    name.ty = sym.ty
+    return name as *Expr
 
 # Returns the comparison `left op right`, checked as it would be written.
 fn in_comparison(op: Tok, left: *Expr, right: *Expr, pos: Pos) -> *Expr
-    let c = new_expr(EBinary, sizeof(BinaryExpr), pos) as *BinaryExpr
-    c.op = op
-    c.left = left
-    c.right = right
-    compare_checked(c)
-    if c.ty != ty_bool
-        fail(pos, cat(["'in' compares with ", op_text(op), ", which gives ", ty_name(c.ty), " for ",
+    let comparison = new_expr(EBinary, sizeof(BinaryExpr), pos) as *BinaryExpr
+    comparison.op = op
+    comparison.left = left
+    comparison.right = right
+    compare_checked(comparison)
+    if comparison.ty != ty_bool
+        fail(pos, cat(["'in' compares with ", op_text(op), ", which gives ", ty_name(comparison.ty), " for ",
             ty_name(left.ty), " and ", ty_name(right.ty), ", not a bool"]))
-    return c as *Expr
+    return comparison as *Expr
 
 # Returns true if `ty` is an untyped constant's type, which a constant takes from what it meets.
 fn is_untyped_const(ty: *Ty) -> bool
@@ -124,89 +125,89 @@ fn is_untyped_const(ty: *Ty) -> bool
 
 # Checks `x in [a, b, c]`. Each item is checked as the other side of `x == item`, so it takes the
 # type of `x`: `state in [Idle, Walk]` names the members of the enum of `state`.
-fn check_in_listed(b: *BinaryExpr, l: *ListExpr, scope: *Scope)
-    if l.items.len == 0
-        fail(l.pos, "x in [] is always false: list the values to look for")
-    check_expr(b.left, scope, null)
-    let x = b.left.ty
-    let known = x.kind != KMeta and not is_untyped_const(x)
-    var ty = x
-    for item in l.items
-        check_expr(item, scope, known ? x : null)
+fn check_in_listed(binary: *BinaryExpr, list: *ListExpr, scope: *Scope)
+    if list.items.len == 0
+        fail(list.pos, "x in [] is always false: list the values to look for")
+    check_expr(binary.left, scope, null)
+    let x_ty = binary.left.ty
+    let known = x_ty.kind != KMeta and not is_untyped_const(x_ty)
+    var ty = x_ty
+    for item in list.items
+        check_expr(item, scope, known ? x_ty : null)
         if is_untyped_const(ty) and not is_untyped_const(item.ty)
             ty = item.ty
-    let t = new_in_test(b, InListed)
-    let subject = in_subject(b, ty)
-    let tests = take(l.items.len * sizeof(*Expr)) as **Expr
-    for i, item in l.items
+    let in_test = new_in_test(binary, InListed)
+    let subject = in_subject(binary, ty)
+    let tests = take(list.items.len * sizeof(*Expr)) as **Expr
+    for i, item in list.items
         tests[i] = in_comparison(EqEq, subject, item, item.pos)
-    t.tests = tests[0..l.items.len]
-    l.ty = array_of(concrete(ty), l.items.len, null)
+    in_test.tests = tests[0..list.items.len]
+    list.ty = array_of(concrete(ty), list.items.len, null)
 
 # Checks `x in lo..hi`: `lo <= x and x < hi`, or `x <= hi` for `lo..=hi`. Like `x`, the bounds are
 # evaluated once each, the upper only if `x` is not below the lower.
-fn check_in_range(b: *BinaryExpr, r: *RangeExpr, scope: *Scope)
-    check_expr(b.left, scope, null)
-    let x = b.left.ty
-    let known = x.kind != KMeta and not is_untyped_const(x)
-    check_expr(r.lo, scope, known ? x : null)
-    check_expr(r.hi, scope, known ? x : null)
-    var ty = x
-    if is_untyped_const(ty) and not is_untyped_const(r.lo.ty): ty = r.lo.ty
-    if is_untyped_const(ty) and not is_untyped_const(r.hi.ty): ty = r.hi.ty
-    let t = new_in_test(b, InRange)
-    let subject = in_subject(b, ty)
+fn check_in_range(binary: *BinaryExpr, range: *RangeExpr, scope: *Scope)
+    check_expr(binary.left, scope, null)
+    let x_ty = binary.left.ty
+    let known = x_ty.kind != KMeta and not is_untyped_const(x_ty)
+    check_expr(range.lo, scope, known ? x_ty : null)
+    check_expr(range.hi, scope, known ? x_ty : null)
+    var ty = x_ty
+    if is_untyped_const(ty) and not is_untyped_const(range.lo.ty): ty = range.lo.ty
+    if is_untyped_const(ty) and not is_untyped_const(range.hi.ty): ty = range.hi.ty
+    let in_test = new_in_test(binary, InRange)
+    let subject = in_subject(binary, ty)
     let tests = take(2 * sizeof(*Expr)) as **Expr
-    tests[0] = in_comparison(Le, r.lo, subject, r.pos)
-    tests[1] = in_comparison(r.inclusive ? Le : Lt, subject, r.hi, r.pos)
-    t.tests = tests[0..2]
-    r.ty = concrete(ty)
+    tests[0] = in_comparison(Le, range.lo, subject, range.pos)
+    tests[1] = in_comparison(range.inclusive ? Le : Lt, subject, range.hi, range.pos)
+    in_test.tests = tests[0..2]
+    range.ty = concrete(ty)
 
 # Checks `x in items`, for an array, slice, list or str: `x == item` for each item, first to last.
 # Bytes are found with memchr: i8 items for an i8, and u8 items, a str's too, for any integer,
 # which the emitter first tests to be from 0 to 255 if it is wider. A string literal is searched
 # with the loop instead, which clang unrolls over the known bytes into a test of bits:
 # `c in " \t\n"` costs a few instructions, where memchr would be a call.
-fn check_in_items(b: *BinaryExpr, elem: *Ty)
-    let t = new_in_test(b, InItems)
-    let x = b.left.ty
-    let subject = in_subject(b, is_untyped_const(x) ? elem : x)
-    t.item = new_local("item", elem)
+fn check_in_items(binary: *BinaryExpr, elem: *Ty)
+    let in_test = new_in_test(binary, InItems)
+    let x_ty = binary.left.ty
+    let subject = in_subject(binary, is_untyped_const(x_ty) ? elem : x_ty)
+    in_test.item = new_local("item", elem)
     let tests = take(sizeof(*Expr)) as **Expr
-    tests[0] = in_comparison(EqEq, subject, in_local_name(t.item, b.right.pos), b.pos)
-    t.tests = tests[0..1]
+    tests[0] = in_comparison(EqEq, subject, in_local_name(in_test.item, binary.right.pos), binary.pos)
+    in_test.tests = tests[0..1]
     # A wider x is tested from its temporary, so a typed constant written in place must be a byte.
-    let constant = x == ty_untyped_int
-    let fits = elem == ty_u8 and (constant or is_prim_int(x)) or elem == ty_i8 and (constant or x == ty_i8)
-    t.bytes = fits and (constant or x == elem or t.held != null) and not is_plain_str(b.right)
+    let constant = x_ty == ty_untyped_int
+    let fits = elem == ty_u8 and (constant or is_prim_int(x_ty)) or elem == ty_i8 and (constant or x_ty == ty_i8)
+    in_test.bytes = fits and (constant or x_ty == elem or in_test.held != null) and not is_plain_str(binary.right)
 
 # Checks `x in c` for a type with a `contains` method, or a seq with base/seq's: the call
 # `c.contains(x)`, which checks `x` as its argument, so `x` takes the parameter's type. The call is
 # bound to `c` as already checked, since checking `c` again would declare a lambda's parameters in
 # it twice.
-fn check_in_contains(b: *BinaryExpr, rt: *Ty, scope: *Scope)
-    let m = new_expr(EMember, sizeof(MemberExpr), b.pos) as *MemberExpr
-    m.target = b.right
-    m.name = "contains"
-    m.name_pos = b.pos
-    let c = new_expr(ECall, sizeof(CallExpr), b.pos) as *CallExpr
-    c.callee = m as *Expr
+fn check_in_contains(binary: *BinaryExpr, right_ty: *Ty, scope: *Scope)
+    let member = new_expr(EMember, sizeof(MemberExpr), binary.pos) as *MemberExpr
+    member.target = binary.right
+    member.name = "contains"
+    member.name_pos = binary.pos
+    let call = new_expr(ECall, sizeof(CallExpr), binary.pos) as *CallExpr
+    call.callee = member as *Expr
     let args = take(sizeof(*Arg)) as **Arg
-    let a = take(sizeof(Arg)) as *Arg
-    a.value = b.left
-    args[0] = a
-    c.args = args[0..1]
+    let arg = take(sizeof(Arg)) as *Arg
+    arg.value = binary.left
+    args[0] = arg
+    call.args = args[0..1]
     var none: []*Expr
-    if rt.kind == KSeq
-        let sm = ck.seq_methods.get_or("contains", null)
-        refer(b.pos, sm.decl.pos, true, "contains")
-        bind_seq_method(c, sm, b.right, (rt as *SeqTy).elem, none, false, scope, ty_bool)
+    if right_ty.kind == KSeq
+        let seq_method = ck.seq_methods.get_or("contains", null)
+        refer(binary.pos, seq_method.decl.pos, true, "contains")
+        bind_seq_method(call, seq_method, binary.right, (right_ty as *SeqTy).elem, none, false, scope, ty_bool)
     else
-        let value = rt.kind == KPtr ? (rt as *PtrTy).elem : rt
+        let value = right_ty.kind == KPtr ? (right_ty as *PtrTy).elem : right_ty
         let method = (value as *NamedTy).methods.get_or("contains", null)
         if method.is_static
-            fail(b.pos, cat(["x in c calls c.contains(x), and ", ty_name(value), "'s contains is static"]))
-        bind_call(c, method, b.right, none, false, scope, ty_bool)
-    if c.ty != ty_bool
-        fail(b.pos, cat(["x in c calls c.contains(x), which must give a bool, not ", ty_name(c.ty)]))
-    b.op_call = c
+            fail(binary.pos, cat(["x in c calls c.contains(x), and ", ty_name(value), "'s contains is static"]))
+        bind_call(call, method, binary.right, none, false, scope, ty_bool)
+    if call.ty != ty_bool
+        fail(binary.pos, cat(["x in c calls c.contains(x), which must give a bool, not ", ty_name(call.ty)]))
+    binary.op_call = call
