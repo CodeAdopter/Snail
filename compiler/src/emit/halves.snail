@@ -30,35 +30,36 @@ fn convert_half(text: str, from: *Ty, to: *Ty) -> str
     half_used(from)
     half_used(to)
     if is_half(to)
-        let h = half_name(to)
-        if is_half(from): return cat7("sn_f32_", h, "(sn_", half_name(from), "_f32(", text, "))")
-        if from == ty_f32: return cat5("sn_f32_", h, "(", text, ")")
+        let to_name = half_name(to)
+        if is_half(from): return cat7("sn_f32_", to_name, "(sn_", half_name(from), "_f32(", text, "))")
+        if from == ty_f32: return cat5("sn_f32_", to_name, "(", text, ")")
         # An f64, a float constant, an integer or a bool is rounded once, from f64.
-        return cat5("sn_f64_", h, "((f64)(", text, "))")
-    let f = cat5("sn_", half_name(from), "_f32(", text, ")")
-    if to == ty_f32: return f
-    if to == ty_bool: return cat3("(", f, " != 0)")
+        return cat5("sn_f64_", to_name, "((f64)(", text, "))")
+    let widened = cat5("sn_", half_name(from), "_f32(", text, ")")
+    if to == ty_f32: return widened
+    if to == ty_bool: return cat3("(", widened, " != 0)")
     need_type(to)
-    return cat5("((", c_type(to), ")", f, ")")
+    return cat5("((", c_type(to), ")", widened, ")")
 
 # Returns the type that an operation involving f16 or bf16 computes in: f64 if either operand is
 # f64, f32 otherwise.
-fn half_compute_type(a: *Ty, b: *Ty) -> *Ty
-    return a == ty_f64 or b == ty_f64 ? ty_f64 : ty_f32
+fn half_compute_type(left_ty: *Ty, right_ty: *Ty) -> *Ty
+    return left_ty == ty_f64 or right_ty == ty_f64 ? ty_f64 : ty_f32
 
-# Returns `text`, an operand of type `t`, converted to the compute type `c` (f32 or f64).
-fn half_operand(text: str, t: *Ty, c: *Ty) -> str
-    if is_half(t): return convert_half(text, t, c)
-    if t == c: return text
-    return cat5("((", c == ty_f32 ? "f32" : "f64", ")(", text, "))")
+# Returns `text`, an operand of type `t`, converted to the compute type `compute_ty` (f32 or f64).
+fn half_operand(text: str, t: *Ty, compute_ty: *Ty) -> str
+    if is_half(t): return convert_half(text, t, compute_ty)
+    if t == compute_ty: return text
+    return cat5("((", compute_ty == ty_f32 ? "f32" : "f64", ")(", text, "))")
 
 # Returns the C of a binary operation with an f16 or bf16 operand or result. The operation runs in
 # the compute type. If the result type is f16 or bf16, as for arithmetic, the value is rounded to
 # it.
-fn half_binary(op_text: str, l: str, lt: *Ty, r: str, rt: *Ty, result: *Ty) -> str
-    let c = half_compute_type(lt, rt)
-    let value = cat7("(", half_operand(l, lt, c), " ", op_text, " ", half_operand(r, rt, c), ")")
-    if is_half(result): return convert_half(value, c, result)
+fn half_binary(op_text: str, left: str, left_ty: *Ty, right: str, right_ty: *Ty, result: *Ty) -> str
+    let compute_ty = half_compute_type(left_ty, right_ty)
+    let value = cat7("(", half_operand(left, left_ty, compute_ty), " ", op_text, " ",
+        half_operand(right, right_ty, compute_ty), ")")
+    if is_half(result): return convert_half(value, compute_ty, result)
     return value
 
 # Returns the C of -x, which flips the sign bit. Like IEEE negation, this is exact.
@@ -74,62 +75,66 @@ fn half_literal(t: *Ty, bits: u64) -> str
 # Returns the C of a built-in with an f16 or bf16 result, or `null_text()` if it has no form of its
 # own for them. Math computes in f32 and rounds back. min, max and clamp compare in f32. abs clears
 # the sign bit.
-fn half_builtin(c: *CallExpr, a: []*Expr, name: str) -> str
-    let t = c.ty
+fn half_builtin(call: *CallExpr, args: []*Expr, name: str) -> str
+    let t = call.ty
     half_used(t)
-    let h = half_name(t)
+    let half_type = half_name(t)
     if float_arity(name) > 0
-        let args = half_math_args(a, t)
-        let inner = name == "rsqrt" ? cat3("(1.0f / __builtin_sqrtf(", args, "))") : cat5("__builtin_", name, "f(", args, ")")
+        let math_args = half_math_args(args, t)
+        let inner = (name == "rsqrt" ? cat3("(1.0f / __builtin_sqrtf(", math_args, "))") :
+            cat5("__builtin_", name, "f(", math_args, ")"))
         return convert_half(inner, ty_f32, t)
-    if name == "abs": return cat5("((", h, "){{ (u16)((", em_expr(a[0], t), ").bits & 0x7FFF) })")
+    if name == "abs": return cat5("((", half_type, "){{ (u16)((", em_expr(args[0], t), ").bits & 0x7FFF) })")
     if name == "min" or name == "max"
-        let x = em_expr(a[0], t)
-        let y = em_expr(a[1], t)
+        let x = em_expr(args[0], t)
+        let y = em_expr(args[1], t)
         return half_pick(t, name == "min" ? "<" : ">", x, y)
     if name == "clamp"
-        let x = em_expr(a[0], t)
-        let lo = em_expr(a[1], t)
-        let hi = em_expr(a[2], t)
+        let x = em_expr(args[0], t)
+        let lo = em_expr(args[1], t)
+        let hi = em_expr(args[2], t)
         return half_pick(t, "<", half_pick(t, ">", x, lo), hi)
-    if name == "float.from_bits": return cat5("((", h, "){{ (u16)(", em_expr(a[0], ty_u16), ") })")
+    if name == "float.from_bits": return cat5("((", half_type, "){{ (u16)(", em_expr(args[0], ty_u16), ") })")
     return null_text()
 
 # Returns the arguments of a math built-in on f16 or bf16, each converted to f32.
-fn half_math_args(a: []*Expr, t: *Ty) -> str
-    var b: Text
-    for i, x in a
+fn half_math_args(args: []*Expr, t: *Ty) -> str
+    var out: Text
+    for i, x in args
         if i > 0
-            b.add(", ")
-        b.add(convert_half(em_expr(x, t), t, ty_f32))
-    let r = b.done()
-    b.free_all()
-    return r
+            out.add(", ")
+        out.add(convert_half(em_expr(x, t), t, ty_f32))
+    let result = out.done()
+    out.free_all()
+    return result
 
-# Returns the C of the atomic `name` on an f16 or bf16 through the pointer `a[0]`. Loads, stores,
+# Returns the C of the atomic `name` on an f16 or bf16 through the pointer `args[0]`. Loads, stores,
 # swaps and compare-and-swap move and compare the bits, so atomic_cas tells -0 from +0 and compares
 # NaNs by payload. atomic_add adds as + does (runtime/snail_half.h).
-fn half_atomic(name: str, a: []*Expr) -> str
-    let t = (a[0].ty as *PtrTy).elem
+fn half_atomic(name: str, args: []*Expr) -> str
+    let t = (args[0].ty as *PtrTy).elem
     half_used(t)
-    let h = half_name(t)
-    let bits = cat3("&", paren(em_expr(a[0], null)), "->bits")
-    if name == "atomic_load": return cat5("((", h, "){{ __atomic_load_n(", bits, ", __ATOMIC_RELAXED) })")
-    if name == "atomic_load_acquire": return cat5("((", h, "){{ __atomic_load_n(", bits, ", __ATOMIC_ACQUIRE) })")
-    if name == "atomic_add": return cat7("sn_atomic_add_", h, "(", em_expr(a[0], null), ", ", em_expr(a[1], t), ")")
+    let half_type = half_name(t)
+    let bits = cat3("&", paren(em_expr(args[0], null)), "->bits")
+    if name == "atomic_load": return cat5("((", half_type, "){{ __atomic_load_n(", bits, ", __ATOMIC_RELAXED) })")
+    if name == "atomic_load_acquire"
+        return cat5("((", half_type, "){{ __atomic_load_n(", bits, ", __ATOMIC_ACQUIRE) })")
+    if name == "atomic_add"
+        return cat7("sn_atomic_add_", half_type, "(", em_expr(args[0], null), ", ", em_expr(args[1], t), ")")
     if name == "atomic_store"
-        return cat5("__atomic_store_n(", bits, ", (", em_expr(a[1], t), ").bits, __ATOMIC_RELAXED)")
+        return cat5("__atomic_store_n(", bits, ", (", em_expr(args[1], t), ").bits, __ATOMIC_RELAXED)")
     if name == "atomic_store_release"
-        return cat5("__atomic_store_n(", bits, ", (", em_expr(a[1], t), ").bits, __ATOMIC_RELEASE)")
+        return cat5("__atomic_store_n(", bits, ", (", em_expr(args[1], t), ").bits, __ATOMIC_RELEASE)")
     if name == "atomic_swap"
-        return cat7("((", h, "){{ __atomic_exchange_n(", bits, ", (", em_expr(a[1], t), ").bits, __ATOMIC_SEQ_CST) })")
-    return cat7("({{ u16 sn_expected_ = (", em_expr(a[1], t), ").bits; __atomic_compare_exchange_n(", bits,
-        ", &sn_expected_, (", em_expr(a[2], t), ").bits, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); })")
+        return cat7("((", half_type, "){{ __atomic_exchange_n(", bits, ", (", em_expr(args[1], t),
+            ").bits, __ATOMIC_SEQ_CST) })")
+    return cat7("({{ u16 sn_expected_ = (", em_expr(args[1], t), ").bits; __atomic_compare_exchange_n(", bits,
+        ", &sn_expected_, (", em_expr(args[2], t), ").bits, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); })")
 
 # Returns the C of `x` if `x op y` holds, else `y`, compared in f32. Each is evaluated once, `x`
 # first.
 fn half_pick(t: *Ty, op: str, x: str, y: str) -> str
     half_used(t)
-    let h = half_name(t)
-    let held = cat8("({{ ", h, " sn_hx_ = ", x, "; ", h, " sn_hy_ = ", cat2(y, "; "))
-    return cat8(held, "sn_", h, "_f32(sn_hx_) ", op, " sn_", h, "_f32(sn_hy_) ? sn_hx_ : sn_hy_; })")
+    let half_type = half_name(t)
+    let held = cat8("({{ ", half_type, " sn_hx_ = ", x, "; ", half_type, " sn_hy_ = ", cat2(y, "; "))
+    return cat8(held, "sn_", half_type, "_f32(sn_hx_) ", op, " sn_", half_type, "_f32(sn_hy_) ? sn_hx_ : sn_hy_; })")
