@@ -1,7 +1,8 @@
-// A scene drawn at a share of the frame brought up to it with its edges kept, AMD FSR 1's two
-// passes, EASU then RCAS, and frame gen's warp, a frame made from the last real one. Each pass
-// reads the picture at t0 space2 and its block at b0 space3, EASU and RCAS through a nearest
-// sampler that clamps, so a texel read at its middle is exactly that texel, held at the edges.
+// Upscaling: a scene drawn at a share of the frame's size is brought up to it with its edges kept,
+// by AMD FSR 1's two passes, EASU then RCAS. Also frame generation's warp, which makes a frame from
+// the last real one. Each pass reads the picture at t0 space2 and its block at b0 space3. EASU and
+// RCAS read through a nearest sampler that clamps, so a texel read at its middle is exactly that
+// texel, held at the edges.
 
 #include "upscale_types.hlsli"
 
@@ -21,6 +22,7 @@ struct UpscaleIn
     float2 uv : TEXCOORD0;
 };
 
+// Returns the picture's texel at `p`, held at the edges.
 float3 up_fetch(int2 p)
 {
     float w, h;
@@ -28,12 +30,14 @@ float3 up_fetch(int2 p)
     return picture.SampleLevel(picture_sampler, (float2(p) + 0.5) / float2(w, h), 0.0).rgb;
 }
 
+// Returns FSR's cheap luma of `c`: green, plus half of red and half of blue.
 float up_luma(float3 c)
 {
     return c.b * 0.5 + (c.r * 0.5 + c.g);
 }
 
-// The edge's direction and how strong it is, from the luma of a pixel's cross, weighed by w.
+// Adds to `dir` and `len` the edge's direction and how strong it is, from the luma of a pixel's
+// cross, weighted by `w`.
 void easu_set(inout float2 dir, inout float len, float w, float la, float lb, float lc, float ld, float le)
 {
     float dc = ld - lc;
@@ -54,7 +58,8 @@ void easu_set(inout float2 dir, inout float len, float w, float la, float lb, fl
     len += len_y * w;
 }
 
-// One tap of the Lanczos shaped kernel stretched along the edge.
+// Adds one tap of the Lanczos-shaped kernel, stretched along the edge, to the sum `ac` and its
+// weight `aw`.
 void easu_tap(inout float3 ac, inout float aw, float2 off, float2 dir, float2 len, float lob, float clp, float3 c)
 {
     float2 v = float2(off.x * dir.x + off.y * dir.y, off.x * -dir.y + off.y * dir.x) * len;
@@ -69,7 +74,8 @@ void easu_tap(inout float3 ac, inout float aw, float2 off, float2 dir, float2 le
     aw += w;
 }
 
-// EASU, twelve taps round the two by two under the pixel, clamped to its range so it never rings.
+// Returns the upscaled pixel by EASU: twelve taps around the two by two under the pixel, clamped to
+// their range so it never rings.
 float4 easu_ps(UpscaleIn i) : SV_Target0
 {
     float2 pp = (i.position.xy - 0.5) * up.con.xy + up.con.zw;
@@ -136,7 +142,8 @@ float4 easu_ps(UpscaleIn i) : SV_Target0
     return float4(clamp(ac / max(aw, 1e-5), mn, mx), 1.0);
 }
 
-// RCAS, a sharpen held by the cross round each pixel so it cannot clip, and backed off on noise.
+// Returns the pixel sharpened by RCAS. The cross around each pixel limits the sharpening so it
+// cannot clip, and it backs off on noise.
 float4 rcas_ps(UpscaleIn i) : SV_Target0
 {
     int2 p = int2(i.position.xy);
@@ -168,14 +175,16 @@ cbuffer WarpUniforms : register(b0, space3)
     WarpBlock warp;
 };
 
-// A spot of the last real frame back in the world through its depth, a direction where it saw sky.
+// Returns the spot at `uv` of the last real frame back in the world, through its depth. Where the
+// frame saw sky, it is a direction.
 float4 warp_lift(float2 uv)
 {
     float d = warp_depth.SampleLevel(warp_depth_sampler, uv, 0.0);
     return mul(warp.inv, float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0));
 }
 
-// A spot carried by the first mover it lies inside, round its middle or along its blade.
+// Returns point `p` carried by the first mover it lies inside, around the mover's middle or along
+// its blade. A point inside none stays where it is.
 float3 warp_carry(float3 p)
 {
     for (int i = 0; i < WarpMovers; i++)
@@ -195,8 +204,8 @@ float3 warp_carry(float3 p)
     return p;
 }
 
-// For each pixel of the new frame, the spot in the last real one that lands on it, found by a few
-// steps of the fixed point, exact for a shift and close for a turn or a dolly.
+// Returns a pixel of the new frame from the spot of the last real one that lands on it. The spot is
+// found by a few fixed-point steps, which are exact for a shift and close for a turn or a dolly.
 float4 warp_ps(UpscaleIn i) : SV_Target0
 {
     float2 s = i.uv;
