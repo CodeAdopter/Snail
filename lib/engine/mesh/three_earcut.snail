@@ -1,6 +1,14 @@
 
+# Triangulates polygons with holes by ear cutting. The code follows three.js's copy of mapbox's
+# earcut 2.2.4 step for step, so the triangles come out in the same order. It keeps earcut's names
+# so the two can be compared line by line.
+
+# A value beyond any coordinate or slope, where the searches for the nearest point start.
 const EarFar = 1.0e300
 
+# One point of a polygon's ring. `prev` and `next` link the ring, and `prev_z` and `next_z` link
+# the points in z-order. A link is an index into `Earcut.n`, or -1 for none. `i` is the point's
+# index in the input data and `z` its z-order value. A `steiner` point is a hole of one point.
 struct EarNode
     i: int
     x: f64
@@ -12,22 +20,24 @@ struct EarNode
     next_z: int
     steiner: bool
 
-# Triangles of a polygon with holes by ear cutting, after three's port of mapbox's earcut 2.2.4,
-# step for step so the triangles come out in the same order. Points are pairs in data, each hole
-# starts at the point its index names, and every triangle goes to out as three point numbers. Nodes
-# live in a list and link by their place in it, -1 for none. R128 bridges holes as three r128's
-# older earcut does.
+# Triangulates a polygon with holes by ear cutting. Nodes live in the list `n` and link by their
+# index in it. If `r128` is set, holes are bridged as the older earcut of three.js r128 bridges
+# them.
 struct Earcut
     n: [..]EarNode
     out: *[..]int
     min_x: f64
     min_y: f64
-    inv_size: f64
+    inv_size: f64       # 32767 over the size of the bounding box, or 0 to skip z-order hashing
     r128: bool
 
+    # Frees the node list.
     fn free_all()
         n.free()
 
+    # Triangulates the polygon whose points are the (x, y) pairs in `data`. Each hole starts at the
+    # point whose index `holes` names. Every triangle is appended to `triangles` as three point
+    # numbers. Polygons of more than 80 points, holes included, are sped up with z-order hashing.
     fn triangulate(data: []f64, holes: []int, triangles: *[..]int)
         n.clear()
         out = triangles
@@ -55,6 +65,9 @@ struct Earcut
             inv_size = inv_size != 0.0 ? 32767.0 / inv_size : 0.0
         earcut_linked(outer, 0)
 
+    # Links the points of `data` from index `start` to `end` into a ring, in their own order if
+    # their winding matches `clockwise` and reversed otherwise. Returns the last node, or -1 if
+    # there are none.
     fn linked_list(data: []f64, start: int, end: int, clockwise: bool) -> int
         var last = -1
         if clockwise == (signed_area(data, start, end) > 0.0)
@@ -72,6 +85,8 @@ struct Earcut
             last = n[last].next
         return last
 
+    # Removes duplicate and collinear points from the ring from `start` to `end_at`, the whole ring
+    # by default, and returns the node it stopped at.
     fn filter_points(start: int, end_at: int = -1) -> int
         if start < 0: return start
         var end = end_at < 0 ? start : end_at
@@ -88,6 +103,9 @@ struct Earcut
             if not (again or p != end): break
         return end
 
+    # Cuts ears from the ring at `start` until it is used up. If no ear is found, pass 0
+    # tries again with the points filtered, pass 1 cures local self-intersections first, and pass 2
+    # splits the polygon in two.
     fn earcut_linked(start: int, pass: int)
         if start < 0: return
         var ear = start
@@ -113,6 +131,8 @@ struct Earcut
                 elif pass == 2: split_earcut(ear)
                 break
 
+    # Returns true if `ear` and its neighbors form an ear: a convex corner with no other point
+    # inside its triangle.
     fn is_ear(ear: int) -> bool
         let a = n[ear].prev
         let b = ear
@@ -134,9 +154,13 @@ struct Earcut
             p = n[p].next
         return true
 
+    # Returns true if the point `p`, other than `a` and `c`, lies in the triangle and so stops it
+    # being an ear. The triangle's box `x0`, `y0` to `x1`, `y1` rules most points out first.
     fn blocks(p: int, a: int, c: int, ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> bool
         return n[p].x >= x0 and n[p].x <= x1 and n[p].y >= y0 and n[p].y <= y1 and p != a and p != c and point_in_triangle(ax, ay, bx, by, cx, cy, n[p].x, n[p].y) and area(n[p].prev, p, n[p].next) >= 0.0
 
+    # Returns what `is_ear` returns, checking only the points whose z-order falls in the triangle's
+    # box.
     fn is_ear_hashed(ear: int) -> bool
         let a = n[ear].prev
         let b = ear
@@ -169,6 +193,8 @@ struct Earcut
             q = n[q].next_z
         return true
 
+    # Cuts off a triangle wherever the edges on either side of an edge cross each other, and
+    # returns the filtered ring.
     fn cure_local_intersections(first: int) -> int
         var start = first
         var p = start
@@ -187,6 +213,8 @@ struct Earcut
             if p == start: break
         return filter_points(p)
 
+    # Splits the polygon in two along the first valid diagonal it finds, and triangulates the two
+    # halves separately.
     fn split_earcut(start: int)
         var a = start
         while true
@@ -203,6 +231,8 @@ struct Earcut
             a = n[a].next
             if a == start: break
 
+    # Links each hole into the outer ring at a bridge, from the leftmost hole to the rightmost, and
+    # returns the outer ring.
     fn eliminate_holes(data: []f64, holes: []int, outer_node: int) -> int
         var queue: [..]int
         let count = holes.len as int
@@ -224,6 +254,8 @@ struct Earcut
         queue.free()
         return outer
 
+    # Links `hole` into the ring `outer` at a bridge, and returns the filtered ring. A hole with no
+    # bridge is left out.
     fn eliminate_hole(hole: int, outer: int) -> int
         let bridge = find_hole_bridge(hole, outer)
         if bridge < 0: return outer
@@ -231,6 +263,9 @@ struct Earcut
         filter_points(back, n[back].next)
         return filter_points(bridge, n[bridge].next)
 
+    # Returns the point of the ring `outer` that the hole's leftmost point `hole` can join without
+    # crossing an edge, or -1 if there is none. A ray cast left from the hole finds the nearest
+    # edge, and of the points that could block that bridge, the one at the smallest angle wins.
     fn find_hole_bridge(hole: int, outer: int) -> int
         var p = outer
         var qx = -EarFar
@@ -263,9 +298,11 @@ struct Earcut
             if p == stop: break
         return m
 
+    # Returns true if the corner at `m` contains the corner at `p`.
     fn sector_contains_sector(m: int, p: int) -> bool
         return area(n[m].prev, m, n[p].prev) < 0.0 and area(n[p].next, m, n[m].next) < 0.0
 
+    # Gives every node of the ring at `start` its z-order value, and links the nodes in z-order.
     fn index_curve(start: int)
         var p = start
         while true
@@ -278,6 +315,8 @@ struct Earcut
         n[p].prev_z = -1
         sort_linked(p)
 
+    # Sorts the z-order list from `first` by z with a bottom-up merge sort, and returns its new
+    # first node.
     fn sort_linked(first: int) -> int
         var list = first
         var in_size = 1
@@ -315,6 +354,8 @@ struct Earcut
             if merges <= 1: break
         return list
 
+    # Returns the z-order value of the point (`px`, `py`): its coordinates within the bounding box,
+    # scaled to 15 bits, with their bits interleaved.
     fn z_order(px: f64, py: f64) -> int
         var x = ((px - min_x) * inv_size) as int
         var y = ((py - min_y) * inv_size) as int
@@ -328,6 +369,8 @@ struct Earcut
         y = (y | (y << 1)) & 0x55555555
         return x | (y << 1)
 
+    # Returns the leftmost node of the ring at `start`, the one with the smallest y of those that
+    # tie.
     fn get_leftmost(start: int) -> int
         var p = start
         var left = start
@@ -337,18 +380,24 @@ struct Earcut
             if p == start: break
         return left
 
+    # Returns true if the diagonal from `a` to `b` stays inside the polygon without crossing an
+    # edge, so the polygon can be split along it.
     fn is_valid_diagonal(a: int, b: int) -> bool
         let pa = n[a].prev
         let na = n[a].next
         let pb = n[b].prev
         return n[na].i != n[b].i and n[pa].i != n[b].i and not intersects_polygon(a, b) and ((locally_inside(a, b) and locally_inside(b, a) and middle_inside(a, b) and (area(pa, a, pb) != 0.0 or area(a, pb, b) != 0.0)) or (equals(a, b) and area(pa, a, na) > 0.0 and area(pb, b, n[b].next) > 0.0))
 
+    # Returns twice the signed area of the triangle `p`, `q`, `r`, negative if it winds
+    # counterclockwise with y up.
     fn area(p: int, q: int, r: int) -> f64
         return (n[q].y - n[p].y) * (n[r].x - n[q].x) - (n[q].x - n[p].x) * (n[r].y - n[q].y)
 
+    # Returns true if the nodes `p` and `q` are at the same point.
     fn equals(p: int, q: int) -> bool
         return n[p].x == n[q].x and n[p].y == n[q].y
 
+    # Returns true if the segment `p1`-`q1` meets the segment `p2`-`q2`, including at an end.
     fn intersects(p1: int, q1: int, p2: int, q2: int) -> bool
         let o1 = sign_d(area(p1, q1, p2))
         let o2 = sign_d(area(p1, q1, q2))
@@ -361,9 +410,12 @@ struct Earcut
         if o4 == 0.0 and on_segment(p2, q1, q2): return true
         return false
 
+    # Returns true if `q`, already known to be collinear with `p` and `r`, lies between them.
     fn on_segment(p: int, q: int, r: int) -> bool
         return n[q].x <= max(n[p].x, n[r].x) and n[q].x >= min(n[p].x, n[r].x) and n[q].y <= max(n[p].y, n[r].y) and n[q].y >= min(n[p].y, n[r].y)
 
+    # Returns true if the segment from `a` to `b` crosses an edge of the polygon that does not end
+    # at either of them.
     fn intersects_polygon(a: int, b: int) -> bool
         var p = a
         while true
@@ -373,10 +425,12 @@ struct Earcut
             if p == a: break
         return false
 
+    # Returns true if the diagonal from `a` to `b` starts into the polygon's inside at `a`.
     fn locally_inside(a: int, b: int) -> bool
         if area(n[a].prev, a, n[a].next) < 0.0: return area(a, b, n[a].next) >= 0.0 and area(a, n[a].prev, b) >= 0.0
         return area(a, b, n[a].prev) < 0.0 or area(a, n[a].next, b) < 0.0
 
+    # Returns true if the middle of the diagonal from `a` to `b` is inside the polygon.
     fn middle_inside(a: int, b: int) -> bool
         var p = a
         var inside = false
@@ -389,7 +443,8 @@ struct Earcut
             if p == a: break
         return inside
 
-    # Joins a to b by a bridge, cutting the polygon in two, and gives the new node at b's side.
+    # Joins `a` to `b` by a bridge, cutting the polygon in two, and returns the new node at `b`'s
+    # side.
     fn split_polygon(a: int, b: int) -> int
         let a2 = n.len as int
         n.push(EarNode(n[a].i, n[a].x, n[a].y, -1, -1, 0, -1, -1, false))
@@ -407,6 +462,8 @@ struct Earcut
         n[b2].prev = bp
         return b2
 
+    # Adds a node for point `i` at (`x`, `y`) after `last` in its ring, or as a ring of its own if
+    # `last` is -1, and returns it.
     fn insert_node(i: int, x: f64, y: f64, last: int) -> int
         let p = n.len as int
         n.push(EarNode(i, x, y, -1, -1, 0, -1, -1, false))
@@ -420,15 +477,20 @@ struct Earcut
             n[last].next = p
         return p
 
+    # Unlinks `p` from its ring and from the z-order list. Its own links stay, so a walk can go on
+    # from it.
     fn remove_node(p: int)
         n[n[p].next].prev = n[p].prev
         n[n[p].prev].next = n[p].next
         if n[p].prev_z >= 0: n[n[p].prev_z].next_z = n[p].next_z
         if n[p].next_z >= 0: n[n[p].next_z].prev_z = n[p].prev_z
 
+# Returns true if the point (`px`, `py`) lies in the triangle `a`, `b`, `c` or on its edge.
 fn point_in_triangle(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, px: f64, py: f64) -> bool
     return (cx - px) * (ay - py) >= (ax - px) * (cy - py) and (ax - px) * (by - py) >= (bx - px) * (ay - py) and (bx - px) * (cy - py) >= (cx - px) * (by - py)
 
+# Returns twice the signed area of the ring of points in `data` from index `start` to `end`,
+# positive if it winds counterclockwise with y up.
 fn signed_area(data: []f64, start: int, end: int) -> f64
     var sum = 0.0
     var j = end - 2
@@ -439,11 +501,12 @@ fn signed_area(data: []f64, start: int, end: int) -> f64
         i += 2
     return sum
 
-# Holes bridged into the outline as three r128's earcut 2.2.2 does, where 2.2.4 filters the two
-# sides of a bridge the other way round and hands back the outline filtered. Each hole joins the
-# outline at its bridge, then both sides of the cut are filtered, the bridge's first, and the
-# outline is filtered from where it started, so the ears are cut in r128's order.
+# Holes bridged into the outline as the earcut 2.2.2 of three.js r128 bridges them. Version 2.2.4
+# filters the two sides of a bridge in the other order and returns the outline filtered. Here each
+# hole joins the outline at its bridge, then both sides of the cut are filtered, the bridge's side
+# first, and the outline is filtered from where it started. So the ears are cut in r128's order.
 extend Earcut
+    # Links each hole into the outer ring as r128 does, and returns the outer ring.
     fn eliminate_holes_128(data: []f64, holes: []int, outer_node: int) -> int
         var queue: [..]int
         let count = holes.len as int
@@ -467,6 +530,8 @@ extend Earcut
         queue.free()
         return outer
 
+    # Links `hole` into the ring `outer` at a bridge, as r128 does. A hole with no bridge is left
+    # out.
     fn eliminate_hole_128(hole: int, outer: int)
         let bridge = find_hole_bridge_128(hole, outer)
         if bridge < 0: return
@@ -474,8 +539,9 @@ extend Earcut
         filter_points(bridge, n[bridge].next)
         filter_points(back, n[back].next)
 
-    # The outline's point a hole's leftmost point joins, 2.2.2's findHoleBridge, a ray cast left
-    # from the hole meeting an edge at the hole's own height giving the edge's end there.
+    # Returns the point of the outline that a hole's leftmost point joins, as findHoleBridge of
+    # earcut 2.2.2 finds it. If the hole's point lies on an edge, it joins that edge's end at its
+    # own height, where 2.2.4 joins the edge's left end.
     fn find_hole_bridge_128(hole: int, outer: int) -> int
         var p = outer
         var qx = -EarFar
@@ -511,6 +577,6 @@ extend Earcut
             if p == stop: break
         return m
 
-# The sign of x in f64, 1, minus 1 or 0.
+# Returns the sign of `x`: 1, -1 or 0.
 fn sign_d(x: f64) -> f64
     return x > 0.0 ? 1.0 : x < 0.0 ? -1.0 : 0.0
