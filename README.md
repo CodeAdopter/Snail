@@ -29,37 +29,74 @@
 
 ---
 
-Snail is a compiled, general-purpose systems programming language. Its syntax is small and
-indentation-based, and its compiler, `snailc`, translates a whole program into C and builds it with
-clang. Programs are ordinary native executables with no garbage collector, virtual machine or
-runtime system beyond a small C prelude, and the generated C is close to what one would write by
-hand.
+Snail is a compiled systems language with a small, indentation-based syntax. `snailc` turns a whole
+program into C and builds it with clang, so a Snail program is an ordinary native executable: no
+garbage collector, no virtual machine, and C close to what you would write by hand.
 
 ```
 *.snail  ──snailc──►  C  ──clang──►  native executable
 ```
 
-Snail is designed so that code reads like the algorithm it implements while keeping control over
-memory layout and the generated code:
+> **Status: alpha (0.1).** Usable and well tested, but syntax and libraries may still change
+> between releases. The compiler runs on and targets **Windows and Linux on x86-64**.
 
-- **Compile-time specialization.** A function can take compile-time parameters; the compiler
-  emits one copy per value used, with branches on those values already resolved.
-- **Zero-cost abstractions.** Methods, operator functions, distinct types, packed bit fields and
-  `defer`/`with` blocks compile to the same C a careful programmer would write by hand.
-- **Low-level control.** Pointers, unions, explicit alignment, SIMD vector types, atomics, threads,
-  large pages, profile-guided and multi-CPU ("universal") builds.
-- **GPU kernels.** Functions marked `@kernel` run on NVIDIA GPUs, compiled to PTX with the rest of
-  the program and launched through `lib/cuda`, with no CUDA toolkit.
-- **Direct C interop.** C libraries are called through their own headers, and `snailc bind`
-  generates the declarations.
+## Quick start
+
+1. Install [LLVM](https://llvm.org) 19 or later: `winget install LLVM.LLVM` on Windows, or the
+   packages from [apt.llvm.org](https://apt.llvm.org) on Linux.
+2. Download `snailc` from the [releases page](https://github.com/CodeAdopter/Snail/releases),
+   extract it, and run `bin/snailc setup` once. Then open a new terminal.
+3. Start a project and run it:
+
+```
+snailc init hello          # hello/snail.toml and hello/main.snail
+cd hello
+snailc run
+```
+
+Or skip the project and run one file:
+
+```snail
+# hello.snail
+fn main()
+    print("hello, world")
+```
+
+```
+snailc run hello.snail                 # a debug build, then run
+snailc build -c release hello.snail    # an optimized executable
+```
+
+## What you can build
+
+| To make | Start with | Read |
+|---|---|---|
+| Command-line programs | `snailc init` | [docs/language.md](docs/language.md) |
+| 2D games | `snailc init --game` | [docs/game.md](docs/game.md) |
+| 3D games and rich UI (Windows for now) | `libs = ["engine"]` | [docs/engine.md](docs/engine.md) |
+| Web apps, JSON APIs and services | `snailc init --web`, `--api`, `--service` | [docs/web.md](docs/web.md) |
+| Kernels for NVIDIA GPUs | `@kernel` and `libs = ["cuda"]` | [docs/gpu.md](docs/gpu.md) |
+| Programs that call C libraries | `snailc bind` | [docs/c-interop.md](docs/c-interop.md) |
+
+`snailc init --example survivors` copies a whole example game to play and change.
+
+## Why Snail
+
+- **Code that reads like the algorithm.** Methods without arguments read like fields, sets of bits
+  iterate as their items, and `defer` and `with` blocks clean up.
+- **Compile-time specialization.** A function can take compile-time parameters. The compiler emits
+  one copy per value used, with the branches on those values already resolved.
+- **Zero-cost abstractions.** Methods, operator functions, distinct types and packed bit fields
+  compile to the C a careful programmer would write by hand.
+- **Low-level control.** Pointers, unions, explicit alignment, SIMD vectors, atomics, threads,
+  large pages, and profile-guided and multi-CPU ("universal") builds.
+- **GPU kernels.** Functions marked `@kernel` run on NVIDIA GPUs. They compile to PTX with the rest
+  of the program, with no CUDA toolkit.
 - **Fast iteration.** Debug builds are incremental and parallel, with bounds checks that report
-  Snail source lines.
+  Snail lines, and `snailc run --hot` changes a running program each time you save
+  ([docs/hot.md](docs/hot.md)).
 
-> **Status: alpha (0.1).** The language and tools are usable and well tested, but syntax and
-> libraries may still change between releases. The compiler runs on and targets **Windows and
-> Linux on x86-64**.
-
-## Example
+## A taste
 
 ```snail
 enum Axis: u8
@@ -90,119 +127,73 @@ fn main()
     print("")
 ```
 
-- `[along: Axis]` is a compile-time parameter: `shift` is emitted twice, and each copy contains
-  only its own branch.
-- `@bits(Cell)` makes `CellSet` a set whose bits are `Cell`s, so the loop variable is a `Cell`
-  with its methods. Methods without arguments read like fields.
-- None of this exists at run time: `CellSet` is a `u64`, the loop is a count-trailing-zeros loop,
-  and `row` and `column` are a shift and a mask.
+None of this exists at run time. `shift` is emitted once per axis, `CellSet` is a `u64`, the loop
+is a count-trailing-zeros loop, and `row` and `column` are a shift and a mask. The
+[language reference](docs/language.md) covers the rest, and [examples/](examples/README.md) teaches
+it step by step.
 
-See [docs/language.md](docs/language.md) for the full language, and [examples/](examples/README.md)
-for 47 runnable programs that teach it step by step, from FizzBuzz to a regex engine.
+## Install
 
-## Getting started
+**Requirements:**
 
-### Requirements
+- Windows 10 or 11, or Linux (tested on Ubuntu 24.04), on x86-64.
+- clang 19 or later from [LLVM](https://llvm.org) (tested with 23.1). Linux distributions may ship
+  an older clang (Ubuntu 24.04 has 18), so use the packages from [apt.llvm.org](https://apt.llvm.org).
+- The C runtime headers: the Windows SDK (from Visual Studio or its Build Tools), or `libc6-dev` on
+  Linux.
+- Optional, Windows only: DXC, the HLSL compiler, for programs that use `shader()`. The Windows SDK
+  includes one.
 
-- Windows 10 or 11, or Linux (tested on Ubuntu 24.04), on x86-64
-- [LLVM](https://llvm.org) 19 or later with clang (tested with 23.1). The generated C uses
-  `#embed` and other recent clang features. On Windows, for example `winget install LLVM.LLVM`; on
-  Linux, the packages from [apt.llvm.org](https://apt.llvm.org), since distributions may ship an
-  older clang (Ubuntu 24.04 has 18).
-- The C runtime headers: on Windows the Windows SDK (installed with Visual Studio or the Visual
-  Studio Build Tools); on Linux the C library's development headers (`libc6-dev`).
-- Optional, Windows only: DXC, the HLSL compiler, for programs that use `shader()`. The Windows
-  SDK includes one.
-
-### Install
-
-Download the archive for Windows or Linux from the
-[releases page](https://github.com/CodeAdopter/Snail/releases), extract it into a folder of its
-own, and run its `snailc` once with `setup`:
+**From a release:** extract the archive for your system from the
+[releases page](https://github.com/CodeAdopter/Snail/releases) into a folder of its own, and run:
 
 ```
-snailc-<version>-x86_64-windows\bin\snailc setup      # on Linux: snailc-<version>-x86_64-linux/bin/snailc setup
+snailc-<version>-x86_64-windows\bin\snailc setup    # Linux: snailc-<version>-x86_64-linux/bin/snailc setup
 ```
 
-`setup` adds the `bin` folder to your user `PATH` (on Linux it prints the line to add to your
-shell's startup file), checks that clang is installed and recent enough, installs the VS Code
-extension when VS Code is present, and installs Snail's guides for AI agents as Claude Code skills
-when Claude Code is present. Open a new terminal afterward. `--no-path`, `--no-editor` and
-`--no-skills` skip those steps. Without the `PATH` step, `snailc` runs from its full path just the same. Beside
-`bin/snailc`, the archive holds the libraries that come with Snail in `lib/snail` (`base`, `math`, `game`,
-`engine`, `sdl3` and `cuda`), which a program mounts by name: `libs = ["math"]` in its `snail.toml`. `sdl3` is
-[SDL 3](lib/sdl3/README.md), with the SDL library itself for Windows and Linux: windows, input,
-audio, 2D rendering and the GPU API, with nothing else to install.
+`setup` adds `bin` to your user `PATH` (on Linux it prints the line to add) and checks that clang
+is recent enough. It also installs the VS Code extension and the Claude Code skills if those tools
+are present. `--no-path`, `--no-editor` and `--no-skills` skip those steps.
 
-### Building from source
+The archive holds the libraries in `lib/snail`: `base`, `math`, `game`, `engine`, `sdl3`, `cuda`,
+`web`, `app` and `net`. A program mounts the ones it uses by name in its `snail.toml`, as in
+`libs = ["math"]`. `sdl3` bundles [SDL 3](lib/sdl3/README.md) for Windows and Linux, so windows,
+input, audio and the GPU need nothing else installed.
 
-Snail is written in Snail, so building it needs a `snailc` to start from, such as a release. From
-a clone of this repository:
+**From source:** Snail is written in Snail, so building it needs a `snailc` to start from, such as
+a release. In a clone of this repository, run:
 
 ```
 snailc run tools/install
 ```
 
-This builds `snailc` from its source with the `snailc` on your `PATH`, builds it again with the
-result, checks that both builds generate identical C, and installs the second build in the layout
-of a release: the libraries of `lib/` in `lib/snail` and the VS Code extension in
-`share/snail/vscode` beside its `bin` folder. On Windows it goes to
-`%LOCALAPPDATA%\Programs\Snail\bin`; on Linux to `~/.local/bin`. It then runs the installed
-`snailc setup`, which adds that folder to your `PATH` (or prints the line to add) and installs the
-VS Code extension (syntax highlighting, a Run button and the `snailc lsp` language server) when VS
-Code is present. Other editors can use `snailc lsp` through their own LSP client.
+This builds `snailc` with the one on your `PATH`, builds it again with the result, checks that both
+builds generate identical C, and installs the second one in the layout of a release:
+`%LOCALAPPDATA%\Programs\Snail` on Windows, `~/.local` on Linux. Options go after `--`:
+`--seed <snailc>`, `--prefix <folder>`, `--no-path` and `--no-editor`.
 
-Options go after `--`, as in `snailc run tools/install -- --prefix <folder>`: `--seed <snailc>`
-builds with another compiler, `--prefix <folder>` installs elsewhere, and `--no-path` and
-`--no-editor` skip the `PATH` and VS Code steps.
-
-### Hello, world
-
-```snail
-# hello.snail
-fn main()
-    print("hello, world")
-```
-
-```
-snailc run hello.snail             # debug build, then run
-snailc build -c release hello.snail
-```
-
-### Projects
-
-`snailc init` starts one:
-
-```
-snailc init hello                  # hello/snail.toml and hello/main.snail
-cd hello
-snailc run
-```
-
-`snailc init --game mygame` starts a game instead: a window with a square the arrow keys move,
-ready to grow into a game with [lib/game](docs/game.md). `snailc init --example survivors` copies
-a whole example game to play and change.
+## Projects
 
 A project keeps its settings in a `snail.toml` next to its sources:
 
 ```toml
 main = "src/main.snail"
 output = "build/app.exe"
-version = "1.0.0"
+libs = ["math"]
 ```
 
-Inside the project folder, `snailc run`, `snailc build -c release` and `snailc check` need no
-other arguments. On Linux the output has no `.exe` (here `build/app`), and settings that differ
-between platforms go in `[windows]` and `[linux]` sections. See [docs/tooling.md](docs/tooling.md)
-for commands, options, libraries and build configurations.
+Inside the project folder, `snailc run`, `snailc build -c release` and `snailc check` need no other
+arguments. On Linux the output has no `.exe`, and settings that differ between platforms go in
+`[windows]` and `[linux]` sections. [docs/tooling.md](docs/tooling.md) lists every command and
+option.
 
-### With an AI agent
+## With an AI agent
 
-`snailc guide` prints a guide to writing Snail made for AI agents: one program with most of the
-syntax, then the traps where a guess fails. `snailc guide game` covers games and `snailc guide hot`
+`snailc guide` prints a guide to Snail written for AI agents: one program with most of the syntax,
+then the traps where a guess fails. `snailc guide game` covers games, and `snailc guide hot`
 changing a running game. `snailc setup` installs the same guides as Claude Code skills, and
-`snailc init` puts an `AGENTS.md` in each new project that points other agents to them. They are
-embedded in `snailc`, so they always match the compiler you have.
+`snailc init` puts an `AGENTS.md` in each new project that points other agents to them. The guides
+are embedded in `snailc`, so they always match the compiler you have.
 
 ## Documentation
 
@@ -212,15 +203,15 @@ embedded in `snailc`, so they always match the compiler you have.
 | [docs/builtins.md](docs/builtins.md) | Every built-in function: arguments, results, folding and GPU use |
 | [docs/queries.md](docs/queries.md) | `base/seq`: LINQ-style queries over arrays, lists and generators, compiled to plain loops |
 | [examples/](examples/README.md) | Example programs for learning Snail, from easy to hard |
-| [docs/tooling.md](docs/tooling.md) | `snailc` commands, project files, libraries, build options |
-| [docs/hot.md](docs/hot.md) | `snailc run --hot`: changing a program's code while it runs, how it works and what comes next |
+| [docs/tooling.md](docs/tooling.md) | `snailc` commands, project files, libraries and build options |
+| [docs/hot.md](docs/hot.md) | `snailc run --hot`: changing a program's code while it runs |
 | [docs/c-interop.md](docs/c-interop.md) | Calling C libraries and generating bindings |
 | [docs/shaders.md](docs/shaders.md) | Embedded files, HLSL shaders and shared layouts |
 | [docs/gpu.md](docs/gpu.md) | Kernels in Snail for NVIDIA GPUs, and the GPU's math |
-| [docs/game.md](docs/game.md) | `lib/game`: a window, input, shapes, text, images and sound, from a moving square to a small game |
+| [docs/game.md](docs/game.md) | `lib/game`: a window, input, shapes, text, images and sound |
 | [docs/math.md](docs/math.md) | `lib/math`: vectors, matrices, colors, random numbers, noise, springs, collision, rays |
-| [docs/web.md](docs/web.md) | `lib/web`, `lib/app` and `lib/net`: web apps, JSON APIs, background services and TCP servers, with their settings, logging and hosting |
-| [docs/engine.md](docs/engine.md) | `lib/engine`: a GPU renderer, a UI canvas, a mixer and music, for 3D games (Windows for now) |
+| [docs/web.md](docs/web.md) | `lib/web`, `lib/app` and `lib/net`: web apps, JSON APIs, services and TCP servers |
+| [docs/engine.md](docs/engine.md) | `lib/engine`: a GPU renderer, a UI canvas, a mixer and music (Windows for now) |
 | [docs/compiler.md](docs/compiler.md) | Compiler internals: stages, data structures and the generated C |
 | [docs/dependencies.md](docs/dependencies.md) | External requirements and the remaining non-Snail files |
 | [docs/known-issues.md](docs/known-issues.md) | Known issues in this release |
@@ -232,7 +223,7 @@ embedded in `snailc`, so they always match the compiler you have.
 |---|---|
 | `compiler/` | The compiler, written in Snail |
 | `runtime/` | The C prelude embedded into every generated program |
-| `lib/` | Libraries: `base` (shared by the compiler and tools), and the optional `cuda` library for NVIDIA GPUs |
+| `lib/` | The libraries that come with Snail, which a program mounts by name |
 | `tools/` | Snail programs that build, test and profile Snail itself |
 | `tests/` | Regression tests |
 | `examples/` | Example programs, from easy to hard |
@@ -243,14 +234,13 @@ embedded in `snailc`, so they always match the compiler you have.
 ## Developing Snail
 
 ```
-snailc build -c release          # build compiler/build/snailc(.exe) from source (at the repository root)
+snailc build -c release          # build compiler/build/snailc(.exe) from source, at the repository root
 snailc run tools/test            # run the regression tests against it
 ```
 
-`snailc` is written in Snail and builds itself. A fresh clone is built with the latest release, so
-the compiler's own source uses a new language feature only once a release supports it.
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the verification each kind of change needs.
+`snailc` builds itself. A fresh clone is built with the latest release, so the compiler's own
+source uses a new language feature only once a release supports it. [CONTRIBUTING.md](CONTRIBUTING.md)
+describes the checks each kind of change needs.
 
 ## Roadmap
 
@@ -258,8 +248,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the verification each kind of change 
 - `shader()` on Linux (DXC and SDL GPU's SPIR-V path)
 - Universal builds spanning architectures (Windows ARM64X)
 - Compile-time evaluation of `init` blocks, so tables ship prebuilt in the executable
-- A language server for editors (go to definition, errors as you type)
-- A standard library with stable interfaces
+- Stable interfaces for the libraries that come with Snail
 
 ## License
 
