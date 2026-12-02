@@ -5,18 +5,20 @@
 
 static const float UiTau = 6.2831853;
 
+// Returns the packed RGBA color `c`, one byte per channel from red up, as floats from 0 to 1.
 float4 ui_unpack(uint c)
 {
     return float4(c & 255u, (c >> 8) & 255u, (c >> 16) & 255u, c >> 24) / 255.0;
 }
 
+// Returns `c` with its color multiplied by its alpha.
 float4 ui_premultiply(float4 c)
 {
     return float4(c.rgb * c.a, c.a);
 }
 
-// CSS's saturate then brightness filters on a premultiplied sRGB colour, kept no brighter than its
-// alpha allows, as CSS clamps a filtered colour.
+// Returns the premultiplied sRGB color `c` through CSS's saturate filter, then its brightness
+// filter. The result is kept no brighter than its alpha allows, as CSS clamps a filtered color.
 float4 ui_filter(float4 c, float brightness, float saturation)
 {
     if (brightness == 1.0 && saturation == 1.0)
@@ -29,13 +31,15 @@ float4 ui_filter(float4 c, float brightness, float saturation)
     return float4(clamp(m, 0.0, c.a), c.a);
 }
 
-// How much of a pixel is inside, from the distance and the pixel's size in the same units.
+// Returns how much of a pixel is inside a shape, from 0 to 1, given the signed distance `d` and the
+// pixel's size `px` in the same units.
 float ui_cover(float d, float px)
 {
     return saturate(0.5 - d / px);
 }
 
-// A box of half size b about the origin, its corners r from the top left round.
+// Returns the signed distance from `p` to a box of half size `b` about the origin. Its corners are
+// rounded by `r`, from the top left clockwise.
 float ui_round_box(float2 p, float2 b, float4 r)
 {
     float radius = p.x < 0.0 ? (p.y < 0.0 ? r.x : r.w) : (p.y < 0.0 ? r.y : r.z);
@@ -44,6 +48,7 @@ float ui_round_box(float2 p, float2 b, float4 r)
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - radius;
 }
 
+// Returns the distance from `p` to the segment from `a` to `b`.
 float ui_segment(float2 p, float2 a, float2 b)
 {
     float2 pa = p - a;
@@ -52,7 +57,7 @@ float ui_segment(float2 p, float2 a, float2 b)
     return length(pa - ba * h);
 }
 
-// A bar from a to b of width w with flat ends.
+// Returns the signed distance from `p` to a bar from `a` to `b` of width `w`, with flat ends.
 float ui_bar(float2 p, float2 a, float2 b, float w)
 {
     float l = length(b - a);
@@ -63,7 +68,8 @@ float ui_bar(float2 p, float2 a, float2 b, float w)
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
 }
 
-// Inigo Quilez's exact distance to a quadratic curve from a bent toward b and ending at c.
+// Returns the distance from `pos` to a quadratic curve from `A`, bent toward `B` and ending at
+// `C`, by Inigo Quilez's exact method. A curve with no bend is measured as a segment.
 float ui_bezier(float2 pos, float2 A, float2 B, float2 C)
 {
     float2 a = B - A;
@@ -103,7 +109,8 @@ float ui_bezier(float2 pos, float2 A, float2 B, float2 C)
     return sqrt(res);
 }
 
-// The wedge either side of the y axis whose half opening has sine and cosine sc.
+// Returns the signed distance from `p` to the wedge on either side of the y axis whose half opening
+// has the sine and cosine `sc`.
 float ui_wedge(float2 p, float2 sc)
 {
     p.x = abs(p.x);
@@ -111,13 +118,15 @@ float ui_wedge(float2 p, float2 sc)
     return m * sign(sc.y * p.x - sc.x * p.y);
 }
 
-// A ring of middle radius ra and half width rb opening either side of the y axis by sc, with round ends.
+// Returns the signed distance from `p` to a ring of middle radius `ra` and half width `rb`, with
+// round ends. It opens on either side of the y axis by the angle whose sine and cosine are `sc`.
 float ui_arc(float2 p, float2 sc, float ra, float rb)
 {
     p.x = abs(p.x);
     return ((sc.y * p.x > sc.x * p.y) ? length(p - sc * ra) : abs(length(p) - ra)) - rb;
 }
 
+// Returns an approximation of the error function of each of `x`'s two values.
 float2 ui_erf(float2 x)
 {
     float2 s = sign(x);
@@ -127,8 +136,9 @@ float2 ui_erf(float2 x)
     return s - s / (x * x);
 }
 
-// The share of a Gaussian of sigma centred on y that a box of half size h with corner r covers,
-// along one row of the box, after Evan Wallace's fast rounded rect shadows.
+// Returns the share of a Gaussian of `sigma` centered on `y` that a box of half size `h` with
+// corner radius `r` covers along one row of the box, after Evan Wallace's fast rounded rectangle
+// shadows.
 float ui_shadow_row(float x, float y, float sigma, float r, float2 h)
 {
     float delta = min(h.y - r - abs(y), 0.0);
@@ -137,7 +147,8 @@ float ui_shadow_row(float x, float y, float sigma, float r, float2 h)
     return integral.y - integral.x;
 }
 
-// How dark a blurred rounded box of half size h, about the origin, leaves the point p.
+// Returns how dark a blurred rounded box of half size `h` about the origin leaves the point `p`,
+// from 0 to 1. It sums four rows of `ui_shadow_row`, weighted by the Gaussian, within three sigmas.
 float ui_box_shadow(float2 p, float2 h, float sigma, float4 radii)
 {
     float r = p.x < 0.0 ? (p.y < 0.0 ? radii.x : radii.w) : (p.y < 0.0 ? radii.y : radii.z);
@@ -157,12 +168,13 @@ float ui_box_shadow(float2 p, float2 h, float sigma, float4 radii)
     return value / (2.5066283 * sigma);
 }
 
-// Smooth value noise from 0 to 1, for edges that bleed like ink into paper.
+// Returns a hash of `p`, from 0 to 1.
 float ui_hash(float2 p)
 {
     return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453);
 }
 
+// Returns smooth value noise at `p`, from 0 to 1, for edges that bleed like ink into paper.
 float ui_value_noise(float2 p)
 {
     float2 i = floor(p);
@@ -175,14 +187,15 @@ float ui_value_noise(float2 p)
     return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
 }
 
-// Interleaved gradient noise from -0.5 to 0.5, to break gradients' 8 bit steps.
+// Returns interleaved gradient noise at `pixel`, from -0.5 to 0.5, to break up gradients' 8-bit
+// steps.
 float ui_dither(float2 pixel)
 {
     return frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715)))) - 0.5;
 }
 
-// Chrome's dither for gradients from -0.5 to 0.5, Skia's 8 by 8 ordered table at the pixel, kept
-// in bytes as Skia keeps it.
+// Returns Chrome's dither for gradients at `at`, from -0.5 to 0.5: Skia's 8 by 8 ordered table at
+// the pixel, kept in bytes as Skia keeps it.
 float ui_dither_ordered(float2 at)
 {
     uint x = (uint)((int)floor(at.x) & 7);
