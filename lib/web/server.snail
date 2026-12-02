@@ -204,11 +204,11 @@ struct WebConn
                     request_end = in_len
                     req.body = ""
                 elif parse.chunked
-                    let r = web_unchunk(&inbuf, parse.head_end, in_len - parse.head_end, &parse, server.max_body)
-                    if r == WebParseBad
+                    let result = web_unchunk(&inbuf, parse.head_end, in_len - parse.head_end, &parse, server.max_body)
+                    if result == WebParseBad
                         send_error(400)
                         return
-                    if r == WebParseMore
+                    if result == WebParseMore
                         if wait_for_body(): return
                         continue
                     if parse.body_len < 0
@@ -284,15 +284,15 @@ struct WebConn
     # Content-Length.
     fn fill() -> int
         while part < res.parts.len
-            let p = &res.parts[part]
-            if part_done == p.len
+            let current = &res.parts[part]
+            if part_done == current.len
                 part += 1
                 part_done = 0
                 continue
-            let n = min(p.len - part_done, WebChunk)
-            out.resize(n)
-            if sn_net_read_at(p.file, p.at + part_done, &out[0], n) != n: return -1
-            part_done += n
+            let count = min(current.len - part_done, WebChunk)
+            out.resize(count)
+            if sn_net_read_at(current.file, current.at + part_done, &out[0], count) != count: return -1
+            part_done += count
             return 1
         streaming = false
         out.free()
@@ -331,11 +331,11 @@ struct WebConn
     fn finish()
         lock(&guard)
         closing = true
-        let s = socket
+        let old_socket = socket
         socket = NetNoSocket
         atomic_store(&deadline, 0)
         unlock(&guard)
-        sn_net_close(s)
+        sn_net_close(old_socket)
         phase = WebFree
         if streaming: out.free()
         streaming = false
@@ -401,11 +401,11 @@ struct WebServer
         slots = alloc[WebConn](max_connections)
         free_list = alloc[int](max_connections)
         for i in 0..max_connections
-            let c = &slots[i]
-            c.server = self
-            c.index = i
-            c.socket = NetNoSocket
-            c.io = sn_net_io_new(c, WebOpConn)
+            let conn = &slots[i]
+            conn.server = self
+            conn.index = i
+            conn.socket = NetNoSocket
+            conn.io = sn_net_io_new(conn, WebOpConn)
             free_list[i] = max_connections - 1 - i
         free_count = max_connections
         refresh_date()
@@ -413,8 +413,8 @@ struct WebServer
             let io = sn_net_io_new(self, WebOpAccept)
             accepts.push(io)
             sn_net_accept(port_handle, listener, io)
-        let n = threads > 0 ? threads : cpu_count()
-        for i in 0..n: workers.push(spawn(web_worker, self))
+        let worker_count = threads > 0 ? threads : cpu_count()
+        for i in 0..worker_count: workers.push(spawn(web_worker, self))
         timer = spawn(web_timer, self)
         return true
 
@@ -429,15 +429,15 @@ struct WebServer
         loop
             var busy = 0
             for i in 0..max_connections
-                let c = &slots[i]
-                lock(&c.guard)
-                if c.socket != NetNoSocket and not c.closing
-                    if atomic_load(&c.phase) == WebIdle
-                        c.closing = true
-                        sn_net_stop(c.socket)
+                let conn = &slots[i]
+                lock(&conn.guard)
+                if conn.socket != NetNoSocket and not conn.closing
+                    if atomic_load(&conn.phase) == WebIdle
+                        conn.closing = true
+                        sn_net_stop(conn.socket)
                     else
                         busy += 1
-                unlock(&c.guard)
+                unlock(&conn.guard)
             if busy == 0 or web_clock() >= end: break
             sleep_ms(10)
         stop()
@@ -449,15 +449,15 @@ struct WebServer
             sn_net_close(listener)
             listener = NetNoSocket
         for i in 0..max_connections
-            let c = &slots[i]
-            lock(&c.guard)
-            if c.socket != NetNoSocket and not c.closing
-                c.closing = true
-                sn_net_stop(c.socket)
-            unlock(&c.guard)
+            let conn = &slots[i]
+            lock(&conn.guard)
+            if conn.socket != NetNoSocket and not conn.closing
+                conn.closing = true
+                sn_net_stop(conn.socket)
+            unlock(&conn.guard)
         join(timer)
         for i in 0..workers.len: sn_net_wake(port_handle, WebStopKey)
-        for w in workers: join(w)
+        for worker in workers: join(worker)
         workers.clear()
 
     # Takes a free connection slot, or returns -1 if none is free.
@@ -479,38 +479,38 @@ struct WebServer
 
     # Takes on an accepted connection, then starts the next accept while the server is open.
     fn accepted(io: *void, ok: bool)
-        let s = sn_net_io_accepted(io)
+        let socket = sn_net_io_accepted(io)
         let open = atomic_load(&stopping) == 0 and atomic_load(&draining) == 0
-        if ok and open and sn_net_accepted(listener, s) != 0
+        if ok and open and sn_net_accepted(listener, socket) != 0
             let slot = take_slot()
             if slot < 0
-                sn_net_abort(s)
+                sn_net_abort(socket)
             else
-                let c = &slots[slot]
-                c.socket = s
-                c.closing = false
-                c.phase = WebIdle
-                c.in_len = 0
-                c.scan = 0
-                c.close_after = false
-                c.pipelined = 0
+                let conn = &slots[slot]
+                conn.socket = socket
+                conn.closing = false
+                conn.phase = WebIdle
+                conn.in_len = 0
+                conn.scan = 0
+                conn.close_after = false
+                conn.pipelined = 0
                 var loop_back = 0
-                c.remote_len = sn_net_peer(s, &c.remote[0], 64, &loop_back)
-                c.loopback = loop_back != 0
-                if c.inbuf.len == 0: c.inbuf.resize(WebBufferStart)
-                if sn_net_port_add(port_handle, s, 2) == 0
-                    c.finish()
+                conn.remote_len = sn_net_peer(socket, &conn.remote[0], 64, &loop_back)
+                conn.loopback = loop_back != 0
+                if conn.inbuf.len == 0: conn.inbuf.resize(WebBufferStart)
+                if sn_net_port_add(port_handle, socket, 2) == 0
+                    conn.finish()
                 else
-                    c.set_deadline(keep_alive_ms)
-                    c.post_recv()
+                    conn.set_deadline(keep_alive_ms)
+                    conn.post_recv()
         else
-            sn_net_close(s)
+            sn_net_close(socket)
         if atomic_load(&stopping) == 0 and atomic_load(&draining) == 0: sn_net_accept(port_handle, listener, io)
 
     # Returns the Date header's text for this second.
     fn date() -> str
-        let i = atomic_load(&date_index) & 1
-        return str(dates[i][0..29])
+        let which = atomic_load(&date_index) & 1
+        return str(dates[which][0..29])
 
     # Writes the current Date text into the buffer not being read, then switches to it.
     fn refresh_date()
@@ -529,38 +529,39 @@ fn web_clock() -> i64
 
 # Runs on each worker thread: waits for finished operations and handles them until the server
 # stops.
-fn web_worker(s: *WebServer)
+fn web_worker(server: *WebServer)
     loop
         var key: u64 = 0
         var bytes: i64 = 0
         var io: *void = null
-        let r = sn_net_wait(s.port_handle, WebInfinite, &key, &bytes, &io)
+        let result = sn_net_wait(server.port_handle, WebInfinite, &key, &bytes, &io)
         if not io
             if key == WebStopKey: return
             continue
         if sn_net_io_op(io) == WebOpAccept
-            s.accepted(io, r == 1)
+            server.accepted(io, result == 1)
         else
-            let c = sn_net_io_owner(io) as *WebConn
-            c.done(r == 1, bytes)
+            let conn = sn_net_io_owner(io) as *WebConn
+            conn.done(result == 1, bytes)
 
 # Stops connections past their deadline and keeps the Date text current, every quarter second
 # until the server stops.
-fn web_timer(s: *WebServer)
+fn web_timer(server: *WebServer)
     var last_second: i64 = 0
-    while atomic_load(&s.stopping) == 0
+    while atomic_load(&server.stopping) == 0
         sleep_ms(250)
         let second = now().unix()
         let clock = web_clock()
         if second != last_second
-            s.refresh_date()
+            server.refresh_date()
             last_second = second
-        for i in 0..s.max_connections
-            let c = &s.slots[i]
-            let d = atomic_load(&c.deadline)
-            if d == 0 or clock < d: continue
-            lock(&c.guard)
-            if c.socket != NetNoSocket and not c.closing and atomic_load(&c.deadline) != 0 and clock >= atomic_load(&c.deadline)
-                c.closing = true
-                sn_net_stop(c.socket)
-            unlock(&c.guard)
+        for i in 0..server.max_connections
+            let conn = &server.slots[i]
+            let deadline = atomic_load(&conn.deadline)
+            if deadline == 0 or clock < deadline: continue
+            lock(&conn.guard)
+            let expired = atomic_load(&conn.deadline) != 0 and clock >= atomic_load(&conn.deadline)
+            if conn.socket != NetNoSocket and not conn.closing and expired
+                conn.closing = true
+                sn_net_stop(conn.socket)
+            unlock(&conn.guard)
