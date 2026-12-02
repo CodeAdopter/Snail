@@ -30,11 +30,11 @@ use emit/emitter
 use emit/c_types
 use emit/hot_names
 
-# Returns true if `f` is the program's main and its top level has a loop to go on at.
-fn resumes_main(f: *FnSym) -> bool
-    if f.name != "main" or f.owner != null or f.body == null: return false
-    for s in f.body.stmts
-        if s.kind == SWhile or s.kind == SLoop: return true
+# Returns true if `function` is the program's main and its top level has a loop to go on at.
+fn resumes_main(function: *FnSym) -> bool
+    if function.name != "main" or function.owner != null or function.body == null: return false
+    for stmt in function.body.stmts
+        if stmt.kind == SWhile or stmt.kind == SLoop: return true
     return false
 
 # Writes main's body as `emit_block_body` writes a block, with its top level written to resume.
@@ -52,10 +52,10 @@ fn emit_hot_main_body(block: *Block)
     line("sn_hot_main_loop = 0;")
     line("int sn_hot_gen = sn_hot_main_gen;")
     var loops = 0
-    for s in block.stmts
-        if s.kind == SWhile or s.kind == SLoop: loops += 1
+    for stmt in block.stmts
+        if stmt.kind == SWhile or stmt.kind == SLoop: loops += 1
     var setup: Text
-    var k = 0
+    var loop_number = 0
     for i, stmt in block.stmts
         let outer = em.snail_pos
         em.snail_pos = stmt.pos
@@ -64,8 +64,8 @@ fn emit_hot_main_body(block: *Block)
         if stmt.kind == SLet
             emit_main_let(stmt as *LetStmt, statement_text(stmt.pos, end_line))
         elif stmt.kind == SWhile or stmt.kind == SLoop
-            k += 1
-            emit_main_loop(stmt, k, k == loops)
+            loop_number += 1
+            emit_main_loop(stmt, loop_number, loop_number == loops)
         elif stmt.kind == SDefer
             emit_stmt_at(stmt)
         else
@@ -74,14 +74,14 @@ fn emit_hot_main_body(block: *Block)
             line("{{")
             em.indent += 1
             emit_stmt_at(stmt)
-            if k == 0: setup.add(statement_text(stmt.pos, end_line))
+            if loop_number == 0: setup.add(statement_text(stmt.pos, end_line))
             em.indent -= 1
             line("}")
         em.snail_pos = outer
     if scope.stmts.len > 0 or scope.temp_mark != ""
-        let n = block.stmts.len
-        let jumps_last = n > 0 and (block.stmts[n - 1].kind == SReturn
-            or block.stmts[n - 1].kind == SBreak or block.stmts[n - 1].kind == SContinue)
+        let count = block.stmts.len
+        let jumps_last = count > 0 and (block.stmts[count - 1].kind == SReturn
+            or block.stmts[count - 1].kind == SBreak or block.stmts[count - 1].kind == SContinue)
         if not jumps_last
             run_defers(scope)
     em.defer_scopes.pop()
@@ -95,28 +95,28 @@ var hot_sources: Map[int, str]
 # and spaces left out. So it reads the same whatever C it makes, as when a struct it makes got a
 # field.
 fn statement_text(pos: Pos, end_line: int) -> str
-    let (s, fresh) = hot_sources.put(pos.file)
+    let (slot, fresh) = hot_sources.put(pos.file)
     if fresh
         let (data, ok) = read_file(file_name(pos.file))
-        *s = ok ? data as str : ""
-    let text = *s
+        *slot = ok ? data as str : ""
+    let text = *slot
     var out: Text
     var line_no = 1
     var i: i64 = 0
     while i < text.len and line_no < max(end_line, pos.line + 1)
-        let c = text[i]
+        let current = text[i]
         i += 1
-        if c == '\n'
+        if current == '\n'
             line_no += 1
             continue
         if line_no < pos.line: continue
-        if c == '#'
+        if current == '#'
             while i < text.len and text[i] != '\n'
                 i += 1
             continue
-        if c == '"'
+        if current == '"'
             # A string is kept whole, # and spaces in it too.
-            out.ch(c)
+            out.ch(current)
             while i < text.len and text[i] != '"' and text[i] != '\n'
                 if text[i] == '\\' and i + 1 < text.len
                     out.ch(text[i])
@@ -127,36 +127,36 @@ fn statement_text(pos: Pos, end_line: int) -> str
                 out.ch('"')
                 i += 1
             continue
-        if c != ' ' and c != '\t' and c != '\r': out.ch(c)
-    let r = out.done()
+        if current != ' ' and current != '\t' and current != '\r': out.ch(current)
+    let result = out.done()
     out.free_all()
-    return r
+    return result
 
-# Writes loop `k` of main's top level. It runs from the beginning, or if main goes on at it. The
+# Writes loop `loop_number` of main's top level. It runs from the beginning, or if main goes on at it. The
 # last loop also takes a main that went on at a loop the new main no longer has. Its head returns
 # if main was replaced, before the condition, so the frame that the condition starts is the new
 # main's.
-fn emit_main_loop(stmt: *Stmt, k: int, last: bool)
-    let n = int_text(k)
-    line(cat4("if (sn_hot_at == 0 || sn_hot_at ", last ? ">= " : "== ", n, ")"))
+fn emit_main_loop(stmt: *Stmt, loop_number: int, last: bool)
+    let number_text = int_text(loop_number)
+    line(cat4("if (sn_hot_at == 0 || sn_hot_at ", last ? ">= " : "== ", number_text, ")"))
     line("{{")
     em.indent += 1
     line("sn_hot_at = 0;")
     # A crash in the loop comes back to it once the code is fixed (runtime/snail_hot.c).
-    line(cat3("sn_hot_main_now = ", n, ";"))
+    line(cat3("sn_hot_main_now = ", number_text, ";"))
     line("for (;;)")
     line("{{")
     em.indent += 1
     line("if (sn_hot_main_gen != sn_hot_gen)")
     line("{{")
-    line(cat3("    sn_hot_main_loop = ", n, ";"))
+    line(cat3("    sn_hot_main_loop = ", number_text, ";"))
     line(em.fn_sym.ret == ty_void ? "    return;" : "    return 0;")
     line("}")
     var body: *Block = null
     if stmt.kind == SWhile
-        let w = stmt as *WhileStmt
-        line(cat3("if (!(", em_cond(w.cond), ")) break;"))
-        body = w.body
+        let while_stmt = stmt as *WhileStmt
+        line(cat3("if (!(", em_cond(while_stmt.cond), ")) break;"))
+        body = while_stmt.body
     else
         body = (stmt as *LoopStmt).body
     em.next_is_loop_body = true
@@ -171,9 +171,9 @@ fn emit_main_loop(stmt: *Stmt, k: int, last: bool)
 # Writes a let or var of main's top level as always, in a block that runs only if one of its
 # locals has no storage yet. The value is copied into the storage, which the locals are then named
 # by. `snail_text` is what the statement says in Snail (`statement_text`).
-fn emit_main_let(l: *LetStmt, snail_text: str)
-    if not fixable(l)
-        emit_let(l)
+fn emit_main_let(let_stmt: *LetStmt, snail_text: str)
+    if not fixable(let_stmt)
+        emit_let(let_stmt)
         return
     # The declaration is written first, to name the storage after it. Its first line restates the
     # Snail line, so the lines written before it here do not shift the line numbers clang reports.
@@ -182,14 +182,14 @@ fn emit_main_let(l: *LetStmt, snail_text: str)
     em.sb = &decl
     em.indent += 1
     em.presumed_line = -1
-    emit_let(l)
+    emit_let(let_stmt)
     em.indent -= 1
     em.sb = outer
     let declared = hex_hash(snail_text)
     var storage: [..]str
     var flags: [..]str
-    for i, sym in l.syms
-        if l.names.len > i and l.names[i] == "_"
+    for i, sym in let_stmt.syms
+        if let_stmt.names.len > i and let_stmt.names[i] == "_"
             storage.push("")
             continue
         # The storage's name ends in a hash of the type, so a changed struct gets storage of its
@@ -205,19 +205,19 @@ fn emit_main_let(l: *LetStmt, snail_text: str)
         em.hot_storage.add(cat2(c_decl(sym.ty, name), ";\n"))
         em.hot_storage.add(cat3("bool ", name, "_set;\n"))
         let kind = sym.mutable ? RootMainVar : RootMainLet
-        em.hot_roots.push(HotRoot(name, sym.ty, cat2(name, "_set"), kind, l.init == null))
+        em.hot_roots.push(HotRoot(name, sym.ty, cat2(name, "_set"), kind, let_stmt.init == null))
         if sym.mutable
             em.hot_vars.push(HotVar(name, sym.name, declared))
     var test: Text
-    for i, f in flags
+    for i, flag in flags
         if i > 0: test.add(" || ")
         test.ch('!')
-        test.add(f)
+        test.add(flag)
     raw_line(cat3("if (", test.view(), ")"))
     raw_line("{{")
     em.sb.add(decl.view())
     em.indent += 1
-    for i, sym in l.syms
+    for i, sym in let_stmt.syms
         let name = storage[i]
         if name == "": continue
         line(cat3("if (!", name, "_set)"))
@@ -227,7 +227,7 @@ fn emit_main_let(l: *LetStmt, snail_text: str)
         line("}")
     em.indent -= 1
     line("}")
-    for i, sym in l.syms
+    for i, sym in let_stmt.syms
         if storage[i] != "": sym.cname = storage[i]
     decl.free_all()
     test.free_all()
@@ -238,14 +238,14 @@ fn emit_main_let(l: *LetStmt, snail_text: str)
 # lambda that captures variables, the value is not a slice of an array literal on the stack, and
 # one of them is named. Only a let can hold a capturing lambda, so a var always can: a struct, list
 # or global holds function values that capture nothing.
-fn fixable(l: *LetStmt) -> bool
+fn fixable(let_stmt: *LetStmt) -> bool
     var named = false
-    for i, sym in l.syms
+    for i, sym in let_stmt.syms
         if sym.is_const or sym.alias != null: return false
         if sym.ty.kind == KFn and not sym.free_fn: return false
-        if l.names.len <= i or l.names[i] != "_": named = true
+        if let_stmt.names.len <= i or let_stmt.names[i] != "_": named = true
     if not named: return false
-    if l.init != null and l.init.kind == EArray and l.syms[0].ty.kind == KSlice: return false
+    if let_stmt.init != null and let_stmt.init.kind == EArray and let_stmt.syms[0].ty.kind == KSlice: return false
     return true
 
 # Writes a line of C that leaves the line numbers alone: the next line written restates its own.
@@ -257,9 +257,9 @@ fn raw_line(text: str)
 
 # Returns a hash of `text` as hex digits, for a C name.
 fn hex_hash(text: str) -> str
-    let h = hash_bytes(text.ptr, text.len)
-    return keep(format(&scratch, "{h:X}"))
+    let hash = hash_bytes(text.ptr, text.len)
+    return keep(format(&scratch, "{hash:X}"))
 
-# Returns true if `c` can be part of an identifier.
-fn ident_char(c: u8) -> bool
-    return c == '_' or is_digit(c) or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+# Returns true if `letter` can be part of an identifier.
+fn ident_char(letter: u8) -> bool
+    return letter == '_' or is_digit(letter) or (letter >= 'a' and letter <= 'z') or (letter >= 'A' and letter <= 'Z')
