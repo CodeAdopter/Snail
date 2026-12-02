@@ -1,6 +1,6 @@
-# Shortest round-trip formatting of doubles.
+# Formats doubles with the fewest digits that read back as the same value.
 #
-# Produces the fewest significant digits that parse back to the same double, written positionally
+# The text has the fewest significant digits that parse back to the same double. It is positional
 # with up to max(17, digit count) integer digits and down to 1E-04, and in exponent form beyond
 # that (1E+17, 1E-05). Float constants in the generated C are written this way, so the output is
 # exact and stable.
@@ -9,10 +9,11 @@ use base/mem
 
 extern fn snprintf(buffer: *u8, size: u64, format: cstr, precision: int, value: f64) -> int
 
-var digit_buffer: [64]u8
+var digit_buffer: [64]u8    # where `rounded_digits` has snprintf write
 
-# Writes the shortest significant digits of d (positive, finite, nonzero) to digits and returns
-# their count and the position of the decimal point: d = 0.DIGITS x 10^scale.
+# Writes the shortest significant digits of `d`, which must be positive, finite and nonzero, to
+# `digits`. Returns their count and the position of the decimal point, `scale`, where
+# d = 0.DIGITS x 10^scale.
 fn shortest_digits(d: f64, digits: *[32]u8) -> (int, int)
     # For a normal d, any decimal of at most 15 significant digits that reads back as d equals d
     # rounded to 15 digits, because such decimals are spaced further apart than normal doubles. So
@@ -54,15 +55,16 @@ fn shortest_digits(d: f64, digits: *[32]u8) -> (int, int)
     # Not reached: 17 significant digits always read back.
     return 0, 0
 
+# The powers of ten that are exact doubles, 10^0 to 10^22.
 const Pow10 = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
     1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
 
-# The 15-digit test of shortest_digits without snprintf and strtod, for normal d between about 1e-8
-# and 1e36. Powers of ten up to 10^22 are exact doubles, and d scaled by one of them lands within
-# 0.22 of the 15-digit decimal that reads back, when there is one. Converting such a decimal back
-# is a single correctly rounded division or multiplication by an exact power of ten, which gives
-# the same result as strtod, so each candidate is checked exactly. Returns a count of 0 when no
-# candidate reads back, and the caller falls back to the slower test.
+# Runs the 15-digit test of `shortest_digits` without snprintf and strtod, for a normal `d` between
+# about 1e-8 and 1e36. Powers of ten up to 10^22 are exact doubles, and `d` scaled by one of them
+# lands within 0.22 of the 15-digit decimal that reads back, if there is one. Converting such a
+# decimal back is a single correctly rounded division or multiplication by an exact power of ten,
+# which gives the same result as strtod, so each candidate is checked exactly. Returns a count of 0
+# if no candidate reads back, and the caller falls back to the slower test.
 fn fast_digits15(d: f64, digits: *[32]u8) -> (int, int)
     let binary = ((d.bits >> 52) & 0x7FF) as int - 1023
     # Estimate the decimal exponent as binary * log10(2), then correct it until the scaled value
@@ -99,12 +101,13 @@ fn fast_digits15(d: f64, digits: *[32]u8) -> (int, int)
         return 0, 0
     return 0, 0
 
+# Copies `text` into `digits` and returns its length.
 fn set_digits(digits: *[32]u8, text: str) -> int
     copy(&digits[0], text.ptr, text.len)
     return text.len as int
 
-# Rounds d to p significant digits with snprintf. Returns the digit count and the decimal exponent
-# of the first digit: d is about D.DDD x 10^exponent.
+# Rounds `d` to `p` significant digits with snprintf, writing them to `digits`. Returns the digit
+# count and the decimal exponent of the first digit, so that d is about D.DDD x 10^exponent.
 fn rounded_digits(d: f64, p: int, digits: *[32]u8) -> (int, int)
     let n = snprintf(&digit_buffer[0], 64, "%.*e", p - 1, d)
     var count = 0
@@ -117,6 +120,7 @@ fn rounded_digits(d: f64, p: int, digits: *[32]u8) -> (int, int)
         k += 1
     return count, parse_exponent(digit_buffer[k + 1..n] as str)
 
+# Parses a decimal exponent such as "-05" or "+17".
 fn parse_exponent(s: str) -> int
     var i: i64 = 0
     var negative = false
@@ -129,14 +133,14 @@ fn parse_exponent(s: str) -> int
         i += 1
     return negative ? -e : e
 
-# The digit count without trailing zeros, keeping at least one digit.
+# Returns the digit count without trailing zeros, keeping at least one digit.
 fn trim_zeros(digits: *[32]u8, count: int) -> int
     var n = count
     while n > 1 and digits[n - 1] == '0'
         n -= 1
     return n
 
-# Parses D.DDDeEXP back with strtod.
+# Returns the double the digits stand for, D.DDDeEXP, parsed with strtod.
 fn digits_value(digits: *[32]u8, count: int, exponent: int) -> f64
     var text: [48]u8
     var n = 0
@@ -156,16 +160,18 @@ fn digits_value(digits: *[32]u8, count: int, exponent: int) -> f64
     text[n] = 0
     return strtod(&text[0], null)
 
+# Returns true if the digits parse back to exactly `d`.
 fn reads_back(digits: *[32]u8, count: int, exponent: int, d: f64) -> bool
     return digits_value(digits, count, exponent) == d
 
+# Returns how far the value of the digits is from `d`.
 fn distance(digits: *[32]u8, count: int, exponent: int, d: f64) -> f64
     let v = digits_value(digits, count, exponent)
     return v > d ? v - d : d - v
 
-# Adds step (1 or -1) in the last digit place, in place. Returns a count of 0 when the result
-# would need a different number of digits: a carry out of the first digit, or a leading 1 that
-# would become 0.
+# Adds `step`, 1 or -1, to the last digit, in place. Returns the count and exponent, or a count of
+# 0 if the result would need a different number of digits: a carry out of the first digit, or a
+# leading 1 that would become 0.
 fn bump(digits: *[32]u8, count: int, exponent: int, step: int) -> (int, int)
     var i = count - 1
     if step > 0
@@ -182,7 +188,8 @@ fn bump(digits: *[32]u8, count: int, exponent: int, step: int) -> (int, int)
     digits[i] -= 1
     return count, exponent
 
-# The fewest significant digits that read back as the f32 d once rounded to an f32: at most 9.
+# Writes the fewest significant digits that read back as the f32 `d` once rounded to an f32, at
+# most 9. Returns their count and scale as `shortest_digits` does.
 fn shortest_digits_f32(d: f64, digits: *[32]u8) -> (int, int)
     let target = d as f32
     for p in 1..9
@@ -192,16 +199,18 @@ fn shortest_digits_f32(d: f64, digits: *[32]u8) -> (int, int)
     let (count9, exponent9) = rounded_digits(d, 9, digits)
     return trim_zeros(digits, count9), exponent9 + 1
 
-# The shortest decimal text that reads back as exactly d, as C#'s "R" format writes it: positional
-# up to 17 integer digits and down to 1E-04, scientific (1E+17, 1.5E-07) beyond; NaN, Infinity and
-# -Infinity by name.
+# Returns the shortest decimal text that reads back as exactly `d`, as C#'s "R" format writes it.
+# It is positional up to 17 integer digits and down to 1E-04, and scientific beyond (1E+17,
+# 1.5E-07). NaN, Infinity and -Infinity are written by name.
 fn shortest_double_text(d: f64) -> str
     return shortest_text(d, false)
 
-# The same for an f32, held in d: the shortest text that reads back as the same f32.
+# Like `shortest_double_text`, for an f32 held in `d`: returns the shortest text that reads back as
+# the same f32.
 fn shortest_float_text(d: f64) -> str
     return shortest_text(d, true)
 
+# Formats `d` as `shortest_double_text` describes, reading it as an f32 if `single` is true.
 fn shortest_text(d: f64, single: bool) -> str
     if d != d: return "NaN"
     if d == 1.0 / 0.0: return "Infinity"
