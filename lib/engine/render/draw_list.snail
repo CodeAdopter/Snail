@@ -1,3 +1,4 @@
+# Draws gathered over a frame, sorted, and sent as instanced draw calls.
 use core/sort
 use gpu/dynamic
 
@@ -10,8 +11,9 @@ struct DrawRun
 
 # Draws gathered over a frame and sent out sorted by their order, then material, then mesh, then
 # the order they came in, so every run of one material and mesh is one instanced draw. An instance
-# is any struct of stride bytes, so each renderer keeps its own. A key holds the order in its top 8
-# bits, the material in the next 12, the mesh in 16 and the draw's place in the frame in 28.
+# is any struct of `stride` bytes, so each renderer keeps its own. A key holds the order in its top
+# 8 bits, the material in the next 12, the mesh in the next 16, and the draw's place in the frame
+# in the low 28.
 struct DrawList
     keys: *u64
     scratch: *u64
@@ -22,6 +24,8 @@ struct DrawList
     capacity: int
     buffer: DynamicBuffer
 
+    # Allocates room for `max_draws` draws of `instance_bytes` bytes each, and the GPU buffer they
+    # are sent in.
     fn init(gpu: *Gpu, max_draws: int, instance_bytes: int)
         capacity = max_draws
         stride = instance_bytes
@@ -31,6 +35,7 @@ struct DrawList
         ordered = alloc[u8](max_draws * instance_bytes)
         buffer = gpu.dynamic_buffer(SDL_GPU_BUFFERUSAGE_VERTEX, (max_draws * instance_bytes) as u32)
 
+    # Frees the draws and the GPU buffer.
     fn release(gpu: *Gpu)
         gpu.release_dynamic(&buffer)
         free(keys)
@@ -38,36 +43,39 @@ struct DrawList
         free(drawn)
         free(ordered)
 
+    # Adds a draw of `mesh` with `material`, whose instance data is at `instance`, in order 0.
     fn add(material: int, mesh: int, instance: *void)
         add_ordered(0, material, mesh, instance)
 
-    # A draw sent after every draw of a lower order, whatever its material.
+    # Adds a draw as `add` does, sent after every draw of a lower `order`, whatever its material.
+    # Drops the draw if the list is full.
     fn add_ordered(order: int, material: int, mesh: int, instance: *void)
         if count == capacity: return
         copy(&drawn[count * stride], instance as *u8, stride)
         keys[count] = (order as u64 << 56) | (material as u64 << 44) | (mesh as u64 << 28) | count as u64
         count += 1
 
-    # Sorts the draws and sends their instances up as part of this frame.
+    # Sorts the draws and sends their instances to the GPU as part of `frame`.
     fn upload(gpu: *Gpu, frame: *Frame)
         sort_u64(keys, count, scratch)
         for i in 0..count: copy(&ordered[i * stride], &drawn[(keys[i] & 0xFFFFFFF) as int * stride], stride)
         gpu.update(frame, &buffer, ordered, (count * stride) as u32)
 
-    # The order of the first draw after draw first whose order is higher than its own, once uploaded,
-    # or 256 when none is.
+    # Returns the order of the first draw after draw `first` whose order is higher than its own,
+    # once uploaded, or 256 if there is none.
     fn order_after(first: int) -> int
         let order = keys[first] >> 56
         var k = first + 1
         while k < count and keys[k] >> 56 == order: k += 1
         return k < count ? (keys[k] >> 56) as int : 256
 
-    # The run starting at draw first, once uploaded.
+    # Returns the run of draws of one material and mesh that starts at draw `first`, once uploaded.
     fn run(first: int) -> DrawRun
         let group = keys[first] >> 28
         var end = first + 1
         while end < count and keys[end] >> 28 == group: end += 1
         return DrawRun(((group >> 16) & 0xFFF) as int, (group & 0xFFFF) as int, first, end - first)
 
+    # Removes every draw.
     fn clear()
         count = 0
