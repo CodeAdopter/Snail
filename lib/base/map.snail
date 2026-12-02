@@ -1,14 +1,15 @@
-# Untyped hash maps keyed by text or by a 64-bit number (typically a pointer), each entry holding a
-# pointer and a number, from before generics; base/maps has the typed Map[K, V] and Set[T]. The
-# hash functions here serve both.
+# Untyped hash maps keyed by text or by a 64-bit number, typically a pointer. Each entry holds a
+# pointer and a number. These maps predate generics: base/maps has the typed `Map[K, V]` and
+# `Set[T]`. The hash functions here serve both.
 #
-# Iteration order is deterministic: entries live in an array in insertion order, a removed entry's
-# slot is reused by the next insertion (most recently freed first), and iteration walks that array.
-# Hash values never affect the order.
+# Iteration order is deterministic. Entries live in an array in insertion order, the next insertion
+# reuses the most recently freed entry, and iteration walks that array. Hash values never affect
+# the order.
 
 use base/mem
 use base/text
 
+# One entry of a `Map`.
 struct Slot
     hash: u64
     key: str
@@ -16,13 +17,15 @@ struct Slot
     ptr: *void
     num: i64
     text: str
-    # Live entry: the next entry in the same bucket, or -1 at the end of the chain. Free entry:
-    # -3 - (index of the next free entry), or -2 for the last one.
+    # For a live entry, the next entry in the same bucket, or -1 at the end of the chain. For a free
+    # entry, -3 minus the index of the next free entry, or -2 for the last one.
     next: i32
 
+    # Returns true if the entry holds a key, rather than being free.
     fn live() -> bool
         return next >= -1
 
+# An untyped hash map from text or 64-bit ids to entries.
 struct Map
     buckets: *i32       # per bucket: index of its first entry plus one, or 0 when empty
     mask: i64
@@ -31,9 +34,11 @@ struct Map
     free_count: i32
     fold: bool          # text keys compare equal ignoring ASCII case
 
+    # Returns the number of live entries.
     fn size() -> i64
         return entries.len - free_count
 
+    # Returns the entry for the text `key`, or null if the map does not have it.
     fn find(key: str) -> *Slot
         if buckets == null: return null
         let h = fold ? hash_folded(key) : hash_text(key)
@@ -46,6 +51,7 @@ struct Map
             i = s.next
         return null
 
+    # Returns the entry for `id`, or null if the map does not have it.
     fn find_id(id: u64) -> *Slot
         if buckets == null: return null
         let h = hash_id(id)
@@ -59,15 +65,15 @@ struct Map
     fn has(key: str) -> bool
         return find(key) != null
 
-    # Whether the map has the text key, as key in map asks.
+    # Returns true if the map has the text `key`. `key in map` calls this.
     fn contains(key: str) -> bool
         return find(key) != null
 
     fn has_id(id: u64) -> bool
         return find_id(id) != null
 
-    # Returns the entry for key and whether it was just added. A new entry is zeroed except for its
-    # key. The pointer is valid only until the next insertion, which may grow the entry array.
+    # Returns the entry for `key`, and true if it was just added. A new entry is zeroed except for
+    # its key. The pointer is valid only until the next insertion, which may grow the entry array.
     fn put(key: str) -> (*Slot, bool)
         let found = find(key)
         if found != null: return found, false
@@ -75,6 +81,7 @@ struct Map
         s.key = key
         return s, true
 
+    # Like `put`, for an id key.
     fn put_id(id: u64) -> (*Slot, bool)
         let found = find_id(id)
         if found != null: return found, false
@@ -82,6 +89,7 @@ struct Map
         s.id = id
         return s, true
 
+    # Returns the pointer stored for `key`, or null if the map does not have it.
     fn get(key: str) -> *void
         let s = find(key)
         return s == null ? null : s.ptr
@@ -90,6 +98,7 @@ struct Map
         let s = find_id(id)
         return s == null ? null : s.ptr
 
+    # Stores the pointer `value` for `key`, adding the key if needed.
     fn set(key: str, value: *void)
         let (s, _) = put(key)
         s.ptr = value
@@ -98,7 +107,7 @@ struct Map
         let (s, _) = put_id(id)
         s.ptr = value
 
-    # Set insertion: adds key and returns true when it was not already present.
+    # Adds `key`, using the map as a set. Returns true if it was not already present.
     fn add(key: str) -> bool
         let (_, added) = put(key)
         return added
@@ -107,6 +116,7 @@ struct Map
         let (_, added) = put_id(id)
         return added
 
+    # Removes `key`. Returns false if the map did not have it.
     fn remove(key: str) -> bool
         if buckets == null: return false
         let h = fold ? hash_folded(key) : hash_text(key)
@@ -123,6 +133,7 @@ struct Map
             i = s.next
         return false
 
+    # Removes `id`. Returns false if the map did not have it.
     fn remove_id(id: u64) -> bool
         if buckets == null: return false
         let b = hash_id(id) & mask as u64
@@ -144,8 +155,8 @@ struct Map
         free_list = 0
         free_count = 0
 
-    # Removes entry i, whose predecessor in bucket b is last (-1 when it is first), zeroes it and
-    # pushes it on the free list.
+    # Removes entry `i` from bucket `b`, where `last` is the entry before it in the bucket's chain,
+    # or -1 if it is first. Zeroes the entry and pushes it on the free list.
     fn unlink(b: u64, last: i32, i: i32)
         let s = &entries[i]
         if last < 0
@@ -158,7 +169,8 @@ struct Map
         free_list = i
         free_count += 1
 
-    # Takes the most recently freed entry, or appends one, and links it at the head of h's bucket.
+    # Takes the most recently freed entry, or appends a new one, and links it at the head of the
+    # bucket for hash `h`. Returns the entry.
     fn place(h: u64) -> *Slot
         var i: i32 = 0
         if free_count > 0
@@ -179,8 +191,8 @@ struct Map
         buckets[b] = i + 1
         return s
 
-    # Doubles the bucket count (16 initially) and relinks the live entries; entry indices, and so
-    # iteration order, do not change.
+    # Doubles the bucket count, starting at 16, and relinks the live entries. Entry indices, and so
+    # the iteration order, do not change.
     fn grow()
         let n: i64 = buckets == null ? 16 : (mask + 1) * 2
         if buckets != null
@@ -194,20 +206,23 @@ struct Map
             s.next = buckets[b] - 1
             buckets[b] = (i + 1) as i32
 
+# Returns the hash of the bytes of `s`.
 fn hash_text(s: str) -> u64
     return hash_bytes(s.ptr, s.len)
 
-# FNV-1a over the ASCII-uppercased bytes, then mixed; consistent with equals_ignore_case.
+# Returns a hash of `s` that ignores ASCII case, consistent with `equals_ignore_case`: FNV-1a over
+# the uppercased bytes, then mixed.
 fn hash_folded(s: str) -> u64
     var h: u64 = 0xCBF29CE484222325
     for i in 0..s.len
         h = (h ^ upper_ascii(s[i])) * 0x100000001B3
     return mix(h)
 
+# Returns the hash of a 64-bit id.
 fn hash_id(id: u64) -> u64
     return mix(id)
 
-# The 64-bit finalizer of MurmurHash3.
+# Scrambles the bits of `x` with the 64-bit finalizer of MurmurHash3.
 fn mix(x: u64) -> u64
     var h = x
     h ^= h >> 33
@@ -217,8 +232,9 @@ fn mix(x: u64) -> u64
     h ^= h >> 33
     return h
 
-# Hashes eight bytes per step, then the remaining bytes zero-padded into one word. The length is
-# part of the seed, so texts that differ only by trailing zero bytes hash differently.
+# Returns the hash of the `n` bytes at `p`. It hashes eight bytes per step, then the remaining
+# bytes zero-padded into one word. The length is part of the seed, so texts that differ only by
+# trailing zero bytes hash differently.
 fn hash_bytes(p: *u8, n: i64) -> u64
     var h: u64 = 0x9E3779B97F4A7C15 ^ n as u64
     var i: i64 = 0
