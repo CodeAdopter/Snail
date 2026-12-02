@@ -1,12 +1,11 @@
+# Recording frames as a clip, read back without waiting on the graphics card.
 use gpu/capture
 use gpu/frame
 
-# Frames a program records as a clip, read back without waiting on the graphics card. A frame's
-# picture is drawn into texture, scaled into small when the clip is smaller, and copied into the
-# next of a few buffers whose fences say when the copy is done. Collect hands over every frame
-# done since, oldest first. A frame finding the next buffer still in use is dropped.
+# How many frames can be on their way back at once.
 const ClipGrabRing = 4
 
+# One frame on its way back: its buffer and fence, its size and its tag.
 struct ClipGrabSlot
     buffer: *SDL_GPUTransferBuffer
     bytes: u32
@@ -17,7 +16,12 @@ struct ClipGrabSlot
     h: int
     tag: i64
 
-# Want asks for this frame, at w by h, 0 for the frame's own size, tagged with the program's tag.
+# Frames a program records as a clip, read back without waiting on the graphics card. A frame's
+# picture is drawn into `texture`, scaled into `small` if the clip is smaller, and copied into the
+# next of a few buffers, whose fences say when the copy is done. `collect` hands over every frame
+# done since, oldest first. A frame that finds the next buffer still in use is dropped.
+#
+# Setting `want` asks for this frame, at `w` by `h` (0 for the frame's own size), tagged with `tag`.
 struct ClipGrab
     want: bool
     w: int
@@ -30,7 +34,8 @@ struct ClipGrab
     grabbed: int = -1
     dropped: int
 
-    # This frame's picture, already drawn into texture, copied out at the size asked.
+    # Copies this frame's picture, already drawn into `texture`, out at the size asked for, rounded
+    # down to even numbers. Drops the frame if the next buffer is still in use.
     fn copy(frame: *Frame, gpu: *Gpu)
         want = false
         let s = &slots[next]
@@ -70,8 +75,8 @@ struct ClipGrab
         grabbed = next
         next = (next + 1) % ClipGrabRing
 
-    # The frame's commands sent, with a fence for a frame copied out. With the graphics card being
-    # timed its fence is the timer's, and collect waits for the card instead.
+    # Submits the frame's commands, with a fence if a frame was copied out. While the graphics card
+    # is being timed, the timer owns the fence, and `collect` waits for the card instead.
     fn submit(frame: *Frame)
         if grabbed < 0
             frame.submit()
@@ -84,7 +89,8 @@ struct ClipGrab
             return
         s.fence = SDL_SubmitGPUCommandBufferAndAcquireFence(frame.cmd)
 
-    # Each frame copied out and done since, oldest first, handed to take as its pixels, size and tag.
+    # Hands each frame copied out and done since to `take`, oldest first, as its pixels, size and
+    # tag.
     fn collect(gpu: *Gpu, take: fn(*u8, int, int, i64))
         for k in 0..ClipGrabRing
             let s = &slots[(next + k) % ClipGrabRing]
@@ -101,7 +107,7 @@ struct ClipGrab
                 SDL_UnmapGPUTransferBuffer(gpu.device, s.buffer)
             s.pending = false
 
-    # Every frame still on its way let go, as a clip ends.
+    # Lets go of every frame still on its way, as when a clip ends.
     fn forget(gpu: *Gpu)
         for k in 0..ClipGrabRing
             let s = &slots[k]
@@ -111,6 +117,7 @@ struct ClipGrab
                 s.fence = null
             s.pending = false
 
+    # Frees the buffers and the textures.
     fn release(gpu: *Gpu)
         forget(gpu)
         for k in 0..ClipGrabRing
