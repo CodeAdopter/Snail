@@ -14,18 +14,18 @@ use driver/options
 # Returns the SHA-256 key of `parts`. Each part is followed by a separator, so the same text split
 # differently gives a different key.
 fn sha_of(parts: []str) -> str
-    var s: Sha256
-    s.start()
-    for p in parts
-        s.update(p)
-        s.update("\n|\n")
-    return s.hex()
+    var hasher: Sha256
+    hasher.start()
+    for part in parts
+        hasher.update(part)
+        hasher.update("\n|\n")
+    return hasher.hex()
 
 # Returns a tool's identity for a key: its path, size and write time, so a different clang
 # rebuilds everything.
 fn tool_identity(path: str) -> str
-    let st = file_stat(path) ?? FileStamp()
-    return cat5(path, "|", int_text(st.size), "|", int_text(st.ticks))
+    let info = file_stat(path) ?? FileStamp()
+    return cat5(path, "|", int_text(info.size), "|", int_text(info.ticks))
 
 # Returns true if the file `stamp` exists, starts with `key`, and every file it lists still has the
 # recorded size and write time.
@@ -45,12 +45,13 @@ fn stamp_holds(stamp: str, key: str) -> bool
             continue
         if line.len == 0: continue
         # size \t ticks \t path
-        let a = index_of(line, '\t')
-        if a < 0: return false
-        let b = a + 1 + index_of(line[a + 1..line.len], '\t')
-        if b <= a: return false
-        let st = file_stat(line[b + 1..line.len]) or return false
-        if int_text(st.size) != line[0..a] or int_text(st.ticks) != line[a + 1..b]: return false
+        let first_tab = index_of(line, '\t')
+        if first_tab < 0: return false
+        let second_tab = first_tab + 1 + index_of(line[first_tab + 1..line.len], '\t')
+        if second_tab <= first_tab: return false
+        let info = file_stat(line[second_tab + 1..line.len]) or return false
+        if int_text(info.size) != line[0..first_tab] or int_text(info.ticks) != line[first_tab + 1..second_tab]
+            return false
     return not first
 
 # Returns the file paths that a stamp's text lists.
@@ -79,15 +80,15 @@ fn stamp_files(text: str) -> [..]str
 # Writes the stamp file `stamp`: `key`, then the current size and write time of each file in
 # `files` that exists.
 fn write_stamp(stamp: str, key: str, files: *[..]str)
-    var t: Text
-    t.add(key)
-    t.ch('\n')
-    for f in files
-        let st = file_stat(f) or continue
-        t.add(cat5(int_text(st.size), "\t", int_text(st.ticks), "\t", f))
-        t.ch('\n')
-    write_text(stamp, t.view())
-    t.free_all()
+    var out: Text
+    out.add(key)
+    out.ch('\n')
+    for file in files
+        let info = file_stat(file) or continue
+        out.add(cat5(int_text(info.size), "\t", int_text(info.ticks), "\t", file))
+        out.ch('\n')
+    write_text(stamp, out.view())
+    out.free_all()
 
 # Returns the files that a clang -MD dependency file lists after its target. Leaves out those under
 # `own` (the build folder) and those in `skip`, such as the precompiled header's inputs, which its
@@ -106,15 +107,15 @@ fn read_deps(d_file: str, own: str, skip: *Set[str]) -> [..]str
     # In make syntax a backslash escapes a following space or '#', and a backslash before a line
     # break continues the line.
     while i <= text.len
-        let c = i < text.len ? text[i] : ' '
-        if c == '\\' and i + 1 < text.len and (text[i + 1] == ' ' or text[i + 1] == '#')
+        let current = i < text.len ? text[i] : ' '
+        if current == '\\' and i + 1 < text.len and (text[i + 1] == ' ' or text[i + 1] == '#')
             word.ch(text[i + 1])
             i += 2
             continue
-        if c == '\\' and i + 1 < text.len and (text[i + 1] == '\n' or text[i + 1] == '\r')
+        if current == '\\' and i + 1 < text.len and (text[i + 1] == '\n' or text[i + 1] == '\r')
             i += 2
             continue
-        if c == ' ' or c == '\n' or c == '\r' or c == '\t'
+        if current == ' ' or current == '\n' or current == '\r' or current == '\t'
             if word.len > 0
                 let path = word.done()
                 if not path_starts_with(path, own) and not skip.has(path)
@@ -122,7 +123,7 @@ fn read_deps(d_file: str, own: str, skip: *Set[str]) -> [..]str
                 word.clear()
             i += 1
             continue
-        word.ch(c)
+        word.ch(current)
         i += 1
     word.free_all()
     return files
@@ -130,20 +131,20 @@ fn read_deps(d_file: str, own: str, skip: *Set[str]) -> [..]str
 # Returns the libraries that a link reads, each found in the first library folder that holds it,
 # so that a changed library relinks. It looks for name.lib (an import library) on Windows, and
 # libname.so or else libname.a on Linux.
-fn library_files(o: *Options) -> [..]str
+fn library_files(options: *Options) -> [..]str
     var files: [..]str
     var names: [..]str
-    for l in o.links
+    for link in options.links
         names.clear()
         if on_windows()
-            names.push(cat2(l, ".lib"))
+            names.push(cat2(link, ".lib"))
         else
-            names.push(cat3("lib", l, ".so"))
-            names.push(cat3("lib", l, ".a"))
+            names.push(cat3("lib", link, ".so"))
+            names.push(cat3("lib", link, ".a"))
         var found = false
-        for d in o.lib_dirs
+        for dir in options.lib_dirs
             for file in names
-                let path = combine(d, file)
+                let path = combine(dir, file)
                 if file_exists(path)
                     files.push(path)
                     found = true
