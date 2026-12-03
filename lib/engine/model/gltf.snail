@@ -2,9 +2,9 @@
 # or data URIs, and .glb files, which hold the JSON and one binary chunk. It reads triangle meshes
 # with positions, normals, texture coordinates and vertex colors, the node tree of the default
 # scene, textures and their samplers, and materials in the metallic-roughness model and the older
-# specular-glossiness one. Images stay encoded. Animations, skins and morph targets are not read
-# yet, and a file that requires an extension the reader does not handle, such as Draco or meshopt
-# compression, is refused.
+# specular-glossiness one, skins and morph targets, and animations of nodes' transforms and morph
+# weights. Images stay encoded. A file that requires an extension the reader does not handle, such
+# as Draco or meshopt compression, is refused.
 #
 #     var model = load_model("assets/car.glb")
 #     defer model.free_all()
@@ -94,7 +94,8 @@ struct GltfReader
         for name in document.extensions_required
             if not supports_extension(name): return fail("the file requires {name}, which is not supported")
         return (read_buffers() and check_buffer_views() and read_images() and read_textures()
-            and read_materials() and read_meshes() and read_nodes() and read_scene())
+            and read_materials() and read_meshes() and read_nodes() and read_skins() and read_animations()
+            and read_scene())
 
     # Returns the JSON text of a glb file's first chunk, or the whole of a glTF file without its
     # byte order mark. Returns none if a glb file is malformed. Keeps the glb's binary chunk.
@@ -267,7 +268,21 @@ struct GltfReader
             for k, primitive in mesh.primitives
                 if not read_primitive(&document.meshes[i].primitives[k], i, k): return false
             model.meshes.push(ModelMesh(name: mesh.name, first_part: first, part_count: model.parts.len as int - first))
+            let morphs = morph_count_of(i as int)
+            for part in first..model.parts.len
+                if model.parts[part].morph_count != morphs
+                    return fail("mesh {i}'s primitives have different numbers of morph targets")
+            if mesh.weights.len != 0 and mesh.weights.len != morphs
+                return fail("mesh {i} has {mesh.weights.len} weights for {morphs} morph targets")
+            let weights = &model.meshes[model.meshes.len - 1].weights
+            for t in 0..morphs: weights.push(t < mesh.weights.len ? mesh.weights[t] : 0.0)
         return true
+
+    # Returns the number of morph targets of mesh `mesh`, 0 for none or for no mesh.
+    fn morph_count_of(mesh: int) -> int
+        if mesh < 0 or mesh >= model.meshes.len: return 0
+        let first = model.meshes[mesh].first_part
+        return model.meshes[mesh].part_count > 0 ? model.parts[first].morph_count : 0
 
     # Adds the triangles of `primitive`, the `k`th of mesh `mesh`, as a part. Points and lines are
     # skipped.
@@ -318,7 +333,130 @@ struct GltfReader
             for v in 0..count: add_vertex(&part.mesh, v, positions, normals, uvs, colors, color_components)
             copy(part.mesh.indices, triangles.ptr, triangles.len)
             part.mesh.index_count = triangles.len
+        part.flat = flat
+        let read = (read_morph_targets(primitive, count, triangles, &part)
+            and read_skin_weights(primitive, count, triangles, &part))
         model.parts.push(part)
+        return read
+
+    # Reads the morph targets of `primitive`, whose attributes have `count` vertices, into `part`.
+    # A flat part has a vertex for each of `triangles`' corners, which takes that corner's offsets.
+    fn read_morph_targets(primitive: *GltfPrimitive, count: i64, triangles: []u32, part: *ModelPart) -> bool
+        part.morph_count = primitive.targets.len as int
+        if part.morph_count == 0: return true
+        let vertex_total = part.mesh.vertex_count as i64
+        part.morph_positions.resize(part.morph_count * vertex_total * 3)
+        var with_normals = false
+        for target in primitive.targets
+            if target.normal >= 0 and not part.flat: with_normals = true
+        if with_normals: part.morph_normals.resize(part.morph_count * vertex_total * 3)
+        var offsets: [..]f32
+        defer offsets.free()
+        for t, target in primitive.targets
+            if target.position >= 0
+                offsets.clear()
+                if not read_attribute(target.position, 3, 3, count, &offsets): return false
+                spread(offsets, part.flat, triangles, &part.morph_positions[t * vertex_total * 3], vertex_total)
+            if with_normals and target.normal >= 0
+                offsets.clear()
+                if not read_attribute(target.normal, 3, 3, count, &offsets): return false
+                spread(offsets, part.flat, triangles, &part.morph_normals[t * vertex_total * 3], vertex_total)
+        return true
+
+    # Reads the joints and weights of a skinned `primitive` into `part`, each vertex's weights
+    # scaled to add up to 1.
+    fn read_skin_weights(primitive: *GltfPrimitive, count: i64, triangles: []u32, part: *ModelPart) -> bool
+        let attributes = &primitive.attributes
+        if attributes.joints0 < 0 or attributes.weights0 < 0: return true
+        var joints: [..]f32
+        var weights: [..]f32
+        defer joints.free()
+        defer weights.free()
+        if not read_attribute(attributes.joints0, 4, 4, count, &joints): return false
+        if not read_attribute(attributes.weights0, 4, 4, count, &weights): return false
+        let vertex_total = part.mesh.vertex_count as i64
+        part.joints.resize(vertex_total * 4)
+        part.joint_weights.resize(vertex_total * 4)
+        for v in 0..vertex_total
+            let source = part.flat ? triangles[v] as i64 : v
+            var sum: f32 = 0.0
+            for k in 0..4: sum += max(weights[source * 4 + k], 0.0)
+            for k in 0..4
+                let joint = joints[source * 4 + k]
+                if not (0.0 <= joint < 65536.0): return fail("accessor {attributes.joints0} has joint {joint}")
+                part.joints[v * 4 + k] = joint as u16
+                let weight = max(weights[source * 4 + k], 0.0)
+                part.joint_weights[v * 4 + k] = sum > 0.0 ? weight / sum : (k == 0 ? 1.0 : 0.0)
+        return true
+
+    fn read_skins() -> bool
+        for i, skin in document.skins
+            model.skins.push(ModelSkin(name: skin.name))
+            let result = &model.skins[model.skins.len - 1]
+            for joint in skin.joints
+                if joint < 0 or joint >= model.nodes.len: return fail("skin {i} has joint {joint}, which is not a node")
+                result.joints.push(joint)
+            if skin.inverse_bind_matrices < 0
+                for j in 0..result.joints.len: result.inverse_binds.push(Mat4.identity())
+                continue
+            var numbers: [..]f32
+            defer numbers.free()
+            if not read_floats(skin.inverse_bind_matrices, 16, 16, &numbers): return false
+            if numbers.len != result.joints.len * 16
+                return fail("skin {i} has {numbers.len / 16} inverse bind matrices for {result.joints.len} joints")
+            for j in 0..result.joints.len
+                let m = &numbers[j * 16]
+                result.inverse_binds.push(Mat4(Vec4(m[0], m[1], m[2], m[3]), Vec4(m[4], m[5], m[6], m[7]),
+                    Vec4(m[8], m[9], m[10], m[11]), Vec4(m[12], m[13], m[14], m[15])))
+        for i, node in model.nodes
+            if node.skin >= model.skins.len: return fail("node {i} names skin {node.skin}, which does not exist")
+        return true
+
+    fn read_animations() -> bool
+        for a, animation in document.animations
+            model.animations.push(ModelAnimation(name: animation.name))
+            let result = &model.animations[model.animations.len - 1]
+            for c, channel in animation.channels
+                if channel.sampler < 0 or channel.sampler >= animation.samplers.len
+                    return fail("animation {a} channel {c} names sampler {channel.sampler}, which does not exist")
+                let node = channel.target.node
+                # A channel without a node animates something an extension names, which is skipped.
+                if node < 0: continue
+                if node >= model.nodes.len
+                    return fail("animation {a} channel {c} names node {node}, which does not exist")
+                let sampler = &animation.samplers[channel.sampler]
+                var read = ModelChannel(node: node)
+                read.interpolation = match sampler.interpolation
+                    "STEP": Interpolation.Step
+                    "CUBICSPLINE": Interpolation.CubicSpline
+                    else: Interpolation.Linear
+                if sampler.interpolation not in ["LINEAR", "STEP", "CUBICSPLINE"]
+                    return fail("animation {a} sampler {channel.sampler} interpolates by {sampler.interpolation}")
+                let path = channel.target.path
+                if path == "translation" or path == "scale"
+                    read.path = path == "scale" ? AnimationPath.Scale : AnimationPath.Translation
+                    read.width = 3
+                elif path == "rotation"
+                    read.path = AnimationPath.Rotation
+                    read.width = 4
+                elif path == "weights"
+                    read.path = AnimationPath.Weights
+                    read.width = morph_count_of(model.nodes[node].mesh)
+                # Other paths, and weights of a node whose mesh has no morph targets, are skipped.
+                if read.width == 0: continue
+                let keys_read = (read_floats(sampler.input, 1, 1, &read.times)
+                    and read_floats(sampler.output, 1, 4, &read.values))
+                if not keys_read
+                    read.times.free()
+                    read.values.free()
+                    return false
+                let per_key = read.width * (read.interpolation == Interpolation.CubicSpline ? 3 : 1)
+                if read.values.len != read.times.len * per_key or read.times.len == 0
+                    read.times.free()
+                    read.values.free()
+                    return fail("animation {a} sampler {channel.sampler} has {read.values.len} numbers for its keys")
+                result.duration = max(result.duration, read.times[read.times.len - 1])
+                result.channels.push(read)
         return true
 
     # Reads accessor `index` as floats into `out`, failing unless it has between `fewest` and `most`
@@ -443,7 +581,12 @@ struct GltfReader
         for i, source in document.nodes
             if source.mesh >= model.meshes.len
                 return fail("node {i} names mesh {source.mesh}, which does not exist")
-            var node = ModelNode(name: source.name, mesh: source.mesh)
+            var node = ModelNode(name: source.name, mesh: source.mesh, skin: source.skin)
+            let morphs = morph_count_of(source.mesh)
+            if source.weights.len != 0 and source.weights.len != morphs
+                return fail("node {i} has {source.weights.len} weights for {morphs} morph targets")
+            for t in 0..morphs
+                node.weights.push(t < source.weights.len ? source.weights[t] : model.meshes[source.mesh].weights[t])
             if source.matrix.len == 16
                 let m = source.matrix
                 node.has_matrix = true
@@ -520,6 +663,15 @@ private fn fits(length: i64, offset: i64, count: i64, stride: i64, element_bytes
     if count == 0: return true
     let room = length - offset - element_bytes
     return room >= 0 and (count - 1) <= room / stride
+
+# Copies 3 numbers a vertex from `source` to `out`, `count` vertices: vertex v takes the numbers of
+# corner v of `triangles` when `flat`, else its own.
+private fn spread(source: []f32, flat: bool, triangles: []u32, out: *f32, count: i64)
+    for v in 0..count
+        let from = flat ? triangles[v] as i64 : v
+        out[v * 3] = source[from * 3]
+        out[v * 3 + 1] = source[from * 3 + 1]
+        out[v * 3 + 2] = source[from * 3 + 2]
 
 # Adds vertex `v` of the attribute lists to `mesh`, white and with no texture coordinates where
 # they are empty.

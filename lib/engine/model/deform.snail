@@ -1,0 +1,62 @@
+# Bends a model's skinned and morphed parts on the CPU: each vertex is moved by its morph targets'
+# offsets, weighted by its node's morph weights, then carried by the joints of its node's skin.
+use math
+use mesh/mesh
+use model/model
+
+extend Model
+    # Returns true if draw `draw` bends: its part has morph targets, or skin weights and a node with
+    # a skin.
+    fn draw_bends(draw: int) -> bool
+        let part = &parts[draws[draw].part]
+        return part.morph_count > 0 or (part.joints.len > 0 and nodes[draws[draw].node].skin >= 0)
+
+    # Writes the vertices of draw `draw`'s part, bent as the model is posed, into `out`, which has as
+    # many vertices as the part. They stay in the space of the draw's node, so `out` is drawn as the
+    # part is, by the node's world transform.
+    fn bend(draw: int, out: *Mesh)
+        let part = &parts[draws[draw].part]
+        let node = &nodes[draws[draw].node]
+        let source = &part.mesh
+        let count = source.vertex_count as i64
+        for v in 0..count
+            var vertex = source.vertices[v]
+            for t in 0..part.morph_count
+                let weight = t < node.weights.len ? node.weights[t] : 0.0
+                if weight == 0.0: continue
+                let at = (t as i64 * count + v) * 3
+                vertex.position = vertex.position + morph_offset(part.morph_positions, at) * weight
+                if part.morph_normals.len > 0
+                    vertex.normal = vertex.normal + morph_offset(part.morph_normals, at) * weight
+            out.vertices[v] = vertex
+
+        if part.joints.len > 0 and node.skin >= 0
+            let skin = &skins[node.skin]
+            # Each joint's matrix takes a vertex as it was bound to where the joint carries it now,
+            # in the space of the node that draws the part.
+            let to_node = node.world.inverse
+            var matrices: [..]Mat4
+            defer matrices.free()
+            for j in 0..skin.joints.len: matrices.push(to_node * nodes[skin.joints[j]].world * skin.inverse_binds[j])
+            for v in 0..count
+                let bound = out.vertices[v]
+                var position = Vec3(0.0, 0.0, 0.0)
+                var normal = Vec3(0.0, 0.0, 0.0)
+                for k in 0..4
+                    let weight = part.joint_weights[v * 4 + k]
+                    let joint = part.joints[v * 4 + k] as i64
+                    if weight == 0.0 or joint >= matrices.len: continue
+                    position = position + matrices[joint].transform_point(bound.position) * weight
+                    normal = normal + matrices[joint].transform_direction(bound.normal) * weight
+                out.vertices[v].position = position
+                out.vertices[v].normal = normal
+
+        if part.flat
+            out.compute_normals()
+        else
+            for v in 0..count
+                let normal = out.vertices[v].normal
+                if normal.length_squared > 0.0: out.vertices[v].normal = normal.normalized
+
+private fn morph_offset(offsets: []f32, at: i64) -> Vec3
+    return Vec3(offsets[at], offsets[at + 1], offsets[at + 2])

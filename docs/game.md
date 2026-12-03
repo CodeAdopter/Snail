@@ -176,7 +176,8 @@ fn main()
   file, as Blender, Poly Haven and Sketchfab export them: its meshes, PNG and JPEG textures, and
   materials. `scene.draw_model(model, place)` draws it this frame, each part placed by the file's
   node tree and then by `place`. `scene.model_of(model)` gives the `Model` itself, whose
-  `bounds()` helps to size and place it ([engine.md](engine.md), `model`).
+  `bounds()` helps to size and place it, and whose `animate(m.animation("Walk"), seconds)` plays
+  one of its animations, bending skinned and morphed parts ([engine.md](engine.md), `model`).
 - `scene.show()` draws the scene through `scene.camera` and puts the picture among the 2D drawing
   at that point, filling the drawing area: 2D drawn after it is on top, as a score wants, and 2D
   drawn before it is covered. A frame that does not call it is plain 2D.

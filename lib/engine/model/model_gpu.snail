@@ -1,6 +1,9 @@
 # A model on the GPU: its parts' meshes, its images as mipmapped textures, and a renderer material
 # for each of its materials, drawn with glTF's material shader, shaders/gltf.hlsl. The `Model` keeps
-# the node tree, so a program that moves its nodes draws them where they are.
+# the node tree, so a program that moves its nodes or plays an animation draws them where they are.
+# A draw whose part bends, by a skin or morph targets, has a copy of the part's mesh that is bent
+# on the CPU whenever the model's pose changes and sent with the next frame, so a model shows one
+# pose of its bent parts a frame.
 #
 #     var car = load_model("car.glb")
 #     var car_gpu = upload_model(&gpu, &renderer, &car) or panic("cannot upload the car")
@@ -11,7 +14,9 @@ use gpu/texture
 use mesh/gpu_mesh
 use render/renderer
 use render/material_desc
+use mesh/dynamic_mesh
 use model/model
+use model/deform
 use model/image_decode
 
 # The flags gltf.hlsl reads in `material[3].w`.
@@ -24,44 +29,71 @@ private const FlagBlend = 16
 # The most samples an anisotropic filter takes along a slant.
 private const ModelAnisotropy: f32 = 8.0
 
+# A bent copy of a part's mesh for one draw, and the dynamic mesh that sends it to the GPU.
+struct BentMesh
+    mesh: Mesh
+    dynamic: DynamicMesh
+    used: bool
+
 struct GpuModel
     meshes: *GpuMesh                # one a part, where the renderer finds them
     mesh_numbers: [..]int           # the renderer's number for each part's mesh
     part_materials: [..]int         # the renderer's material for each part
+    draw_meshes: [..]int            # the renderer's mesh for each draw: its part's, or its bent copy's
+    bent: *BentMesh                 # by draw, used for the draws that bend
     textures: *Texture              # by image: sRGB ones at 2i, linear ones at 2i + 1
     samplers: [..]*SDL_GPUSampler   # by the model's texture
     part_count: int
+    draw_count: int
     image_count: int
+    posed: int                      # the model's `pose` that the bent copies show
 
     # Draws every part of `model`'s scene at `transform` times its node's world transform, tinted
-    # `tint`. `model` must be the one this was uploaded from.
+    # `tint`, bending the parts that bend first if the model's pose has changed. `model` must be
+    # the one this was uploaded from.
     fn draw(renderer: *Renderer, model: *Model, transform: Mat4, tint: Color = Color(1.0, 1.0, 1.0, 1.0))
-        for draw in model.draws
+        if posed != model.pose
+            posed = model.pose
+            for d in 0..draw_count
+                if not bent[d].used: continue
+                model.bend(d as int, &bent[d].mesh)
+                bent[d].dynamic.refresh()
+        for d, draw in model.draws
             let place = transform * model.nodes[draw.node].world
-            renderer.draw_with(part_materials[draw.part], mesh_numbers[draw.part], place, tint)
+            renderer.draw_with(part_materials[draw.part], draw_meshes[d], place, tint)
 
     # Frees the meshes, textures and samplers. The renderer keeps the materials and mesh numbers,
     # which must not be drawn again.
     fn release(gpu: *Gpu)
         for i in 0..part_count: gpu.release_mesh(&meshes[i])
+        for d in 0..draw_count
+            if not bent[d].used: continue
+            gpu.release_dynamic_mesh(&bent[d].dynamic)
+            bent[d].mesh.free_all()
         for i in 0..image_count * 2
             if textures[i].handle: gpu.release_texture(&textures[i])
         for sampler in samplers: gpu.release_sampler(sampler)
         free(meshes)
+        free(bent)
         free(textures)
         mesh_numbers.free()
         part_materials.free()
+        draw_meshes.free()
         samplers.free()
         meshes = null
+        bent = null
         textures = null
         part_count = 0
+        draw_count = 0
         image_count = 0
 
 # Sends `model`'s meshes and images to the GPU and gives the renderer a material for each of its
 # materials. Returns none if an image cannot be decoded, with `error` set to why.
 fn upload_model(gpu: *Gpu, renderer: *Renderer, model: *Model, error: *str = null) -> GpuModel?
-    var result = GpuModel(part_count: model.parts.len as int, image_count: model.images.len as int)
+    var result = GpuModel(part_count: model.parts.len as int, draw_count: model.draws.len as int,
+        image_count: model.images.len as int)
     result.textures = alloc[Texture](max(result.image_count * 2, 1))
+    result.bent = alloc[BentMesh](max(result.draw_count, 1))
     if not upload_textures(gpu, model, &result, error)
         result.release(gpu)
         return null
@@ -81,6 +113,22 @@ fn upload_model(gpu: *Gpu, renderer: *Renderer, model: *Model, error: *str = nul
         result.mesh_numbers.push(renderer.add_mesh(&result.meshes[i]))
         let material = model.parts[i].material
         result.part_materials.push(material >= 0 ? material_numbers[material] : default_material)
+    for d in 0..result.draw_count
+        if not model.draw_bends(d as int)
+            result.draw_meshes.push(result.mesh_numbers[model.draws[d].part])
+            continue
+        let source = &model.parts[model.draws[d].part].mesh
+        let copied = &result.bent[d]
+        copied.mesh.init(source.vertex_count, source.index_count)
+        copy(copied.mesh.vertices, source.vertices, source.vertex_count)
+        copy(copied.mesh.indices, source.indices, source.index_count)
+        copied.mesh.vertex_count = source.vertex_count
+        copied.mesh.index_count = source.index_count
+        model.bend(d as int, &copied.mesh)
+        copied.dynamic = gpu.dynamic_mesh(&copied.mesh)
+        copied.used = true
+        result.draw_meshes.push(renderer.add_dynamic_mesh(&copied.dynamic))
+    result.posed = model.pose
     return result
 
 # One image to decode on a thread of its own.

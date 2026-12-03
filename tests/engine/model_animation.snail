@@ -1,0 +1,97 @@
+# Plays a glTF model's animations: a node moved by linear, step and cubic-spline tracks, a morph
+# target's weight, and a two-bone skin whose tip turns. Then draws the model on the GPU, whose bent
+# parts follow the pose.
+use base/mem
+use engine/render/renderer
+use engine/model/gltf
+use engine/model/animation
+use engine/model/model_gpu
+
+fn main()
+    let files = SDL_getenv("SNAIL_TEST_FILES")
+    let folder = files ? str(files) : "."
+    var model = load_model("{folder}/assets/model_animated.gltf")
+    for i, animation in model.animations
+        print("animation {i} {animation.name}: {animation.channels.len} channels, {animation.duration:.3} seconds")
+    print("bend is {model.animation("bend")}, walk is {model.animation("walk")}")
+    let tip_bind = model.skins[0].inverse_binds[1].c3
+    let bound_at = v3(Vec3(tip_bind.x, tip_bind.y, tip_bind.z))
+    print("skin {model.skins[0].name}: joints {model.skins[0].joints.len}, the tip bound at {bound_at}")
+
+    var bent: Mesh
+    bent.init(6, 12)
+    bent.vertex_count = 6
+    print("the morpher's first vertex at its default weight: {v3(first_bent(&model, &bent, 1))}")
+    let tracks = model.animation("tracks")
+    for time in [0.5, 1.0, 1.5, 2.5]
+        model.animate(tracks, time)
+        print("tracks at {time:.1}:")
+        print_node(&model, 0)
+        print("  morph weight {model.nodes[1].weights[0]:.3}, first vertex {v3(first_bent(&model, &bent, 1))}")
+    model.animate(tracks, 2.5, false)
+    print("tracks held at 2.5:")
+    print_node(&model, 0)
+
+    let bend = model.animation("bend")
+    for time in [0.0, 0.5, 1.0]
+        model.animate(bend, time, false)
+        print("bend at {time:.1}: tip rotation {v4(model.nodes[3].rotation)}")
+        model.bend(strip_draw(&model), &bent)
+        for v in 0..6: print("  vertex {v} at {v3(bent.vertices[v].position)}, facing {v3(bent.vertices[v].normal)}")
+    bent.free_all()
+
+    if not SDL_Init(SDL_INIT_VIDEO): fail_sdl("SDL_Init")
+    var gpu: Gpu
+    gpu.open_headless(true)
+    var renderer: Renderer
+    renderer.init(&gpu)
+    renderer.output_size(320, 240)
+    var uploaded = upload_model(&gpu, &renderer, &model) or panic("the model cannot be uploaded")
+    var bent_draws = 0
+    for d in 0..uploaded.draw_count
+        if uploaded.bent[d].used: bent_draws += 1
+    print("on the GPU: {uploaded.draw_count} draws, {bent_draws} bent")
+    var camera: Camera
+    camera.init()
+    camera.position = Vec3(0.0, 1.0, 6.0)
+    camera.look_at(Vec3(0.0, 0.5, 0.0))
+    let strip = strip_draw(&model)
+    for time in [0.0, 1.0]
+        model.animate(bend, time, false)
+        var frame = gpu.begin_frame()
+        uploaded.draw(&renderer, &model, Mat4.identity())
+        let tip = uploaded.bent[strip].mesh.vertices[4].position
+        renderer.finish(&frame, &camera)
+        print("drawn at {time:.1}: the strip's tip at {v3(tip)}, sent {not uploaded.bent[strip].dynamic.changed}")
+    gpu.wait()
+    uploaded.release(&gpu)
+    model.free_all()
+    renderer.release()
+    gpu.close()
+    SDL_Quit()
+
+# Returns where the first vertex of draw `draw`'s part lands bent, in its node's space.
+fn first_bent(model: *Model, bent: *Mesh, draw: int) -> Vec3
+    model.bend(draw, bent)
+    return bent.vertices[0].position
+
+# Returns the draw of the skinned strip.
+fn strip_draw(model: *Model) -> int
+    for d, draw in model.draws
+        if model.nodes[draw.node].name == "strip": return d as int
+    panic("no strip")
+
+fn print_node(model: *Model, index: int)
+    let node = &model.nodes[index]
+    print("  {node.name}: at {v3(node.translation)}, turned {v4(node.rotation)}, scaled {v3(node.scale)}")
+
+# Returns `v` as (x y z) with three decimals, which float rounding does not change, kept for the run.
+fn v3(v: Vec3) -> str
+    return keep("({tidy(v.x):.3} {tidy(v.y):.3} {tidy(v.z):.3})")
+
+fn v4(q: Quat) -> str
+    return keep("({tidy(q.x):.3} {tidy(q.y):.3} {tidy(q.z):.3} {tidy(q.w):.3})")
+
+# Returns `x`, or 0 if it rounds to zero, so that rounding error never prints as -0.000.
+fn tidy(x: f32) -> f32
+    return abs(x) < 0.0005 ? 0.0 : x

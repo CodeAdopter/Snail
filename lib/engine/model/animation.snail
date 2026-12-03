@@ -1,0 +1,92 @@
+# Plays a model's animations: each channel's keys are sampled at a time and written into its
+# node's translation, rotation, scale or morph weights, and then the world transforms are updated.
+#
+#     let walk = model.animation("Walk")
+#     model.animate(walk, seconds)        # loops past the end
+use math
+use model/model
+
+extend Model
+    # Returns the number of the animation named `name`, or -1 if the model has none by that name.
+    fn animation(name: str) -> int
+        for i, animation in animations
+            if animation.name == name: return i as int
+        return -1
+
+    # Poses the model as animation `index` has it `time` seconds in, and updates the world
+    # transforms. Past the end it starts again when `looping`, and otherwise holds the last pose.
+    # Nodes and weights the animation does not change keep their pose.
+    fn animate(index: int, time: f32, looping: bool = true)
+        let animation = &animations[index]
+        var at = time
+        if looping and animation.duration > 0.0: at -= floor(at / animation.duration) * animation.duration
+        for i in 0..animation.channels.len: apply_channel(&animation.channels[i], at)
+        update_world()
+
+    # Writes `channel`'s value at `time` into its node.
+    fn apply_channel(channel: *ModelChannel, time: f32)
+        let node = &nodes[channel.node]
+        if channel.path == AnimationPath.Weights
+            if node.weights.len == channel.width: sample_channel(channel, time, node.weights.ptr)
+            return
+        var value: [4]f32
+        sample_channel(channel, time, &value[0])
+        # A node that animates is placed by its translation, rotation and scale.
+        node.has_matrix = false
+        match channel.path
+            Translation: node.translation = Vec3(value[0], value[1], value[2])
+            Scale: node.scale = Vec3(value[0], value[1], value[2])
+            Rotation: node.rotation = Quat(value[0], value[1], value[2], value[3]).normalized
+            Weights: return
+
+# Writes `channel`'s `width` numbers at `time` to `out`. Before its first key and after its last,
+# the value is that key's.
+fn sample_channel(channel: *ModelChannel, time: f32, out: *f32)
+    let width = channel.width
+    let keys = channel.times.len
+    let cubic = channel.interpolation == Interpolation.CubicSpline
+    let stride = cubic ? width * 3 : width
+    let middle = cubic ? width : 0          # where a key's value starts, after its in-tangent
+    let times = channel.times
+    let values = channel.values
+    if keys == 1 or time <= times[0]
+        for c in 0..width: out[c] = values[middle + c]
+        return
+    if time >= times[keys - 1]
+        for c in 0..width: out[c] = values[(keys - 1) * stride + middle + c]
+        return
+    # The keys either side of `time`: times[low] <= time < times[high].
+    var low: i64 = 0
+    var high = keys - 1
+    while high - low > 1
+        let mid = (low + high) / 2
+        if times[mid] <= time: low = mid
+        else: high = mid
+    let span = times[high] - times[low]
+    let t = span > 0.0 ? (time - times[low]) / span : 0.0
+    let before = low * stride + middle
+    let after = high * stride + middle
+    if channel.interpolation == Interpolation.Step
+        for c in 0..width: out[c] = values[before + c]
+    elif cubic
+        # Hermite's spline through the two values, along the out-tangent of the first key and the
+        # in-tangent of the second, both scaled by the time between the keys.
+        let t2 = t * t
+        let t3 = t2 * t
+        let from_value = 2.0 * t3 - 3.0 * t2 + 1.0
+        let from_tangent = (t3 - 2.0 * t2 + t) * span
+        let to_value = -2.0 * t3 + 3.0 * t2
+        let to_tangent = (t3 - t2) * span
+        for c in 0..width
+            out[c] = (from_value * values[before + c] + from_tangent * values[before + width + c]
+                + to_value * values[after + c] + to_tangent * values[after - width + c])
+    elif channel.path == AnimationPath.Rotation
+        let a = Quat(values[before], values[before + 1], values[before + 2], values[before + 3])
+        let b = Quat(values[after], values[after + 1], values[after + 2], values[after + 3])
+        let blended = a.normalized.slerp(b.normalized, t)
+        out[0] = blended.x
+        out[1] = blended.y
+        out[2] = blended.z
+        out[3] = blended.w
+    else
+        for c in 0..width: out[c] = values[before + c] + (values[after + c] - values[before + c]) * t

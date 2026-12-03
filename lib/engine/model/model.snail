@@ -1,6 +1,7 @@
 # A 3D model as a file describes it: triangle meshes on the CPU, the tree of nodes that places
-# them, and the materials, textures and images they are drawn with. model/gltf.snail reads one from
-# a glTF file. Colors are linear, as glTF stores them.
+# them, the materials, textures and images they are drawn with, skins and morph targets that bend
+# them, and animations. model/gltf.snail reads one from a glTF file, model/animation.snail plays its
+# animations and model/deform.snail bends its meshes. Colors are linear, as glTF stores them.
 use math
 use mesh/mesh
 use platform/files
@@ -55,17 +56,34 @@ struct ModelMaterial
     double_sided: bool
     unlit: bool
 
-# One mesh with one material. `material` is -1 for the default material: white, fully rough and
-# not metallic.
+# One mesh with one material. `material` is -1 for glTF's default material: white, fully rough
+# and fully metallic.
+#
+# A part may bend. Each of its `morph_count` morph targets moves every vertex by an offset, scaled
+# by the weight its node gives that target: target t's offsets for vertex v are at
+# `(t * mesh.vertex_count + v) * 3` in `morph_positions`, and in `morph_normals` when it has them. A
+# skinned part's vertex v follows up to four joints of its node's skin, `joints[v * 4 + k]`, each by
+# `joint_weights[v * 4 + k]`.
 struct ModelPart
     mesh: Mesh
     material: int = -1
+    flat: bool                  # its vertices are split per triangle and its normals are the faces'
+    morph_count: int
+    morph_positions: [..]f32
+    morph_normals: [..]f32
+    joints: [..]u16
+    joint_weights: [..]f32
+
+    # Returns true if the part has morph targets or skin weights, which bend it.
+    fn bends() -> bool
+        return morph_count > 0 or joints.len > 0
 
 # A named group of parts drawn together, the parts `first_part` to `first_part + part_count - 1`.
 struct ModelMesh
     name: str
     first_part: int
     part_count: int
+    weights: [..]f32            # the morph target weights its nodes start with
 
 # A point in the model's tree. Its local transform is `matrix` when `has_matrix` is set, else
 # translation, rotation and scale; `world` is that transform through all its parents.
@@ -74,6 +92,8 @@ struct ModelNode
     parent: int = -1
     children: [..]int
     mesh: int = -1
+    skin: int = -1
+    weights: [..]f32            # its mesh's morph target weights
     translation: Vec3
     rotation: Quat = Quat(0.0, 0.0, 0.0, 1.0)
     scale: Vec3 = Vec3(1.0, 1.0, 1.0)
@@ -89,6 +109,39 @@ struct ModelDraw
     part: int
     node: int
 
+# The joints that bend a skinned part, as nodes, and for each the matrix that takes a vertex of
+# the part into that joint's space as the part was bound to it.
+struct ModelSkin
+    name: str
+    joints: [..]int
+    inverse_binds: [..]Mat4
+
+enum AnimationPath: u8
+    Translation
+    Rotation
+    Scale
+    Weights
+
+enum Interpolation: u8
+    Linear
+    Step
+    CubicSpline     # each key holds an in-tangent, its value and an out-tangent
+
+# How one property of one node changes over an animation: its value at each key time, `width`
+# numbers each (3 for translation and scale, 4 for a rotation, the morph target count for weights).
+struct ModelChannel
+    node: int
+    path: AnimationPath
+    interpolation: Interpolation
+    width: int
+    times: [..]f32
+    values: [..]f32
+
+struct ModelAnimation
+    name: str
+    duration: f32               # the last key time of any channel, in seconds
+    channels: [..]ModelChannel
+
 struct Model
     parts: [..]ModelPart
     meshes: [..]ModelMesh
@@ -98,12 +151,16 @@ struct Model
     materials: [..]ModelMaterial
     textures: [..]ModelTexture
     images: [..]ModelImage
+    skins: [..]ModelSkin
+    animations: [..]ModelAnimation
     files: [..][]u8             # the files read, which names and images view
     owned: [..][..]u8           # decoded data URIs and text, which names and images view
+    pose: int                   # counts the calls to `update_world`, so bent parts know to bend again
 
     # Sets every node's `world` transform from its local one and its parent's. Call it after
-    # changing a node's transform.
+    # changing a node's transform or morph weights.
     fn update_world()
+        pose += 1
         var stack: [..]int
         defer stack.free()
         for root in roots
@@ -153,8 +210,24 @@ struct Model
 
     # Frees the meshes, the lists and the files read.
     fn free_all()
-        for ref part in parts: part.mesh.free_all()
-        for ref node in nodes: node.children.free()
+        for ref part in parts
+            part.mesh.free_all()
+            part.morph_positions.free()
+            part.morph_normals.free()
+            part.joints.free()
+            part.joint_weights.free()
+        for ref mesh in meshes: mesh.weights.free()
+        for ref node in nodes
+            node.children.free()
+            node.weights.free()
+        for ref skin in skins
+            skin.joints.free()
+            skin.inverse_binds.free()
+        for ref animation in animations
+            for ref channel in animation.channels
+                channel.times.free()
+                channel.values.free()
+            animation.channels.free()
         for file in files: free_file(file)
         for ref block in owned: block.free()
         parts.free()
@@ -165,6 +238,8 @@ struct Model
         materials.free()
         textures.free()
         images.free()
+        skins.free()
+        animations.free()
         files.free()
         owned.free()
 
