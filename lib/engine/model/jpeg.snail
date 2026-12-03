@@ -1,0 +1,622 @@
+# Decodes JPEG files into RGBA pixels: baseline and progressive Huffman-coded files with 8-bit
+# samples, one component (gray) or three (YCbCr, or RGB when an Adobe marker or the component ids
+# say so), any chroma subsampling up to 4 by 4, and restart markers. Chroma is upsampled linearly,
+# as libjpeg's fancy upsampling does. Arithmetic coding, 12-bit samples, lossless JPEG, CMYK and
+# files that give their height after the first scan are refused. Entropy data cut short decodes as
+# zeros, so a truncated file shows what it holds.
+use math
+use model/rgba_image
+
+# The most pixels a decoded picture may have, so a malformed size cannot ask for gigabytes of
+# coefficients.
+private const JpegMaxPixels: i64 = 1 << 26
+
+# The natural (row by row) index of each coefficient in zigzag order.
+private const JpegZigzag = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41,
+    34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52,
+    45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63]
+
+# The inverse DCT's basis, by position x and frequency u at `x * 8 + u`: C(u) / 2 * cos((2x + 1)u pi / 16),
+# where C(0) is 1 / sqrt(2) and every other C(u) is 1.
+private var jpeg_idct_basis: [64]f32
+
+init
+    for x in 0..8
+        for u in 0..8
+            let scale = u == 0 ? sqrt(0.5) : 1.0
+            jpeg_idct_basis[x * 8 + u] = (scale * 0.5 * cos((2 * x + 1) as f64 * u as f64 * Pi / 16.0)) as f32
+
+# Decodes the JPEG file `bytes` into RGBA pixels. Returns none if it is not a JPEG file the decoder
+# handles, with `error` set to why.
+fn decode_jpeg(bytes: []u8, error: *str) -> RgbaImage?
+    var decoder = JpegDecoder(data: bytes)
+    defer decoder.free()
+    if not decoder.decode()
+        *error = decoder.error
+        return null
+    var image = RgbaImage(width: decoder.width, height: decoder.height)
+    decoder.write_rgba(&image.pixels)
+    return image
+
+# A Huffman table, decoded through a table of the next 9 bits for short codes and code ranges by
+# length for longer ones.
+private struct JpegHuffman
+    lookup: [512]u16        # by the next 9 bits: the code's length << 8 | its symbol, 0 for a longer code
+    max_code: [18]i32       # by length: the largest code of that length, -1 for none
+    first_index: [18]i32    # by length: the index in `symbols` of the first code, minus that code
+    symbols: [256]u8
+    defined: bool
+
+    # Builds the table from the count of codes of each length 1 to 16 and their symbols in order.
+    # Returns false if the counts give more codes than their lengths hold.
+    fn build(counts: []u8, codes: []u8) -> bool
+        for i in 0..512: lookup[i] = 0
+        for i in 0..codes.len: symbols[i] = codes[i]
+        var code: i32 = 0
+        var index: i32 = 0
+        for length in 1..17
+            first_index[length] = index - code
+            let count = counts[length - 1] as i32
+            for n in 0..count
+                if code >= (1 << length): return false
+                if length <= 9
+                    let shift = 9 - length
+                    let entry = ((length << 8) | codes[index] as int) as u16
+                    for fill in 0..(1 << shift): lookup[(code << shift) + fill] = entry
+                code += 1
+                index += 1
+            max_code[length] = count > 0 ? code - 1 : -1
+            code <<= 1
+        defined = true
+        return true
+
+# One color component: its sampling, its tables, and the quantized coefficients of every block,
+# 64 a block in natural order, its rows of blocks padded to whole MCUs.
+private struct JpegComponent
+    id: int
+    h: int
+    v: int
+    quant: int
+    dc_table: int
+    ac_table: int
+    blocks_wide: int
+    blocks_high: int
+    coefficients: *i16
+    dc_predictor: i64
+
+private struct JpegDecoder
+    data: []u8
+    at: i64
+    error: str
+    width: int
+    height: int
+    components: [4]JpegComponent
+    component_count: int
+    quant: [256]u16             # four tables of 64, in natural order
+    dc_tables: [4]JpegHuffman
+    ac_tables: [4]JpegHuffman
+    frame_seen: bool
+    progressive: bool
+    restart_interval: int
+    h_max: int
+    v_max: int
+    mcus_wide: int
+    mcus_high: int
+    adobe_transform: int = -1   # 0 marks three components as RGB rather than YCbCr
+    bits: u32                   # entropy-coded bits not yet used, from the top bit down
+    bit_count: int
+    hit_marker: bool            # the entropy data ended at a marker, after which zeros are read
+    eob_run: i64                # blocks left that a progressive end-of-band run skips
+    scan: [4]int                # the components of the current scan
+    scan_count: int
+    spectral_start: int
+    spectral_end: int
+    approx_high: int
+    approx_low: int
+
+    fn free()
+        for c in 0..component_count
+            free(components[c].coefficients)
+            components[c].coefficients = null
+
+    # Sets the error to `message` and returns false.
+    fn fail(message: str) -> bool
+        error = message
+        return false
+
+    # Reads every segment up to the end of the image, decoding each scan into the coefficients.
+    fn decode() -> bool
+        if data.len < 2 or data[0] != 0xFF or data[1] != 0xD8: return fail("the file is not a JPEG")
+        at = 2
+        var scans = 0
+        loop
+            while at < data.len and data[at] != 0xFF: at += 1
+            while at < data.len and data[at] == 0xFF: at += 1
+            if at >= data.len: break
+            let marker = data[at]
+            at += 1
+            if marker == 0xD9: break
+            # Restart markers, stuffed zeros and TEM stand alone, without a segment.
+            if marker == 0x00 or marker == 0x01 or 0xD0 <= marker <= 0xD7: continue
+            if at + 2 > data.len: return fail("a segment runs past the end of the file")
+            let length = (data[at] as i64 << 8) | data[at + 1] as i64
+            if length < 2 or at + length > data.len: return fail("a segment runs past the end of the file")
+            let segment = data[at + 2..at + length]
+            at += length
+            if marker == 0xDB
+                if not read_quant(segment): return false
+            elif marker == 0xC4
+                if not read_huffman(segment): return false
+            elif marker == 0xC0 or marker == 0xC1 or marker == 0xC2
+                if not read_frame(segment, marker == 0xC2): return false
+            elif marker == 0xDA
+                if not read_scan_header(segment) or not decode_scan(): return false
+                scans += 1
+            elif marker == 0xDD
+                if segment.len < 2: return fail("the restart interval segment is too short")
+                restart_interval = (segment[0] as int << 8) | segment[1] as int
+            elif marker == 0xEE
+                if segment.len >= 12 and str(segment[0..5]) == "Adobe": adobe_transform = segment[11] as int
+            elif 0xC3 <= marker <= 0xCF and marker != 0xC4 and marker != 0xC8 and marker != 0xCC
+                return fail("the file is lossless, hierarchical or arithmetic-coded JPEG, which is not supported")
+        if not frame_seen: return fail("the file has no frame")
+        if scans == 0: return fail("the file has no scan")
+        return true
+
+    fn read_quant(segment: []u8) -> bool
+        var i: i64 = 0
+        while i < segment.len
+            let precision = segment[i] >> 4
+            let table = (segment[i] & 15) as int
+            i += 1
+            let size = precision == 0 ? 64 : 128
+            if precision > 1 or table > 3 or i + size > segment.len: return fail("a quantization table is malformed")
+            for k in 0..64
+                var value = segment[i + k] as u16
+                if precision == 1: value = (segment[i + 2 * k] as u16 << 8) | segment[i + 2 * k + 1] as u16
+                quant[table * 64 + JpegZigzag[k]] = value
+            i += size
+        return true
+
+    fn read_huffman(segment: []u8) -> bool
+        var i: i64 = 0
+        while i < segment.len
+            if i + 17 > segment.len: return fail("a Huffman table is malformed")
+            let class = segment[i] >> 4
+            let slot = (segment[i] & 15) as int
+            var total: i64 = 0
+            for length in 0..16: total += segment[i + 1 + length] as i64
+            if class > 1 or slot > 3 or total > 256 or i + 17 + total > segment.len
+                return fail("a Huffman table is malformed")
+            let table = class == 0 ? &dc_tables[slot] : &ac_tables[slot]
+            if not table.build(segment[i + 1..i + 17], segment[i + 17..i + 17 + total])
+                return fail("a Huffman table has more codes than its lengths hold")
+            i += 17 + total
+        return true
+
+    fn read_frame(segment: []u8, is_progressive: bool) -> bool
+        if frame_seen: return fail("the file has more than one frame")
+        if segment.len < 6: return fail("the frame header is too short")
+        if segment[0] != 8: return fail("the file's samples are not 8-bit, which is not supported")
+        height = (segment[1] as int << 8) | segment[2] as int
+        width = (segment[3] as int << 8) | segment[4] as int
+        let count = segment[5] as int
+        if width == 0 or height == 0: return fail("the frame gives no size")
+        if width as i64 * height as i64 > JpegMaxPixels: return fail("the picture is too large")
+        if count == 4: return fail("the file is CMYK, which is not supported")
+        if count != 1 and count != 3: return fail("the file has neither one component nor three")
+        if segment.len < 6 + count * 3: return fail("the frame header is too short")
+        for c in 0..count
+            let at_component = 6 + c * 3
+            let sampling = segment[at_component + 1]
+            var component = JpegComponent(id: segment[at_component] as int, h: (sampling >> 4) as int,
+                v: (sampling & 15) as int, quant: segment[at_component + 2] as int)
+            if component.h < 1 or component.h > 4 or component.v < 1 or component.v > 4 or component.quant > 3
+                return fail("a component's sampling or table is out of range")
+            components[c] = component
+            h_max = max(h_max, component.h)
+            v_max = max(v_max, component.v)
+        mcus_wide = (width + 8 * h_max - 1) / (8 * h_max)
+        mcus_high = (height + 8 * v_max - 1) / (8 * v_max)
+        for c in 0..count
+            let component = &components[c]
+            component.blocks_wide = mcus_wide * component.h
+            component.blocks_high = mcus_high * component.v
+            component.coefficients = alloc[i16](component.blocks_wide as i64 * component.blocks_high as i64 * 64)
+            component_count += 1
+        progressive = is_progressive
+        frame_seen = true
+        return true
+
+    fn read_scan_header(segment: []u8) -> bool
+        if not frame_seen: return fail("a scan comes before the frame")
+        if segment.len < 1: return fail("a scan header is too short")
+        let count = segment[0] as int
+        if count < 1 or count > component_count or segment.len < 4 + count * 2
+            return fail("a scan header is malformed")
+        for i in 0..count
+            let id = segment[1 + i * 2] as int
+            let tables = segment[2 + i * 2]
+            var found = -1
+            for c in 0..component_count
+                if components[c].id == id: found = c
+            if found < 0: return fail("a scan names a component the frame does not have")
+            components[found].dc_table = (tables >> 4) as int
+            components[found].ac_table = (tables & 15) as int
+            if components[found].dc_table > 3 or components[found].ac_table > 3: return fail("a scan names a table out of range")
+            scan[i] = found
+        scan_count = count
+        let tail = 1 + count * 2
+        spectral_start = segment[tail] as int
+        spectral_end = segment[tail + 1] as int
+        approx_high = (segment[tail + 2] >> 4) as int
+        approx_low = (segment[tail + 2] & 15) as int
+        if not progressive
+            spectral_start = 0
+            spectral_end = 63
+            approx_high = 0
+            approx_low = 0
+            return true
+        if spectral_start > spectral_end or spectral_end > 63 or approx_low > 13 or approx_high > 13
+            return fail("a progressive scan's bands are out of range")
+        if spectral_start == 0 and spectral_end != 0: return fail("a progressive scan mixes DC and AC coefficients")
+        if spectral_start > 0 and count != 1: return fail("a progressive AC scan has more than one component")
+        return true
+
+    # Decodes one scan's entropy-coded data, which starts at `at`, and leaves `at` at the marker
+    # after it.
+    fn decode_scan() -> bool
+        let needs_dc = spectral_start == 0 and approx_high == 0
+        let needs_ac = spectral_end > 0
+        for i in 0..scan_count
+            let component = &components[scan[i]]
+            component.dc_predictor = 0
+            if needs_dc and not dc_tables[component.dc_table].defined: return fail("a scan uses a DC table that is not defined")
+            if needs_ac and not ac_tables[component.ac_table].defined: return fail("a scan uses an AC table that is not defined")
+        bits = 0
+        bit_count = 0
+        hit_marker = false
+        eob_run = 0
+        var left = restart_interval
+        if scan_count == 1
+            # A scan of one component covers only its own blocks, not whole MCUs.
+            let component = &components[scan[0]]
+            let wide = ((width * component.h + h_max - 1) / h_max + 7) / 8
+            let high = ((height * component.v + v_max - 1) / v_max + 7) / 8
+            for by in 0..high
+                for bx in 0..wide
+                    let block = &component.coefficients[(by as i64 * component.blocks_wide + bx) * 64]
+                    if not decode_block(component, block): return false
+                    restart_after_mcu(&left)
+            return true
+        for my in 0..mcus_high
+            for mx in 0..mcus_wide
+                for i in 0..scan_count
+                    let component = &components[scan[i]]
+                    for v in 0..component.v
+                        for h in 0..component.h
+                            let row = (my * component.v + v) as i64
+                            let column = mx * component.h + h
+                            let block = &component.coefficients[(row * component.blocks_wide + column) * 64]
+                            if not decode_block(component, block): return false
+                restart_after_mcu(&left)
+        return true
+
+    # Counts down the MCUs to the next restart marker. At zero, drops the bits left over, steps over
+    # the marker and starts the predictions again.
+    fn restart_after_mcu(left: *int)
+        if restart_interval == 0: return
+        *left -= 1
+        if *left > 0: return
+        *left = restart_interval
+        bits = 0
+        bit_count = 0
+        hit_marker = false
+        while at + 1 < data.len
+            if data[at] != 0xFF
+                at += 1
+                continue
+            let next = data[at + 1]
+            if 0xD0 <= next <= 0xD7
+                at += 2
+                break
+            if next == 0x00 or next == 0xFF
+                at += 1
+                continue
+            break
+        eob_run = 0
+        for i in 0..scan_count: components[scan[i]].dc_predictor = 0
+
+    fn decode_block(component: *JpegComponent, block: *i16) -> bool
+        if not progressive: return decode_baseline(component, block)
+        if spectral_start == 0: return decode_dc_progressive(component, block)
+        if approx_high == 0: return decode_ac_first(component, block)
+        return decode_ac_refine(component, block)
+
+    fn decode_baseline(component: *JpegComponent, block: *i16) -> bool
+        let size = decode_huffman(&dc_tables[component.dc_table])
+        if size < 0 or size > 11: return fail("the Huffman data is corrupt")
+        component.dc_predictor += receive_extend(size)
+        block[0] = clamp_i16(component.dc_predictor)
+        let table = &ac_tables[component.ac_table]
+        var k = 1
+        while k < 64
+            let symbol = decode_huffman(table)
+            if symbol < 0: return fail("the Huffman data is corrupt")
+            let run = symbol >> 4
+            let bits_needed = symbol & 15
+            if bits_needed == 0
+                if run != 15: break
+                k += 16
+                continue
+            k += run
+            if k > 63: return fail("a block has more than 64 coefficients")
+            block[JpegZigzag[k]] = receive_extend(bits_needed) as i16
+            k += 1
+        return true
+
+    fn decode_dc_progressive(component: *JpegComponent, block: *i16) -> bool
+        if approx_high == 0
+            let size = decode_huffman(&dc_tables[component.dc_table])
+            if size < 0 or size > 11: return fail("the Huffman data is corrupt")
+            component.dc_predictor += receive_extend(size)
+            block[0] = clamp_i16(component.dc_predictor * (1 << approx_low))
+        elif get_bits(1) != 0
+            block[0] = (block[0] as int | (1 << approx_low)) as i16
+        return true
+
+    fn decode_ac_first(component: *JpegComponent, block: *i16) -> bool
+        if eob_run > 0
+            eob_run -= 1
+            return true
+        let table = &ac_tables[component.ac_table]
+        var k = spectral_start
+        while k <= spectral_end
+            let symbol = decode_huffman(table)
+            if symbol < 0: return fail("the Huffman data is corrupt")
+            let run = symbol >> 4
+            let bits_needed = symbol & 15
+            if bits_needed == 0
+                if run < 15
+                    eob_run = (1 << run) - 1
+                    if run > 0: eob_run += get_bits(run)
+                    break
+                k += 16
+                continue
+            k += run
+            if k > 63: return fail("a block has more than 64 coefficients")
+            block[JpegZigzag[k]] = clamp_i16(receive_extend(bits_needed) as i64 * (1 << approx_low))
+            k += 1
+        return true
+
+    # Adds one more bit of precision to the coefficients of the scan's band: a correction bit to
+    # each one already nonzero, and the new coefficients of magnitude one.
+    fn decode_ac_refine(component: *JpegComponent, block: *i16) -> bool
+        let bit = 1 << approx_low
+        if eob_run > 0
+            eob_run -= 1
+            for k in spectral_start..spectral_end + 1
+                if block[JpegZigzag[k]] != 0: refine(&block[JpegZigzag[k]], bit)
+            return true
+        let table = &ac_tables[component.ac_table]
+        var k = spectral_start
+        while k <= spectral_end
+            let symbol = decode_huffman(table)
+            if symbol < 0: return fail("the Huffman data is corrupt")
+            var run = symbol >> 4
+            let bits_needed = symbol & 15
+            var value = 0
+            if bits_needed == 0
+                if run < 15
+                    eob_run = (1 << run) - 1
+                    if run > 0: eob_run += get_bits(run)
+                    run = 64
+            else
+                if bits_needed != 1: return fail("the Huffman data is corrupt")
+                value = get_bits(1) != 0 ? bit : -bit
+            # Skips `run` zero coefficients, refining the nonzero ones passed, and places the new one.
+            while k <= spectral_end
+                let at_coefficient = &block[JpegZigzag[k]]
+                k += 1
+                if *at_coefficient != 0
+                    refine(at_coefficient, bit)
+                elif run == 0
+                    *at_coefficient = value as i16
+                    break
+                else
+                    run -= 1
+        return true
+
+    # Reads a correction bit for the nonzero coefficient at `p` and, when it is set, moves the
+    # coefficient `bit` further from zero.
+    fn refine(p: *i16, bit: int)
+        if get_bits(1) != 0 and (*p as int & bit) == 0
+            *p = (*p > 0 ? *p as int + bit : *p as int - bit) as i16
+
+    # Tops the bit buffer up to more than 24 bits. Stuffed zero bytes after 0xFF are dropped, and
+    # from a marker or the end of the data on, zeros are read.
+    fn fill_bits()
+        while bit_count <= 24
+            var byte: u32 = 0
+            if not hit_marker and at < data.len
+                let value = data[at]
+                if value != 0xFF
+                    byte = value as u32
+                    at += 1
+                elif at + 1 < data.len and data[at + 1] == 0x00
+                    byte = 0xFF
+                    at += 2
+                else
+                    hit_marker = true
+            bits |= byte << (24 - bit_count)
+            bit_count += 8
+
+    # Returns the next `count` bits, 0 to 16 of them, as an unsigned number.
+    fn get_bits(count: int) -> int
+        if count == 0: return 0
+        if bit_count < count: fill_bits()
+        let value = (bits >> (32 - count)) as int
+        bits = bits << count
+        bit_count -= count
+        return value
+
+    # Returns the next `size` bits as the signed value of a coefficient of that size category.
+    fn receive_extend(size: int) -> int
+        if size == 0: return 0
+        let value = get_bits(size)
+        return value < (1 << (size - 1)) ? value - (1 << size) + 1 : value
+
+    # Returns the next symbol of `table`, or -1 if the bits are no code of it.
+    fn decode_huffman(table: *JpegHuffman) -> int
+        if bit_count < 16: fill_bits()
+        let fast = table.lookup[bits >> 23]
+        if fast != 0
+            let length = (fast >> 8) as int
+            bits = bits << length
+            bit_count -= length
+            return (fast & 0xFF) as int
+        for length in 10..17
+            let code = (bits >> (32 - length)) as i32
+            if code <= table.max_code[length]
+                let index = table.first_index[length] + code
+                if index < 0 or index > 255: return -1
+                bits = bits << length
+                bit_count -= length
+                return table.symbols[index] as int
+        return -1
+
+    # Writes the picture as RGBA into `out`: each component's blocks turned back into samples, its
+    # chroma upsampled, and YCbCr converted to RGB.
+    fn write_rgba(out: *[..]u8)
+        var planes: [4]*u8
+        var strides: [4]i64
+        for c in 0..component_count
+            let component = &components[c]
+            strides[c] = component.blocks_wide as i64 * 8
+            planes[c] = alloc[u8](strides[c] * component.blocks_high as i64 * 8)
+            let table = &quant[component.quant * 64]
+            for by in 0..component.blocks_high
+                for bx in 0..component.blocks_wide
+                    let block = (by as i64 * component.blocks_wide + bx) * 64
+                    idct_block(&component.coefficients[block], table, &planes[c][by as i64 * 8 * strides[c] + bx * 8],
+                        strides[c])
+            free(component.coefficients)
+            component.coefficients = null
+
+        var rows = alloc[u8](width as i64 * component_count)
+        var columns: [4]Resample
+        for c in 0..component_count
+            columns[c] = resample_columns(width, components[c].h, h_max)
+        let rgb = component_count == 3 and (adobe_transform == 0 or (components[0].id == 'R' and components[1].id == 'G'
+            and components[2].id == 'B'))
+        out.resize(width as i64 * height * 4)
+        for y in 0..height
+            for c in 0..component_count
+                upsample_row(c, y, &columns[c], planes[c], strides[c], &rows[c as i64 * width])
+            let pixel_row = &out.ptr[y as i64 * width * 4]
+            for x in 0..width
+                let pixel = &pixel_row[x * 4]
+                if component_count == 1
+                    pixel[0] = rows[x]
+                    pixel[1] = rows[x]
+                    pixel[2] = rows[x]
+                elif rgb
+                    pixel[0] = rows[x]
+                    pixel[1] = rows[width + x]
+                    pixel[2] = rows[2 * width + x]
+                else
+                    let luma = rows[x] as int
+                    let blue = rows[width + x] as int - 128
+                    let red = rows[2 * width + x] as int - 128
+                    pixel[0] = clamp_u8(luma + ((91881 * red + 32768) >> 16))
+                    pixel[1] = clamp_u8(luma + ((-22554 * blue - 46802 * red + 32768) >> 16))
+                    pixel[2] = clamp_u8(luma + ((116130 * blue + 32768) >> 16))
+                pixel[3] = 255
+        for c in 0..component_count
+            free(planes[c])
+            columns[c].free()
+        free(rows)
+
+    # Writes row `y` of component `c`, upsampled to the picture's width, to `out`.
+    fn upsample_row(c: int, y: int, columns: *Resample, plane: *u8, stride: i64, out: *u8)
+        let component = &components[c]
+        let high = (height * component.v + v_max - 1) / v_max
+        if component.v == v_max and component.h == h_max
+            let source = &plane[y as i64 * stride]
+            for x in 0..width: out[x] = source[x]
+            return
+        let (top, bottom, down) = sample_pair(y, component.v, v_max, high)
+        let upper = &plane[top as i64 * stride]
+        let lower = &plane[bottom as i64 * stride]
+        for x in 0..width
+            let left = columns.first[x]
+            let right = columns.second[x]
+            let across = columns.weight[x] as int
+            let above = upper[left] as int * (256 - across) + upper[right] as int * across
+            let below = lower[left] as int * (256 - across) + lower[right] as int * across
+            out[x] = ((above * (256 - down) + below * down + 32768) >> 16) as u8
+
+# Where each picture column reads a subsampled component: the two samples either side of its center
+# and the weight of the second, out of 256.
+private struct Resample
+    first: *i32
+    second: *i32
+    weight: *u16
+
+    fn free()
+        free(first)
+        free(second)
+        free(weight)
+
+# Returns the columns of a picture `width` wide that read a component sampled `factor` times out of
+# `most`.
+private fn resample_columns(width: int, factor: int, most: int) -> Resample
+    var columns = Resample(first: alloc[i32](width), second: alloc[i32](width), weight: alloc[u16](width))
+    let wide = (width * factor + most - 1) / most
+    for x in 0..width
+        let (first, second, weight) = sample_pair(x, factor, most, wide)
+        columns.first[x] = first
+        columns.second[x] = second
+        columns.weight[x] = weight as u16
+    return columns
+
+# Returns the two samples of a component `count` samples long, sampled `factor` times out of `most`,
+# on either side of picture position `p`'s center, and the second one's weight out of 256.
+private fn sample_pair(p: int, factor: int, most: int, count: int) -> (int, int, int)
+    let center = (p as f32 + 0.5) * factor as f32 / most as f32 - 0.5
+    let below = floor(center)
+    let weight = ((center - below) * 256.0 + 0.5) as int
+    let first = clamp(below as int, 0, count - 1)
+    let second = clamp(below as int + 1, 0, count - 1)
+    return first, second, weight
+
+# Turns the quantized coefficients of one block back into 8 by 8 samples at `out`, rows `stride`
+# apart.
+private fn idct_block(coefficients: *i16, table: *u16, out: *u8, stride: i64)
+    var frequencies: [64]f32 = undefined
+    for i in 0..64: frequencies[i] = coefficients[i] as f32 * table[i] as f32
+    var rows: [64]f32 = undefined
+    for v in 0..8
+        let row = v * 8
+        var flat = true
+        for u in 1..8
+            if frequencies[row + u] != 0.0: flat = false
+        if flat
+            let value = frequencies[row] * jpeg_idct_basis[0]
+            for x in 0..8: rows[row + x] = value
+            continue
+        for x in 0..8
+            var sum: f32 = 0.0
+            for u in 0..8: sum += frequencies[row + u] * jpeg_idct_basis[x * 8 + u]
+            rows[row + x] = sum
+    for y in 0..8
+        for x in 0..8
+            var sum: f32 = 128.5
+            for v in 0..8: sum += rows[v * 8 + x] * jpeg_idct_basis[y * 8 + v]
+            out[y as i64 * stride + x] = clamp(sum, 0.0, 255.0) as u8
+
+private fn clamp_i16(value: i64) -> i16
+    return clamp(value, -32768, 32767) as i16
+
+private fn clamp_u8(value: int) -> u8
+    return clamp(value, 0, 255) as u8
