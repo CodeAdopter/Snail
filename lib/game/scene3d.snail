@@ -20,13 +20,16 @@
 # too (Direct3D 12, so Windows for now), and loads the images it holds again. A 2D game that never
 # asks for 3D keeps SDL's own renderer, which starts faster and runs anywhere.
 #
-# The renderer's other features (materials, fog, bloom, upscaling) are on `scene.renderer`, and the
-# camera's orbit and fly controls are in engine/scene/camera.snail. docs/engine.md describes both.
+# `scene.model(path)` loads a glTF model with its textures and materials, which
+# `scene.draw_model(model, place)` draws. The renderer's other features (materials, fog, bloom,
+# upscaling) are on `scene.renderer`, and the camera's orbit and fly controls are in
+# engine/scene/camera.snail. docs/engine.md describes both.
 #
 # Under `snailc run --hot`, a change patched in leaves the scene drawing as it was. A reset hands
 # the program starting over the same scenes again, in the order it asks for them, with a new camera
-# and their meshes: a mesh asked for again with the same vertices gets the same number. So a reset
-# makes no new pipelines or render targets, and a checkpoint put back finds the scenes it held.
+# and their meshes: a mesh asked for again with the same vertices gets the same number, as does a
+# model asked for again by its path. So a reset makes no new pipelines or render targets, and a
+# checkpoint put back finds the scenes it held.
 
 use game
 use engine/gpu/gpu
@@ -36,6 +39,8 @@ use engine/mesh/gpu_mesh
 use engine/mesh/shapes
 use engine/scene/camera
 use engine/render/renderer
+use engine/model/gltf
+use engine/model/model_gpu
 
 # The texture format the renderer draws the picture in, which the 2D renderer reads as ARGB8888.
 const ScenePictureFormat = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM
@@ -50,6 +55,7 @@ struct Scene3D
     meshes: [..]*GpuMesh
     mesh_keys: [..]u64          # each mesh's vertices and indices hashed, beside its number
     mesh_numbers: [..]int
+    models: [..]*SceneModel     # each model loaded, kept by its path through a hot reset
     picture: *SDL_Texture       # what the renderer draws into, which the 2D renderer shows
     picture_width: int
     picture_height: int
@@ -107,6 +113,32 @@ struct Scene3D
     fn draw(mesh: int, model: Mat4, color: Color)
         renderer.draw(mesh, model, color)
 
+    # Loads the glTF or glb model at `path`, sends it to the GPU with its textures and materials,
+    # and returns the number to draw it by. A path loaded before gets that model's number, so a
+    # program starting over after a hot reset loads nothing again. Panics with the path and the
+    # reason if the model cannot be loaded.
+    fn model(path: str) -> int
+        for i, loaded in models
+            if str(loaded.path) == path: return i as int
+        var loaded = new SceneModel
+        loaded.path += path
+        loaded.model = load_model(path)
+        var error = ""
+        let uploaded = upload_model(&gpu, &renderer, &loaded.model, &error)
+        loaded.gpu_model = uploaded or panic("cannot load the model {path}: {error}")
+        models.push(loaded)
+        return models.len as int - 1
+
+    # Draws model `number` this frame, its scene placed by `place` and tinted `color`.
+    fn draw_model(number: int, place: Mat4, color: Color = Color(1.0, 1.0, 1.0, 1.0))
+        let loaded = models[number]
+        loaded.gpu_model.draw(&renderer, &loaded.model, place, color)
+
+    # Returns model `number` itself: its node tree, materials and `bounds()`, which a program reads
+    # to place or size it, and changes to move its parts.
+    fn model_of(number: int) -> *Model
+        return &models[number].model
+
     # Draws the scene with the camera, and puts the picture into the window's 2D drawing here,
     # filling the drawing area.
     fn show()
@@ -145,9 +177,22 @@ struct Scene3D
         meshes.free()
         mesh_keys.free()
         mesh_numbers.free()
+        for loaded in models
+            loaded.gpu_model.release(&gpu)
+            loaded.model.free_all()
+            loaded.path.free()
+            free(loaded)
+        models.free()
         if picture != null: SDL_DestroyTexture(picture)
         picture = null
         gpu.close()
+
+# A model a scene loaded: the file's path, the model, and its meshes, textures and materials on the
+# GPU.
+struct SceneModel
+    path: [..]u8
+    model: Model
+    gpu_model: GpuModel
 
 # Returns a hash of a mesh's vertex and index bytes, by FNV-1a.
 private fn mesh_key(mesh: *Mesh) -> u64

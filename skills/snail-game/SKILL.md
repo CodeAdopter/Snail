@@ -206,6 +206,9 @@ fn main()
 |---|---|
 | `scene.box(Vec3 size)`, `scene.sphere(r)`, `scene.plane(w, d)`, `scene.cylinder(r, h)` | A mesh number to draw; `scene.mesh(&m)` for a `Mesh` built with engine/mesh |
 | `scene.draw(mesh, Mat4 model, color)` | The mesh this frame, placed by `Mat4.trs(position, Quat, Vec3 scale)`, or `Mat4.translation(p)`, `Mat4.rotation(q)` and `Mat4.scaling(v)` multiplied |
+| `scene.model("car.glb")` | A model number: a glTF file (`.gltf` or `.glb`, as Blender, Poly Haven and Sketchfab export them) with its meshes, PNG or JPEG textures and materials |
+| `scene.draw_model(model, Mat4 place)` | The model this frame, each part placed by the file's own node tree, then by `place` |
+| `scene.model_of(model)` | The `Model`: `bounds()` (an `Aabb`) to size or place it, `nodes` to move its parts |
 | `scene.camera` | `position`, `look_at(target)`, `fov_y`, `rotation` (a `Quat`) |
 | `scene.renderer` | lib/engine's renderer: materials, fog, bloom, sky (docs/engine.md) |
 

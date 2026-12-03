@@ -1,0 +1,94 @@
+# Draws a glTF model on the GPU without a window and reads the picture back: six quads, each drawn
+# with one kind of material: an unlit texture, lit blue, an emissive glow, half-transparent white
+# half over unlit red, and a masked quad cut away entirely.
+use engine/render/renderer
+use engine/model/gltf
+use engine/model/model_gpu
+use engine/model/image_decode
+use engine/platform/files
+
+struct Rgb
+    r: int
+    g: int
+    b: int
+
+fn main()
+    if not SDL_Init(SDL_INIT_VIDEO): fail_sdl("SDL_Init")
+    var gpu: Gpu
+    gpu.open_headless(true)
+    var renderer: Renderer
+    renderer.init(&gpu)
+    renderer.output_size(320, 240)
+
+    let files = SDL_getenv("SNAIL_TEST_FILES")
+    let folder = files ? str(files) : "."
+    var model = load_model("{folder}/assets/model_draw.gltf")
+    var error = ""
+    var uploaded = upload_model(&gpu, &renderer, &model, &error) or panic("upload: {error}")
+    # Materials that cull and blend alike share a pipeline: here the opaque ones and the glass.
+    var pipelines: [..]*Pipeline
+    defer pipelines.free()
+    for number in uploaded.part_materials
+        let pipeline = renderer.materials[number].pipeline
+        if pipeline not in pipelines: pipelines.push(pipeline)
+    let first = uploaded.part_materials[0]
+    let glass_after = renderer.materials[uploaded.part_materials[4]].order > renderer.materials[first].order
+    print("{uploaded.part_count} parts, {model.materials.len} materials, {pipelines.len} pipelines")
+    print("the glass drawn after the rest {glass_after}")
+    let srgb = uploaded.textures[0].handle != null
+    let linear = uploaded.textures[1].handle != null
+    print("the texture uploaded in sRGB {srgb}, as linear data {linear}")
+
+    var camera: Camera
+    camera.init()
+    camera.position = Vec3(0.0, 0.0, 3.0)
+    camera.look_at(Vec3(0.0, 0.0, 0.0))
+    renderer.screenshot = "model_draw.png"
+    var frame = gpu.begin_frame()
+    uploaded.draw(&renderer, &model, Mat4.identity())
+    renderer.finish(&frame, &camera)
+    gpu.wait()
+    print("image model_draw.png")
+
+    let shot = load_file("model_draw.png")
+    var picture = decode_image(shot, &error) or panic("model_draw.png: {error}")
+    free_file(shot)
+    let sky = sample(&picture, &camera, Vec3(0.0, 1.2, 0.0))
+    let texture_corners = [sample(&picture, &camera, Vec3(-1.08, 0.63, 0.0)),
+        sample(&picture, &camera, Vec3(-0.72, 0.63, 0.0)), sample(&picture, &camera, Vec3(-1.08, 0.27, 0.0)),
+        sample(&picture, &camera, Vec3(-0.72, 0.27, 0.0))]
+    let lit = sample(&picture, &camera, Vec3(0.0, 0.45, 0.0))
+    let glow = sample(&picture, &camera, Vec3(0.9, 0.45, 0.0))
+    let red = sample(&picture, &camera, Vec3(-0.72, -0.45, 0.0))
+    let glass = sample(&picture, &camera, Vec3(-0.25, -0.45, 0.2))
+    let cutout = sample(&picture, &camera, Vec3(0.6, -0.45, 0.0))
+    let top_left = texture_corners[0]
+    let top_right = texture_corners[1]
+    let bottom_left = texture_corners[2]
+    let bottom_right = texture_corners[3]
+    print("texture: red at the top left {top_left.r > 200 and top_left.g < 40 and top_left.b < 40}")
+    print("  green at the top right {top_right.g > 200 and top_right.r < 40 and top_right.b < 40}")
+    print("  blue at the bottom left {bottom_left.b > 200 and bottom_left.r < 40 and bottom_left.g < 40}")
+    print("  white at the bottom right {bottom_right.r > 200 and bottom_right.g > 200 and bottom_right.b > 200}")
+    print("lit blue is blue {lit.b > lit.r + 40 and lit.b > lit.g}, unlike the sky {lit != sky}")
+    print("the glow is warm {glow.r > 200 and glow.g > glow.b + 100 and glow.b < 60}")
+    let whitened = glass.r > 200 and glass.g > red.g + 60 and glass.g < 230
+    print("unlit red {red.r > 200 and red.g < 40}, whitened through the glass {whitened}")
+    print("the cut away quad shows the sky {near(cutout, sky)}")
+
+    picture.free()
+    uploaded.release(&gpu)
+    model.free_all()
+    renderer.release()
+    gpu.close()
+    SDL_Quit()
+
+# Returns the color of the picture's pixel where `point` lands.
+fn sample(picture: *RgbaImage, camera: *Camera, point: Vec3) -> Rgb
+    let (seen, at) = camera.screen_point(point, picture.width as f32, picture.height as f32)
+    if not seen: panic("{point} is not on the picture")
+    let index = (at.y as int * picture.width + at.x as int) * 4
+    return Rgb(picture.pixels[index] as int, picture.pixels[index + 1] as int, picture.pixels[index + 2] as int)
+
+fn near(a: Rgb, b: Rgb) -> bool
+    return abs(a.r - b.r) <= 3 and abs(a.g - b.g) <= 3 and abs(a.b - b.b) <= 3

@@ -172,13 +172,19 @@ fn main()
 - `win.scene3d()` gives the scene. Its meshes come from `scene.box(size)`, `scene.sphere(r)`,
   `scene.plane(w, d)`, `scene.cylinder(r, h)`, or `scene.mesh(&m)` for any `Mesh` built with
   `engine/mesh`; each gives a number that `scene.draw(mesh, model, color)` draws this frame.
+- `scene.model(path)` loads a glTF model, a `.gltf` file with the files it names or a `.glb`
+  file, as Blender, Poly Haven and Sketchfab export them: its meshes, PNG and JPEG textures, and
+  materials. `scene.draw_model(model, place)` draws it this frame, each part placed by the file's
+  node tree and then by `place`. `scene.model_of(model)` gives the `Model` itself, whose
+  `bounds()` helps to size and place it ([engine.md](engine.md), `model`).
 - `scene.show()` draws the scene through `scene.camera` and puts the picture among the 2D drawing
   at that point, filling the drawing area: 2D drawn after it is on top, as a score wants, and 2D
   drawn before it is covered. A frame that does not call it is plain 2D.
 - `scene.renderer` is the engine's `Renderer`, with its materials, fog, bloom and sky.
 - Under `snailc run --hot`, a change patched in leaves the scene drawing as it was. A reset hands
   the program starting over the same scenes again, with a new camera, and a mesh asked for again
-  with the same vertices is the same mesh, so a reset makes nothing new on the GPU.
+  with the same vertices is the same mesh, as a model asked for again by the same path is the same
+  model, so a reset makes nothing new on the GPU.
 - The first `scene3d()` moves the window's 2D drawing from SDL's renderer onto a Direct3D 12
   device that the engine draws with too, which takes about a quarter of a second; the images
   loaded so far move with it. A game that never asks for 3D keeps SDL's renderer, which starts
