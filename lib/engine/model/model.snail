@@ -1,0 +1,186 @@
+# A 3D model as a file describes it: triangle meshes on the CPU, the tree of nodes that places
+# them, and the materials, textures and images they are drawn with. model/gltf.snail reads one from
+# a glTF file. Colors are linear, as glTF stores them.
+use math
+use mesh/mesh
+use platform/files
+
+enum AlphaMode: u8
+    Opaque
+    Mask        # a pixel is drawn whole where its alpha reaches `alpha_cutoff`, else not at all
+    Blend
+
+enum TextureWrap: u8
+    Repeat
+    Clamp
+    Mirror
+
+# An image file inside the model, still encoded as PNG or JPEG.
+struct ModelImage
+    name: str
+    mime_type: str
+    bytes: []u8         # views memory that the model owns
+
+# An image and how it is sampled.
+struct ModelTexture
+    image: int = -1
+    smooth: bool = true         # magnifies linearly rather than to the nearest texel
+    mipmapped: bool = true      # minifies through mip levels
+    wrap_u: TextureWrap
+    wrap_v: TextureWrap
+
+# How a part's surface looks, in the metallic-roughness model. A material from the
+# specular-glossiness model keeps its own factors and texture instead, marked by
+# `specular_glossiness`, and its diffuse color and texture as the base color. Texture fields hold
+# indices into the model's textures, -1 for none.
+struct ModelMaterial
+    name: str
+    base_color: Color = Color(1.0, 1.0, 1.0, 1.0)
+    base_color_texture: int = -1
+    metallic: f32 = 1.0
+    roughness: f32 = 1.0
+    metallic_roughness_texture: int = -1        # roughness in green, metalness in blue
+    specular_glossiness: bool
+    specular: Vec3
+    glossiness: f32
+    specular_glossiness_texture: int = -1       # specular color in rgb, glossiness in alpha
+    normal_texture: int = -1
+    normal_scale: f32 = 1.0
+    occlusion_texture: int = -1                 # occlusion in red
+    occlusion_strength: f32 = 1.0
+    emissive: Vec3
+    emissive_texture: int = -1
+    alpha: AlphaMode
+    alpha_cutoff: f32 = 0.5
+    double_sided: bool
+    unlit: bool
+
+# One mesh with one material. `material` is -1 for the default material: white, fully rough and
+# not metallic.
+struct ModelPart
+    mesh: Mesh
+    material: int = -1
+
+# A named group of parts drawn together, the parts `first_part` to `first_part + part_count - 1`.
+struct ModelMesh
+    name: str
+    first_part: int
+    part_count: int
+
+# A point in the model's tree. Its local transform is `matrix` when `has_matrix` is set, else
+# translation, rotation and scale; `world` is that transform through all its parents.
+struct ModelNode
+    name: str
+    parent: int = -1
+    children: [..]int
+    mesh: int = -1
+    translation: Vec3
+    rotation: Quat = Quat(0.0, 0.0, 0.0, 1.0)
+    scale: Vec3 = Vec3(1.0, 1.0, 1.0)
+    has_matrix: bool
+    matrix: Mat4
+    world: Mat4
+
+    fn local() -> Mat4
+        return has_matrix ? matrix : Mat4.trs(translation, rotation, scale)
+
+# A part placed by a node, one item of what the model draws.
+struct ModelDraw
+    part: int
+    node: int
+
+struct Model
+    parts: [..]ModelPart
+    meshes: [..]ModelMesh
+    nodes: [..]ModelNode
+    roots: [..]int              # the nodes of the scene shown, at the top of the tree
+    draws: [..]ModelDraw        # every part of the scene's nodes, in tree order
+    materials: [..]ModelMaterial
+    textures: [..]ModelTexture
+    images: [..]ModelImage
+    files: [..][]u8             # the files read, which names and images view
+    owned: [..][..]u8           # decoded data URIs and text, which names and images view
+
+    # Sets every node's `world` transform from its local one and its parent's. Call it after
+    # changing a node's transform.
+    fn update_world()
+        var stack: [..]int
+        defer stack.free()
+        for root in roots
+            nodes[root].world = nodes[root].local
+            stack.push(root)
+        while stack.len > 0
+            let index = stack.pop()
+            let parent_world = nodes[index].world
+            for child in nodes[index].children
+                nodes[child].world = parent_world * nodes[child].local
+                stack.push(child)
+
+    # Returns the box around every part of the scene, placed by its node.
+    fn bounds() -> Aabb
+        var box = Aabb.empty()
+        for draw in draws
+            let world = nodes[draw.node].world
+            let mesh = &parts[draw.part].mesh
+            for i in 0..mesh.vertex_count: box = box.grow(world.transform_point(mesh.vertices[i].position))
+        return box
+
+    # Returns the color a part's material gives its whole surface: its base color, or its diffuse
+    # color.
+    fn part_color(part: int) -> Color
+        let material = parts[part].material
+        return material >= 0 ? materials[material].base_color : Color(1.0, 1.0, 1.0, 1.0)
+
+    # Builds one mesh of the whole scene, each part placed by its node and its vertices colored by
+    # its material's base color, as sRGB as `Mesh` colors are. Textures are left out. The caller
+    # frees the mesh with `free_all`.
+    fn merged_mesh() -> Mesh
+        var vertex_total = 0
+        var index_total = 0
+        for draw in draws
+            vertex_total += parts[draw.part].mesh.vertex_count
+            index_total += parts[draw.part].mesh.index_count
+        var merged: Mesh
+        merged.init(vertex_total, index_total)
+        for draw in draws
+            let source = &parts[draw.part].mesh
+            let first = merged.vertex_count
+            merged.append(source, nodes[draw.node].world)
+            let tint = part_color(draw.part)
+            for i in first..merged.vertex_count
+                merged.vertices[i].color = tinted_color(merged.vertices[i].color, tint)
+        return merged
+
+    # Frees the meshes, the lists and the files read.
+    fn free_all()
+        for ref part in parts: part.mesh.free_all()
+        for ref node in nodes: node.children.free()
+        for file in files: free_file(file)
+        for ref block in owned: block.free()
+        parts.free()
+        meshes.free()
+        nodes.free()
+        roots.free()
+        draws.free()
+        materials.free()
+        textures.free()
+        images.free()
+        files.free()
+        owned.free()
+
+# Returns the sRGB vertex color `packed` multiplied by the linear color `tint`, packed as sRGB.
+private fn tinted_color(packed: u32, tint: Color) -> u32
+    let r = srgb_to_linear((packed & 0xFF) as f32 / 255.0) * tint.r
+    let g = srgb_to_linear(((packed >> 8) & 0xFF) as f32 / 255.0) * tint.g
+    let b = srgb_to_linear(((packed >> 16) & 0xFF) as f32 / 255.0) * tint.b
+    let a = ((packed >> 24) & 0xFF) as f32 / 255.0 * tint.a
+    return pack_color(Color(linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(b), a))
+
+# Returns the sRGB channel `c`, from 0 to 1, as linear light.
+private fn srgb_to_linear(c: f32) -> f32
+    return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+
+# Returns the linear channel `c` encoded as sRGB, clamped to 0 to 1 first.
+private fn linear_to_srgb(c: f32) -> f32
+    let clamped = clamp(c, 0.0, 1.0)
+    return clamped <= 0.0031308 ? 12.92 * clamped : 1.055 * pow(clamped, 1.0 / 2.4) - 0.055

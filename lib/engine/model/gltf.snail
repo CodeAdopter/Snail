@@ -1,0 +1,693 @@
+# Reads glTF 2.0 models into a `Model`: .gltf files, whose buffers and images are files beside them
+# or data URIs, and .glb files, which hold the JSON and one binary chunk. It reads triangle meshes
+# with positions, normals, texture coordinates and vertex colors, the node tree of the default
+# scene, textures and their samplers, and materials in the metallic-roughness model and the older
+# specular-glossiness one. Images stay encoded. Animations, skins and morph targets are not read
+# yet, and a file that requires an extension the reader does not handle, such as Draco or meshopt
+# compression, is refused.
+#
+#     var model = load_model("assets/car.glb")
+#     defer model.free_all()
+#     var mesh = model.merged_mesh()          # the whole scene in one mesh, colored by material
+use base/json
+use base/text
+use math
+use mesh/mesh
+use model/model
+use model/gltf_json
+use platform/files
+
+private const GlbMagic: u32 = 0x46546C67          # "glTF"
+private const GlbJsonChunk: u32 = 0x4E4F534A      # "JSON"
+private const GlbBinaryChunk: u32 = 0x004E4942    # "BIN\0"
+
+# The most elements an accessor without a buffer view may have, so a malformed count cannot ask for
+# gigabytes of zeros.
+private const MaxBufferlessCount: i64 = 1 << 20
+
+# Reads the glTF or glb file at `path` into a model. Panics with the path and the reason if the file
+# cannot be read or is not glTF the reader handles.
+fn load_model(path: str) -> Model
+    var reader: GltfReader
+    defer reader.free()
+    return reader.read(path) or panic("cannot load the model {path}: {str(reader.error)}")
+
+# Reads glTF files into models, and says why when one cannot be read.
+struct GltfReader
+    error: [..]u8               # why the last read failed
+    document: GltfDocument
+    model: Model
+    folder: str                 # where relative URIs start
+    buffers: [..][]u8
+    binary_chunk: []u8
+
+    # Reads the glTF or glb file at `path` into a model. Returns none if the file cannot be read or
+    # is not glTF the reader handles, with `error` saying why.
+    fn read(path: str) -> Model?
+        let bytes = load_file("{path}")
+        if bytes.len == 0
+            fail("cannot read the file")
+            return null
+        return read_owned(bytes, folder_of(path), true)
+
+    # Reads a model from the bytes of a glb file or the text of a glTF file, with relative URIs
+    # found in `folder`. The model views `bytes`, which must outlive it. Returns none if they are
+    # not glTF the reader handles, with `error` saying why.
+    fn read_bytes(bytes: []u8, folder: str) -> Model?
+        return read_owned(bytes, folder, false)
+
+    # Frees the error text and what the last read left behind.
+    fn free()
+        error.free()
+        free_json(&document)
+        buffers.free()
+
+    # Reads a model from `bytes`, which it frees with the model when `owned`.
+    fn read_owned(bytes: []u8, folder_path: str, owned: bool) -> Model?
+        var empty: Model
+        model = empty
+        folder = folder_path
+        free_json(&document)
+        buffers.clear()
+        binary_chunk = bytes[0..0]
+        if owned: model.files.push(bytes)
+        if read_all(bytes)
+            free_json(&document)
+            let result = model
+            model = empty
+            return result
+        free_json(&document)
+        model.free_all()
+        model = empty
+        return null
+
+    fn read_all(bytes: []u8) -> bool
+        let text = json_text(bytes) or return false
+        var json = JsonReader(text: text)
+        let parsed = json.read_into(&document)
+        # Names with escapes are decoded into the reader's blocks, which the model keeps.
+        for block in json.blocks: model.owned.push(block)
+        json.blocks.free()
+        if not parsed: return fail("the JSON is not a glTF document: {json.error} at byte {json.error_at}")
+        if not starts_with(document.asset.version, "2.")
+            return fail("the file is glTF {document.asset.version}, not 2.0")
+        for name in document.extensions_required
+            if not supports_extension(name): return fail("the file requires {name}, which is not supported")
+        return (read_buffers() and check_buffer_views() and read_images() and read_textures()
+            and read_materials() and read_meshes() and read_nodes() and read_scene())
+
+    # Returns the JSON text of a glb file's first chunk, or the whole of a glTF file without its
+    # byte order mark. Returns none if a glb file is malformed. Keeps the glb's binary chunk.
+    fn json_text(bytes: []u8) -> str?
+        if bytes.len < 12 or le_u32(bytes.ptr) != GlbMagic
+            if bytes.len >= 3 and bytes[0] == 0xEF and bytes[1] == 0xBB and bytes[2] == 0xBF
+                return str(bytes[3..bytes.len])
+            return str(bytes)
+        let version = le_u32(&bytes[4])
+        if version != 2
+            fail("the file is glb version {version}, not 2")
+            return null
+        let length = min(le_u32(&bytes[8]) as i64, bytes.len)
+        if length < 20
+            fail("the glb file has no JSON chunk")
+            return null
+        let json_length = le_u32(&bytes[12]) as i64
+        if le_u32(&bytes[16]) != GlbJsonChunk
+            fail("the glb file's first chunk is not JSON")
+            return null
+        if json_length > length - 20
+            fail("the glb file's JSON chunk runs past its end")
+            return null
+        let binary_at = 20 + align4(json_length)
+        if binary_at + 8 <= length and le_u32(&bytes[binary_at + 4]) == GlbBinaryChunk
+            let binary_length = le_u32(&bytes[binary_at]) as i64
+            if binary_length > length - binary_at - 8
+                fail("the glb file's binary chunk runs past its end")
+                return null
+            binary_chunk = bytes[binary_at + 8..binary_at + 8 + binary_length]
+        return str(bytes[20..20 + json_length])
+
+    fn read_buffers() -> bool
+        for i, buffer in document.buffers
+            var data = binary_chunk
+            if buffer.uri.len > 0
+                data = read_uri(buffer.uri) or return false
+            elif i != 0 or binary_chunk.len == 0
+                return fail("buffer {i} has no data")
+            if data.len < buffer.byte_length
+                return fail("buffer {i} holds {data.len} bytes, less than its length {buffer.byte_length}")
+            buffers.push(data)
+        return true
+
+    fn check_buffer_views() -> bool
+        for i, view in document.buffer_views
+            if view.buffer < 0 or view.buffer >= buffers.len
+                return fail("buffer view {i} names buffer {view.buffer}, which does not exist")
+            let size = buffers[view.buffer].len
+            if (view.byte_offset < 0 or view.byte_length < 0 or view.byte_offset > size
+                    or view.byte_length > size - view.byte_offset)
+                return fail("buffer view {i} runs past the end of its buffer")
+            if view.byte_stride < 0 or view.byte_stride > 252
+                return fail("buffer view {i} has a stride of {view.byte_stride} bytes")
+        return true
+
+    # Returns the bytes of buffer view `index`, which check_buffer_views has checked.
+    fn view_bytes(index: int) -> []u8
+        let view = &document.buffer_views[index]
+        return buffers[view.buffer][view.byte_offset..view.byte_offset + view.byte_length]
+
+    # Returns the bytes a URI names: a data URI decoded, or a file relative to the glTF file read
+    # and kept. Returns none if it cannot be read.
+    fn read_uri(uri: str) -> []u8?
+        if starts_with(uri, "data:")
+            let comma = index_of_text(uri, ",")
+            if comma < 0 or not contains_text(uri[0..comma], ";base64")
+                fail("a data URI is not base64")
+                return null
+            var decoded: [..]u8
+            if not decode_base64(uri[comma + 1..uri.len], &decoded)
+                decoded.free()
+                fail("a data URI's base64 is malformed")
+                return null
+            model.owned.push(decoded)
+            return decoded[0..decoded.len]
+        var path: [..]u8
+        defer path.free()
+        if folder.len > 0
+            path += folder
+            path.push('/')
+        append_percent_decoded(&path, uri)
+        let data = load_file("{str(path)}")
+        if data.len == 0
+            fail("cannot read {str(path)}")
+            return null
+        model.files.push(data)
+        return data
+
+    fn read_images() -> bool
+        for i, image in document.images
+            var bytes: []u8
+            var mime_type = image.mime_type
+            if image.buffer_view >= 0
+                if image.buffer_view >= document.buffer_views.len
+                    return fail("image {i} names buffer view {image.buffer_view}, which does not exist")
+                bytes = view_bytes(image.buffer_view)
+            elif image.uri.len > 0
+                bytes = read_uri(image.uri) or return false
+                if mime_type.len == 0: mime_type = mime_type_of(image.uri)
+            else
+                return fail("image {i} has neither a URI nor a buffer view")
+            model.images.push(ModelImage(name: image.name, mime_type: mime_type, bytes: bytes))
+        return true
+
+    fn read_textures() -> bool
+        for i, texture in document.textures
+            if texture.source >= model.images.len
+                return fail("texture {i} names image {texture.source}, which does not exist")
+            var result = ModelTexture(image: texture.source)
+            if texture.sampler >= 0
+                if texture.sampler >= document.samplers.len
+                    return fail("texture {i} names sampler {texture.sampler}, which does not exist")
+                let sampler = &document.samplers[texture.sampler]
+                result.smooth = sampler.mag_filter != 9728
+                result.mipmapped = sampler.min_filter == 0 or 9984 <= sampler.min_filter <= 9987
+                result.wrap_u = wrap_of(sampler.wrap_s)
+                result.wrap_v = wrap_of(sampler.wrap_t)
+            model.textures.push(result)
+        return true
+
+    # Returns the texture `t` refers to, or -1 for none. Fails if it names a texture that does not
+    # exist.
+    fn texture_of(t: GltfTextureRef, material: int) -> int?
+        if t.index >= model.textures.len
+            fail("material {material} names texture {t.index}, which does not exist")
+            return null
+        return max(t.index, -1)
+
+    fn read_materials() -> bool
+        for i, source in document.materials
+            var m = ModelMaterial(name: source.name)
+            m.base_color = color_of(source.pbr.base_color_factor, Color(1.0, 1.0, 1.0, 1.0))
+            m.base_color_texture = texture_of(source.pbr.base_color_texture, i) or return false
+            m.metallic = source.pbr.metallic_factor
+            m.roughness = source.pbr.roughness_factor
+            m.metallic_roughness_texture = texture_of(source.pbr.metallic_roughness_texture, i) or return false
+            m.normal_texture = texture_of(source.normal_texture, i) or return false
+            m.normal_scale = source.normal_texture.scale
+            m.occlusion_texture = texture_of(source.occlusion_texture, i) or return false
+            m.occlusion_strength = source.occlusion_texture.strength
+            m.emissive_texture = texture_of(source.emissive_texture, i) or return false
+            m.emissive = vec3_of(source.emissive_factor, Vec3(0.0, 0.0, 0.0))
+            let strength = source.extensions.emissive_strength ?? GltfEmissiveStrength()
+            m.emissive = m.emissive * strength.emissive_strength
+            m.alpha = match source.alpha_mode
+                "MASK": AlphaMode.Mask
+                "BLEND": AlphaMode.Blend
+                else: AlphaMode.Opaque
+            m.alpha_cutoff = source.alpha_cutoff
+            m.double_sided = source.double_sided
+            m.unlit = source.extensions.unlit != null
+            if source.extensions.specular_glossiness != null
+                let sg = source.extensions.specular_glossiness ?? GltfSpecularGlossiness()
+                m.specular_glossiness = true
+                m.base_color = color_of(sg.diffuse_factor, Color(1.0, 1.0, 1.0, 1.0))
+                m.base_color_texture = texture_of(sg.diffuse_texture, i) or return false
+                m.specular = vec3_of(sg.specular_factor, Vec3(1.0, 1.0, 1.0))
+                m.glossiness = sg.glossiness_factor
+                m.specular_glossiness_texture = texture_of(sg.specular_glossiness_texture, i) or return false
+                # Factors that a metallic-roughness reader of this material gets.
+                m.metallic = 0.0
+                m.roughness = 1.0 - sg.glossiness_factor
+            model.materials.push(m)
+        return true
+
+    fn read_meshes() -> bool
+        for i, mesh in document.meshes
+            let first = model.parts.len as int
+            for k, primitive in mesh.primitives
+                if not read_primitive(&document.meshes[i].primitives[k], i, k): return false
+            model.meshes.push(ModelMesh(name: mesh.name, first_part: first, part_count: model.parts.len as int - first))
+        return true
+
+    # Adds the triangles of `primitive`, the `k`th of mesh `mesh`, as a part. Points and lines are
+    # skipped.
+    fn read_primitive(primitive: *GltfPrimitive, mesh: int, k: int) -> bool
+        if primitive.mode < 4: return true
+        if primitive.mode > 6: return fail("mesh {mesh} primitive {k} has mode {primitive.mode}")
+        if primitive.material >= model.materials.len
+            return fail("mesh {mesh} primitive {k} names material {primitive.material}, which does not exist")
+        let attributes = &primitive.attributes
+        if attributes.position < 0: return fail("mesh {mesh} primitive {k} has no positions")
+
+        var positions: [..]f32
+        var normals: [..]f32
+        var uvs: [..]f32
+        var colors: [..]f32
+        var corners: [..]u32
+        defer positions.free()
+        defer normals.free()
+        defer uvs.free()
+        defer colors.free()
+        defer corners.free()
+        if not read_floats(attributes.position, 3, 3, &positions): return false
+        let count = positions.len / 3
+        if attributes.normal >= 0 and not read_attribute(attributes.normal, 3, 3, count, &normals): return false
+        if attributes.texcoord0 >= 0 and not read_attribute(attributes.texcoord0, 2, 2, count, &uvs): return false
+        if attributes.color0 >= 0 and not read_attribute(attributes.color0, 3, 4, count, &colors): return false
+        let color_components = attributes.color0 >= 0 and count > 0 ? colors.len / count : 0
+        if primitive.indices >= 0
+            if not read_indices(primitive.indices, count, &corners): return false
+        else
+            corners.reserve(count)
+            for v in 0..count: corners.push(v as u32)
+        var triangles: [..]u32
+        defer triangles.free()
+        triangulate(corners, primitive.mode, &triangles)
+
+        var part = ModelPart(material: primitive.material)
+        let flat = normals.len == 0
+        part.mesh.init(flat ? triangles.len : count, triangles.len)
+        if flat
+            # Without normals the triangles are drawn flat, so each corner gets a vertex of its own.
+            for corner in triangles
+                add_vertex(&part.mesh, corner as i64, positions, normals, uvs, colors, color_components)
+            for t in 0..triangles.len: part.mesh.indices[t] = t as u32
+            part.mesh.index_count = triangles.len
+            part.mesh.compute_normals()
+        else
+            for v in 0..count: add_vertex(&part.mesh, v, positions, normals, uvs, colors, color_components)
+            copy(part.mesh.indices, triangles.ptr, triangles.len)
+            part.mesh.index_count = triangles.len
+        model.parts.push(part)
+        return true
+
+    # Reads accessor `index` as floats into `out`, failing unless it has between `fewest` and `most`
+    # components and `count` elements.
+    fn read_attribute(index: int, fewest: int, most: int, count: i64, out: *[..]f32) -> bool
+        if not read_floats(index, fewest, most, out): return false
+        if document.accessors[index].count != count
+            return fail("accessor {index} has {document.accessors[index].count} elements, not {count}")
+        return true
+
+    # Reads the indices of accessor `index` into `out`, failing if one is not below `vertex_count`.
+    fn read_indices(index: int, vertex_count: i64, out: *[..]u32) -> bool
+        if index >= document.accessors.len: return fail("accessor {index} does not exist")
+        let accessor = &document.accessors[index]
+        if accessor.kind != "SCALAR" or accessor.component_type not in [5121, 5123, 5125]
+            return fail("accessor {index} holds {accessor.kind} of type {accessor.component_type}, not indices")
+        let layout = layout_of(index) or return false
+        out.reserve(accessor.count)
+        if layout.bytes.len > 0
+            for e in 0..accessor.count
+                let value = read_index(&layout.bytes.ptr[e * layout.stride], accessor.component_type)
+                if value as i64 >= vertex_count
+                    return fail("accessor {index} has index {value}, past the {vertex_count} vertices")
+                out.push(value)
+        else
+            # An accessor without a buffer view reads as zeros, so index 0 must exist.
+            if accessor.count > 0 and vertex_count == 0
+                return fail("accessor {index} has index 0, past the 0 vertices")
+            for e in 0..accessor.count: out.push(0)
+        if accessor.sparse != null: return fail("accessor {index} has sparse indices, which are not supported")
+        return true
+
+    # Reads accessor `index` into `out` as floats, its integers converted as it says, failing unless
+    # it has between `fewest` and `most` components.
+    fn read_floats(index: int, fewest: int, most: int, out: *[..]f32) -> bool
+        if index < 0 or index >= document.accessors.len: return fail("accessor {index} does not exist")
+        let accessor = &document.accessors[index]
+        let layout = layout_of(index) or return false
+        if layout.components < fewest or layout.components > most
+            return fail("accessor {index} holds {accessor.kind}, where {fewest} to {most} components are wanted")
+        let total = accessor.count * layout.components
+        out.resize(total)
+        if layout.bytes.len > 0
+            for e in 0..accessor.count
+                let element = &layout.bytes.ptr[e * layout.stride]
+                for c in 0..layout.components
+                    out[e * layout.components + c] = read_component(&element[layout.offset_of(c)],
+                        accessor.component_type, accessor.normalized)
+        if accessor.sparse != null: return read_sparse(index, layout, out)
+        return true
+
+    # Writes the sparse values of accessor `index` over the values `out` holds.
+    fn read_sparse(index: int, layout: AccessorLayout, out: *[..]f32) -> bool
+        let accessor = &document.accessors[index]
+        let sparse = accessor.sparse ?? GltfSparse()
+        let at = sparse.indices
+        let values = sparse.values
+        if sparse.count < 0 or sparse.count > accessor.count: return fail("accessor {index} has {sparse.count} sparse values")
+        if at.component_type not in [5121, 5123, 5125]: return fail("accessor {index}'s sparse indices are not integers")
+        if (at.buffer_view < 0 or at.buffer_view >= document.buffer_views.len or values.buffer_view < 0
+                or values.buffer_view >= document.buffer_views.len)
+            return fail("accessor {index}'s sparse values name a buffer view that does not exist")
+        let index_bytes = view_bytes(at.buffer_view)
+        let value_bytes = view_bytes(values.buffer_view)
+        let index_size = component_size(at.component_type)
+        if (not fits(index_bytes.len, at.byte_offset, sparse.count, index_size, index_size)
+                or not fits(value_bytes.len, values.byte_offset, sparse.count, layout.element_bytes,
+                    layout.element_bytes))
+            return fail("accessor {index}'s sparse values run past their buffer view")
+        for s in 0..sparse.count
+            let target = read_index(&index_bytes[at.byte_offset + s * index_size], at.component_type) as i64
+            if target >= accessor.count: return fail("accessor {index} has sparse index {target}, past its end")
+            let element = &value_bytes[values.byte_offset + s * layout.element_bytes]
+            for c in 0..layout.components
+                out[target * layout.components + c] = read_component(&element[layout.offset_of(c)],
+                    accessor.component_type, accessor.normalized)
+        return true
+
+    # Returns where accessor `index`'s elements lie and how they are laid out, after checking that
+    # they fit their buffer view. Its bytes are empty when it has no buffer view.
+    fn layout_of(index: int) -> AccessorLayout?
+        let accessor = &document.accessors[index]
+        var layout: AccessorLayout
+        layout.size = component_size(accessor.component_type)
+        layout.components = component_count(accessor.kind)
+        if layout.size == 0 or layout.components == 0
+            fail("accessor {index} holds {accessor.kind} of type {accessor.component_type}")
+            return null
+        if accessor.normalized and accessor.component_type in [5125, 5126]
+            fail("accessor {index} is normalized but holds {accessor.component_type} values")
+            return null
+        layout.rows = matrix_rows(accessor.kind) ?? layout.components
+        let columns = layout.components / layout.rows
+        layout.column_bytes = columns > 1 ? align4(layout.rows * layout.size) : layout.rows * layout.size
+        layout.element_bytes = columns * layout.column_bytes
+        if accessor.count < 0
+            fail("accessor {index} has {accessor.count} elements")
+            return null
+        if accessor.buffer_view < 0
+            if accessor.count > MaxBufferlessCount
+                fail("accessor {index} has {accessor.count} elements and no data")
+                return null
+            return layout
+        if accessor.buffer_view >= document.buffer_views.len
+            fail("accessor {index} names buffer view {accessor.buffer_view}, which does not exist")
+            return null
+        let view = view_bytes(accessor.buffer_view)
+        let stride = document.buffer_views[accessor.buffer_view].byte_stride
+        layout.stride = stride > 0 ? stride as i64 : layout.element_bytes as i64
+        if stride > 0 and stride < layout.element_bytes
+            fail("accessor {index}'s elements are {layout.element_bytes} bytes, more than their stride {stride}")
+            return null
+        if not fits(view.len, accessor.byte_offset, accessor.count, layout.stride, layout.element_bytes)
+            fail("accessor {index} runs past the end of its buffer view")
+            return null
+        layout.bytes = view[accessor.byte_offset..view.len]
+        return layout
+
+    fn read_nodes() -> bool
+        for i, source in document.nodes
+            if source.mesh >= model.meshes.len
+                return fail("node {i} names mesh {source.mesh}, which does not exist")
+            var node = ModelNode(name: source.name, mesh: source.mesh)
+            if source.matrix.len == 16
+                let m = source.matrix
+                node.has_matrix = true
+                node.matrix = Mat4(Vec4(m[0], m[1], m[2], m[3]), Vec4(m[4], m[5], m[6], m[7]),
+                    Vec4(m[8], m[9], m[10], m[11]), Vec4(m[12], m[13], m[14], m[15]))
+            elif source.matrix.len != 0
+                return fail("node {i}'s matrix has {source.matrix.len} numbers, not 16")
+            node.translation = vec3_of(source.translation, Vec3(0.0, 0.0, 0.0))
+            node.scale = vec3_of(source.scale, Vec3(1.0, 1.0, 1.0))
+            if source.rotation.len == 4
+                node.rotation = Quat(source.rotation[0], source.rotation[1], source.rotation[2], source.rotation[3]).normalized
+            model.nodes.push(node)
+        for i, source in document.nodes
+            for child in source.children
+                if child < 0 or child >= model.nodes.len or child == i
+                    return fail("node {i} has child {child}, which is not another node")
+                if model.nodes[child].parent >= 0: return fail("node {child} has two parents")
+                model.nodes[child].parent = i
+                model.nodes[i].children.push(child)
+        return true
+
+    # Chooses the scene to show, the file's default or else its first, and lists its nodes' draws
+    # in tree order. A file without scenes shows every node that has no parent.
+    fn read_scene() -> bool
+        if document.scenes.len > 0
+            let chosen = document.scene >= 0 ? document.scene : 0
+            if chosen >= document.scenes.len: return fail("the default scene {chosen} does not exist")
+            for root in document.scenes[chosen].nodes
+                if root < 0 or root >= model.nodes.len or model.nodes[root].parent >= 0
+                    return fail("scene {chosen} has node {root}, which is not a root node")
+                model.roots.push(root)
+        else
+            for i in 0..model.nodes.len where model.nodes[i].parent < 0: model.roots.push(i as int)
+        var stack: [..]int
+        defer stack.free()
+        for root in model.roots reverse: stack.push(root)
+        while stack.len > 0
+            let index = stack.pop()
+            let node = &model.nodes[index]
+            if node.mesh >= 0
+                let mesh = model.meshes[node.mesh]
+                for part in mesh.first_part..mesh.first_part + mesh.part_count
+                    model.draws.push(ModelDraw(part: part, node: index))
+            for child in node.children reverse: stack.push(child)
+        model.update_world()
+        return true
+
+    # Sets the error to `message` and returns false.
+    fn fail(message: str) -> bool
+        error.clear()
+        error += message
+        return false
+
+# Where an accessor's elements lie and how each is laid out. A matrix of 1- or 2-byte components
+# pads each column to 4 bytes.
+private struct AccessorLayout
+    bytes: []u8             # from the first element to the end of the buffer view
+    stride: i64
+    size: int               # bytes per component
+    components: int
+    rows: int               # components per column
+    column_bytes: int
+    element_bytes: int
+
+    # Returns the byte offset of component `c` within an element.
+    fn offset_of(c: int) -> int
+        return (c / rows) * column_bytes + (c % rows) * size
+
+# Returns true if `count` elements of `element_bytes` bytes, `stride` apart from `offset`, fit in
+# `length` bytes.
+private fn fits(length: i64, offset: i64, count: i64, stride: i64, element_bytes: i64) -> bool
+    if offset < 0 or offset > length: return false
+    if count == 0: return true
+    let room = length - offset - element_bytes
+    return room >= 0 and (count - 1) <= room / stride
+
+# Adds vertex `v` of the attribute lists to `mesh`, white and with no texture coordinates where
+# they are empty.
+private fn add_vertex(mesh: *Mesh, v: i64, positions: []f32, normals: []f32, uvs: []f32, colors: []f32,
+        color_components: i64)
+    let position = Vec3(positions[v * 3], positions[v * 3 + 1], positions[v * 3 + 2])
+    let normal = normals.len > 0 ? Vec3(normals[v * 3], normals[v * 3 + 1], normals[v * 3 + 2]) : Vec3(0.0, 0.0, 0.0)
+    let uv = uvs.len > 0 ? Vec2(uvs[v * 2], uvs[v * 2 + 1]) : Vec2(0.0, 0.0)
+    let added = mesh.vertex(position, normal, uv)
+    if color_components > 0
+        let at = v * color_components
+        let alpha = color_components == 4 ? colors[at + 3] : 1.0
+        mesh.vertices[added].color = pack_color(Color(srgb_encoded(colors[at]), srgb_encoded(colors[at + 1]),
+            srgb_encoded(colors[at + 2]), alpha))
+
+# Appends the triangles of `corners`, drawn in glTF mode 4, 5 or 6, to `out` as a triangle list
+# that winds counterclockwise.
+private fn triangulate(corners: []u32, mode: int, out: *[..]u32)
+    if mode == 4
+        let whole = corners.len - corners.len % 3
+        out.reserve(whole)
+        for i in 0..whole: out.push(corners[i])
+        return
+    if corners.len < 3: return
+    out.reserve((corners.len - 2) * 3)
+    for i in 0..corners.len - 2
+        if mode == 5
+            # Every other triangle of a strip is turned around so that all wind the same way.
+            out.push(corners[i])
+            out.push(corners[i + 1 + i % 2])
+            out.push(corners[i + 2 - i % 2])
+        else
+            out.push(corners[i + 1])
+            out.push(corners[i + 2])
+            out.push(corners[0])
+
+private fn component_size(component_type: int) -> int
+    return match component_type
+        5120, 5121: 1
+        5122, 5123: 2
+        5125, 5126: 4
+        else: 0
+
+private fn component_count(kind: str) -> int
+    return match kind
+        "SCALAR": 1
+        "VEC2": 2
+        "VEC3": 3
+        "VEC4", "MAT2": 4
+        "MAT3": 9
+        "MAT4": 16
+        else: 0
+
+# Returns the rows of a matrix type, or none for scalars and vectors.
+private fn matrix_rows(kind: str) -> int?
+    return match kind
+        "MAT2": 2
+        "MAT3": 3
+        "MAT4": 4
+        else: null
+
+# Returns the component of type `component_type` at `p` as a float, mapped to 0 to 1 or -1 to 1
+# when `normalized`.
+private fn read_component(p: *u8, component_type: int, normalized: bool) -> f32
+    if component_type == 5126
+        var bits = le_u32(p)
+        return *(&bits as *f32)
+    if component_type == 5121
+        let value = p[0] as f32
+        return normalized ? value / 255.0 : value
+    if component_type == 5120
+        let value = (p[0] as i8) as f32
+        return normalized ? max(value / 127.0, -1.0) : value
+    if component_type == 5123
+        let value = (p[0] as u32 | (p[1] as u32 << 8)) as f32
+        return normalized ? value / 65535.0 : value
+    if component_type == 5122
+        let value = ((p[0] as u32 | (p[1] as u32 << 8)) as u16 as i16) as f32
+        return normalized ? max(value / 32767.0, -1.0) : value
+    return le_u32(p) as f32
+
+# Returns the unsigned integer index of type `component_type` at `p`.
+private fn read_index(p: *u8, component_type: int) -> u32
+    return match component_type
+        5121: p[0] as u32
+        5123: p[0] as u32 | (p[1] as u32 << 8)
+        else: le_u32(p)
+
+private fn le_u32(p: *u8) -> u32
+    return p[0] as u32 | (p[1] as u32 << 8) | (p[2] as u32 << 16) | (p[3] as u32 << 24)
+
+private fn align4(n: i64) -> i64
+    return (n + 3) & ~3
+
+# Returns `values` as a color, or `fallback` unless it has 4 numbers.
+private fn color_of(values: []f32, fallback: Color) -> Color
+    if values.len != 4: return fallback
+    return Color(values[0], values[1], values[2], values[3])
+
+# Returns `values` as a vector, or `fallback` unless it has 3 numbers.
+private fn vec3_of(values: []f32, fallback: Vec3) -> Vec3
+    if values.len != 3: return fallback
+    return Vec3(values[0], values[1], values[2])
+
+private fn wrap_of(mode: int) -> TextureWrap
+    return match mode
+        33071: TextureWrap.Clamp
+        33648: TextureWrap.Mirror
+        else: TextureWrap.Repeat
+
+# Returns true if the reader handles the extension `name` when a file requires it.
+private fn supports_extension(name: str) -> bool
+    return match name
+        "KHR_materials_pbrSpecularGlossiness", "KHR_materials_unlit": true
+        "KHR_materials_emissive_strength", "KHR_mesh_quantization": true
+        else: false
+
+# Returns the image type that a file name's extension implies, or an empty text.
+private fn mime_type_of(uri: str) -> str
+    if ends_with_ignore_case(uri, ".png"): return "image/png"
+    if ends_with_ignore_case(uri, ".jpg") or ends_with_ignore_case(uri, ".jpeg"): return "image/jpeg"
+    return ""
+
+private fn ends_with_ignore_case(text: str, suffix: str) -> bool
+    return text.len >= suffix.len and equals_ignore_case(text[text.len - suffix.len..text.len], suffix)
+
+# Appends `uri` to `out` with its %XX escapes decoded.
+private fn append_percent_decoded(out: *[..]u8, uri: str)
+    var i = 0
+    while i < uri.len
+        if uri[i] == '%' and i + 2 < uri.len and hex_digit(uri[i + 1]) >= 0 and hex_digit(uri[i + 2]) >= 0
+            out.push((hex_digit(uri[i + 1]) * 16 + hex_digit(uri[i + 2])) as u8)
+            i += 3
+        else
+            out.push(uri[i])
+            i += 1
+
+# Appends the bytes that the base64 text `text` encodes to `out`. Returns false if `text` holds a
+# character outside the base64 alphabet or ends in the middle of a byte.
+private fn decode_base64(text: str, out: *[..]u8) -> bool
+    out.reserve(text.len / 4 * 3)
+    var bits: u32 = 0
+    var held = 0
+    for c in text
+        if c == '=': break
+        let value = base64_value(c)
+        if value < 0: return false
+        bits = (bits << 6) | value as u32
+        held += 6
+        if held >= 8
+            held -= 8
+            out.push(((bits >> held) & 0xFF) as u8)
+    return held < 6
+
+private fn base64_value(c: u8) -> int
+    return match c
+        'A'..'Z' + 1: (c - 'A') as int
+        'a'..'z' + 1: (c - 'a') as int + 26
+        '0'..'9' + 1: (c - '0') as int + 52
+        '+', '-': 62
+        '/', '_': 63
+        else: -1
+
+private fn hex_digit(c: u8) -> int
+    return match c
+        '0'..'9' + 1: (c - '0') as int
+        'a'..'f' + 1: (c - 'a') as int + 10
+        'A'..'F' + 1: (c - 'A') as int + 10
+        else: -1
+
+# Returns the linear channel `c` encoded as sRGB, clamped to 0 to 1 first.
+private fn srgb_encoded(c: f32) -> f32
+    let clamped = clamp(c, 0.0, 1.0)
+    return clamped <= 0.0031308 ? 12.92 * clamped : 1.055 * pow(clamped, 1.0 / 2.4) - 0.055

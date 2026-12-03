@@ -1,0 +1,103 @@
+# Reads glTF files into models: a .gltf file with an external buffer, a data URI buffer and an
+# external image, and a .glb file with interleaved, normalized, sparse, strip, fan and point data.
+# Malformed files must be refused with an error that says why.
+use base/mem
+use engine/model/gltf
+use sdl3
+
+fn main()
+    let files = SDL_getenv("SNAIL_TEST_FILES")
+    let folder = files ? str(files) : "."
+    var reader: GltfReader
+    defer reader.free()
+
+    var scene = reader.read("{folder}/assets/model_scene.gltf") or panic("model_scene.gltf: {str(reader.error)}")
+    print("model_scene.gltf")
+    print_model(&scene)
+    scene.free_all()
+
+    var shapes = reader.read("{folder}/assets/model_shapes.glb") or panic("model_shapes.glb: {str(reader.error)}")
+    print("model_shapes.glb")
+    print_model(&shapes)
+    var merged = shapes.merged_mesh()
+    print("merged: {merged.vertex_count} vertices, {merged.triangle_count} triangles")
+    merged.free_all()
+    shapes.free_all()
+
+    print("refused")
+    refuse(&reader, "not json")
+    refuse(&reader, "\{\"asset\":\{\"version\":\"1.0\"} }")
+    refuse(&reader, "\{\"asset\":\{\"version\":\"2.0\"},\"extensionsRequired\":[\"KHR_draco_mesh_compression\"]}")
+    refuse(&reader, "\{\"asset\":\{\"version\":\"2.0\"},\"nodes\":[\{\"children\":[2]},\{\"children\":[2]},\{}]}")
+    refuse(&reader, "\{\"asset\":\{\"version\":\"2.0\"},\"images\":[\{\"uri\":\"missing.png\"}]}")
+    refuse(&reader, "\{\"asset\":\{\"version\":\"2.0\"},\"buffers\":[\{\"uri\":\"data:application/octet-stream;base64,A*\",\"byteLength\":1}]}")
+    let short_view = "\{\"asset\":\{\"version\":\"2.0\"},\"buffers\":[\{\"uri\":\"data:;base64,AAAAAAAAAAAAAAAA\",\"byteLength\":12}],"
+    let short_mesh = "\"bufferViews\":[\{\"buffer\":0,\"byteLength\":12}],\"accessors\":[\{\"bufferView\":0,\"componentType\":5126,"
+    let short_tail = "\"count\":2,\"type\":\"VEC3\"}],\"meshes\":[\{\"primitives\":[\{\"attributes\":\{\"POSITION\":0} }]}]}"
+    refuse(&reader, "{short_view}{short_mesh}{short_tail}")
+    let far_index = "\{\"asset\":\{\"version\":\"2.0\"},\"buffers\":[\{\"uri\":\"data:;base64,AAABAAUA\",\"byteLength\":6}],"
+    let far_views = "\"bufferViews\":[\{\"buffer\":0,\"byteLength\":6}],\"accessors\":[\{\"componentType\":5126,\"count\":3,"
+    let far_tail = "\"type\":\"VEC3\"},\{\"bufferView\":0,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],"
+    let far_mesh = "\"meshes\":[\{\"primitives\":[\{\"attributes\":\{\"POSITION\":0},\"indices\":1}]}]}"
+    refuse(&reader, "{far_index}{far_views}{far_tail}{far_mesh}")
+    var short_glb: [24]u8
+    let header = [0x67, 0x6C, 0x54, 0x46, 2, 0, 0, 0, 24, 0, 0, 0, 100, 0, 0, 0, 0x4A, 0x53, 0x4F, 0x4E]
+    for i in 0..header.len: short_glb[i] = header[i] as u8
+    if reader.read_bytes(short_glb[0..24], "") != null: print("  the short glb file was read")
+    else: print("  {str(reader.error)}")
+
+# Reads `text` as a glTF file, which must fail, and prints why.
+fn refuse(reader: *GltfReader, text: str)
+    let (model, read) = reader.read_bytes(text as []u8, "")
+    if not read
+        print("  {str(reader.error)}")
+        return
+    print("  read when it should have been refused: {text}")
+    var kept = model
+    kept.free_all()
+
+fn print_model(model: *Model)
+    print("  {model.parts.len} parts, {model.meshes.len} meshes, {model.nodes.len} nodes, {model.draws.len} draws")
+    for root in model.roots: print("  root {model.nodes[root].name}")
+    for i, node in model.nodes
+        let origin = node.world.transform_point(Vec3(0.0, 0.0, 0.0))
+        print("  node {i} {node.name}: parent {node.parent}, mesh {node.mesh}, {node.children.len} children, origin {v3(origin)}")
+    for mesh in model.meshes
+        print("  mesh {mesh.name}: parts {mesh.first_part} to {mesh.first_part + mesh.part_count - 1}")
+    for draw in model.draws
+        let first = model.nodes[draw.node].world.transform_point(model.parts[draw.part].mesh.vertices[0].position)
+        print("  draw part {draw.part} at node {model.nodes[draw.node].name}: first vertex lands at {v3(first)}")
+    for i, part in model.parts
+        var indices = index_list(&part.mesh)
+        print("  part {i}: material {part.material}, {part.mesh.vertex_count} vertices, indices {str(indices)}")
+        indices.free()
+        for v in 0..part.mesh.vertex_count
+            let vertex = part.mesh.vertices[v]
+            print("    {v3(vertex.position)} {v3(vertex.normal)} ({vertex.uv.x:.3} {vertex.uv.y:.3}) {vertex.color:08x}")
+    for m in model.materials
+        let base = m.base_color
+        print("  material {m.name}: base ({base.r:.3} {base.g:.3} {base.b:.3} {base.a:.3}) texture {m.base_color_texture}")
+        print("    metallic {m.metallic:.3}, roughness {m.roughness:.3}, normal {m.normal_texture} scale {m.normal_scale:.3}")
+        print("    emissive {v3(m.emissive)}, alpha {m.alpha} {m.alpha_cutoff:.3}, double sided {m.double_sided}, unlit {m.unlit}")
+        if m.specular_glossiness: print("    specular {v3(m.specular)}, glossiness {m.glossiness:.3}")
+    for t in model.textures
+        print("  texture: image {t.image}, smooth {t.smooth}, mipmapped {t.mipmapped}, wrap {t.wrap_u} {t.wrap_v}")
+    for image in model.images
+        print("  image {image.name}: {image.mime_type}, {image.bytes.len} bytes starting {image.bytes[1]:c}{image.bytes[2]:c}{image.bytes[3]:c}")
+
+# Returns `v` as (x y z) with three decimals, which float rounding does not change, kept for the run.
+fn v3(v: Vec3) -> str
+    return keep("({v.x:.3} {v.y:.3} {v.z:.3})")
+
+fn index_list(mesh: *Mesh) -> [..]u8
+    var out: [..]u8
+    for i in 0..mesh.index_count
+        if i > 0: out += " "
+        out += "{mesh.indices[i]}"
+    return out
+
+fuzz "glTF and glb bytes"
+    var reader: GltfReader
+    defer reader.free()
+    var model = reader.read_bytes(data, "") or return
+    model.free_all()

@@ -38,7 +38,7 @@ alter the generated code.
 | `gpu/`, `gpu_math/`, `gpu_mma/` | `@kernel` functions written in Snail, the GPU's math against the CPU's C library, and `warp_mma` on the tensor cores, with `shared_copy_async` and `warp_load_matrix` bringing its operands through shared memory. |
 | `gpu_builtins/` | The integer, hint and ordered-atomic built-ins in GPU code, against the CPU's results. |
 | `gpu_fail/` | A failed `assert`, `panic` or bounds check in GPU code prints its message once. |
-| `engine/` | `lib/engine` (Windows only): each `NAME.snail` built with `--lib engine`, run in a folder of its own without a window, must print `NAME.out`, numbers within float rounding. |
+| `engine/` | `lib/engine` (Windows only): each `NAME.snail` built with `--lib engine`, run in a folder of its own without a window, must print `NAME.out`, numbers within float rounding. One with `fuzz` blocks also passes `snailc test`, which replays the crashes saved in `engine/fuzz/`. |
 | `stream/` | `base/stream`: files read, written, appended, sought and mapped, a child program's output read as a stream, and a child talked with through pipes; mounts `lib/base` by name. |
 
 `tools/test` also runs every application in `examples/` (see `examples/README.md`), against its
