@@ -293,17 +293,21 @@ fn main()
   without the blend.
 - A scatter's solids are meshed once each, in a copy's own space, and each copy is drawn as an
   instance of one of them, placed as the field places it and at its own level of detail, so a
-  meadow of 1,600 tufts sends a few meshes to the GPU. A solid thinner than a cell of the
-  `detail` it is meshed at, such as a blade of grass a fraction of a millimeter thick, breaks up:
-  mesh it at a finer `detail`.
+  meadow of 1,600 tufts sends a few meshes to the GPU.
+- Ribbons thinner than a cell and a half of the `detail` they are meshed at, such as blades of
+  grass a fraction of a millimeter thick, are left out of the field's mesh and meshed as flat
+  strips (sculpt/strips): each piece a tapering band on either face, joined edge to edge with the
+  next, rounded where the ribbon ends, in its part's color and pattern. A tuft of 16 blades is
+  320 triangles at every level. Any other solid thinner than a cell breaks up: mesh it at a finer
+  `detail`.
 - The meshes are kept between runs, under each body's key (`Field.key`), in SDL's folder for this
   user's Snail data, so a model meshed once loads in a moment after, and a hot reset that calls
   `sculpted` again finds them; any change to a model meshes it again.
   `keep_sculpted_meshes_in(folder)` keeps them elsewhere, and `"-"` keeps none.
 - Measured at 1280 by 800 on an RTX-class GPU: a meadow 12 meters across of 1,600 tufts of 16
-  ribbon blades, seen from a person's height, draws in 1.5 ms a frame as meshes at `detail` 256,
-  against 20 ms drawn as a field and 7 ms as meshes at full detail without levels. Making its
-  levels takes 5.8 s in a release build, most of it simplifying; reading them back, 35 ms.
+  ribbon blades, seen from a person's height, draws in 0.43 ms a frame as meshes, 420,000
+  triangles, against 20 ms drawn as a field. Meshing it takes 2.8 s in a release build the first
+  time; reading the meshes back, a few tens of milliseconds.
 - `solid.collider(detail = 64)` returns a `SolidCollider`: the field over a grid whose blocks hold
   the few solids near them, so a point near the surface runs those few. `place(m)` puts it in
   the world (moved, turned, scaled alike along every axis), and then, in world space,
@@ -500,10 +504,9 @@ shows.
 
 - Making levels of detail checks each collapse against the whole field, on one thread: 0.1 s a
   level for the fox, more for models of many solids, the first time a model is meshed.
-- Thin solids such as ribbons stop simplifying early: a blade meshed a cell or two thick is a
-  tube three or four vertices around, and collapsing any edge of it would join its two faces, so
-  a tuft of 16 blades keeps about 17,000 triangles at every coarser level. Meshing a ribbon as a
-  flat strip of its own, outside the field's mesh, would take it to a few hundred.
+- A solid other than a ribbon a cell or two thick, such as a thin slab or a tube of a strand,
+  stops simplifying early: meshed as a tube a few vertices around, no edge of it can collapse
+  without joining its faces. A strip is drawn without a blend into what it is joined to.
 - Bending: a joint is rigid, so an elbow made of two blended limbs creases where they meet as it
   turns. A bend that follows the blend's weights (`Field.mix`) is the next step; an experiment with
   meshes showed one made once can follow a pose within 1.5% of the true surface.
