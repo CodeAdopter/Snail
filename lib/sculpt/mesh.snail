@@ -7,7 +7,8 @@
 # there is one, and the mesh keeps sharp edges that marching cubes would round off.
 #
 # The cells are the blocks of a `FieldGrid` cut again, so each sample runs only the steps that
-# matter in its block.
+# matter in its block. Threads take runs of blocks in turn, each run with lists of its own, and the
+# runs are joined in order, so the mesh is the same however the work was shared.
 
 use math/scalar
 use math/geometry
@@ -158,6 +159,16 @@ private fn planes_meet(points: []Vec3, slopes: []Vec3, low: Vec3, high: Vec3) ->
         c02 * right.x + c12 * right.y + c22 * right.z) / det
     return (middle + offset).max(low).min(high)
 
+# A run of crossed blocks, meshed by one thread at a time, with what it adds to the mesh.
+private struct MeshRun
+    first: int                      # its first block
+    after: int                      # the block after its last
+    positions: [..]Vec3
+    normals: [..]Vec3
+    colors: [..]Color
+    indices: [..]u32
+    offset: int                     # the mesh's vertices that come before the run's own
+
 # The work of meshing one grid.
 private struct MeshWork
     grid: *FieldGrid
@@ -166,15 +177,19 @@ private struct MeshWork
     cell: f32
     inside: [..]u64                 # for each crossed block, a bit for each corner inside the
                                     # solid: two values a block
-    vertices: [..]int               # for each cell of each crossed block, its vertex or -1
+    vertices: [..]int               # for each cell of each crossed block, its vertex or -1: first
+                                    # counted in its run, then in the whole mesh
+    runs: [..]MeshRun
+    next_run: int                   # the next run for a thread to take
+    joining: bool                   # false while vertices are made, true while quads are
 
     # Returns true if corner `corner` of the crossed block `index` is inside the solid.
     fn corner_inside(index: int, corner: int) -> bool
         return (inside[index * 2 + corner / 64] >> (corner % 64)) & 1 != 0
 
     # Samples the corners of the crossed block `index`, finds where the surface crosses its
-    # edges, and makes the vertices of its cells.
-    fn sample_block(index: int)
+    # edges, and makes the vertices of its cells in `run`.
+    fn sample_block(index: int, run: *MeshRun)
         let field = &grid.fields[index]
         let home = grid.homes[index]
         let count = grid.count
@@ -254,10 +269,10 @@ private struct MeshWork
                     let facing = field_slope(field, position, h)
                     position = (position - facing * field.distance(position)).max(low).min(high)
                     let (value, parts) = field.mix(position)
-                    vertices[slot] = mesh.positions.len as int
-                    mesh.positions.push(position)
-                    mesh.normals.push(field_slope(field, position, h))
-                    mesh.colors.push(parts.color(sculpt, Color(0.8, 0.8, 0.8, 1.0)))
+                    vertices[slot] = run.positions.len as int
+                    run.positions.push(position)
+                    run.normals.push(field_slope(field, position, h))
+                    run.colors.push(parts.color(sculpt, Color(0.8, 0.8, 0.8, 1.0)))
 
     # Returns the vertex of the cell (`x`, `y`, `z`), counted in cells across the whole grid, or
     # -1 when the cell has none.
@@ -269,9 +284,9 @@ private struct MeshWork
         return vertices[(state * MeshCells * MeshCells + (z % MeshCells) * MeshCells + y % MeshCells) * MeshCells
             + x % MeshCells]
 
-    # Adds the quads of the edges of the crossed block `index` that the surface crosses. An edge
-    # belongs to the block that holds the cell at its lower end.
-    fn add_quads(index: int)
+    # Adds the quads of the edges of the crossed block `index` that the surface crosses to `run`.
+    # An edge belongs to the block that holds the cell at its lower end.
+    fn add_quads(index: int, run: *MeshRun)
         let home = grid.homes[index]
         let count = grid.count
         let base_x = (home % count) * MeshCells
@@ -312,18 +327,43 @@ private struct MeshWork
                         if a < 0 or b < 0 or c < 0 or d < 0: continue
                         # The surface faces along the axis when the edge leaves the solid.
                         if leaves
-                            add_quad(a as u32, b as u32, c as u32, d as u32)
+                            add_quad(run, a as u32, b as u32, c as u32, d as u32)
                         else
-                            add_quad(d as u32, c as u32, b as u32, a as u32)
+                            add_quad(run, d as u32, c as u32, b as u32, a as u32)
 
-    # Adds the quad `a`, `b`, `c`, `d` as two triangles, split along its shorter diagonal.
-    fn add_quad(a: u32, b: u32, c: u32, d: u32)
+    # Adds the quad `a`, `b`, `c`, `d` to `run` as two triangles, split along its shorter diagonal.
+    fn add_quad(run: *MeshRun, a: u32, b: u32, c: u32, d: u32)
         let first = mesh.positions[a].distance_squared(mesh.positions[c])
         let second = mesh.positions[b].distance_squared(mesh.positions[d])
         if first <= second
-            for corner in [a, b, c, a, c, d]: mesh.indices.push(corner)
+            for corner in [a, b, c, a, c, d]: run.indices.push(corner)
         else
-            for corner in [a, b, d, b, c, d]: mesh.indices.push(corner)
+            for corner in [a, b, d, b, c, d]: run.indices.push(corner)
+
+    # Takes runs until none is left, making their vertices, or once `joining`, their quads.
+    fn take_runs()
+        loop
+            let at = atomic_add(&next_run, 1)
+            if at >= runs.len: break
+            let run = &runs[at]
+            for index in run.first..run.after
+                if joining
+                    add_quads(index, run)
+                else
+                    sample_block(index, run)
+
+    # Runs `take_runs` on every core, this thread among them, until every run is done.
+    fn share_runs()
+        next_run = 0
+        var threads: [..]u64
+        for i in 0..min(cpu_count() - 1, runs.len as int - 1): threads.push(spawn(take_runs_of, self))
+        take_runs()
+        for thread in threads: join(thread)
+        threads.free()
+
+# A thread's start: takes `work`'s runs.
+private fn take_runs_of(work: *MeshWork)
+    work.take_runs()
 
 extend Solid
     # Returns the solid as a mesh of triangles. `detail` is the number of cells along the longest
@@ -336,9 +376,43 @@ extend Solid
         work.cell = grid.block / MeshCells as f32
         mesh.cell = work.cell
         work.inside.resize(grid.fields.len * 2)
-        work.vertices.resize(grid.fields.len * MeshCells * MeshCells * MeshCells)
-        for index in 0..grid.fields.len as int: work.sample_block(index)
-        for index in 0..grid.fields.len as int: work.add_quads(index)
+        let per_block = MeshCells * MeshCells * MeshCells
+        work.vertices.resize(grid.fields.len * per_block)
+        # Runs small enough for every core to have several, so none waits long for the last.
+        let blocks = grid.fields.len as int
+        let length = max(blocks / (cpu_count() * 8), 8)
+        var first = 0
+        while first < blocks
+            work.runs.push(MeshRun(first: first, after: min(first + length, blocks)))
+            first += length
+        work.share_runs()
+        # The runs' vertices joined in order, each block's counted in the whole mesh.
+        var total = 0
+        for ref run in work.runs
+            run.offset = total
+            total += run.positions.len as int
+        mesh.positions.reserve(total)
+        mesh.normals.reserve(total)
+        mesh.colors.reserve(total)
+        for ref run in work.runs
+            for slot in run.first * per_block..run.after * per_block
+                if work.vertices[slot] >= 0: work.vertices[slot] += run.offset
+            for i in 0..run.positions.len
+                mesh.positions.push(run.positions[i])
+                mesh.normals.push(run.normals[i])
+                mesh.colors.push(run.colors[i])
+        work.joining = true
+        work.share_runs()
+        var corners: i64 = 0
+        for ref run in work.runs: corners += run.indices.len
+        mesh.indices.reserve(corners)
+        for ref run in work.runs
+            for corner in run.indices: mesh.indices.push(corner)
+            run.positions.free()
+            run.normals.free()
+            run.colors.free()
+            run.indices.free()
+        work.runs.free()
         work.inside.free()
         work.vertices.free()
         grid.free_all()

@@ -4,7 +4,9 @@
 #
 # The grid is filled from the whole cube down: a cube whose field at its center exceeds the
 # cube's reach holds no surface, and is not looked into further. A cube that may hold surface
-# prunes its field once and hands the shorter field to its eight parts.
+# prunes its field once and hands the shorter field to its eight parts. Below a few levels the
+# cubes left are shared out among threads, and what they find is joined in the order one thread
+# would have found it.
 
 use math/scalar
 use math/geometry
@@ -50,7 +52,25 @@ struct FieldGrid
         for ref state in grid.blocks: state = BlockOutside
         grid.levels.resize(depth + 1)
         grid.surface = Aabb.empty()
-        grid.fill(field, 0, 0, 0, grid.count, 0)
+        if grid.count < ThreadedGrid
+            var found = GridFound.using(&grid.levels)
+            grid.fill(&found, field, 0, 0, 0, grid.count, 0, 1)
+            grid.take(&found)
+            return grid
+        # Cubes an eighth of the grid wide, those that may hold surface, filled on every core.
+        var work = GridWork(grid: &grid)
+        var found = GridFound.using(&grid.levels)
+        grid.fill(&found, field, 0, 0, 0, grid.count, 0, grid.count / 8)
+        work.cubes = found.cubes
+        var threads: [..]u64
+        for i in 0..min(cpu_count() - 1, work.cubes.len as int - 1): threads.push(spawn(fill_cubes, &work))
+        fill_cubes(&work)
+        for thread in threads: join(thread)
+        threads.free()
+        for ref cube in work.cubes
+            grid.take(&cube.found)
+            cube.field.free_all()
+        work.cubes.free()
         return grid
 
     # Returns the grid of `count` blocks along each axis over just the part of space the solid of
@@ -82,12 +102,13 @@ struct FieldGrid
         return block * 0.25
 
     # Fills the blocks of the cube of `size` blocks whose smallest block is (`x`, `y`, `z`), from
-    # `parent`, a field that is right throughout that cube.
-    fn fill(parent: *Field, x: int, y: int, z: int, size: int, level: int)
+    # `parent`, a field that is right throughout that cube, into `found`. A cube `stop` blocks
+    # wide that may hold surface is kept in `found` to be filled later, unless `stop` is 1.
+    fn fill(found: *GridFound, parent: *Field, x: int, y: int, z: int, size: int, level: int, stop: int)
         let half = block * size as f32 * 0.5
         let center = corner + Vec3(x as f32 * block + half, y as f32 * block + half, z as f32 * block + half)
         let radius = half * 1.7320508 + slack()
-        let small = &levels[level]
+        let small = &found.levels[level]
         let value = parent.pruned(center, radius, small)
         if value > radius: return
         if value < -radius
@@ -97,15 +118,27 @@ struct FieldGrid
                         blocks[(bz * count + by) * count + bx] = BlockInside
             return
         if size == 1
-            blocks[(z * count + y) * count + x] = fields.len as int
-            fields.push(small.copy())
-            homes.push((z * count + y) * count + x)
-            surface = surface.grow(center - Vec3.splat(half)).grow(center + Vec3.splat(half))
+            found.fields.push(small.copy())
+            found.homes.push((z * count + y) * count + x)
+            found.surface = found.surface.grow(center - Vec3.splat(half)).grow(center + Vec3.splat(half))
+            return
+        if size == stop and stop > 1
+            found.cubes.push(GridCube(field: small.copy(), x: x, y: y, z: z, size: size, level: level))
             return
         let part = size / 2
         for corner_index in 0..8
-            fill(small, x + (corner_index & 1) * part, y + ((corner_index >> 1) & 1) * part,
-                z + ((corner_index >> 2) & 1) * part, part, level + 1)
+            fill(found, small, x + (corner_index & 1) * part, y + ((corner_index >> 1) & 1) * part,
+                z + ((corner_index >> 2) & 1) * part, part, level + 1, stop)
+
+    # Takes the crossed blocks in `found` as the grid's next ones, and frees what `found` holds.
+    fn take(found: *GridFound)
+        for i, home in found.homes
+            blocks[home] = fields.len as int
+            fields.push(found.fields[i])
+            homes.push(home)
+        surface = surface.union(found.surface)
+        found.fields.free()
+        found.homes.free()
 
     # Returns the state of the block that holds `p`: its index in `fields`, BlockOutside or
     # BlockInside. A point outside the grid is outside the solid.
@@ -169,6 +202,55 @@ struct FieldGrid
         let slope = Vec3(a - b - c + d, -a - b + c + d, -a + b - c + d)
         let length = slope.length
         return length > 0.0 ? slope / length : Vec3.up()
+
+# Grids with fewer blocks along each axis than this are filled on one thread.
+private const ThreadedGrid = 16
+
+# The crossed blocks found in a cube of a grid, and the cubes kept to be filled later.
+struct GridFound
+    levels: *[..]Field  # a pruned field for each level on the way down, reused
+    fields: [..]Field
+    homes: [..]int
+    surface: Aabb
+    cubes: [..]GridCube
+
+    # Returns nothing found yet, with `levels` to prune into.
+    static fn using(levels: *[..]Field) -> GridFound
+        return GridFound(levels: levels, surface: Aabb.empty())
+
+# A cube of a grid that may hold surface, with the field pruned to it, and what is found in it.
+struct GridCube
+    field: Field
+    x: int
+    y: int
+    z: int
+    size: int
+    level: int
+    found: GridFound
+    levels: [..]Field
+
+# The cubes of a grid to fill on every core.
+private struct GridWork
+    grid: *FieldGrid
+    cubes: [..]GridCube
+    next: int           # the next cube for a thread to take
+
+# Fills `work`'s cubes, taking the next until none is left. Each cube writes only its own blocks.
+private fn fill_cubes(work: *GridWork)
+    let grid = work.grid
+    loop
+        let at = atomic_add(&work.next, 1)
+        if at >= work.cubes.len: break
+        let cube = &work.cubes[at]
+        cube.levels.resize(grid.levels.len)
+        cube.found = GridFound.using(&cube.levels)
+        let part = cube.size / 2
+        for corner_index in 0..8
+            grid.fill(&cube.found, &cube.field, cube.x + (corner_index & 1) * part,
+                cube.y + ((corner_index >> 1) & 1) * part, cube.z + ((corner_index >> 2) & 1) * part, part,
+                cube.level + 1, 1)
+        for ref level in cube.levels: level.free_all()
+        cube.levels.free()
 
 # A ray's walk through a grid, block by block.
 struct GridMarch
