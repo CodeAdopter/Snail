@@ -189,7 +189,9 @@ than a cell, such as a blade of grass, is still one piece: a cell it passes thro
 cell's middle is looked into at a quarter of its width. Only the twelve largest floating pieces
 are measured and reported one by one; one more finding counts the rest. A problem is at the line that named the part, or made the solid when it has no part: a
 solid made in a helper function is reported at the helper's line. A test can hold a model to its
-report: `assert(model.check().ok())`.
+report: `assert(model.check().ok())`. `model.check(hide: ["leaves"])` leaves parts out, as a sheet
+can, and checks the rest alone: what floats among a tree's branches once its leaves are gone. A
+part left out has the line `left out`.
 
 What a check cannot know is what was meant: two legs that have melted into one, or a model that
 dips under the ground, are valid solids. The report's lines for the parts and its lowest point
@@ -430,8 +432,7 @@ shows.
   game's meshes, with the depth they share, is next.
 - Looks on meshes: a mesh carries a color a vertex, not its parts' looks. A sheet shows patterns,
   not shine, metal or glow.
-- A check of some parts only, as `sheet(hide:)` draws some parts only. That two parts touch or
-  stay apart is measured by `gap`, not yet checked.
+- That two parts touch or stay apart is measured by `gap`, not yet checked.
 - On a part inside a joint of a model that plays (`shop.play`), the workshop lays a pattern in
   the joint's own space and a sheet in the model's, so their spots differ there.
 - Twists and bends.

@@ -46,6 +46,7 @@ struct PartMeasure
     box: Aabb           # the box around what shows of the part on the model's surface, to the
                         # nearest cell; the box of its basic solids when none of it shows
     shows: bool         # whether any of the part is on the model's surface
+    left_out: bool      # whether the check left the part out (`check(hide:)`)
     solids: int         # the basic solids of the part, copies made by mirror, ring and row counted
     look: Look          # how its surface looks
 
@@ -83,6 +84,9 @@ struct ModelReport
         let owner = lowest.len > 0 ? " (of '{lowest}')" : ""
         print("  volume {volume:.3}, lowest point y = {low.y:.3}{owner}")
         for ref measure in measures
+            if measure.left_out
+                print("  '{measure.name}': left out")
+                continue
             if not measure.shows
                 print("  '{measure.name}': never shows")
                 continue
@@ -282,9 +286,12 @@ extend Solid
     # its parts, whether it is in one piece, and the solids that never shape its surface. `detail`
     # is the number of blocks along each axis of the grid the pieces are found on. With `pose`, the
     # model's joints are posed (`Field.of(solid, pose)`), so a pose that pulls a piece off is found.
-    fn check(detail: int = 64, pose: *Pose = null) -> ModelReport
+    # The parts named in `hide` are left out, as a sheet leaves them out, so the rest is checked
+    # alone: `check(hide: ["leaves"])` finds what floats in a tree's branches.
+    fn check(detail: int = 64, pose: *Pose = null, hide: []str = []) -> ModelReport
         var report: ModelReport
         var field = Field.of(Solid(sculpt, node), pose)
+        if hide.len > 0: field.hide_parts(hide)
         var grid = FieldGrid.around(&field, detail)
         report.parts = sculpt.parts.len as int
         for ref step in field.steps
@@ -362,7 +369,7 @@ extend Solid
         # piece floats.
         var body = -1
         for ref step in field.steps
-            if step.left >= 0 or step.cuts: continue
+            if step.left >= 0 or step.cuts or step.hidden: continue
             for way in [Vec3(0.0, 1.0, 0.0), Vec3(0.0, -1.0, 0.0), Vec3(1.0, 0.0, 0.0), Vec3(-1.0, 0.0, 0.0),
                     Vec3(0.0, 0.0, 1.0), Vec3(0.0, 0.0, -1.0)]
                 let root = search.piece_at(step.leaf_furthest(way))
@@ -400,12 +407,15 @@ extend Solid
         if lowest_parts.heaviest >= 0: report.lowest = sculpt.parts[lowest_parts.heaviest].name
         for i, ref part in sculpt.parts
             let shows = search.shown[i].min.x <= search.shown[i].max.x
+            var left_out = false
+            for name in hide
+                if part.name == name: left_out = true
             report.measures.push(PartMeasure(name: part.name, box: shows ? search.shown[i] : Aabb.empty(),
-                shows: shows, look: part.look))
+                shows: shows, left_out: left_out, look: part.look))
         for ref step in field.steps
             if step.left >= 0 or step.part < 0: continue
             report.measures[step.part].solids += 1
-            if not report.measures[step.part].shows
+            if not report.measures[step.part].shows and not step.hidden
                 report.measures[step.part].box = report.measures[step.part].box.union(step.leaf_box())
 
         pieces.free()
@@ -591,7 +601,7 @@ private fn add_squash_findings(sculpt: *Sculpt, field: *Field, report: *ModelRep
     var seen: [..]bool
     seen.resize(sculpt.nodes.len)
     for ref step in field.steps
-        if step.left >= 0 or seen[step.node]: continue
+        if step.left >= 0 or step.hidden or seen[step.node]: continue
         seen[step.node] = true
         let least = least_stretch(step.place)
         let most = most_stretch(step.place)
@@ -618,7 +628,7 @@ private fn add_hidden_findings(sculpt: *Sculpt, field: *Field, search: *PieceSea
     for i, ref step in field.steps
         if step.left < 0 and search.shaping[i]: shows[step.node] = true
     for ref step in field.steps
-        if step.left >= 0 or shows[step.node]: continue
+        if step.left >= 0 or step.hidden or shows[step.node]: continue
         shows[step.node] = true
         var finding: Finding
         finding.source = sculpt.nodes[step.node].source
