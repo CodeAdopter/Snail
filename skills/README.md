@@ -8,6 +8,7 @@ to use it:
 | `snail` | `snailc guide` | The language: one program with most of the syntax, the traps where a guess fails, the commands and the base library |
 | `snail-game` | `snailc guide game` | 2D games with `lib/game` and `lib/math`, a whole game, and a pointer to `lib/engine` |
 | `snail-hot` | `snailc guide hot` | `snailc run --hot` from an agent's side: running a session, reading its lines, what patches and what restarts |
+| `snail-sculpt` | `snailc guide sculpt` | 3D models with `lib/sculpt`: a model with its report and sheet, the traps, the calls, and the live window |
 
 They teach what differs from a guess rather than restating the reference in `docs/`: an agent
 already knows what a loop is, and loses its time on the guesses that fail.

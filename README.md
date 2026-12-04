@@ -191,8 +191,8 @@ option.
 ## With an AI agent
 
 `snailc guide` prints a guide to Snail written for AI agents: one program with most of the syntax,
-then the traps where a guess fails. `snailc guide game` covers games, and `snailc guide hot`
-changing a running game. `snailc setup` installs the same guides as Claude Code skills, and
+then the traps where a guess fails. `snailc guide game` covers games, `snailc guide hot`
+changing a running game, and `snailc guide sculpt` 3D models from code. `snailc setup` installs the same guides as Claude Code skills, and
 `snailc init` puts an `AGENTS.md` in each new project that points other agents to them. The guides
 are embedded in `snailc`, so they always match the compiler you have.
 
