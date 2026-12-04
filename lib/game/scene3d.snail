@@ -20,6 +20,16 @@
 # too (Direct3D 12, so Windows for now), and loads the images it holds again. A 2D game that never
 # asks for 3D keeps SDL's own renderer, which starts faster and runs anywhere.
 #
+# `scene.draw` lights a mesh as the sculpted models' matte look is lit, and every mesh the scene makes
+# casts into the sun's shadow and takes it once `scene.sun(box)` turns it on. A color whose alpha is
+# below 1, as `rgba` makes, draws the mesh see-through, after everything solid: a trail of slime, a
+# puddle, a ghost.
+#
+# Colors given to `draw` and `sky` are sRGB, as everywhere in lib/game: `rgb(255, 128, 0)` shows as
+# it does in 2D, lit. The renderer's own colors, `renderer.sky`, the lights in `renderer.lighting`
+# and the fog's, are light in linear units before the tonemap, so the same numbers come out paler
+# there; `scene.sky(color)` sets the sky from an sRGB color so the picture shows exactly it.
+#
 # `scene.model(path)` loads a glTF model with its textures and materials, which
 # `scene.draw_model(model, place)` draws, and `scene.model_of(model).animate(animation, seconds)`
 # poses. The renderer's other features (materials, fog, bloom, upscaling) are on `scene.renderer`,
@@ -40,6 +50,7 @@ use engine/mesh/gpu_mesh
 use engine/mesh/shapes
 use engine/scene/camera
 use engine/render/renderer
+use engine/render/material_desc
 use engine/model/gltf
 use engine/model/animation
 use engine/model/model_gpu
@@ -61,10 +72,26 @@ struct Scene3D
     picture: *SDL_Texture       # what the renderer draws into, which the 2D renderer shows
     picture_width: int
     picture_height: int
+    lit: int                    # the material `draw` draws solid meshes with
+    see_through: int            # the one it draws meshes of a color with alpha below 1 with
 
-    # Sends a mesh built on the CPU to the GPU once and returns the number to draw it by. A mesh
-    # with the same vertices and indices as one sent before gets that one's number, so a program
-    # starting over after a hot reset sends nothing again.
+    # Makes the materials `draw` draws with: the engine's standard material (three.hlsl), as rough
+    # as the sculpted models' matte look, taking the sun's shadow wherever a map is drawn, and the
+    # same laid over what is behind it by its alpha, after every solid thing, without hiding what is
+    # drawn after it.
+    fn make_materials()
+        var desc = MaterialDesc.three(shader("engine/shaders/three.hlsl", fragment: "standard_ps"))
+        lit = renderer.add_material_desc(&desc)
+        renderer.materials[lit].values[1] = Vec4(0.9, 0.0, 0.0, 1.0)
+        desc.blend = Alpha
+        desc.depth = TestOnly
+        see_through = renderer.add_material_desc(&desc)
+        renderer.materials[see_through].values[1] = Vec4(0.9, 0.0, 0.0, 1.0)
+        renderer.materials[see_through].order = 100
+
+    # Sends a mesh built on the CPU to the GPU once and returns the number to draw it by. It casts
+    # into the sun's shadow. A mesh with the same vertices and indices as one sent before gets that
+    # one's number, so a program starting over after a hot reset sends nothing again.
     fn mesh(m: *Mesh) -> int
         let key = mesh_key(m)
         for i, stored_key in mesh_keys
@@ -73,6 +100,7 @@ struct Scene3D
         gpu_mesh[0] = gpu.upload_mesh(m)
         meshes.push(gpu_mesh)
         let number = renderer.add_mesh(gpu_mesh)
+        renderer.casts[number] |= 1
         mesh_keys.push(key)
         mesh_numbers.push(number)
         return number
@@ -137,9 +165,17 @@ struct Scene3D
         shadow.radius = 1.5
         shadow.fit(&gpu)
 
-    # Draws `mesh` this frame, placed by `model` and tinted `color`.
+    # Draws `mesh` this frame, placed by `model` and tinted `color`, lit by the sun and the sky and in
+    # the sun's shadow once `sun` turns it on. A color with alpha below 1 draws it see-through.
     fn draw(mesh: int, model: Mat4, color: Color)
-        renderer.draw(mesh, model, color)
+        renderer.draw_with(color.a < 1.0 ? see_through : lit, mesh, model, color)
+
+    # Sets the sky, the color wherever nothing is drawn, to show as the sRGB `color` shows in 2D:
+    # taken back through the tonemap and the exposure into the linear light `renderer.sky` holds.
+    fn sky(color: Color)
+        let exposure = max(renderer.exposure, 0.000001)
+        renderer.sky = Color(light_before_tonemap(color.r) / exposure, light_before_tonemap(color.g) / exposure,
+            light_before_tonemap(color.b) / exposure, color.a)
 
     # Loads the glTF or glb model at `path`, sends it to the GPU with its textures and materials,
     # and returns the number to draw it by. Its parts cast into the first sun shadow map, when the
@@ -225,6 +261,17 @@ struct SceneModel
     model: Model
     gpu_model: GpuModel
 
+# Returns the light that the renderer's ACES tonemap (post.hlsl) brings to the sRGB value `c` on
+# screen: `c` decoded to linear, then Narkowicz's curve solved for its input, a quadratic. The curve
+# never quite reaches 1, so a full channel is taken a little below it.
+private fn light_before_tonemap(c: f32) -> f32
+    let shown = clamp(c, 0.0, 1.0)
+    let target = min(shown <= 0.04045 ? shown / 12.92 : pow((shown + 0.055) / 1.055, 2.4), 0.995)
+    let a = 2.51 - 2.43 * target
+    let b = 0.03 - 0.59 * target
+    let k = -0.14 * target
+    return (-b + sqrt(b * b - 4.0 * a * k)) / (2.0 * a)
+
 # Returns a hash of a mesh's vertex and index bytes, by FNV-1a.
 private fn mesh_key(mesh: *Mesh) -> u64
     var hash: u64 = 14695981039346656037
@@ -270,6 +317,7 @@ extend Window
         scene.camera.init()
         scene.fit_picture()
         scene.renderer.init(&scene.gpu)
+        scene.make_materials()
         kept_scenes.push(scene)
         scenes_given += 1
         return scene

@@ -1,0 +1,146 @@
+# game/scene3d and game/sculpted without a screen, as a game uses them: the sky shows the sRGB color
+# it is given, a plain mesh takes the sun's shadow, a color with alpha below 1 draws see-through, a
+# glowing look blooms, a model draws many times in one call, and a live model is made where the game
+# keeps it, with a collider whose places follow it when it is made again and a report of its check.
+use game
+use game/sculpted
+
+fn rock(s: *Sculpt) -> Solid
+    return s.ellipsoid(Vec3(0.6, 0.4, 0.5)).part("rock", rgb(200, 60, 50))
+
+# Returns the window's pixel (`x`, `y`) as its red, green and blue.
+fn pixel(win: *Window, x: int, y: int) -> (int, int, int)
+    let surface = SDL_RenderReadPixels(win.renderer, null)
+    var r: u8 = 0
+    var g: u8 = 0
+    var b: u8 = 0
+    var a: u8 = 0
+    SDL_ReadSurfacePixel(surface, x, y, &r, &g, &b, &a)
+    SDL_DestroySurface(surface)
+    return r as int, g as int, b as int
+
+fn brightness(win: *Window, x: int, y: int) -> int
+    let (r, g, b) = pixel(win, x, y)
+    return r + g + b
+
+# Counts the window's pixels that are mostly red.
+fn red_pixels(win: *Window) -> int
+    var red = 0
+    let surface = SDL_RenderReadPixels(win.renderer, null)
+    for y in 0..240
+        for x in 0..320
+            var r: u8 = 0
+            var g: u8 = 0
+            var b: u8 = 0
+            var a: u8 = 0
+            SDL_ReadSurfacePixel(surface, x, y, &r, &g, &b, &a)
+            if r as int > g as int + 40 and r as int > b as int + 40: red += 1
+    SDL_DestroySurface(surface)
+    return red
+
+# Returns where the world point `p` falls on the 320 by 240 picture.
+fn on_screen(scene: *Scene3D, p: Vec3) -> (int, int)
+    let (seen, at) = scene.camera.screen_point(p, 320.0, 240.0)
+    return at.x as int, at.y as int
+
+fn main()
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen")
+    SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy")
+    var win = window("test", 320, 240)
+    let scene = win.scene3d()
+    keep_sculpted_meshes_in("-")
+    let ground = scene.plane(6.0, 6.0)
+    let box = scene.box(Vec3(0.8, 0.8, 0.8))
+    let card = scene.box(Vec3(1.6, 1.6, 0.02))
+    let ball = scene.sphere(0.25)
+    var shapes: Sculpt
+    var single = scene.sculpted(rock(&shapes))
+    var rocks = scene.live_sculpted(rock, name: "rock")
+    print("a live model waits to be drawn: made {rocks.times} times, {rocks.name.len} letters in its name")
+    var props: ColliderSet
+    var step = 0
+    var red_one = 0
+    while win.frame()
+        step += 1
+        if step == 1
+            # Nothing drawn: the sky alone, as given.
+            scene.sky(rgb(80, 140, 230))
+            scene.show()
+            let (r, g, b) = pixel(&win, 10, 10)
+            print("the sky shows as given {abs(r - 80) <= 3 and abs(g - 140) <= 3 and abs(b - 230) <= 3}")
+        elif step == 2
+            # A box over the ground, the sun straight above: its shadow falls on the ground.
+            scene.sky(rgb(20, 20, 30))
+            scene.sun(Aabb(Vec3(-3.0, -0.1, -3.0), Vec3(3.0, 2.0, 3.0)), Vec3(0.0, 1.0, 0.0))
+            scene.camera.position = Vec3(0.0, 3.0, 3.0)
+            scene.camera.look_at(Vec3(0.0, 0.0, 0.0))
+            scene.draw(ground, Mat4.identity(), rgb(200, 200, 200))
+            scene.draw(box, Mat4.translation(Vec3(0.0, 1.2, 0.0)), rgb(200, 200, 200))
+            scene.show()
+            let (ux, uy) = on_screen(scene, Vec3(0.0, 0.0, 0.1))
+            let (ax, ay) = on_screen(scene, Vec3(2.0, 0.0, 0.1))
+            print("a plain mesh takes the sun's shadow {brightness(&win, ux, uy) + 60 < brightness(&win, ax, ay)}")
+            scene.renderer.shadows[0].on = false
+        elif step == 3
+            # A red box behind a blue card: solid, the card hides it; at half alpha, both show.
+            scene.camera.position = Vec3(0.0, 0.0, 3.0)
+            scene.camera.look_at(Vec3(0.0, 0.0, 0.0))
+            scene.draw(box, Mat4.translation(Vec3(0.0, 0.0, -0.6)), rgb(230, 40, 40))
+            scene.draw(card, Mat4.identity(), rgb(40, 40, 230))
+            scene.show()
+            let (r, g, b) = pixel(&win, 160, 120)
+            print("a solid card hides the box {r < 60 and b > 60}")
+        elif step == 4
+            scene.draw(box, Mat4.translation(Vec3(0.0, 0.0, -0.6)), rgb(230, 40, 40))
+            scene.draw(card, Mat4.identity(), rgba(40, 40, 230, 128))
+            scene.show()
+            let (r, g, b) = pixel(&win, 160, 120)
+            print("a see-through card shows the box {r > 60 and b > 60}")
+        elif step == 5
+            # A glowing ball on a dark sky, without bloom and then with it: just past its edge the
+            # bloom brightens the sky.
+            scene.draw_look(ball, Mat4.identity(), rgb(255, 240, 200), glow(6.0))
+            scene.show()
+            let (ex, ey) = on_screen(scene, Vec3(0.4, 0.0, 0.0))
+            red_one = brightness(&win, ex, ey)
+        elif step == 6
+            scene.renderer.bloom_levels = 5
+            scene.draw_look(ball, Mat4.identity(), rgb(255, 240, 200), glow(6.0))
+            scene.show()
+            let (ex, ey) = on_screen(scene, Vec3(0.4, 0.0, 0.0))
+            print("bloom glows past the ball's edge {brightness(&win, ex, ey) > red_one + 30}")
+            scene.renderer.bloom_levels = 0
+        elif step == 7
+            scene.camera.position = Vec3(0.0, 1.0, 6.0)
+            scene.camera.look_at(Vec3(0.0, 0.0, 0.0))
+            let _ = scene.draw_sculpted(&single, Mat4.identity())
+            scene.show()
+            red_one = red_pixels(&win)
+        elif step == 8
+            let places = [Mat4.translation(Vec3(-1.5, 0.0, 0.0)), Mat4.identity(), Mat4.translation(Vec3(1.5, 0.0, 0.0))]
+            scene.draw_sculpted_all(&single, places[0..3])
+            scene.show()
+            let three = red_pixels(&win)
+            print("three copies in one call {three > red_one * 5 / 2}")
+        elif step == 9
+            let _ = scene.draw_live(&rocks, Mat4.identity())
+            scene.show()
+            print("drawn, the live model is made {rocks.times} time(s), red {red_pixels(&win) > red_one / 2}")
+            print("its window answers its messages {win.more_messages != null}")
+            win.quit()
+    # Five places of the live rock's collider; made again, the places follow the collider.
+    let hit = rocks.collider()
+    for i in 0..5: props.add(hit, Mat4.translation(Vec3(i as f32 * 2.0, 0.0, 0.0)))
+    let before = props.distance(Vec3(4.0, 1.0, 0.0))
+    print("not made again without a change {not rocks.refresh()}, nearest rock 0.8 away {abs(before - 0.8) < 0.001}")
+    rocks.build()
+    print("made again: the collider stays put {rocks.collider() == hit}, and answers {abs(props.distance(Vec3(4.0, 1.0, 0.0)) - before) < 0.001}")
+    var report = live_report("rock")
+    print(str(report))
+    report.free()
+    var missing = live_report("tree")
+    print(str(missing))
+    missing.free()
+    props.free_all()
+    rocks.free_all()
+    single.free_all()

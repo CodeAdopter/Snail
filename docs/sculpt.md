@@ -264,24 +264,40 @@ fn boulder(s: *Sculpt) -> Solid
 fn main()
     var win = window("Rocks", 1280, 720)
     let scene = win.scene3d()
-    var s: Sculpt
-    let shape = boulder(&s)
-    var rock = scene.sculpted(shape)
-    var ground = shape.collider()
+    var rock = scene.live_sculpted(boulder, name: "rock")
+    var spots: [..]Mat4
+    for i in 0..20: spots.push(Mat4.translation(Vec3((i - 10) as f32 * 3.0, 0.0, -i as f32 * 4.0)))
+    var props: ColliderSet
+    for spot in spots: props.add(rock.collider(), spot)
     var ball = Vec3(0.0, 3.0, 0.0)
     scene.camera.position = Vec3(0.0, 2.0, 6.0)
     scene.camera.look_at(Vec3(0.0, 0.0, 0.0))
     while win.frame()
-        ball = ground.push_out(ball - Vec3(0.0, 0.02, 0.0), 0.2)
-        for i in 0..20: scene.draw_sculpted(&rock, Mat4.translation(Vec3((i - 10) as f32 * 3.0, 0.0, -i as f32 * 4.0)))
+        ball = props.push_out(ball - Vec3(0.0, 0.02, 0.0), 0.2)
+        for spot in spots: scene.draw_live(&rock, spot)
         scene.show()
 ```
+
+- `scene.live_sculpted(model_fn, name: "rock")` returns a `LiveSculpted`: the model, its meshes
+  and, once `collider()` asks for it, its collider, made again whenever a change comes in under
+  `snailc run --hot`, so a model saved shows in the running game at once, as in the workshop. It
+  owns its workspace and frees what it made before. It is made where the game keeps it, the first
+  time `scene.draw_live(&live, place)`, `live.collider()` or `live.refresh()` asks; keep it in a
+  `var` of its own, since its solids and its collider's places point into it. `refresh()` returns
+  true when it made the model again, for a game that laid things out from its shape. `live.model`
+  is its `SculptedModel` once made.
+- A window that draws live models answers `snailc hot send "report"` with each one's parts, size,
+  lowest point and the problems its check finds (or `"report rock"` for one), and `"sheet
+  rock.png rock cap"` with a review sheet of the model named rock closed in on its part "cap", as
+  the workshop answers them. `live_report(name)` gives the same text to the program.
 
 - `scene.sculpted(shape, levels = 4, detail = 128)` returns a `SculptedModel`: the model meshed at levels of detail
   (`solid.levels`) and sends them to the GPU. `scene.draw_sculpted(&model, place, color)` draws
   the coarsest level whose measured distance from the true surface covers at most half a pixel
   where the model comes nearest the camera, and returns the level it drew, 0 the finest: a model
-  far away costs a few hundred triangles, with no distances tuned by hand. `model.bodies[0]`'s
+  far away costs a few hundred triangles, with no distances tuned by hand.
+  `scene.draw_sculpted_all(&model, places)` draws a copy at each of a list of places, each at the
+  level its own size needs: grass tufts or fence posts in one call. `model.bodies[0]`'s
   `triangles` and `within` give each level's triangles and distance. `scene.solid(shape, detail)`
   is one mesh, as fine as it was made.
 - A part's look shows: its shine, metal and glow go to a material of the engine's own for each
@@ -290,7 +306,12 @@ fn main()
   triangles shows every check. A level is one mesh for each look and part space among its parts.
   Glossy and metal surfaces mirror the sky and the ground. Sharp edges stay sharp in the light
   (`SolidMesh.with_creases`). The meshes cast into the renderer's first sun shadow map and take
-  its shadow when the game turns it on with `scene.sun(box)`. `solid.mesh` and
+  its shadow when the game turns it on with `scene.sun(box)`, as the game's own meshes drawn with
+  `scene.draw` do. `scene.draw_look(mesh, place, color, look)` draws a game's own mesh in any
+  look, shining, glowing or patterned as a part of that look draws, see-through when the color's
+  alpha is below 1; `scene.material_for(look, color)` is its material, for
+  `renderer.draw_with`. A glow shows a halo when the game turns bloom on
+  (`scene.renderer.bloom_levels = 5`). `solid.mesh` and
   `solid.levels` still lay patterns into the vertex colors, for pictures drawn on the CPU;
   `field_levels(..., plain: true)` leaves them to a shader.
 - A model with joints is meshed a body at a time (`solid.body_fields()`), each rigid, and
@@ -332,8 +353,14 @@ fn main()
   `distance(p)` (below 0 inside), `normal(p)`, `ray(origin, direction, reach)` (how far to the
   surface, or -1), `touches(center, radius)` and `push_out(center, radius)` (where a ball sunk
   into the solid rests against it, pushed out of each face it is in) answer exactly, however the
-  model curves. A prop placed several times takes a collider for each place, or one collider of a
-  solid that holds all of them.
+  model curves. The questions only read, so a loop's copy or a `let` may ask them.
+- A prop placed several times shares one collider: `collider.placed(place)` is a
+  `PlacedCollider`, one more place of it with the same questions, and a `ColliderSet` holds the
+  places of many colliders (`set.add(&collider, place)`) and answers `distance(p)` (the nearest
+  surface), `nearest(p)` (which place), `touching(center, radius)`, `touches`, `push_out` (out of
+  every place it sinks into) and `ray` for all of them at once, passing over the places whose
+  bounding ball is out of reach. The collider must outlive its places; one made again in place, as
+  a live model's is, is followed by them.
 
 ## The workshop
 

@@ -29,6 +29,7 @@ use engine/scene/camera
 use engine/platform/files
 use engine/render/material_desc
 use sculpt
+use game/sculpted_live
 
 # The version of the meshes kept between runs: raised whenever meshing or simplifying changes what
 # they make, so meshes made the old way are made again.
@@ -39,7 +40,8 @@ const SculptedCacheVersion: u32 = 6
 var sculpted_cache: [..]u8
 
 # How a sculpted mesh draws, as a material takes it, is a look of 26 numbers: 0 and 1 are the
-# look's roughness and metalness, 3 to 5 the light it gives off in linear light; 6 to 25 are its
+# look's roughness and metalness, 2 is 1 for a see-through material (`draw_look` with a color whose
+# alpha is below 1), 3 to 5 the light it gives off in linear light; 6 to 25 are its
 # shader's pattern block (shaders/sculpted.hlsl): the pattern's kind and the size of its features,
 # its color in linear light, and the three rows that take a point of the mesh's space into the
 # space the part was named in.
@@ -91,19 +93,24 @@ private fn same_look(a: *[SculptedLookSize]f32, b: *[SculptedLookSize]f32) -> bo
         if a[i] != b[i]: return false
     return true
 
-# Returns the scene's material for the look `key`, made the first time it is asked for.
+# Returns the scene's material for the look `key`, made the first time it is asked for. It takes
+# the sun's shadow wherever the scene draws one (three_shadow gives full light where it does not).
 private fn look_material(scene: *Scene3D, key: [SculptedLookSize]f32) -> int
     var wanted = key
     for ref made in sculpted_materials
         if made.scene == scene and same_look(&made.look, &wanted): return made.material
     var desc = MaterialDesc.three(shader("shaders/sculpted.hlsl", fragment: "sculpted_ps"))
     desc.vertex = shader("shaders/sculpted.hlsl", vertex: "sculpted_vs")
+    if key[2] > 0.5
+        desc.blend = Alpha
+        desc.depth = TestOnly
     let material = scene.renderer.add_material_desc(&desc)
     let block = alloc[f32](20)
     for i in 0..20: block[i] = key[6 + i]
     let made = &scene.renderer.materials[material]
     made.values[0] = Vec4(key[3], key[4], key[5], 0.0)
-    made.values[1] = Vec4(key[0], key[1], 0.0, 0.0)
+    made.values[1] = Vec4(key[0], key[1], 0.0, 1.0)
+    if key[2] > 0.5: made.order = 100
     made.block = block as *void
     made.block_bytes = 80
     sculpted_materials.push(SculptedMaterial(scene: scene, look: key, material: material, block: block))
@@ -622,10 +629,18 @@ extend Scene3D
         return model
 
     # Returns the material this scene draws sculpted parts of `look` and `color` with, for a game's
-    # own meshes to match its sculpted ones (Renderer.draw_with). Set its `values[1].w` to 1 for it
-    # to take the sun's shadow.
+    # own meshes to match its sculpted ones (Renderer.draw_with). It takes the sun's shadow once
+    # `sun` turns it on; a color whose alpha is below 1 gives the look's see-through material.
     fn material_for(look: Look, color: Color = Color(0.8, 0.8, 0.8, 1.0)) -> int
-        return look_material(self, look_key(look, color))
+        var key = look_key(look, color)
+        if color.a < 1.0: key[2] = 1.0
+        return look_material(self, key)
+
+    # Draws the game's own `mesh` this frame as a sculpted part of `look` draws: placed by `place`,
+    # tinted `color`, shining, glowing or patterned as the look says, in the sun's shadow once `sun`
+    # turns it on, and see-through when the color's alpha is below 1. `draw` is this with matte().
+    fn draw_look(mesh: int, place: Mat4, color: Color, look: Look)
+        renderer.draw_with(material_for(look, color), mesh, place, color)
 
     # Sends the meshes `make_sculpted` made for `model` to the GPU, with their looks' materials,
     # so `draw_sculpted` draws them. A model with nothing waiting is left as it is.
@@ -671,6 +686,14 @@ extend Scene3D
                 draw_level(solid, solid.level_for(world, &camera, high), world, color)
         return first
 
+    # Draws `model` once at each of `places`, tinted `color` and posed by `pose`, each copy at the
+    # level of detail its own size on screen needs, as `draw_sculpted` draws one: a field of grass
+    # tufts or a row of fence posts in one call. The copies of one mesh go to the GPU as one
+    # instanced draw either way.
+    fn draw_sculpted_all(model: *SculptedModel, places: []Mat4, color: Color = Color(1.0, 1.0, 1.0, 1.0),
+        pose: *Pose = null)
+        for place in places: draw_sculpted(model, place, color, pose)
+
     # Draws `model`, which bends at its joints, placed by `place` and posed by `pose`: the level its
     # size on screen needs, each piece's vertices moved to follow the bodies and settled onto the
     # posed surface where they follow more than one (sculpt/skin). Returns the level drawn.
@@ -681,7 +704,6 @@ extend Scene3D
         defer moves.free()
         let level = level_needed(bent.within[0..bent.within.len], bent.middle, bent.radius, place, &camera, high,
             0.5)
-        let shadowed = renderer.shadows[0].on ? 1.0 : 0.0
         for k in bent.first[level]..bent.first[level + 1]
             let piece = &bent.pieces[k]
             let count = piece.rest.positions.len
@@ -694,15 +716,10 @@ extend Scene3D
                 piece.source.vertices[v].position = bent.positions[v]
                 piece.source.vertices[v].normal = bent.normals[v]
             piece.moving.refresh()
-            renderer.materials[piece.material].values[1].w = shadowed
             renderer.draw_with(piece.material, piece.number, Mat4.identity(), color)
         return level
 
     # Draws level `level` of `body`, each of its meshes with its look's material, placed by `world`.
     fn draw_level(body: *SculptedBody, level: int, world: Mat4, color: Color)
-        # A look's material takes the sun's shadow when the scene casts one.
-        let shadowed = renderer.shadows[0].on ? 1.0 : 0.0
         for piece in body.first[level]..body.first[level + 1]
-            let material = body.materials[piece]
-            renderer.materials[material].values[1].w = shadowed
-            renderer.draw_with(material, body.meshes[piece], world, color)
+            renderer.draw_with(body.materials[piece], body.meshes[piece], world, color)

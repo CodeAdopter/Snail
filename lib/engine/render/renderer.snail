@@ -159,6 +159,10 @@ struct Renderer
     lines_pipeline: *Pipeline
     tonemap: *Pipeline
     tonemap_capture: *Pipeline
+    # The tonemap with the bloom added, into the window and into captures, made when bloom is first
+    # drawn without a finish of the game's own.
+    tonemap_bloom: *Pipeline
+    tonemap_bloom_capture: *Pipeline
     plain: *Pipeline
     plain_capture: *Pipeline
     photo: *Pipeline
@@ -222,6 +226,8 @@ struct Renderer
     fog: SceneFog
     height_fog: SceneHeightFog
     shadows: [MaxShadowMaps]SunShadow
+    # The color wherever nothing is drawn, in linear light before the tonemap, as the lights' are; a
+    # mesh's colors are sRGB. game/scene3d's `sky(color)` sets it from an sRGB color.
     sky: Color
     exposure: f32
     wireframe: bool
@@ -236,12 +242,15 @@ struct Renderer
     triangles: i64
     upscale: Upscale
     # With `bloom_levels` above 0, the scene's light above `bloom_threshold` is blurred that many
-    # levels deep, each wider blur `bloom_spread` times the last (render/bloom), for a finish to
-    # read.
+    # levels deep, each wider blur `bloom_spread` times the last (render/bloom), and the tonemap adds
+    # it back `bloom_strength` times over, so a light brighter than the threshold glows. A finish of
+    # the game's own (`set_finish`) reads the bloom itself instead. The threshold is in the scene's
+    # linear light, before the exposure: 1 is a white surface in full sun, and a glow above it.
     bloom: Bloom
     bloom_levels: int
     bloom_threshold: f32
     bloom_spread: f32
+    bloom_strength: f32
     # A game's own last pass in place of the tonemap (`set_finish`), into the window and into
     # captures.
     finish_window: *Pipeline
@@ -324,6 +333,9 @@ struct Renderer
             Vec4(0.32, 0.4, 0.55, 0.0), Vec4(0.1, 0.085, 0.07, 0.0))
         sky = Color.rgb(0.16, 0.19, 0.24)
         exposure = 1.0
+        bloom_threshold = 1.0
+        bloom_spread = 0.7
+        bloom_strength = 0.5
         post_settings = Vec4(1.0, 0.0, 0.0, 0.0)
         overlay.init()
         overlay_gpu.init(gpu, CaptureFormat)
@@ -380,6 +392,8 @@ struct Renderer
         gpu.release_pipeline(wipe_depth)
         if tonemap: gpu.release_pipeline(tonemap)
         gpu.release_pipeline(tonemap_capture)
+        if tonemap_bloom: gpu.release_pipeline(tonemap_bloom)
+        if tonemap_bloom_capture: gpu.release_pipeline(tonemap_bloom_capture)
         if plain: gpu.release_pipeline(plain)
         gpu.release_pipeline(plain_capture)
         if photo: gpu.release_pipeline(photo)
@@ -1268,16 +1282,36 @@ struct Renderer
         var chosen = pipeline
         if pipeline == tonemap and finish_window: chosen = finish_window
         elif pipeline == tonemap_capture and finish_capture: chosen = finish_capture
+        # Without one, the tonemap adds the bloom itself.
+        let bloomed = bloom.result()
+        let adds_bloom = chosen == pipeline and bloomed and bloom_levels > 0 and bloom_strength > 0.0
+        if adds_bloom and pipeline == tonemap: chosen = bloom_tonemap(true)
+        elif adds_bloom and pipeline == tonemap_capture: chosen = bloom_tonemap(false)
         pass.bind(chosen)
         pass.fragment_texture(0, &hdr, linear)
-        if chosen != pipeline
+        if chosen != pipeline and (chosen == tonemap_bloom or chosen == tonemap_bloom_capture)
+            pass.fragment_texture(1, bloomed, linear)
+            let strength = Vec4(bloom_strength, 0.0, 0.0, 0.0)
+            pass.fragment_uniforms(1, &strength, sizeof(Vec4))
+        elif chosen != pipeline
             if chosen.desc.fragment.samplers > 1
-                let bloomed = bloom.result()
                 pass.fragment_texture(1, bloomed and bloom_levels > 0 ? bloomed : &blank, linear)
             if finish_block: pass.fragment_uniforms(1, finish_block, finish_bytes)
         pass.fragment_uniforms(0, &settings, sizeof(Vec4))
         pass.draw(3)
         pass.end()
+
+    # Returns the tonemap that adds the bloom, into the window if `window` and into captures if not,
+    # made the first time it is asked for.
+    fn bloom_tonemap(window: bool) -> *Pipeline
+        if not tonemap_bloom_capture
+            var post: PipelineDesc
+            post.vertex = shader("../shaders/post.hlsl", vertex: "fullscreen_vs")
+            post.fragment = shader("../shaders/post.hlsl", fragment: "tonemap_bloom_ps")
+            if gpu.window: tonemap_bloom = gpu.pipeline(&post)
+            post.color_format = CaptureFormat
+            tonemap_bloom_capture = gpu.pipeline(&post)
+        return window ? tonemap_bloom : tonemap_bloom_capture
 
 # The material blocks a pass of draw_scene has pushed to their slots, so one already there is not
 # pushed again.

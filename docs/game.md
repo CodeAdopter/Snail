@@ -171,7 +171,15 @@ fn main()
 
 - `win.scene3d()` gives the scene. Its meshes come from `scene.box(size)`, `scene.sphere(r)`,
   `scene.plane(w, d)`, `scene.cylinder(r, h)`, or `scene.mesh(&m)` for any `Mesh` built with
-  `engine/mesh`; each gives a number that `scene.draw(mesh, model, color)` draws this frame.
+  `engine/mesh`; each gives a number that `scene.draw(mesh, model, color)` draws this frame, lit
+  by the sun and the sky as the sculpted models' matte look is lit. Every mesh the scene makes
+  casts into the sun's shadow and takes it. A color whose alpha is below 1 (`rgba(r, g, b, a)`)
+  draws the mesh see-through, after everything solid and without hiding what is drawn after it:
+  slime, water, a ghost.
+- Colors are sRGB everywhere you give them: `scene.draw`'s tint and `scene.sky(rgb(110, 170, 240))`,
+  which sets the background so the picture shows exactly that color. The renderer's own colors
+  (`renderer.sky`, `renderer.lighting`, the fog's) are light in linear units before the tonemap,
+  so the same numbers come out paler there.
 - `scene.model(path)` loads a glTF model, a `.gltf` file with the files it names or a `.glb`
   file, as Blender, Poly Haven and Sketchfab export them: its meshes, PNG and JPEG textures, and
   materials. `scene.draw_model(model, place)` draws it this frame, each part placed by the file's
@@ -184,13 +192,19 @@ fn main()
   drawn before it is covered. A frame that does not call it is plain 2D.
 - `use game/sculpted` draws models made with lib/sculpt: `scene.sculpted(solid)` meshes one at
   levels of detail and `scene.draw_sculpted(&model, place)` draws the coarsest that shows no
-  difference on screen; `solid.collider()` answers collisions from its field
-  ([sculpt.md](sculpt.md), "In a game").
+  difference on screen, `draw_sculpted_all(&model, places)` many copies; `solid.collider()`
+  answers collisions from its field, and a `ColliderSet` answers for many props at once.
+  `scene.live_sculpted(model_fn)` keeps a model live under `snailc run --hot`, made again with
+  its collider whenever the code changes, and `scene.draw_look(mesh, place, color, glossy())`
+  draws a plain mesh in any of sculpt's looks ([sculpt.md](sculpt.md), "In a game").
 - `scene.sun(over: Aabb, toward = Vec3(0.45, 0.8, 0.4))` lights the scene with a sun shining
   from `toward` and turns its shadow on over the box `over`: what lies in it casts and takes
   shadows. Shadows are as sharp as the box is small, so a game whose camera follows a player calls
   it each frame with a box of a few meters around the player.
-- `scene.renderer` is the engine's `Renderer`, with its materials, fog, bloom and sky.
+- `scene.renderer` is the engine's `Renderer`, with its materials, fog and bloom.
+  `scene.renderer.bloom_levels = 5` makes light brighter than `bloom_threshold` (1, a white
+  surface in full sun) glow, such as a part with a `glow(2.0)` look; `bloom_strength` (0.5) is
+  how much of the glow is added.
 - Under `snailc run --hot`, a change patched in leaves the scene drawing as it was. A reset hands
   the program starting over the same scenes again, with a new camera, and a mesh asked for again
   with the same vertices is the same mesh, as a model asked for again by the same path is the same

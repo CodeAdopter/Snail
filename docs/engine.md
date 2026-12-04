@@ -144,7 +144,11 @@ game reaches the same moments under the new code.
   no alpha in the target and light keeps about two decimal digits, enough for a finish that dithers.
 - `renderer.bloom_levels`, `bloom_threshold` and `bloom_spread` make a bloom chain: the light past
   the threshold halved in size level by level, then read back up through a tent, each wider blur
-  `bloom_spread` times the last (`render/bloom`). `bloom_weight` is what its weights sum to. A NaN
+  `bloom_spread` times the last (`render/bloom`). The tonemap adds it back `bloom_strength` times
+  over, so setting `bloom_levels` alone makes bright things glow; a finish of the game's own
+  (`set_finish`) reads it instead. The threshold (1 to start) is the scene's linear light before
+  the exposure, a white surface in full sun; the spread starts at 0.7 and the strength at 0.5.
+  `bloom_weight` is what its weights sum to. A NaN
   or an infinity in the scene goes into the chain as black, so a shader that breaks one pixel spoils
   only that pixel, not a square of it as wide as the deepest level reaches.
 - Three's vertex shaders bend normals by the instance's matrix (`three_instance_normal`). An axis

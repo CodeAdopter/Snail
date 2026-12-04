@@ -46,6 +46,23 @@ float4 tonemap_ps(FullscreenOut i) : SV_Target0
     return float4(linear_to_srgb(aces(c)), 1.0);
 }
 
+Texture2D<float4> bloom_light : register(t1, space2);
+SamplerState bloom_sampler : register(s1, space2);
+
+// `x` is how many times over the bloom is added to the scene.
+cbuffer BloomAdd : register(b1, space3)
+{
+    float4 bloom_add;
+};
+
+// Draws the scene with its bloom added (render/bloom), tone mapped with ACES and encoded as sRGB, as
+// `tonemap_ps` does.
+float4 tonemap_bloom_ps(FullscreenOut i) : SV_Target0
+{
+    float3 light = scene.Sample(scene_sampler, i.uv).rgb + bloom_light.Sample(bloom_sampler, i.uv).rgb * bloom_add.x;
+    return float4(linear_to_srgb(aces(light * settings.x)), 1.0);
+}
+
 // Draws the color in `settings`, the scene's sky, wherever it covers, at the far depth its triangle
 // lies at. This wipes part of a scene back to what a whole frame's clear leaves there.
 float4 wipe_ps(FullscreenOut i) : SV_Target0

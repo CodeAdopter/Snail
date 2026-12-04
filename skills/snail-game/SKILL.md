@@ -209,15 +209,19 @@ fn main()
 | Call | Gives |
 |---|---|
 | `scene.box(Vec3 size)`, `scene.sphere(r)`, `scene.plane(w, d)`, `scene.cylinder(r, h)` | A mesh number to draw; `scene.mesh(&m)` for a `Mesh` built with engine/mesh |
-| `scene.draw(mesh, Mat4 model, color)` | The mesh this frame, placed by `Mat4.trs(position, Quat, Vec3 scale)`, or `Mat4.translation(p)`, `Mat4.rotation(q)` and `Mat4.scaling(v)` multiplied |
+| `scene.draw(mesh, Mat4 model, color)` | The mesh this frame, placed by `Mat4.trs(position, Quat, Vec3 scale)`, or `Mat4.translation(p)`, `Mat4.rotation(q)` and `Mat4.scaling(v)` multiplied; lit, casting and taking the sun's shadow; see-through when the color's alpha is below 1 (`rgba`) |
+| `scene.sky(rgb(110, 170, 240))` | The background, shown exactly as that sRGB color (`renderer.sky` itself is linear light and comes out paler) |
 | `scene.model("car.glb")` | A model number: a glTF file (`.gltf` or `.glb`, as Blender, Poly Haven and Sketchfab export them) with its meshes, PNG or JPEG textures and materials |
 | `scene.draw_model(model, Mat4 place)` | The model this frame, each part placed by the file's own node tree, then by `place` |
 | `scene.model_of(model)` | The `Model`: `bounds()` (an `Aabb`) to size or place it, `nodes` to move its parts, `animate(m.animation("Walk"), seconds)` to play an animation, skins and morph targets included |
-| `scene.sculpted(solid)`, `scene.draw_sculpted(&model, Mat4 place)` | With `use game/sculpted`: a model made with lib/sculpt, meshed at levels of detail, drawn at the coarsest that looks the same on screen |
-| `solid.collider()` | Collisions from a sculpted model's field: `place(m)`, then `distance(p)`, `normal(p)`, `ray(o, dir, reach)`, `push_out(center, radius)` |
+| `scene.sculpted(solid)`, `scene.draw_sculpted(&model, Mat4 place)` | With `use game/sculpted`: a model made with lib/sculpt, meshed at levels of detail, drawn at the coarsest that looks the same on screen; `draw_sculpted_all(&model, places)` draws many copies |
+| `scene.live_sculpted(model_fn, name: "rock")`, `scene.draw_live(&live, place)` | A sculpted model made again, meshes and collider, whenever the code changes under `--hot`; keep it in a `var`; `live.collider()` |
+| `solid.collider()` | Collisions from a sculpted model's field: `place(m)`, then `distance(p)`, `normal(p)`, `ray(o, dir, reach)`, `push_out(center, radius)`; questions only read |
+| `ColliderSet`: `set.add(&collider, place)` | Many props sharing colliders, asked as one: `distance`, `nearest`, `touches`, `push_out`, `ray` |
+| `scene.draw_look(mesh, place, color, look)` | A plain mesh in a sculpt look: `glossy()`, `metal()`, `glow(2.0)`, patterns |
 | `scene.sun(Aabb over, toward)` | A sun from `toward` with its shadow over the box `over`; a game following a player calls it each frame with a box around the player |
 | `scene.camera` | `position`, `look_at(target)`, `fov_y`, `rotation` (a `Quat`) |
-| `scene.renderer` | lib/engine's renderer: materials, fog, bloom, sky (docs/engine.md) |
+| `scene.renderer` | lib/engine's renderer: materials, fog (docs/engine.md); `bloom_levels = 5` makes light above `bloom_threshold` (1) glow, as a `glow(2.0)` look |
 
 The first `scene3d()` moves the window's drawing onto a Direct3D 12 device, about a quarter second,
 taking loaded images along; a 2D game that never asks for 3D keeps SDL's faster-starting renderer.

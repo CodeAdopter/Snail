@@ -1,0 +1,182 @@
+# A sculpted model a game keeps live: under `snailc run --hot`, its function makes it again, with
+# its meshes and its collider, whenever a change comes in, so a model edited and saved shows in the
+# running game at once, as the workshop shows it. It owns its workspace, frees what it made before,
+# and keeps its collider at the same address, so the places made of it go on working:
+#
+#     var rock = scene.live_sculpted(rock_model, name: "rock")
+#     var props: ColliderSet
+#     for spot in spots: props.add(rock.collider(), Mat4.translation(spot))
+#     while win.frame()
+#         player = props.push_out(player, 0.4)
+#         for spot in spots: scene.draw_live(&rock, Mat4.translation(spot))
+#         scene.show()
+#
+# Keep a live model in a `var` of its own, not in a list that grows: its solids and its collider's
+# places point into it. So it is made where the game keeps it, the first time it is drawn or its
+# collider or `refresh()` is asked for, and outside a hot build only then.
+#
+# Its window answers two messages for it, as the workshop does, so a game can check its models
+# while it runs:
+#
+#     snailc hot send "report"                       each live model's parts, size and problems
+#     snailc hot send "report rock"                  one model's
+#     snailc hot send "sheet rock.png rock"          a review sheet of the model named rock
+#     snailc hot send "sheet cap.png toadstool cap"  closed in on its part "cap"
+
+# game/sculpted mounts this file, and its names (SculptedModel, draw_sculpted) reach it from there.
+use game
+use game/scene3d
+use sculpt
+
+# A sculpted model made again by its function whenever the program's code changes.
+struct LiveSculpted
+    scene: *Scene3D
+    name: [..]u8
+    make: fn(*Sculpt) -> Solid      # the model's function, as the workshop takes one
+    levels: int
+    detail: int
+    collide: int        # the collider's detail
+    workspace: Sculpt
+    shape: Solid
+    model: SculptedModel
+    hit: SolidCollider
+    has_hit: bool       # the collider has been asked for, so it is made again with the model
+    made_at: int        # what hot_changes() was when it was last made
+    times: int          # how many times it has been made
+
+    # Makes the model again if a change has come in since it was last made, and returns true if it
+    # did: a game that laid things out from the model's shape lays them out again.
+    fn refresh() -> bool
+        live_models_note(self)
+        if times > 0 and hot_changes() == made_at: return false
+        build()
+        return true
+
+    # Makes the model, its meshes and, once asked for, its collider, freeing what it made before.
+    fn build()
+        model.free_all()
+        workspace.clear()
+        made_at = hot_changes()
+        shape = make(&workspace)
+        model = scene.sculpted(shape, levels, detail)
+        if has_hit
+            hit.free_all()
+            hit = shape.collider(collide)
+        times += 1
+
+    # Returns the model's collider (sculpt/collider), made the first time it is asked for and again
+    # with the model. Its address stays, so a `ColliderSet` or `placed` holding it follows the new
+    # shape.
+    fn collider() -> *SolidCollider
+        refresh()
+        if not has_hit
+            hit = shape.collider(collide)
+            has_hit = true
+        return &hit
+
+    # Frees the model's lists, its collider and its workspace. Its meshes stay with the scene.
+    fn free_all()
+        live_models.retain(|m| m != self)
+        model.free_all()
+        if has_hit: hit.free_all()
+        has_hit = false
+        workspace.free_all()
+        name.free()
+
+# The live models made so far, at the addresses the game keeps them at, for the window's messages,
+# and how many have been asked for, for the names of those given none.
+var live_models: [..]*LiveSculpted
+var live_count: int
+
+# Notes `model` among the live models once it sits where the game keeps it, and has its window
+# answer the models' messages.
+private fn live_models_note(model: *LiveSculpted)
+    for known in live_models
+        if known == model: return
+    live_models.push(model)
+    model.scene.win.more_messages = answer_live_message
+
+# Answers `report` and `sheet` for the live models, as game/workshop answers them for its model,
+# and returns true if `message` was one of them.
+private fn answer_live_message(message: str) -> bool
+    let (word, rest) = first_word(message)
+    if word == "report"
+        var text = live_report(rest)
+        hot_reply(str(text))
+        text.free()
+        return true
+    if word == "sheet"
+        let (path, more) = first_word(rest)
+        let (name, focus) = first_word(more)
+        if path.len == 0
+            hot_reply("error give a path for the sheet: sheet <file.png> [model] [part]")
+            return true
+        var chosen: *LiveSculpted = null
+        for live in live_models
+            if chosen == null and (name.len == 0 or str(live.name) == name): chosen = live
+        if chosen == null
+            hot_reply("error no live model is named \"{name}\"; the live models are {live_names()}")
+            return true
+        var known = focus.len == 0
+        for ref part in chosen.workspace.parts
+            if part.name == focus: known = true
+        if not known
+            hot_reply("error {str(chosen.name)} has no part \"{focus}\" to close in on")
+            return true
+        var picture = chosen.shape.sheet(64, focus)
+        let saved = picture.save(path)
+        picture.free_all()
+        hot_reply(saved ? "sheet {path}" : "error cannot save {path}")
+        return true
+    return false
+
+# Returns the report of the live model named `name`, or of every live model when `name` is "", as
+# `report` answers: each one's parts, size and lowest point and the problems its check finds, or an
+# error that names the live models when none is named `name`.
+fn live_report(name: str) -> [..]u8
+    var text: [..]u8
+    for live in live_models
+        if name.len > 0 and str(live.name) != name: continue
+        if text.len > 0: text += " || "
+        report_into(&text, live)
+    if text.len == 0: text += "error no live model is named \"{name}\"; the live models are {live_names()}"
+    return text
+
+# Appends the report of `live` to `text`: its name, parts, size and lowest point, then each problem
+# its check finds (Solid.check) or that none was.
+private fn report_into(text: *[..]u8, live: *LiveSculpted)
+    var report = live.shape.check()
+    defer report.free_all()
+    let box = report.box
+    let size = box.max - box.min
+    text += "{str(live.name)}: {report.parts} parts, {report.solids} solids, {report.pieces} piece(s); "
+    text += "size {size.x:.3} x {size.y:.3} x {size.z:.3}, lowest point y = {box.min.y + 0.0:.3}"
+    for ref finding in report.findings: text += " | problem: {finding.source}: {str(finding.text)}"
+    if report.findings.len == 0: text += " | no problems found"
+
+# Returns the names of the live models, for an error that names none of them.
+private fn live_names() -> str
+    var names: [..]u8
+    for i, live in live_models
+        if i > 0: names += ", "
+        names += str(live.name)
+    return names.len > 0 ? str(names) : "none"
+
+extend Scene3D
+    # Returns the sculpted model `make` makes, kept live: made where the game keeps it when first
+    # drawn or asked about, and again whenever a change comes in under `snailc run --hot`
+    # (LiveSculpted). `levels` and `detail` are as `sculpted`
+    # takes them, and `collide` is the detail of the collider `collider()` makes. Its window's
+    # `report` and `sheet` messages know it by `name`, "model 1" and on when none is given.
+    fn live_sculpted(make: fn(*Sculpt) -> Solid, name: str = "", levels: int = 4, detail: int = 128,
+        collide: int = 64) -> LiveSculpted
+        live_count += 1
+        var live = LiveSculpted(scene: self, make: make, levels: levels, detail: detail, collide: collide)
+        live.name += name.len > 0 ? name : "model {live_count}"
+        return live
+
+    # Draws the live model `live` as `draw_sculpted` draws a model, made again first if a change
+    # has come in, and returns the level drawn of its first body.
+    fn draw_live(live: *LiveSculpted, place: Mat4, color: Color = Color(1.0, 1.0, 1.0, 1.0), pose: *Pose = null) -> int
+        live.refresh()
+        return draw_sculpted(&live.model, place, color, pose)
