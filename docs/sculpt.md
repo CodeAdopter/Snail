@@ -213,7 +213,9 @@ solids.
 
 `solid.sheet(focus: "head")` closes every view in on one part, still drawn with the model around
 it, for what is too small to judge on the whole sheet, and `solid.sheet(hide: ["hat"])` leaves
-parts out of the picture, to see what they cover.
+parts out of the picture, to see what they cover. A part placed more than once, as by `mirror`,
+`row` or `ring`, has copies numbered from 0 in the order they are made: `solid.part_copies("ear")`
+counts them and `solid.sheet(focus: "ear", copy: 1)` closes in on one.
 
 ## Triangles
 

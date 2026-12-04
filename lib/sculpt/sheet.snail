@@ -249,7 +249,7 @@ fn ruler_label(value: f32, step: f32) -> [..]u8
 
 # Returns the sheet of `solid`. `detail` is the number of blocks along each axis of the grid the
 # rays run through. With `focus`, the name of a part, every view closes in on that part.
-private fn sheet_of(solid: Solid, detail: int, focus: str, pose: *Pose, hide: []str) -> Picture
+private fn sheet_of(solid: Solid, detail: int, focus: str, pose: *Pose, hide: []str, copy: int) -> Picture
     var field = Field.of(solid, pose)
     if hide.len > 0: field.hide_parts(hide)
     var grid = FieldGrid.around(&field, detail)
@@ -257,12 +257,15 @@ private fn sheet_of(solid: Solid, detail: int, focus: str, pose: *Pose, hide: []
     if region.min.x > region.max.x: region = Aabb.around(Vec3(0.0, 0.0, 0.0), Vec3.splat(0.5))
     let whole = region
     if focus.len > 0
-        let found = solid.focus_box(focus, pose)
+        let found = solid.focus_box(focus, pose, copy)
         if found.min.x > found.max.x
             var known: [..]u8
             for i, ref part in solid.sculpt.parts
                 if i > 0: known += ", "
                 known += part.name
+            let copies = solid.part_copies(focus, pose)
+            if copy >= 0 and copies > 0
+                panic("the part '{focus}' has {copies} copies, numbered from 0; there is no copy {copy}")
             panic("the model has no part '{focus}' to focus on; its parts are: {str(known)}")
         let room = (found.max - found.min) * 0.2
         region = Aabb(found.min - room, found.max + room)
@@ -333,7 +336,9 @@ extend Solid
     # check measures it, or around its basic solids when none of it shows. Empty when the model
     # has no such part. (The basic solids' boxes alone would take in the part's cuts and what it is
     # intersected with, which can be the size of the world.)
-    fn focus_box(name: str, pose: *Pose = null) -> Aabb
+    # With `copy`, the box is of that copy alone of a part placed more than once, as by `mirror`,
+    # `row` or `ring`, numbered from 0 in the order the copies are made; empty when there is none.
+    fn focus_box(name: str, pose: *Pose = null, copy: int = -1) -> Aabb
         var found = Aabb.empty()
         var known = false
         for ref part in sculpt.parts
@@ -343,7 +348,38 @@ extend Solid
         for ref measure in report.measures
             if measure.name == name: found = measure.box
         report.free_all()
-        return found
+        if copy < 0 or found.min.x > found.max.x: return found
+        # The k-th time each of the part's basic solids is placed belongs to its k-th copy.
+        var field = Field.of(Solid(sculpt, node), pose)
+        defer field.free_all()
+        var placed: [..]int
+        defer placed.free()
+        placed.resize(sculpt.nodes.len)
+        var own = Aabb.empty()
+        for ref step in field.steps
+            if step.left >= 0 or step.cuts or step.part < 0 or sculpt.parts[step.part].name != name: continue
+            if placed[step.node] == copy: own = own.union(step.leaf_box())
+            placed[step.node] += 1
+        if own.min.x > own.max.x: return own
+        # What shows of the part, within that copy's solids, which may be cut or intersected.
+        let low = own.min.max(found.min)
+        let high = own.max.min(found.max)
+        return low.x <= high.x and low.y <= high.y and low.z <= high.z ? Aabb(low, high) : own
+
+    # Returns how many copies of the part `name` the model places, as by `mirror`, `row` or `ring`:
+    # the most times any of its basic solids is placed; 0 for no such part.
+    fn part_copies(name: str, pose: *Pose = null) -> int
+        var field = Field.of(Solid(sculpt, node), pose)
+        defer field.free_all()
+        var placed: [..]int
+        defer placed.free()
+        placed.resize(sculpt.nodes.len)
+        var most = 0
+        for ref step in field.steps
+            if step.left >= 0 or step.cuts or step.part < 0 or sculpt.parts[step.part].name != name: continue
+            placed[step.node] += 1
+            most = max(most, placed[step.node])
+        return most
 
     # Returns the review sheet of the solid: a picture 1536 by 1024 with six views of it, to save
     # with `save(path)`. `detail` is the number of blocks along each axis of the grid the rays run
@@ -351,6 +387,7 @@ extend Solid
     # every view closes in on that part, still drawn with the whole model around it. Panics,
     # listing the model's parts, if it has no part of that name. With `pose`, the model's joints
     # are posed (`Field.of(solid, pose)`). The parts named in `hide` are left out of the picture, to
-    # see what they cover: `sheet(hide: ["hat"])`.
-    fn sheet(detail: int = 64, focus: str = "", pose: *Pose = null, hide: []str = []) -> Picture
-        return sheet_of(Solid(sculpt, node), detail, focus, pose, hide)
+    # see what they cover: `sheet(hide: ["hat"])`. With `copy`, a close-up frames one copy of a part
+    # placed more than once: `sheet(focus: "oarlock", copy: 1)`.
+    fn sheet(detail: int = 64, focus: str = "", pose: *Pose = null, hide: []str = [], copy: int = -1) -> Picture
+        return sheet_of(Solid(sculpt, node), detail, focus, pose, hide, copy)

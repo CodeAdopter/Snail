@@ -58,7 +58,8 @@ fn main()
   thin or two legs melted into one.
 - The sheet is a PNG, 1536 by 1024: look at it with your image tool after every change. It has
   two views in depth and the front, side, top and back flat over rulers. `model.sheet(focus:
-  "shade")` closes in on one part when it is too small to judge.
+  "shade")` closes in on one part when it is too small to judge, and `copy: 1` on one copy of a
+  mirrored or repeated part.
 - One `Sculpt` holds one model. Build a second model, or a variant to compare, in a second one.
 
 ## Traps: where a guess fails
