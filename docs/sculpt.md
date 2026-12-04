@@ -521,9 +521,9 @@ shows.
 - A solid other than a ribbon a cell or two thick, such as a thin slab or a tube of a strand,
   stops simplifying early: meshed as a tube a few vertices around, no edge of it can collapse
   without joining its faces. A strip is drawn without a blend into what it is joined to.
-- Bending: a joint is rigid, so an elbow made of two blended limbs creases where they meet as it
-  turns. A bend that follows the blend's weights (`Field.mix`) is the next step; an experiment with
-  meshes showed one made once can follow a pose within 1.5% of the true surface.
+- In the field view a joint's bodies stay rigid, joined by their blend as posed; meshes in a game
+  bend smoothly (sculpt/skin), but by linear skinning settled onto the surface, not by the field
+  itself.
 - A field drawn among a game's meshes, with the depth they share; and the field's soft shadows on
   the meshes.
 - A sheet shows patterns, not shine, metal or glow. A mesh drawn on the CPU (`mesh.picture()`)
