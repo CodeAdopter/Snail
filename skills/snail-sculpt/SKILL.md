@@ -63,6 +63,10 @@ fn main()
 
 ## Traps: where a guess fails
 
+- **A flat thing is a `ribbon`, not a squashed solid.** `stretch` with a small factor gives
+  distances that fall short by that factor, so checks and the workshop's drawing go wrong and
+  slow. `s.ribbon(points, width, end_width, thickness)` is a blade, a leaf or a strap with an
+  exact distance, however thin.
 - **Sizes are from side to side, and origins are middles.** `box(size)`, `ellipsoid(size)`, a
   cylinder's and cone's `height` and a torus's `thickness` are full extents; only `radius` is a
   radius. A sphere, box, cylinder, cone and torus are made with their middle at the origin: a
@@ -111,6 +115,7 @@ fn main()
     let ring = s.torus(0.5, 0.1)                                # around y: radius, thickness of the tube
     let limb = s.capsule(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0), 0.1, 0.06)
     let tail = s.tube([Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.3, -0.4), Vec3(0.0, 0.8, -0.5)], 0.08, 0.02)
+    let blade = s.ribbon([Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.3, 0.05), Vec3(0.0, 0.5, 0.2)], 0.04, 0.005, 0.003)
 
     # Joining and cutting. `blend` melts the two together over that distance.
     let joined = ball.union(crate, blend: 0.1) + horn.move(Vec3(0.0, 0.8, 0.0))
@@ -145,7 +150,7 @@ fn main()
     let middle = joined.center()
     print("{size.x:.2} wide, middle at y {middle.y:.2}, limb ends at y {limb.end().y:.1}")
     let all = s.all([cut, shared, hollow, puffed, lid, badge, dial, knob, hand, leaf, spot, hat, spike, pair, legs,
-        spokes, slots, bumps])
+        spokes, slots, bumps, blade])
     print("{s.nodes.len > 0} {not all.is_nothing()} {elbow.normal.x:.1} {ring.size().y:.1}")
 ```
 
@@ -156,9 +161,9 @@ true true 1.0 0.1
 
 ## A model in a window, live
 
-`game/workshop` (Windows only for now) shows the model in a window and builds it again every
-frame, so under `snailc run --hot` each save of the model's code shows a tenth of a second later.
-See `snailc guide hot` for running a hot session.
+`game/workshop` (Windows only for now) draws the model in a window straight from its field on the
+GPU, and builds it again whenever the program's code changes, so under `snailc run --hot` each save
+of the model's code shows a moment later. See `snailc guide hot` for running a hot session.
 
 ```snail
 use game/workshop
@@ -172,10 +177,11 @@ fn pawn(s: *Sculpt) -> Solid
 fn main()
     var shop = workshop("pawn")
     while shop.frame()
-        shop.show(pawn(&shop.sculpt))
+        shop.show(pawn)
 ```
 
 - Keep the three lines of `main` as they are: the frame loop must be in `main` for hot changes.
+  `show` takes the function that builds the model; it calls it only when the code changes.
 - `snailc hot send "report"` answers with the model's measures and problems, `"sheet pawn.png"`
   saves its review sheet and `"sheet head.png head"` a close-up of a part, `"view front"` (or
   `back`, `left`, `right`, `top`, `corner`) turns the view for `snailc hot shot`.

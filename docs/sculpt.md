@@ -87,10 +87,16 @@ along:
 | `s.torus(radius, thickness)` | A ring around the y axis: a tube `thickness` across on a circle of `radius` | Its middle |
 | `s.capsule(from: Vec3, to: Vec3, radius, end_radius = radius)` | A round limb between two points | `from`; its y axis points to `to` |
 | `s.tube(points: []Vec3, radius, end_radius = radius)` | A bent limb through the points, its bends rounded | The first point |
+| `s.ribbon(points: []Vec3, width, end_width = width, thickness = a tenth of the width, across)` | A flat strip through the points, tapering from one width to the other: a blade of grass, a leaf, a strap. Its width lies along `across`, level and square to its run when left out. Its distance is exact however thin it is, where a squashed capsule's falls short | The first point |
+| `s.slab(outline: []Vec2, thickness, round = 0.0)` | A 2D outline of the xy plane, x right and y up, made `thickness` thick along z: a leaf, a gear, a sign, a letter. The outline closes from its last point to its first, may run either way round, and must not cross itself; `round` rounds the edges of its faces | Where its points are measured from |
+| `s.lathe(outline: []Vec2)` | The solid an outline sweeps turning around the y axis: a vase, a bottle, a bowl, a chess piece. Each point is (distance from the axis, height); an outline that starts and ends on the axis is solid, one that does not is a ring | On the axis, where its points are measured from |
 | `s.nothing()` | No solid: what a union in a loop starts from, as a `var all: Solid` does | |
 | `s.all(solids: []Solid, blend = 0.0)` | The solids as one | The first solid's |
 
-All but `capsule` and `tube` are made around the workspace's origin and then moved.
+All but `capsule`, `tube` and `ribbon` are made around the workspace's origin and then moved.
+Every one has an exact distance, which checks and drawing rely on: a flat shape squashed out of a
+round one with `stretch` has distances that fall short by the squash, so make it a `ribbon` or a
+`slab`.
 
 | Call | Gives |
 |---|---|
@@ -235,13 +241,22 @@ use game/workshop
 fn main()
     var shop = workshop("snowman")
     while shop.frame()
-        shop.show(snowman(&shop.sculpt))
+        shop.show(snowman)
 ```
 
-Under `snailc run --hot` ([hot.md](hot.md)) a saved change to `snowman` shows about a tenth of a
-second later: the model is built again every frame, and meshed again when it differs, first coarse
-and then finer. The window lists what `check` finds. The left mouse button turns the view, the
-right one pans and the wheel zooms.
+The window draws the model straight from its field on the GPU (`game/field_view`): no triangles,
+so thin blades, sharp edges and smooth blends show as the field has them, with soft shadows and a
+floor ruled every tenth of the model's size. `show` takes the function that builds the model and
+calls it the first time and again whenever the program's code changes (`hot_changes()`), so under
+`snailc run --hot` ([hot.md](hot.md)) a saved change to `snowman` shows a moment later. A model
+that depends on a value the program changes as it runs asks for a new build with
+`shop.rebuild()`. The GPU draws only when the model or the view changes, at half the size and
+without shadows while the view moves, so a window left alone costs next to nothing.
+
+Each new model is checked on a thread of its own, and the window lists what `check` finds, with an
+orange marker at each problem. The left mouse button turns the view, the right one pans, the wheel
+zooms and the arrow keys turn it too; F frames the model again, and Tab shows each part in a flat
+color of its own.
 
 A click on the model picks the point under it and names the part there and the line of the
 program that made it. Text typed after a click, ended with Enter, is kept as a note on that point,
@@ -256,8 +271,9 @@ agent the same window:
 | `notes`, `notes clear` | The notes left on the model: `'head', made at main.snail:13:27, at (0.078, 0.797, 0.405): make the head a bit bigger` |
 | `note make it longer` | Leaves a note on the point picked last |
 | `view front` | Turns the view: `front`, `back`, `left`, `right`, `top` or `corner` |
-| `wire on`, `wire off` | Draws the mesh's triangles as lines |
-| `detail 512` | The cells of the finest mesh: 64, 128, 256 or 512 |
+| `style parts`, `style lit` | Draws each part in its own flat color, or lit again |
+| `detail 64` | The blocks a side of the grid the model is drawn from: 16, 32, 64 or 128, the default |
+| `hold Left 30` | Turns the view for 30 frames, as holding the arrow key does (lib/game's own message) |
 
 `snailc hot shot` takes a picture of the window, as of any lib/game window.
 

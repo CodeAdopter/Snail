@@ -22,6 +22,8 @@ enum SolidKind: u8
     Cone
     Torus
     Strip
+    Slab
+    Lathe
     Union
     Subtract
     Intersect
@@ -48,6 +50,8 @@ struct SolidNode
     boxed: bool
     tip: Vec3           # where a capsule or tube ends, once `tipped`
     tipped: bool
+    outline: int = -1   # a slab's or lathe's first point in the workspace's points
+    outline_len: int    # and how many
 
 # A named piece of a model. Solids given the same name are one part.
 struct SolidPart
@@ -66,6 +70,7 @@ struct Sculpt
     nodes: [..]SolidNode
     parts: [..]SolidPart
     names: [..][..]u8   # the storage of the parts' names
+    points: [..]Vec2    # the outlines of slabs and lathes
 
     # Removes every solid and part, keeping the memory. Solids made before it are no longer valid.
     fn clear()
@@ -73,6 +78,7 @@ struct Sculpt
         parts.clear()
         for ref name in names: name.free()
         names.clear()
+        points.clear()
 
     # Frees the workspace's memory.
     fn free_all()
@@ -80,6 +86,25 @@ struct Sculpt
         nodes.free()
         parts.free()
         names.free()
+        points.free()
+
+    # Returns a copy of the workspace with memory of its own, for work on another thread while
+    # this one changes: a solid of this workspace is `Solid(&copy, solid.node)` in the copy.
+    fn copy() -> Sculpt
+        var twin: Sculpt
+        twin.nodes.reserve(nodes.len)
+        for ref node in nodes: twin.nodes.push(node)
+        for point in points: twin.points.push(point)
+        # Each part's name is kept in `names` at the part's own index.
+        for i, ref part in parts
+            var kept: [..]u8
+            kept += part.name
+            twin.names.push(kept)
+        for i, ref part in parts
+            var same = part
+            same.name = str(twin.names[i])
+            twin.parts.push(same)
+        return twin
 
     # Adds `node` and returns its solid.
     fn add(node: SolidNode) -> Solid
@@ -193,6 +218,37 @@ struct Sculpt
         nodes[joined.node].tip = points[points.len - 1]
         nodes[joined.node].tipped = true
         return joined
+
+    # Returns the outline `points` of the xy plane, x to the right and y up, made `thickness` thick
+    # along z around the plane: a leaf, a gear, a sign, a letter. The outline closes from its last
+    # point back to its first, may run either way round, and must not cross itself. `round` rounds
+    # the edges of its two faces. Its distance is exact. Its origin is the origin its points are
+    # measured from.
+    fn slab(points: []Vec2, thickness: f32, round: f32 = 0.0, source: str = caller()) -> Solid
+        require(points.len >= 3, "a slab needs an outline of three points or more", source)
+        require(thickness > 0.0, "a slab needs a thickness above zero", source)
+        let first = keep_outline(points)
+        return add(SolidNode(kind: Slab, size: Vec3(thickness * 0.5, 0.0, 0.0), round: clamp(round, 0.0, thickness * 0.5),
+            frame: Mat4.identity(), outline: first, outline_len: points.len as int, source: source))
+
+    # Returns the solid the outline `points` sweeps as it turns around the y axis: a vase, a bottle,
+    # a bowl, a lamp, a chess piece. Each point is (distance from the axis, height). The outline
+    # closes from its last point back to its first, so a solid one starts and ends on the axis, at
+    # x = 0, and one that does not is a ring. Its distance is exact. Its origin is the origin its
+    # points are measured from, on the axis.
+    fn lathe(points: []Vec2, source: str = caller()) -> Solid
+        require(points.len >= 3, "a lathe needs an outline of three points or more", source)
+        for point in points
+            require(point.x >= 0.0, "a lathe's outline lies at x = 0 or more: x is the distance from the axis", source)
+        let first = keep_outline(points)
+        return add(SolidNode(kind: Lathe, frame: Mat4.identity(), outline: first, outline_len: points.len as int,
+            source: source))
+
+    # Keeps `points` among the workspace's outlines and returns where they start.
+    fn keep_outline(outline: []Vec2) -> int
+        let at = points.len as int
+        for point in outline: points.push(point)
+        return at
 
     # Returns a cylinder with its middle at the origin, along the y axis, `height` tall from end
     # to end, its two rims rounded by `round`.
