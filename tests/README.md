@@ -32,6 +32,7 @@ alter the generated code.
 | `windows_header/` | A program that includes `windows.h` before the runtime (Windows only). |
 | `shaders/`, `shader_lib/`, `shader_space/`, `shared/` | `shader()` with DXC, includes from libraries, register-space errors. |
 | `hlsl_headers/` | HLSL headers written from `@hlsl`, shared by several Snail files. |
+| `api/` | `snailc api`: a library's public declarations listed with the first paragraphs of their comments, methods included, private ones left out, and narrowed by a name. |
 | `names/`, `uses/`, `size/`, `notes/` | The `names`, `uses` and `size` reports, the recursion notes, and the warnings for functions nothing calls. |
 | `editor/` | `snailc analyze` with unsaved text, `snailc lsp` sessions (diagnostics, hints, hover, the outline, inlay hints, completion on lines still being typed, and analyses again when `snail.toml` changes), the errors of several function bodies reported together, and, when `node` is on `PATH`, the VS Code extension's re-indentation of pasted code (`editor/vscode/test/reindent.test.js`). |
 | `cuda/` | `lib/cuda` with C kernels (`kernels.c`) that the runner compiles to PTX with clang. |
