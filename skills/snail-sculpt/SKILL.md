@@ -87,6 +87,10 @@ fn main()
   it of the skin alone (the body, before the rest is joined), name it, and join it.
 - **Left is `+x`.** The model faces `+z`, so its own left is on the right of the front view.
   Build one side and `.mirror()` it.
+- **A mouth or a seam is a `stroke`**: `head.stroke(left_corner, right_corner, 0.02)` is a line
+  along the surface between two anchors; subtract it for a groove, join it for a ridge.
+- **A check finds what floats; `gap` finds what was meant.** `model.gap("hat", "head")` is how far
+  apart two parts are, 0 or less where they touch. `sheet(hide: ["hat"])` shows what a part covers.
 - **`top()`, `front()` and the other sides are the furthest points that way.** For a point
   elsewhere use `anchor.shift(right, up)` (slid along the surface: the way to spread things over
   a long body), `top_at(x, z)` and `bottom_at(x, z)` (above a ground point), `cast(from, toward)`

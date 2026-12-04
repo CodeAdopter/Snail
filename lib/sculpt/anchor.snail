@@ -11,6 +11,8 @@ use math/geometry
 use sculpt/solid
 use sculpt/field
 use sculpt/probe
+use sculpt/grid
+use sculpt/pose
 
 # A point of a solid's surface and the unit direction the surface faces there.
 struct Anchor
@@ -228,6 +230,62 @@ extend Solid
         field.free_all()
         let reach = depth > 0.0 ? depth * 3.0 + 0.0001 : size().length + 0.001
         return cast(from + out.normalized * reach, -out, source)
+
+    # Returns a round line `width` across lying on the solid's surface from `from` to `to`, two
+    # anchors of it, in `pieces` straight runs that follow the surface between them: subtract it for
+    # a groove or a mouth, join it for a seam or a ridge.
+    fn stroke(from: Anchor, to: Anchor, width: f32, pieces: int = 8, source: str = caller()) -> Solid
+        var field = Field.of(Solid(sculpt, node))
+        defer field.free_all()
+        let h = (from.position.distance(to.position) + width) * 0.001
+        var points: [..]Vec3
+        defer points.free()
+        for i in 0..pieces + 1
+            var p = from.position.lerp(to.position, i as f32 / pieces as f32)
+            # Down the field's slope onto the surface.
+            for k in 0..6: p = p - field.slope(p, h) * field.distance(p)
+            points.push(p)
+        return sculpt.tube(points, width * 0.5, -1.0, source)
+
+    # Returns how far apart the surfaces of the parts `a` and `b` are, to a hundredth of the model's
+    # size or better: 0 or less where they touch or overlap. What a model means and a check cannot
+    # know, held in a test: `assert(model.gap("hat", "head") <= 0.0)`.
+    fn gap(a: str, b: str, pose: *Pose = null) -> f32
+        var only_a = Field.of(Solid(sculpt, node), pose)
+        var only_b = Field.of(Solid(sculpt, node), pose)
+        defer only_a.free_all()
+        defer only_b.free_all()
+        only_a.hide_parts([a], true)
+        only_b.hide_parts([b], true)
+        var grid = FieldGrid.around(&only_a, 32)
+        defer grid.free_all()
+        let cell = grid.block / 4.0
+        let h = cell * 0.05
+        # Points of a's surface, a few to a block, and the one nearest b.
+        var best: f32 = 1.0e30
+        var nearest = Vec3(0.0, 0.0, 0.0)
+        for index, home in grid.homes
+            let corner = grid.block_corner(home % grid.count, (home / grid.count) % grid.count, home / (grid.count * grid.count))
+            for k in 0..64
+                var p = corner + Vec3((k % 4) as f32 + 0.5, ((k / 4) % 4) as f32 + 0.5, (k / 16) as f32 + 0.5) * cell
+                if abs(only_a.distance(p)) > cell: continue
+                for step in 0..3: p = p - only_a.slope(p, h) * only_a.distance(p)
+                let apart = only_b.distance(p)
+                if apart < best
+                    best = apart
+                    nearest = p
+        if best >= 1.0e30: return best
+        # The two nearest points drawn together: each stepped onto its own surface from a quarter of
+        # the way across.
+        var on_a = nearest
+        var on_b = nearest - only_b.slope(nearest, h) * only_b.distance(nearest)
+        for round in 0..60
+            let near_a = on_a.lerp(on_b, 0.25)
+            on_a = near_a - only_a.slope(near_a, h) * only_a.distance(near_a)
+            let near_b = on_b.lerp(on_a, 0.25)
+            on_b = near_b - only_b.slope(near_b, h) * only_b.distance(near_b)
+        let inside = only_b.distance(on_a)
+        return inside <= 0.0 ? min(inside, best) : min(best, on_a.distance(on_b))
 
     # Returns how far the solid reaches from the y axis through the workspace's origin, at most:
     # the room a copy turned at random around y needs (`Sculpt.scatter`). Measured in 16 directions

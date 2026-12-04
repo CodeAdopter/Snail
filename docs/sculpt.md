@@ -147,6 +147,7 @@ there (`normal`). Models are placed by anchors, so a change to one solid carries
 | `b.at(anchor.position)` | `b` with its origin on the point, not turned |
 | `anchor.lift(by)`, `anchor.sink(by)` | The point `by` outside or inside the surface, along the way it faces: `s.capsule(hip.sink(0.05), foot, 0.1)` starts a leg inside the body. A point straight under an anchor is `anchor.position - Vec3(0.0, by, 0.0)` |
 | `a.drill(anchor, radius, depth)` | `a` with a round hole cut straight in at the anchor |
+| `a.stroke(from: Anchor, to: Anchor, width, pieces = 8)` | A round line `width` across lying on `a`'s surface between two of its anchors, following the surface: subtract it for a mouth or a groove, join it for a seam or a ridge |
 | `a.recess(anchor, width, height, depth, round = 0.0)` | `a` with a box-shaped hollow cut straight in |
 | `a.end()`, `a.along(share)`, `a.axis()` | A capsule's, tube's or ribbon's far end, the point `share` of the way along it by its length, following its bends, and the way its y axis points, each a `Vec3` |
 | `a.grounded(height = 0.0)` | Moved straight up or down so its lowest point is at `height` |
@@ -192,7 +193,9 @@ report: `assert(model.check().ok())`.
 
 What a check cannot know is what was meant: two legs that have melted into one, or a model that
 dips under the ground, are valid solids. The report's lines for the parts and its lowest point
-are there to read those off.
+are there to read those off, and `model.gap("hat", "head")` says how far apart two parts' surfaces
+are, 0 or less where they touch, so a test can hold a model to what it means:
+`assert(model.gap("hat", "head") <= 0.0)`.
 
 ## Pictures
 
@@ -205,7 +208,8 @@ straight from the field, on every core, with no window and no GPU: about 90 ms f
 solids.
 
 `solid.sheet(focus: "head")` closes every view in on one part, still drawn with the model around
-it, for what is too small to judge on the whole sheet.
+it, for what is too small to judge on the whole sheet, and `solid.sheet(hide: ["hat"])` leaves
+parts out of the picture, to see what they cover.
 
 ## Triangles
 
