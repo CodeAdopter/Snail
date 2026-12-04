@@ -12,10 +12,9 @@ The state of work on `main` that is not in a release yet. Released versions list
   heap needs them assigned, as `*p = web_app[S](setup)` does for a `WebApp[S]`.
 - A function that keeps a parameter of a function type (stores it in a field, global, list or
   `var`) cannot be a function value itself, since calls through the value could not be checked.
-- `compiler/src` must build with the last release (0.1.6), so it cannot use what came after it,
-  such as an inclusive range `lo..=hi`. Neither can `lib/base`, which the compiler and `tools/`
-  mount. Their `lo..hi + 1` ranges move to `..=` once a release has it; the other libraries and
-  the tests already use it.
+- `compiler/src` must build with the last release (0.1.7), so it cannot use what came after it.
+  Neither can `lib/base`, which the compiler and `tools/` mount. Their `lo..hi + 1` ranges can
+  move to `..=` now that 0.1.7 has it; the other libraries and the tests already use it.
 
 ### Libraries
 
