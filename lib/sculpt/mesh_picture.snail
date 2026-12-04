@@ -1,0 +1,84 @@
+# Pictures of a mesh, drawn on the CPU: its triangles filled in their vertices' colors, lit by how
+# they face, with their edges drawn over them, so the triangles a mesh spends on a shape can be
+# seen and counted without a window.
+
+use math/scalar
+use math/color
+use sculpt/mesh
+use sculpt/picture
+
+extend SolidMesh
+    # Draws the mesh into the square of `size` pixels whose top-left pixel is (`left`, `top`) of
+    # `picture`, seen from the unit direction `eye` with +y up, flat, without perspective. With
+    # `edges`, each triangle's outline is drawn in a darker shade of its color.
+    fn draw_into(picture: *Picture, left: int, top: int, size: int, eye: Vec3, edges: bool = true)
+        if positions.len == 0: return
+        let up = abs(eye.y) > 0.99 ? Vec3(0.0, 0.0, -1.0) : Vec3(0.0, 1.0, 0.0)
+        let right = up.cross(eye).normalized
+        let upward = eye.cross(right)
+        let light = (eye + upward * 0.6 - right * 0.3).normalized
+        var low = Vec3.splat(1.0e30)
+        var high = Vec3.splat(-1.0e30)
+        for p in positions
+            low = low.min(p)
+            high = high.max(p)
+        let middle = (low + high) * 0.5
+        let scale = size as f32 / ((high - low).length * 1.05)
+        let half = size as f32 * 0.5
+        var depths: [..]f32
+        depths.resize(size * size)
+        for ref depth in depths: depth = -1.0e30
+        var corner: i64 = 0
+        while corner < indices.len
+            let a = positions[indices[corner]]
+            let b = positions[indices[corner + 1]]
+            let c = positions[indices[corner + 2]]
+            let color_a = colors[indices[corner]]
+            let color_b = colors[indices[corner + 1]]
+            let color_c = colors[indices[corner + 2]]
+            corner += 3
+            let facing = (b - a).cross(c - a)
+            if facing.length <= 0.0 or facing.dot(eye) <= 0.0: continue
+            # The corners on the picture, and how near the eye each is.
+            let ax = right.dot(a - middle) * scale + half
+            let ay = half - upward.dot(a - middle) * scale
+            let bx = right.dot(b - middle) * scale + half
+            let by = half - upward.dot(b - middle) * scale
+            let cx = right.dot(c - middle) * scale + half
+            let cy = half - upward.dot(c - middle) * scale
+            let area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay)
+            if abs(area) < 0.000001: continue
+            let lit = 0.45 + 0.55 * max(facing.normalized.dot(light), 0.0)
+            let fill = Color((color_a.r + color_b.r + color_c.r) / 3.0 * lit,
+                (color_a.g + color_b.g + color_c.g) / 3.0 * lit, (color_a.b + color_b.b + color_c.b) / 3.0 * lit, 1.0)
+            let line = Color(fill.r * 0.35, fill.g * 0.35, fill.b * 0.35, 1.0)
+            # How far a pixel is from each side: its weight for the opposite corner times the
+            # triangle's height over that side.
+            let height_a = abs(area) / max(sqrt((cx - bx) * (cx - bx) + (cy - by) * (cy - by)), 0.001)
+            let height_b = abs(area) / max(sqrt((ax - cx) * (ax - cx) + (ay - cy) * (ay - cy)), 0.001)
+            let height_c = abs(area) / max(sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay)), 0.001)
+            let x0 = max(floor(min(ax, min(bx, cx))) as int, 0)
+            let x1 = min(ceil(max(ax, max(bx, cx))) as int, size - 1)
+            let y0 = max(floor(min(ay, min(by, cy))) as int, 0)
+            let y1 = min(ceil(max(ay, max(by, cy))) as int, size - 1)
+            for y in y0..=y1
+                for x in x0..=x1
+                    let px = x as f32 + 0.5
+                    let py = y as f32 + 0.5
+                    let weight_a = ((bx - px) * (cy - py) - (cx - px) * (by - py)) / area
+                    let weight_b = ((cx - px) * (ay - py) - (ax - px) * (cy - py)) / area
+                    let weight_c = 1.0 - weight_a - weight_b
+                    if weight_a < 0.0 or weight_b < 0.0 or weight_c < 0.0: continue
+                    let depth = weight_a * eye.dot(a) + weight_b * eye.dot(b) + weight_c * eye.dot(c)
+                    if depth <= depths[y * size + x]: continue
+                    depths[y * size + x] = depth
+                    let to_side = min(weight_a * height_a, min(weight_b * height_b, weight_c * height_c))
+                    picture.set(left + x, top + y, edges and to_side < 0.6 ? line : fill)
+        depths.free()
+
+    # Returns a picture of the mesh, `size` pixels square, seen from the front right, with the
+    # triangles' edges drawn.
+    fn picture(size: int = 768, edges: bool = true) -> Picture
+        var picture = Picture.blank(size, size, Color(0.955, 0.955, 0.945, 1.0))
+        draw_into(&picture, 0, 0, size, Vec3(0.55, 0.42, 0.72).normalized, edges)
+        return picture

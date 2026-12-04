@@ -138,6 +138,28 @@ surface's planes meet, so edges and corners stay sharp. `mesh.volume()`, `area()
 `loose_edges()` measure a mesh. A ball at 64 cells is 35,580 triangles in 11 ms on one thread, and
 its volume is right to four digits.
 
+That mesh is uniform: a flat face gets as many triangles as a curved one. `mesh.simplify(solid,
+tolerance)` takes away the triangles the shape does not need. It collapses edges, cheapest first,
+and holds every collapse to the solid's own field: the vertex that stays is stepped onto the
+surface, and the middle of every triangle and edge it changes must lie within `tolerance` of the
+surface. An edge between vertices of different colors stays, so parts keep their outlines. The
+mesh stays a closed surface, and `mesh.within` records how far from the solid it was measured to
+be.
+
+| Model, meshed at | Triangles | Within 0.05% of its size | 0.2% | 0.8% |
+|---|---|---|---|---|
+| A fox of 16 solids, 128 cells | 25,020 | 5,488 | 1,488 | 556 |
+| A box with rounded edges, 96 cells | 93,468 | 724 | 90 | 22 |
+| A ball, 96 cells | 142,572 | 4,324 | 1,068 | 258 |
+
+`solid.levels(count)` returns the model at `count` levels of detail, the finest first, each
+allowed four times the distance of the last. Because every level knows its distance from the true
+surface, a level can be chosen by how large that distance is on screen, with no numbers tuned by
+hand.
+
+`mesh.picture()` draws a mesh on the CPU with its triangles' edges, and `mesh.draw_into(picture,
+left, top, size, eye)` draws it into part of a picture, to compare levels side by side.
+
 ## The workshop
 
 `game/workshop` shows a model in a window while the code that builds it changes:
@@ -202,10 +224,14 @@ Losasso, Schaefer and Warren's (2002).
 
 ## Not yet
 
-- Levels of detail: the mesh is uniform, so flat faces carry far more triangles than they need. A
-  decimation pass bounded by the field, and a chain of levels chosen by size on screen, come next.
-- Posing and animation: parts that move, with skin weights from `Field.mix` and the surface at a
-  joint taken from the field.
+- Levels of detail are made (`solid.levels`) but not yet chosen: the workshop and `game/scene3d`
+  draw one mesh. Simplifying checks each collapse against the whole field, on one thread: 0.1 s
+  for the fox, more for models of many solids.
+- Posing and animation: parts that move. An experiment shows the way. An arm of two blended limbs
+  was meshed straight and bent by giving each vertex the weights `Field.mix` has for it; at 90
+  degrees its elbow was off the true surface by 60% of the arm's radius. Stepping the fifth of the
+  vertices near the joint onto the field of the bent arm brought them within 1.5%, with the
+  volume restored and no triangle turned over. So one mesh, made once, can follow a pose exactly.
 - Materials: colors are one a vertex, so the edge between two parts of a hard union is as jagged as
   the mesh. Surface coordinates for each part, and shading that reads the field, are planned.
 - Solids from 2D outlines (extruded, turned on a lathe), and twists and bends.
