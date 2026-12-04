@@ -42,10 +42,17 @@ static int snc_os(void)
 // base/sha256.snail uses these when snc_has_sha reports support, and its own portable code
 // otherwise.
 
-#include <cpuid.h>
 #include <immintrin.h>
 
 static int snc_sha_checked, snc_sha_present;
+
+// Runs CPUID for `leaf` and `subleaf` and stores EAX, EBX, ECX and EDX in `regs`. It is written
+// with inline assembly because <cpuid.h> defines __cpuid as a macro, which breaks the function of
+// that name that clang's <intrin.h> declares, and the Windows headers SDL reads include <intrin.h>.
+static void snc_cpuid(unsigned int leaf, unsigned int subleaf, unsigned int regs[4])
+{
+    __asm__("cpuid" : "=a"(regs[0]), "=b"(regs[1]), "=c"(regs[2]), "=d"(regs[3]) : "a"(leaf), "c"(subleaf));
+}
 
 // Returns true if the CPU has the SHA extensions (CPUID.7.0:EBX bit 29) and the SSSE3 and SSE4.1
 // instructions used alongside them (CPUID.1:ECX bits 9 and 19). The result is cached.
@@ -53,9 +60,20 @@ static int snc_has_sha(void)
 {
     if (!snc_sha_checked)
     {
-        unsigned int a, b, c, d;
-        int ok = __get_cpuid(1, &a, &b, &c, &d) && (c & (1u << 9)) && (c & (1u << 19));
-        if (ok && __get_cpuid_count(7, 0, &a, &b, &c, &d)) snc_sha_present = (b >> 29) & 1;
+        unsigned int regs[4];
+        snc_cpuid(0, 0, regs);
+        unsigned int highest_leaf = regs[0];
+        int ok = 0;
+        if (highest_leaf >= 1)
+        {
+            snc_cpuid(1, 0, regs);
+            ok = (regs[2] & (1u << 9)) && (regs[2] & (1u << 19));
+        }
+        if (ok && highest_leaf >= 7)
+        {
+            snc_cpuid(7, 0, regs);
+            snc_sha_present = (regs[1] >> 29) & 1;
+        }
         snc_sha_checked = 1;
     }
     return snc_sha_present;
