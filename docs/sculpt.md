@@ -172,6 +172,9 @@ robot: 4 parts, 4 solids, in 2 pieces
   is nearest to it, the distance between them, and the move that closes the gap.
 - **A solid that never shows** shapes the surface nowhere: it is buried, or cut away.
 - **A cut that cuts nothing** does not reach the model.
+- **A solid stretched four times more one way than another** has distances that fall that many
+  times short, so checks see pieces that are not there and drawing slows: the finding names a
+  `ribbon` or a `slab` for a flat shape.
 
 A part's line gives the box around what shows of it on the model's surface, to the nearest cell,
 so a part made by an intersection or half buried in another is measured as it is seen; a part
