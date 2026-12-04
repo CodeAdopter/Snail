@@ -494,9 +494,11 @@ shows.
 ## Not yet
 
 - Making levels of detail checks each collapse against the whole field, on one thread: 0.1 s a
-  level for the fox, more for models of many solids, the first time a model is meshed. Thin
-  solids such as ribbons stop simplifying early: a tuft of 16 blades keeps about 17,000
-  triangles at every coarser level.
+  level for the fox, more for models of many solids, the first time a model is meshed.
+- Thin solids such as ribbons stop simplifying early: a blade meshed a cell or two thick is a
+  tube three or four vertices around, and collapsing any edge of it would join its two faces, so
+  a tuft of 16 blades keeps about 17,000 triangles at every coarser level. Meshing a ribbon as a
+  flat strip of its own, outside the field's mesh, would take it to a few hundred.
 - Bending: a joint is rigid, so an elbow made of two blended limbs creases where they meet as it
   turns. A bend that follows the blend's weights (`Field.mix`) is the next step; an experiment with
   meshes showed one made once can follow a pose within 1.5% of the true surface.
