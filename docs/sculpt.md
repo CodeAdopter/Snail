@@ -2,8 +2,10 @@
 
 `lib/sculpt` makes 3D models from code. A model is a solid: basic solids joined, cut and blended.
 The library keeps the solid as a distance field, a function that says how far any point is from
-the surface, and derives everything else from it: the triangles to draw, the model's measures, a
-picture to review, and checks that find a floating or buried part before anyone looks.
+the surface, and derives everything else from it: the picture a GPU draws straight from the field,
+the model's measures, a sheet to review, checks that find a floating or buried part before anyone
+looks, triangles for a game, and the bodies a pose moves. Every basic solid's distance is exact,
+so thin blades, sharp edges and smooth blends come out as written, at any size.
 
 It is built for models written by an AI, or by a person who thinks the same way: in parts and how
 they relate ("the ears stand on the head"), not in coordinates worked out by hand. What comes back
@@ -407,9 +409,9 @@ shows.
 
 ## Not yet
 
-- Levels of detail are made (`solid.levels`) but not yet chosen: the workshop and `game/scene3d`
-  draw one mesh. Simplifying checks each collapse against the whole field, on one thread: 0.1 s
-  for the fox, more for models of many solids.
+- Levels of detail for meshes are made (`solid.levels`) but not yet chosen: `game/scene3d` draws
+  one mesh. Simplifying checks each collapse against the whole field, on one thread: 0.1 s for the
+  fox, more for models of many solids.
 - Bending: a joint is rigid, so an elbow made of two blended limbs creases where they meet as it
   turns. A bend that follows the blend's weights (`Field.mix`) is the next step; an experiment with
   meshes showed one made once can follow a pose within 1.5% of the true surface.
@@ -419,8 +421,12 @@ shows.
   their looks.
 - Checks of what was meant: that two named parts touch, or stay apart; a sheet or a check of some
   parts only.
-- Solids from 2D outlines (extruded, turned on a lathe), twists and bends, and scattered copies.
-- An ellipsoid's distance is a lower bound, not exact, away from its surface.
+- Twists and bends, and scattered copies of one solid drawn as instances rather than as solids of
+  their own.
+- An ellipsoid's distance is a lower bound, not exact, away from its surface: a long thin one
+  draws more slowly than a capsule of its shape.
+- Packing a model of a thousand solids for the workshop takes a quarter of a second in a release
+  build, longer in a hot window's debug build, and the window waits for it.
 - A sharp corner that passes diagonally through a cell can pinch the mesh there.
 - The workshop draws through `lib/engine`, on Windows only for now. The library itself, with
   sheets and checks, runs on Linux too.
