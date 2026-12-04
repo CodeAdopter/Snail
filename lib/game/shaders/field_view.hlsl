@@ -41,6 +41,10 @@ struct Body
 
 StructuredBuffer<Body> bodies : register(t4, space2);
 
+// The grid's chunks (lib/sculpt/pack.snail): each chunk's first entry in `blocks`, Inside, or
+// EmptyChunk plus how many chunks away the nearest that is not empty is.
+StructuredBuffer<uint> chunks : register(t5, space2);
+
 cbuffer FieldViewUniforms : register(b0, space3)
 {
     float4 eye;         // xyz the eye; w tan of half the vertical field of view
@@ -53,7 +57,8 @@ cbuffer FieldViewUniforms : register(b0, space3)
                         // w 1 for a quick picture, without shadows, while the view moves
     float4 sun;         // xyz toward the sun; w how soft its shadow is
     float4 floor_at;    // x the floor's height; y the rulers' spacing; z how far the floor reaches; w 1 to draw it
-    uint4 mode_info;    // x 0 for a grid of blocks, 1 for bodies; y how many bodies
+    uint4 mode_info;    // x 0 for a grid of blocks, 1 for bodies; y how many bodies; z the blocks
+                        // along each side of a chunk
     float4 markers[8];  // xyz a marker's middle, w its radius (0 for none)
     float4 marker_colors[8];
 };
@@ -75,6 +80,7 @@ static const uint Shell = 24;
 static const uint Negate = 25;
 static const uint Inside = 0xFFFFFFFF;
 static const uint Split = 0xFFFFFFFE;
+static const uint EmptyChunk = 0x80000000;
 static const int SplitCells = 4;
 
 struct FullscreenOut
@@ -275,8 +281,20 @@ float run_steps(uint first, uint count, float3 p)
 uint2 cell_of(float3 q, out float3 low, out float size)
 {
     int count = (int)grid_info.x;
+    int side = (int)mode_info.z;
+    int per = count / side;
     int3 c = clamp(int3(floor(q / grid.w)), 0, count - 1);
-    uint2 b = blocks[(c.z * count + c.y) * count + c.x];
+    int3 k = c / side;
+    uint top = chunks[(k.z * per + k.y) * per + k.x];
+    if (top >= EmptyChunk)
+    {
+        // A chunk all empty or all inside is one cell.
+        low = float3(k * side) * grid.w;
+        size = grid.w * side;
+        return top == Inside ? uint2(0, Inside) : uint2(top - EmptyChunk, 0);
+    }
+    int3 r = c - k * side;
+    uint2 b = blocks[top + (r.z * side + r.y) * side + r.x];
     low = float3(c) * grid.w;
     size = grid.w;
     if (b.y == Split)

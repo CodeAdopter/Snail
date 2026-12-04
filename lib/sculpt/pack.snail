@@ -1,7 +1,9 @@
 # A field packed for a GPU to draw straight from: the pruned steps of every block of a grid in one
 # list, and for each block the run of steps it needs. A block that still needs many steps is cut
 # into 4 x 4 x 4 smaller blocks, each pruned again, so where many solids crowd together, as at the
-# root of a tuft of grass, a point runs a few of them and not hundreds. A shader marches a ray block by block and runs
+# root of a tuft of grass, a point runs a few of them and not hundreds. The grid is kept in chunks
+# of 8 x 8 x 8 blocks, and a chunk that holds no surface is one entry, so the index grows with the
+# surface and not with the grid; an empty block or chunk says how far the nearest surface may be. A shader marches a ray block by block and runs
 # only the block's steps at each point, as `FieldGrid.trace` does on the CPU. `PackedField.distance`
 # and `trace` do here what the shader does (lib/game/shaders/field_view.hlsl), so tests hold the
 # packing to the field it came from.
@@ -42,6 +44,12 @@ const PackedInside: u32 = 0xFFFFFFFF
 # 64 entries of its smaller blocks, x fastest, after the grid's own.
 const PackedSplit: u32 = 0xFFFFFFFE
 
+# An empty chunk's entry: this plus how many chunks away the nearest one that is not empty is.
+const PackedEmptyChunk: u32 = 0x80000000
+
+# The blocks along each side of a chunk, at most.
+const PackedChunkBlocks = 8
+
 # A block that needs more steps than this is cut into smaller ones.
 const PackedSplitAbove = 24
 
@@ -70,8 +78,14 @@ struct PackedPart
 # A field packed for drawing.
 struct PackedField
     steps: [..]PackedStep
-    blocks: [..]u32     # two an entry: its first step and how many, PackedInside, or PackedSplit;
-                        # the grid's blocks first, then the smaller blocks of those cut
+    blocks: [..]u32     # two an entry: its first step and how many; PackedInside; PackedSplit and
+                        # its first smaller block's entry; or, empty, how many blocks away the
+                        # nearest that is not empty is, and 0. The entries of each chunk that is
+                        # not all empty or all inside, x fastest, then the smaller blocks
+    chunks: [..]u32     # each chunk's first entry; PackedInside; or PackedEmptyChunk plus how many
+                        # chunks away the nearest that is not empty is
+    chunk: int          # the blocks along each side of a chunk
+    subs_from: int      # the first entry of the smaller blocks
     parts: [..]PackedPart
     points: [..]Vec2    # the outlines of slabs and lathes
     corner: Vec3        # the smallest corner of the grid's cube
@@ -84,6 +98,7 @@ struct PackedField
     fn free_all()
         steps.free()
         blocks.free()
+        chunks.free()
         parts.free()
         points.free()
 
@@ -110,7 +125,8 @@ struct PackedField
         return stack[0]
 
     # Returns the entry of the smallest block that holds `p`, with that block's smallest corner and
-    # edge, or -1 outside the grid.
+    # edge: -1 outside the grid, -2 in a chunk that holds no surface and -3 in one all inside, with
+    # the chunk's corner and edge.
     fn entry_at(p: Vec3) -> (int, Vec3, f32)
         let x = floor((p.x - corner.x) / block) as int
         let y = floor((p.y - corner.y) / block) as int
@@ -120,9 +136,15 @@ struct PackedField
         return cell_entry(x, y, z, p)
 
     # Returns the entry of the smallest block that holds `p` within the grid's block (`x`, `y`,
-    # `z`), with that block's smallest corner and edge.
+    # `z`), with that block's smallest corner and edge, as `entry_at` gives them.
     fn cell_entry(x: int, y: int, z: int, p: Vec3) -> (int, Vec3, f32)
-        let index = (z * count + y) * count + x
+        let per = count / chunk
+        let top = chunks[((z / chunk) * per + y / chunk) * per + x / chunk]
+        if top >= PackedEmptyChunk
+            let chunk_low = corner + Vec3((x / chunk * chunk) as f32, (y / chunk * chunk) as f32,
+                (z / chunk * chunk) as f32) * block
+            return top == PackedInside ? -3 : -2, chunk_low, block * chunk as f32
+        let index = top as int + ((z % chunk) * chunk + y % chunk) * chunk + x % chunk
         var low = corner + Vec3(x as f32, y as f32, z as f32) * block
         if blocks[index * 2 + 1] != PackedSplit: return index, low, block
         let small = block / PackedSplitCells as f32
@@ -168,8 +190,12 @@ struct PackedField
                 let face = slopes[axis] > 0.0 ? lows[axis] + edge : lows[axis]
                 leave = min(leave, (face - starts[axis]) / slopes[axis])
             leave = max(leave, along)
-            let many = blocks[index * 2 + 1]
             let step_over = edge * 0.001
+            if index == -3: return along
+            if index == -2
+                along = leave + step_over
+                continue
+            let many = blocks[index * 2 + 1]
             if many == PackedInside: return along
             if many > 0
                 while along <= leave
@@ -227,6 +253,101 @@ private fn split_blocks(work: *SplitWork)
                         cut.room = max(cut.room, stack_room(tight.steps))
                         for ref step in tight.steps: cut.steps.push(step)
     tight.free_all()
+
+extend PackedField
+    # Keeps the grid's blocks in chunks, as the type's comment says, from `blocks` as one entry a
+    # block of the grid, in order, followed by the smaller blocks.
+    fn compact()
+        let n = count
+        let total = n * n * n
+        # How many blocks each empty block is from the nearest that is not empty.
+        var far: [..]i32
+        far.resize(total)
+        for i in 0..total: far[i] = blocks[i * 2 + 1] == 0 ? 1 << 20 : 0
+        chamfer(&far, n)
+        chunk = min(PackedChunkBlocks, n)
+        let per = n / chunk
+        let chunk_count = per * per * per
+        var kind: [..]i32         # each chunk: 0 empty, 1 all inside, 2 mixed
+        kind.resize(chunk_count)
+        for cz in 0..per
+            for cy in 0..per
+                for cx in 0..per
+                    var empty = true
+                    var inside = true
+                    for z in cz * chunk..(cz + 1) * chunk
+                        for y in cy * chunk..(cy + 1) * chunk
+                            for x in cx * chunk..(cx + 1) * chunk
+                                let many = blocks[((z * n + y) * n + x) * 2 + 1]
+                                if many != 0: empty = false
+                                if many != PackedInside: inside = false
+                    kind[(cz * per + cy) * per + cx] = empty ? 0 : inside ? 1 : 2
+        var kept: [..]u32
+        chunks.resize(chunk_count)
+        var near: [..]i32         # how many chunks each empty one is from one that is not empty
+        near.resize(chunk_count)
+        for i in 0..chunk_count: near[i] = kind[i] == 0 ? 1 << 20 : 0
+        chamfer(&near, per)
+        # The smaller blocks move to after the chunks' entries.
+        var mixed = 0
+        for i in 0..chunk_count
+            if kind[i] == 2: mixed += 1
+        let subs_now = mixed * chunk * chunk * chunk
+        for cz in 0..per
+            for cy in 0..per
+                for cx in 0..per
+                    let at = (cz * per + cy) * per + cx
+                    if kind[at] == 0
+                        chunks[at] = PackedEmptyChunk + min(near[at], 0xFFFF) as u32
+                        continue
+                    if kind[at] == 1
+                        chunks[at] = PackedInside
+                        continue
+                    chunks[at] = (kept.len / 2) as u32
+                    for z in cz * chunk..(cz + 1) * chunk
+                        for y in cy * chunk..(cy + 1) * chunk
+                            for x in cx * chunk..(cx + 1) * chunk
+                                let i = (z * n + y) * n + x
+                                let many = blocks[i * 2 + 1]
+                                if many == 0
+                                    kept.push(min(far[i], 0xFFFF) as u32)
+                                elif many == PackedSplit
+                                    kept.push(blocks[i * 2] - total as u32 + subs_now as u32)
+                                else
+                                    kept.push(blocks[i * 2])
+                                kept.push(many)
+        subs_from = (kept.len / 2) as int
+        for i in total * 2..blocks.len: kept.push(blocks[i])
+        blocks.free()
+        blocks = kept
+        far.free()
+        near.free()
+        kind.free()
+
+# Sets each cell of the `n` x `n` x `n` grid `far` that is not 0 to how many cells away the nearest
+# 0 is, counting a step to any of the 26 cells around as one (a chamfer, in two passes).
+private fn chamfer(far: *[..]i32, n: int)
+    for pass in 0..2
+        let forward = pass == 0
+        for at in 0..n * n * n
+            let i = forward ? at : n * n * n - 1 - at
+            if far[i] == 0: continue
+            let x = i % n
+            let y = (i / n) % n
+            let z = i / (n * n)
+            var best = far[i]
+            for dz in -1..2
+                for dy in -1..2
+                    for dx in -1..2
+                        # The 13 cells before this one in the pass's order.
+                        let order = (dz * 3 + dy) * 3 + dx
+                        if (forward and order >= 0) or (not forward and order <= 0): continue
+                        let nx = x + dx
+                        let ny = y + dy
+                        let nz = z + dz
+                        if nx < 0 or ny < 0 or nz < 0 or nx >= n or ny >= n or nz >= n: continue
+                        best = min(best, far[(nz * n + ny) * n + nx] + 1)
+            far[i] = best
 
 # Returns the distance from `p` to the basic solid of `step`, whose outline, if it has one, is in
 # `points`.
@@ -367,6 +488,7 @@ extend Solid
                 pack.room = max(pack.room, stack_room(crossed.steps))
                 for ref step in crossed.steps: pack.steps.push(packed_step(&step))
         work.cuts.free()
+        pack.compact()
         for point in sculpt.points: pack.points.push(point)
         for ref part in sculpt.parts: pack.parts.push(packed_part(part.color, part.look))
         grid.free_all()
