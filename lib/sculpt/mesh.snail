@@ -1,0 +1,329 @@
+# Triangles from a solid's field, by dual contouring (Ju, Losasso, Schaefer and Warren, 2002).
+#
+# Space is cut into cells. Every cell the surface passes through gets one vertex, and every cell
+# edge the surface crosses gets a quad between the vertices of the four cells around it. A cell's
+# vertex is placed where the planes through its edge crossings meet, each plane facing the way
+# the field slopes at its crossing, so a vertex lands on an edge or a corner of the solid where
+# there is one, and the mesh keeps sharp edges that marching cubes would round off.
+#
+# The cells are the blocks of a `FieldGrid` cut again, so each sample runs only the steps that
+# matter in its block.
+
+use math/scalar
+use math/geometry
+use math/color
+use base/maps
+use sculpt/solid
+use sculpt/field
+use sculpt/mix
+use sculpt/grid
+
+# The cells along each edge of a block, and the corners.
+private const MeshCells = 4
+private const MeshCorners = 5
+
+# A mesh of triangles with a normal and a color at each vertex. Triangles wind counterclockwise
+# seen from outside the solid.
+struct SolidMesh
+    positions: [..]Vec3
+    normals: [..]Vec3
+    colors: [..]Color
+    indices: [..]u32    # three a triangle
+    cell: f32           # the width of the cells the mesh was made on
+
+    fn triangle_count() -> int
+        return (indices.len / 3) as int
+
+    # Frees the mesh's memory.
+    fn free_all()
+        positions.free()
+        normals.free()
+        colors.free()
+        indices.free()
+
+    # Returns the volume the mesh encloses, which is right when the mesh is closed.
+    fn volume() -> f32
+        var six_times: f64 = 0.0
+        var corner: i64 = 0
+        while corner < indices.len
+            let a = positions[indices[corner]]
+            let b = positions[indices[corner + 1]]
+            let c = positions[indices[corner + 2]]
+            six_times += a.dot(b.cross(c)) as f64
+            corner += 3
+        return (six_times / 6.0) as f32
+
+    # Returns the number of edges that do not lie between exactly two triangles. A closed surface
+    # without pinches has none.
+    fn loose_edges() -> int
+        var uses: Map[u64, int]
+        var corner: i64 = 0
+        while corner < indices.len
+            for side in 0..3
+                let from = indices[corner + side] as u64
+                let to = indices[corner + (side + 1) % 3] as u64
+                let key = from < to ? (from << 32) | to : (to << 32) | from
+                let (count, added) = uses.put(key)
+                *count += 1
+            corner += 3
+        var loose = 0
+        for (key, count) in uses.items()
+            if count != 2: loose += 1
+        uses.free()
+        return loose
+
+    # Returns the area of the mesh's surface.
+    fn area() -> f32
+        var twice: f64 = 0.0
+        var corner: i64 = 0
+        while corner < indices.len
+            let a = positions[indices[corner]]
+            twice += (positions[indices[corner + 1]] - a).cross(positions[indices[corner + 2]] - a).length as f64
+            corner += 3
+        return (twice / 2.0) as f32
+
+# The samples of one block: the field at its corners, and where the surface crosses its edges.
+private struct BlockSamples
+    values: [MeshCorners * MeshCorners * MeshCorners]f32
+    # For each corner and axis, the crossing of the edge that leaves the corner along the axis.
+    crossed: [MeshCorners * MeshCorners * MeshCorners * 3]bool
+    points: [MeshCorners * MeshCorners * MeshCorners * 3]Vec3
+    slopes: [MeshCorners * MeshCorners * MeshCorners * 3]Vec3
+
+# Returns the index of corner (`x`, `y`, `z`) of a block.
+private fn corner_index(x: int, y: int, z: int) -> int
+    return (z * MeshCorners + y) * MeshCorners + x
+
+# Returns the unit direction in which `field` grows fastest at `p`, measured over `h`.
+private fn field_slope(field: *Field, p: Vec3, h: f32) -> Vec3
+    let a = field.distance(p + Vec3(h, -h, -h))
+    let b = field.distance(p + Vec3(-h, -h, h))
+    let c = field.distance(p + Vec3(-h, h, -h))
+    let d = field.distance(p + Vec3(h, h, h))
+    let slope = Vec3(a - b - c + d, -a - b + c + d, -a + b - c + d)
+    let length = slope.length
+    return length > 0.0 ? slope / length : Vec3(0.0, 1.0, 0.0)
+
+# Returns the point that best lies on every plane through `points[i]` facing `slopes[i]`, held
+# inside the box from `low` to `high`. The point is pulled a little toward the middle of the
+# points, which decides it where the planes leave it free: along an edge, or over a flat face.
+private fn planes_meet(points: []Vec3, slopes: []Vec3, low: Vec3, high: Vec3) -> Vec3
+    var middle = Vec3(0.0, 0.0, 0.0)
+    for point in points: middle = middle + point
+    middle = middle / points.len as f32
+    # The normal equations of the planes, about the middle.
+    let pull: f32 = 0.02
+    var xx = pull
+    var yy = pull
+    var zz = pull
+    var xy: f32 = 0.0
+    var xz: f32 = 0.0
+    var yz: f32 = 0.0
+    var right = Vec3(0.0, 0.0, 0.0)
+    for i, n in slopes
+        xx += n.x * n.x
+        yy += n.y * n.y
+        zz += n.z * n.z
+        xy += n.x * n.y
+        xz += n.x * n.z
+        yz += n.y * n.z
+        right = right + n * n.dot(points[i] - middle)
+    # Solved by the inverse of the symmetric 3x3 matrix, which the pull keeps well away from
+    # singular.
+    let c00 = yy * zz - yz * yz
+    let c01 = xz * yz - xy * zz
+    let c02 = xy * yz - xz * yy
+    let c11 = xx * zz - xz * xz
+    let c12 = xy * xz - xx * yz
+    let c22 = xx * yy - xy * xy
+    let det = xx * c00 + xy * c01 + xz * c02
+    let offset = Vec3(c00 * right.x + c01 * right.y + c02 * right.z, c01 * right.x + c11 * right.y + c12 * right.z,
+        c02 * right.x + c12 * right.y + c22 * right.z) / det
+    return (middle + offset).max(low).min(high)
+
+# The work of meshing one grid.
+private struct MeshWork
+    grid: *FieldGrid
+    sculpt: *Sculpt
+    mesh: *SolidMesh
+    cell: f32
+    inside: [..]u64                 # for each crossed block, a bit for each corner inside the
+                                    # solid: two values a block
+    vertices: [..]int               # for each cell of each crossed block, its vertex or -1
+
+    # Returns true if corner `corner` of the crossed block `index` is inside the solid.
+    fn corner_inside(index: int, corner: int) -> bool
+        return (inside[index * 2 + corner / 64] >> (corner % 64)) & 1 != 0
+
+    # Samples the corners of the crossed block `index`, finds where the surface crosses its
+    # edges, and makes the vertices of its cells.
+    fn sample_block(index: int)
+        let field = &grid.fields[index]
+        let home = grid.homes[index]
+        let count = grid.count
+        let corner = grid.block_corner(home % count, (home / count) % count, home / (count * count))
+        var kept: BlockSamples = undefined
+        let samples = &kept
+        inside[index * 2] = 0
+        inside[index * 2 + 1] = 0
+        for z in 0..MeshCorners
+            for y in 0..MeshCorners
+                for x in 0..MeshCorners
+                    let p = corner + Vec3(x as f32, y as f32, z as f32) * cell
+                    let at = corner_index(x, y, z)
+                    samples.values[at] = field.distance(p)
+                    if samples.values[at] < 0.0: inside[index * 2 + at / 64] |= (1 as u64) << (at % 64)
+        let h = cell * 0.01
+        for z in 0..MeshCorners
+            for y in 0..MeshCorners
+                for x in 0..MeshCorners
+                    let from = corner_index(x, y, z)
+                    for axis in 0..3
+                        let ends = axis == 0 ? x : axis == 1 ? y : z
+                        samples.crossed[from * 3 + axis] = false
+                        if ends + 1 >= MeshCorners: continue
+                        let to = from + (axis == 0 ? 1 : axis == 1 ? MeshCorners : MeshCorners * MeshCorners)
+                        var near = samples.values[from]
+                        var far = samples.values[to]
+                        if (near < 0.0) == (far < 0.0): continue
+                        # The crossing, by the secant through the two ends, then twice more through
+                        # the pair of samples that still has the surface between it.
+                        let start = corner + Vec3(x as f32, y as f32, z as f32) * cell
+                        let along = Vec3(axis == 0 ? cell : 0.0, axis == 1 ? cell : 0.0, axis == 2 ? cell : 0.0)
+                        var low: f32 = 0.0
+                        var high: f32 = 1.0
+                        var share = near / (near - far)
+                        for round in 0..2
+                            let value = field.distance(start + along * share)
+                            if (value < 0.0) == (near < 0.0)
+                                low = share
+                                near = value
+                            else
+                                high = share
+                                far = value
+                            share = low + (high - low) * near / (near - far)
+                        let point = start + along * share
+                        samples.crossed[from * 3 + axis] = true
+                        samples.points[from * 3 + axis] = point
+                        samples.slopes[from * 3 + axis] = field_slope(field, point, h)
+
+        var points: [12]Vec3 = undefined
+        var slopes: [12]Vec3 = undefined
+        for z in 0..MeshCells
+            for y in 0..MeshCells
+                for x in 0..MeshCells
+                    # The twelve edges of the cell: four along each axis.
+                    var found = 0
+                    for axis in 0..3
+                        for side in 0..4
+                            let u = side & 1
+                            let v = side >> 1
+                            let from = (axis == 0 ? corner_index(x, y + u, z + v)
+                                : axis == 1 ? corner_index(x + u, y, z + v) : corner_index(x + u, y + v, z))
+                            if not samples.crossed[from * 3 + axis]: continue
+                            points[found] = samples.points[from * 3 + axis]
+                            slopes[found] = samples.slopes[from * 3 + axis]
+                            found += 1
+                    let slot = (index * MeshCells * MeshCells + z * MeshCells + y) * MeshCells + x
+                    if found == 0
+                        vertices[slot] = -1
+                        continue
+                    let low = corner + Vec3(x as f32, y as f32, z as f32) * cell
+                    let high = low + Vec3.splat(cell)
+                    var position = planes_meet(points[0..found], slopes[0..found], low, high)
+                    # Where the surface curves, the planes meet a little off it. One step down the
+                    # field's slope puts the vertex on the surface; on an edge or a corner, where
+                    # the planes meet exactly, the field is zero and the step moves nothing.
+                    let facing = field_slope(field, position, h)
+                    position = (position - facing * field.distance(position)).max(low).min(high)
+                    let (value, parts) = field.mix(position)
+                    vertices[slot] = mesh.positions.len as int
+                    mesh.positions.push(position)
+                    mesh.normals.push(field_slope(field, position, h))
+                    mesh.colors.push(parts.color(sculpt, Color(0.8, 0.8, 0.8, 1.0)))
+
+    # Returns the vertex of the cell (`x`, `y`, `z`), counted in cells across the whole grid, or
+    # -1 when the cell has none.
+    fn vertex_at(x: int, y: int, z: int) -> int
+        let most = grid.count * MeshCells
+        if x < 0 or y < 0 or z < 0 or x >= most or y >= most or z >= most: return -1
+        let state = grid.blocks[((z / MeshCells) * grid.count + y / MeshCells) * grid.count + x / MeshCells]
+        if state < 0: return -1
+        return vertices[(state * MeshCells * MeshCells + (z % MeshCells) * MeshCells + y % MeshCells) * MeshCells
+            + x % MeshCells]
+
+    # Adds the quads of the edges of the crossed block `index` that the surface crosses. An edge
+    # belongs to the block that holds the cell at its lower end.
+    fn add_quads(index: int)
+        let home = grid.homes[index]
+        let count = grid.count
+        let base_x = (home % count) * MeshCells
+        let base_y = ((home / count) % count) * MeshCells
+        let base_z = (home / (count * count)) * MeshCells
+        for z in 0..MeshCells
+            for y in 0..MeshCells
+                for x in 0..MeshCells
+                    let from = corner_index(x, y, z)
+                    let leaves = corner_inside(index, from)
+                    for axis in 0..3
+                        let to = from + (axis == 0 ? 1 : axis == 1 ? MeshCorners : MeshCorners * MeshCorners)
+                        if corner_inside(index, to) == leaves: continue
+                        # The four cells around the edge, counterclockwise seen from the end the
+                        # axis points to.
+                        let gx = base_x + x
+                        let gy = base_y + y
+                        let gz = base_z + z
+                        var a = -1
+                        var b = -1
+                        var c = -1
+                        var d = -1
+                        if axis == 0
+                            a = vertex_at(gx, gy, gz)
+                            b = vertex_at(gx, gy - 1, gz)
+                            c = vertex_at(gx, gy - 1, gz - 1)
+                            d = vertex_at(gx, gy, gz - 1)
+                        elif axis == 1
+                            a = vertex_at(gx, gy, gz)
+                            b = vertex_at(gx, gy, gz - 1)
+                            c = vertex_at(gx - 1, gy, gz - 1)
+                            d = vertex_at(gx - 1, gy, gz)
+                        else
+                            a = vertex_at(gx, gy, gz)
+                            b = vertex_at(gx - 1, gy, gz)
+                            c = vertex_at(gx - 1, gy - 1, gz)
+                            d = vertex_at(gx, gy - 1, gz)
+                        if a < 0 or b < 0 or c < 0 or d < 0: continue
+                        # The surface faces along the axis when the edge leaves the solid.
+                        if leaves
+                            add_quad(a as u32, b as u32, c as u32, d as u32)
+                        else
+                            add_quad(d as u32, c as u32, b as u32, a as u32)
+
+    # Adds the quad `a`, `b`, `c`, `d` as two triangles, split along its shorter diagonal.
+    fn add_quad(a: u32, b: u32, c: u32, d: u32)
+        let first = mesh.positions[a].distance_squared(mesh.positions[c])
+        let second = mesh.positions[b].distance_squared(mesh.positions[d])
+        if first <= second
+            for corner in [a, b, c, a, c, d]: mesh.indices.push(corner)
+        else
+            for corner in [a, b, d, b, c, d]: mesh.indices.push(corner)
+
+extend Solid
+    # Returns the solid as a mesh of triangles. `detail` is the number of cells along the longest
+    # side of the solid's box; features smaller than a cell are lost.
+    fn mesh(detail: int = 128) -> SolidMesh
+        var mesh: SolidMesh
+        var field = Field.of(Solid(sculpt, node))
+        var grid = FieldGrid.around(&field, max(detail / MeshCells, 1))
+        var work = MeshWork(grid: &grid, sculpt: sculpt, mesh: &mesh)
+        work.cell = grid.block / MeshCells as f32
+        mesh.cell = work.cell
+        work.inside.resize(grid.fields.len * 2)
+        work.vertices.resize(grid.fields.len * MeshCells * MeshCells * MeshCells)
+        for index in 0..grid.fields.len as int: work.sample_block(index)
+        for index in 0..grid.fields.len as int: work.add_quads(index)
+        work.inside.free()
+        work.vertices.free()
+        grid.free_all()
+        field.free_all()
+        return mesh

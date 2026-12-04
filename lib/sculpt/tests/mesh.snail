@@ -1,0 +1,104 @@
+# Tests of sculpt/mesh: the triangles of a solid against the solid's exact measures, the closed
+# surface they form, the sharp corners they keep, and their normals and colors.
+
+use sculpt
+
+test "a ball's mesh has a ball's volume, area and shape"
+    var s: Sculpt
+    let ball = s.sphere(0.5)
+    var mesh = ball.mesh(64)
+    # 4/3 pi r^3 and 4 pi r^2.
+    assert(abs(mesh.volume() - 0.5236) < 0.002)
+    assert(abs(mesh.area() - 3.1416) < 0.01)
+    # A closed surface with no handles: every edge between two triangles, and V - E + F = 2,
+    # where E is three halves of F.
+    assert(mesh.loose_edges() == 0)
+    assert(mesh.positions.len - mesh.triangle_count / 2 == 2)
+    let field = Field.of(ball)
+    for i, position in mesh.positions
+        assert(abs(field.distance(position)) < 0.0001)
+        assert(mesh.normals[i].distance(position.normalized) < 0.01)
+    mesh.free_all()
+
+test "triangles face out of the solid"
+    var s: Sculpt
+    var mesh = s.sphere(0.5).move(Vec3(3.0, 0.0, 0.0)).mesh(32)
+    var corner: i64 = 0
+    while corner < mesh.indices.len
+        let a = mesh.positions[mesh.indices[corner]]
+        let b = mesh.positions[mesh.indices[corner + 1]]
+        let c = mesh.positions[mesh.indices[corner + 2]]
+        let facing = (b - a).cross(c - a)
+        let out = (a + b + c) / 3.0 - Vec3(3.0, 0.0, 0.0)
+        assert(facing.dot(out) > 0.0)
+        corner += 3
+    mesh.free_all()
+
+test "a ring's mesh has one handle"
+    var s: Sculpt
+    var mesh = s.torus(1.0, 0.4).mesh(64)
+    assert(mesh.loose_edges() == 0)
+    assert(mesh.positions.len - mesh.triangle_count / 2 == 0)
+    # 2 pi^2 R r^2 with R = 1 and r = 0.2.
+    assert(abs(mesh.volume() - 0.7896) < 0.004)
+    mesh.free_all()
+
+test "a box's mesh keeps its corners and edges sharp"
+    var s: Sculpt
+    var mesh = s.box(Vec3(1.0, 1.0, 1.0)).mesh(32)
+    assert(abs(mesh.volume() - 1.0) < 0.001)
+    assert(abs(mesh.area() - 6.0) < 0.02)
+    assert(mesh.loose_edges() == 0)
+    # A vertex sits at the corner itself and one on the edge, to a hundredth of a cell.
+    var to_corner: f32 = 1.0
+    var to_edge: f32 = 1.0
+    for position in mesh.positions
+        to_corner = min(to_corner, position.distance(Vec3(0.5, 0.5, 0.5)))
+        if abs(position.z) < mesh.cell
+            to_edge = min(to_edge, Vec3(position.x - 0.5, position.y - 0.5, 0.0).length)
+    assert(to_corner < mesh.cell * 0.01)
+    assert(to_edge < mesh.cell * 0.01)
+    mesh.free_all()
+
+test "more detail gives more triangles nearer the surface"
+    var s: Sculpt
+    let horn = s.capsule(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.7, 0.0), 0.1)
+    let solid = s.ellipsoid(Vec3(1.0, 0.6, 0.8)).union(horn, blend: 0.1)
+    let field = Field.of(solid)
+    var coarse = solid.mesh(16)
+    var fine = solid.mesh(64)
+    assert(fine.triangle_count > coarse.triangle_count * 8)
+    assert(abs(fine.volume() - coarse.volume()) < coarse.volume() * 0.02)
+    # A triangle's middle is off the surface by how far the surface bends across the triangle.
+    var coarse_worst: f32 = 0.0
+    var fine_worst: f32 = 0.0
+    var corner: i64 = 0
+    while corner < coarse.indices.len
+        let middle = (coarse.positions[coarse.indices[corner]] + coarse.positions[coarse.indices[corner + 1]]
+            + coarse.positions[coarse.indices[corner + 2]]) / 3.0
+        coarse_worst = max(coarse_worst, abs(field.distance(middle)))
+        corner += 3
+    corner = 0
+    while corner < fine.indices.len
+        let middle = (fine.positions[fine.indices[corner]] + fine.positions[fine.indices[corner + 1]]
+            + fine.positions[fine.indices[corner + 2]]) / 3.0
+        fine_worst = max(fine_worst, abs(field.distance(middle)))
+        corner += 3
+    assert(fine_worst < coarse_worst * 0.25)
+    coarse.free_all()
+    fine.free_all()
+
+test "vertices take the colors of their parts"
+    var s: Sculpt
+    let red = s.sphere(0.5).move(Vec3(-0.4, 0.0, 0.0)).part("red", Color(1.0, 0.0, 0.0, 1.0))
+    let blue = s.sphere(0.5).move(Vec3(0.4, 0.0, 0.0)).part("blue", Color(0.0, 0.0, 1.0, 1.0))
+    var mesh = red.union(blue, blend: 0.2).mesh(32)
+    var blended = 0
+    for i, position in mesh.positions
+        let color = mesh.colors[i]
+        assert(abs(color.r + color.b - 1.0) < 0.0001 and color.g == 0.0)
+        if position.x < -0.3: assert(color.r == 1.0)
+        if position.x > 0.3: assert(color.b == 1.0)
+        if color.r > 0.1 and color.b > 0.1: blended += 1
+    assert(blended > 0)
+    mesh.free_all()
