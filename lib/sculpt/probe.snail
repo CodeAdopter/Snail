@@ -42,7 +42,55 @@ private struct ReachSearch
                 (index & 4) == 0 ? high.z : -high.z)
             open(small, center + offset, part, level + 1)
 
+# Returns the unit vector along (`x`, 0, `z`), or +x when both are zero.
+private fn flat_unit(x: f32, z: f32) -> Vec3
+    let length = sqrt(x * x + z * z)
+    return length > 0.0 ? Vec3(x / length, 0.0, z / length) : Vec3(1.0, 0.0, 0.0)
+
+extend FieldStep
+    # Returns the point of this basic solid that reaches furthest along `direction`, which need
+    # not be a unit vector. The solid is its own shape sent through `place`, so its furthest point
+    # is the shape's furthest point along the direction brought into the shape's frame.
+    fn leaf_furthest(direction: Vec3) -> Vec3
+        # The transpose of `place` brings a direction into the solid's own frame.
+        let x = Vec3(place.c0.x, place.c0.y, place.c0.z)
+        let y = Vec3(place.c1.x, place.c1.y, place.c1.z)
+        let z = Vec3(place.c2.x, place.c2.y, place.c2.z)
+        let own = Vec3(x.dot(direction), y.dot(direction), z.dot(direction))
+        let length = own.length
+        let way = length > 0.0 ? own / length : Vec3(0.0, 1.0, 0.0)
+        var point = Vec3(0.0, 0.0, 0.0)
+        match kind
+            Ball: point = way * size.x
+            Box
+                let inner = size - Vec3.splat(round)
+                point = Vec3(own.x >= 0.0 ? inner.x : -inner.x, own.y >= 0.0 ? inner.y : -inner.y,
+                    own.z >= 0.0 ? inner.z : -inner.z) + way * round
+            Limb
+                # The hull of two balls reaches as far as the further of the two.
+                let first = way * size.x
+                let second = Vec3(0.0, size.z, 0.0) + way * size.y
+                point = second.dot(own) > first.dot(own) ? second : first
+            Cylinder
+                point = (flat_unit(own.x, own.z) * (size.x - round)
+                    + Vec3(0.0, own.y >= 0.0 ? size.y - round : round - size.y, 0.0) + way * round)
+            Cone
+                # The hull of its two end discs.
+                let rim = flat_unit(own.x, own.z)
+                let bottom = rim * size.x - Vec3(0.0, size.z, 0.0)
+                let top = rim * size.y + Vec3(0.0, size.z, 0.0)
+                point = top.dot(own) > bottom.dot(own) ? top : bottom
+            Torus: point = flat_unit(own.x, own.z) * size.x + way * size.y
+        return place.transform_point(point)
+
 extend Field
+    # Returns true if the field is basic solids joined by unions alone. Such a solid holds each
+    # of its basic solids whole, and reaches at most a quarter of its widest blend beyond them.
+    fn only_unions() -> bool
+        for ref step in steps
+            if step.left >= 0 and step.kind != Union: return false
+        return true
+
     # Returns where the ray from `origin` along the unit `direction` first meets the surface, as
     # the distance along the ray, or -1 if it meets nothing within `reach`. It marches the whole
     # field, which suits a few rays; a `FieldGrid` suits many.
@@ -56,24 +104,43 @@ extend Field
             along += value
         return -1.0
 
+    # Returns the unit direction in which the field grows fastest at `p`, measured over `h`.
+    fn slope(p: Vec3, h: f32) -> Vec3
+        let a = distance(p + Vec3(h, -h, -h))
+        let b = distance(p + Vec3(-h, -h, h))
+        let c = distance(p + Vec3(-h, h, -h))
+        let d = distance(p + Vec3(h, h, h))
+        let across = Vec3(a - b - c + d, -a - b + c + d, -a + b - c + d)
+        let length = across.length
+        return length > 0.0 ? across / length : Vec3(0.0, 1.0, 0.0)
+
     # Returns the point of the solid that reaches furthest along the unit `direction`. Where a
-    # flat face is furthest, the point is one of that face. The search runs three times, each
-    # time in a smaller cube around the point the last one found, so the point's reach is right
-    # to about a millionth of the solid's size.
+    # flat face is furthest, the point is one of that face. A search cube by cube finds the
+    # reach to 1 part in 250 of the solid's size wherever it is; a climb along the surface from
+    # the point found then settles on the top of that rise.
     fn furthest(direction: Vec3) -> Vec3
         let box = bounds()
         let size = box.max - box.min
-        var half = max(size.x, max(size.y, size.z)) * 0.51 + 0.000001
+        let half = max(size.x, max(size.y, size.z)) * 0.51 + 0.000001
         var search = ReachSearch(direction: direction, best: -1.0e30, found: box.center)
+        if only_unions()
+            # The furthest point of the basic solids is known exactly. With no blend it is the
+            # answer. With blends the solid reaches a little further, and the search starts from
+            # this point, so it opens only the cubes that can reach beyond it.
+            var blended = false
+            for ref step in steps
+                if step.left >= 0
+                    if step.amount > 0.0: blended = true
+                    continue
+                let point = step.leaf_furthest(direction)
+                if point.dot(direction) > search.best
+                    search.best = point.dot(direction)
+                    search.found = point
+            if not blended: return search.found
         search.spread = abs(direction.x) + abs(direction.y) + abs(direction.z)
+        search.slack = half / 256.0
         search.levels.resize(ProbeDepth)
-        var middle = box.center
-        for round in 0..3
-            search.slack = half / 256.0
-            search.open(self, middle, half, 0)
-            if search.best < -1.0e29: break
-            middle = search.found
-            half = search.slack * 4.0
+        search.open(self, box.center, half, 0)
         for ref level in search.levels: level.free_all()
         search.levels.free()
         if search.best < -1.0e29: return box.center
@@ -81,7 +148,26 @@ extend Field
         # than `slack` further out.
         let outside = search.found + direction * (search.slack * 2.0)
         let back = trace(outside, -direction, search.slack * 4.0)
-        return back < 0.0 ? search.found : outside - direction * back
+        var point = back < 0.0 ? search.found : outside - direction * back
+
+        # The climb: a step along the surface toward `direction`, then back onto the surface,
+        # kept when it reaches further. On a flat top the surface already faces `direction` and
+        # nothing moves; on a tip no step gains, and the steps shrink away.
+        let h = half * 0.0002
+        var stride = search.slack * 4.0
+        for round in 0..60
+            if stride < half * 0.000001: break
+            let facing = slope(point, h)
+            let uphill = direction - facing * direction.dot(facing)
+            if uphill.length < 0.00001: break
+            var next = point + uphill.normalized * stride
+            for settle in 0..3
+                next = next - slope(next, h) * distance(next)
+            if next.dot(direction) > point.dot(direction) and abs(distance(next)) < half * 0.00001
+                point = next
+            else
+                stride *= 0.5
+        return point
 
     # Returns the smallest box around the solid, each side found by `furthest`.
     fn tight_bounds() -> Aabb
