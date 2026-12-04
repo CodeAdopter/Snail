@@ -277,7 +277,7 @@ fn main()
         scene.show()
 ```
 
-- `scene.sculpted(shape, levels = 4, detail = 128)` meshes the model at levels of detail
+- `scene.sculpted(shape, levels = 4, detail = 128)` returns a `SculptedModel`: the model meshed at levels of detail
   (`solid.levels`) and sends them to the GPU. `scene.draw_sculpted(&model, place, color)` draws
   the coarsest level whose measured distance from the true surface covers at most half a pixel
   where the model comes nearest the camera, and returns the level it drew, 0 the finest: a model
@@ -290,7 +290,7 @@ fn main()
   triangles shows every check. A level is one mesh for each look and part space among its parts.
   Glossy and metal surfaces mirror the sky and the ground. Sharp edges stay sharp in the light
   (`SolidMesh.with_creases`). The meshes cast into the renderer's first sun shadow map and take
-  its shadow when the game turns it on (`scene.renderer.shadows[0]`). `solid.mesh` and
+  its shadow when the game turns it on with `scene.sun(box)`. `solid.mesh` and
   `solid.levels` still lay patterns into the vertex colors, for pictures drawn on the CPU;
   `field_levels(..., plain: true)` leaves them to a shader.
 - A model with joints is meshed a body at a time (`solid.body_fields()`), each rigid, and
@@ -322,13 +322,18 @@ fn main()
   ribbon blades, seen from a person's height, draws in 0.43 ms a frame as meshes, 420,000
   triangles, against 20 ms drawn as a field. Meshing it takes 2.8 s in a release build the first
   time; reading the meshes back, a few tens of milliseconds.
+- A walking character stays on the ground with a ray down and a push out: each frame, move it,
+  set its height from `ground.ray(at + Vec3(0.0, 2.0, 0.0), Vec3(0.0, -1.0, 0.0), 4.0)` where the
+  ray lands, then `at = props.push_out(at + Vec3(0.0, radius, 0.0), radius) - Vec3(0.0, radius,
+  0.0)` keeps a ball around its waist out of walls and props; ramps and steps come for free.
 - `solid.collider(detail = 64)` returns a `SolidCollider`: the field over a grid whose blocks hold
   the few solids near them, so a point near the surface runs those few. `place(m)` puts it in
   the world (moved, turned, scaled alike along every axis), and then, in world space,
   `distance(p)` (below 0 inside), `normal(p)`, `ray(origin, direction, reach)` (how far to the
   surface, or -1), `touches(center, radius)` and `push_out(center, radius)` (where a ball sunk
   into the solid rests against it, pushed out of each face it is in) answer exactly, however the
-  model curves.
+  model curves. A prop placed several times takes a collider for each place, or one collider of a
+  solid that holds all of them.
 
 ## The workshop
 
@@ -405,6 +410,10 @@ fn main()
 
 - A pose is a plain value: `var pose: Pose`, filled by `turn` and `move`, emptied by
   `pose.clear()` and freed by `pose.free_all()`.
+- A mirrored copy of a joint is the same joint, posed as a mirror image: both arms swing forward
+  together. For a walk, where the left arm swings forward as the right swings back, give each side
+  a joint of its own: make the arm in a helper that takes the side and names the joint
+  `"left arm"` or `"right arm"`.
 - `pose.turn(name, axis, degrees)` turns a joint about its pivot along the axes of the space it
   was made in, after any turn it has; `pose.move(name, by)` moves it. A joint the pose does not
   name stays as made. `swing(t, period)` is a sine: 0 at `t` 0, 1 a quarter of `period` later,

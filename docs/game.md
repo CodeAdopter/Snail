@@ -186,6 +186,10 @@ fn main()
   levels of detail and `scene.draw_sculpted(&model, place)` draws the coarsest that shows no
   difference on screen; `solid.collider()` answers collisions from its field
   ([sculpt.md](sculpt.md), "In a game").
+- `scene.sun(over: Aabb, toward = Vec3(0.45, 0.8, 0.4))` lights the scene with a sun shining
+  from `toward` and turns its shadow on over the box `over`: what lies in it casts and takes
+  shadows. Shadows are as sharp as the box is small, so a game whose camera follows a player calls
+  it each frame with a box of a few meters around the player.
 - `scene.renderer` is the engine's `Renderer`, with its materials, fog, bloom and sky.
 - Under `snailc run --hot`, a change patched in leaves the scene drawing as it was. A reset hands
   the program starting over the same scenes again, with a new camera, and a mesh asked for again
@@ -213,6 +217,13 @@ over in the same window.
 `SNAIL_GAME_FRAMES=600 snailc run` runs a game for 600 frames without a screen or speakers, then
 ends it: a quick check that it starts and runs without an error. `tools/test` runs the games in
 `examples/games` this way.
+
+A game can also play itself without a screen and save what it shows. With
+`SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen")` and `SDL_SetHint(SDL_HINT_AUDIO_DRIVER,
+"dummy")` at the start of `main`, the window opens nowhere, and `win.take_message(...)` takes the
+messages `snailc hot send` sends: `"hold Right 60"` holds a key for 60 frames, `"press Space"`
+presses one, `"click 400 300"` clicks, and `"shot path.png"` saves the frame being drawn once it
+is drawn, wherever in the frame it is asked for.
 
 ## Everything else
 

@@ -21,6 +21,10 @@ files: save, run `snailc hot wait`, then look with `snailc hot shot` and play wi
 `snailc hot send "hold Right 30"`, as `snailc guide hot` tells. Do not copy the game to test it,
 and do not start a second `snailc run` beside the window.
 
+A game can play itself offscreen: `SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen")` first, then
+`win.take_message("hold Right 60")` plays input and `win.take_message("shot frame.png")` saves the
+frame being drawn once it is drawn.
+
 Without a window, such as on a machine with no screen or to check that a game still starts, run a
 fixed number of frames: `SNAIL_GAME_FRAMES=600 snailc run` (PowerShell:
 `$env:SNAIL_GAME_FRAMES=600; snailc run`). It exits 0 when nothing failed. The line
@@ -167,7 +171,7 @@ Colors: `rgb(r, g, b)` and `rgba(r, g, b, a)` from 0 to 255, `Color.hex(0x336699
 | `Vec2` | `+ - * /` with vectors or `f32`, `length`, `normalized`, `distance(o)`, `dot(o)`, `angle`, `rotated(a)`, `perp`, `lerp(o, t)`, `move_toward(target, step)`, `limited(max)`, `reflect(n)` |
 | `Rng` | `Rng.seeded(1)` or a zeroed `var rng: Rng`; `float()` (0 to 1), `range(a, b)` (an `f32`), `int_range(lo, hi)` (an `int`, `hi` included), `below(n)` (a `u32` from 0 to n - 1), `chance(p)`, `direction()`, `in_circle(r)` |
 | `Timer` | `Timer.every(0.5)`, then `if t.tick(win.dt)` once per interval; `t.interval = 0.3` changes it; `t.restart()` |
-| Motion | `damp(x, target, halflife, dt)`, `damp2` for `Vec2`; `spring(ref x, ref v, target, halflife, dt)`, `spring2`; `ease_out`, `ease_in_out`, `ease_out_back`, `ease_out_bounce` |
+| Motion | `damp(x, target, halflife, dt)`, `damp2` for `Vec2`, `damp3` for `Vec3`; `spring(ref x, ref v, target, halflife, dt)`, `spring2`, `spring3`; `ease_out`, `ease_in_out`, `ease_out_back`, `ease_out_bounce` |
 | Scalars | `lerp(a, b, t)`, `remap`, `saturate`, `smoothstep`, `sign`, `fract`, `wrap_angle`, `angle_diff`, `Pi`, `Tau` |
 | Collision | `Rect.centered(c, size)`, `r.contains(p)` or `p in r`, `r.overlaps(o)`; `circles_overlap(a, ra, b, rb)`, `circle_overlaps_rect(c, r, rect)`, `circle_push(a, ra, b, rb)` |
 | `SpatialGrid` | Many things near each other: `grid.clear()`, `grid.add(i, pos)` each frame, then `grid.query(pos, radius, &found)` or `grid.nearest(pos, radius)` |
@@ -211,6 +215,7 @@ fn main()
 | `scene.model_of(model)` | The `Model`: `bounds()` (an `Aabb`) to size or place it, `nodes` to move its parts, `animate(m.animation("Walk"), seconds)` to play an animation, skins and morph targets included |
 | `scene.sculpted(solid)`, `scene.draw_sculpted(&model, Mat4 place)` | With `use game/sculpted`: a model made with lib/sculpt, meshed at levels of detail, drawn at the coarsest that looks the same on screen |
 | `solid.collider()` | Collisions from a sculpted model's field: `place(m)`, then `distance(p)`, `normal(p)`, `ray(o, dir, reach)`, `push_out(center, radius)` |
+| `scene.sun(Aabb over, toward)` | A sun from `toward` with its shadow over the box `over`; a game following a player calls it each frame with a box around the player |
 | `scene.camera` | `position`, `look_at(target)`, `fov_y`, `rotation` (a `Quat`) |
 | `scene.renderer` | lib/engine's renderer: materials, fog, bloom, sky (docs/engine.md) |
 
