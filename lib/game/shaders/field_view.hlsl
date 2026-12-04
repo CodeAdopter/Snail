@@ -36,7 +36,7 @@ struct Body
     float4 sphere;  // a ball around its solids in its own space
     float4 world;   // that ball in world space
     float4 extra;   // how much a unit of its distance is worth in world space; the blend that joins it
-    uint4 info;     // its first step and how many
+    uint4 info;     // its solids' index in `protos`, and 1 if it has solids
 };
 
 StructuredBuffer<Body> bodies : register(t4, space2);
@@ -510,6 +510,18 @@ float scatter_value(uint index, float3 q)
     return min(best, bound);
 }
 
+// The value of a body's solids at `q`, a point of its own space, worth `scale` in world space: its
+// grid's steps, or where its grid only bounds it, at least `pixel_floor`.
+float body_value(uint index, float3 q, float scale)
+{
+    bool crossed;
+    uint first;
+    uint count;
+    float v = proto_cell(index, q, crossed, first, count);
+    if (crossed) return run_base_steps(first, count, q) * scale;
+    return max(v * scale, pixel_floor);
+}
+
 float leaf_distance(Step s, float3 p)
 {
     if (s.info.x != ScatterKind) return base_leaf_distance(s, p);
@@ -737,7 +749,7 @@ float bodies_at(float3 p)
         float3 q = float3(dot(b.r0.xyz, p) + b.r0.w, dot(b.r1.xyz, p) + b.r1.w, dot(b.r2.xyz, p) + b.r2.w);
         float bound = (length(q - b.sphere.xyz) - b.sphere.w) * b.extra.x;
         if (bound >= joined + b.extra.y) continue;
-        joined = smooth_min(joined, run_steps(b.info.x, b.info.y, q) * b.extra.x, b.extra.y);
+        joined = smooth_min(joined, body_value(b.info.x, q, b.extra.x), b.extra.y);
     }
     return joined;
 }
@@ -772,6 +784,7 @@ float bodies_march(float3 origin, float3 direction, float spread, inout Graze gr
     float along = max(near, 0.0);
     [loop] for (int i = 0; i < 300 && along <= far; i++)
     {
+        pixel_floor = (spread * along + grid.w * 0.0005) * 1.25;
         float d = bodies_at(origin + direction * along);
         if (d < spread * along + grid.w * 0.0005) return along;
         watch(graze, d, along, spread);
@@ -1021,8 +1034,16 @@ Look surface_look(float3 p)
             float3 q = float3(dot(b.r0.xyz, p) + b.r0.w, dot(b.r1.xyz, p) + b.r1.w, dot(b.r2.xyz, p) + b.r2.w);
             float bound = (length(q - b.sphere.xyz) - b.sphere.w) * b.extra.x;
             if (any && bound >= joined + b.extra.y) continue;
-            float v = run_steps(b.info.x, b.info.y, q) * b.extra.x;
-            Look l = steps_look(b.info.x, b.info.y, q);
+            bool crossed;
+            uint first;
+            uint count;
+            float v = proto_cell(b.info.x, q, crossed, first, count) * b.extra.x;
+            Look l = look_of(0);
+            if (crossed)
+            {
+                v = run_base_steps(first, count, q) * b.extra.x;
+                l = base_steps_look(first, count, q);
+            }
             if (!any) look = l;
             else
             {

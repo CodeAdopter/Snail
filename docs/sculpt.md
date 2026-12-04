@@ -320,8 +320,9 @@ fn main()
   pose that pulls a piece off is a floating piece; `Field.of(solid, &pose)` is its field. A pose
   keeps its own copy of each joint's name.
 - `solid.bodies()` packs the model for a GPU as bodies, one for the model and one for each joint,
-  each with its own steps and a ball around them, so a new pose sends only the joints' places. The
-  shader joins the bodies point by point and skips a body whose ball is too far away to matter. A
+  each over a pruned grid of its own in the joint's space with a ball around it, so a new pose
+  sends only the joints' places and a point of a body runs only the steps of its block. The shader
+  joins the bodies point by point and skips a body whose ball is too far away to matter. A
   joint is joined to the rest by `+` or `union`, blended or not; one cut, intersected, grown or
   shelled poses in a field but cannot be drawn as bodies.
 

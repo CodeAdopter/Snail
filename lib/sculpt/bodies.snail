@@ -1,9 +1,10 @@
 # A model with joints (`Solid.joint`) packed for a GPU to pose and draw every frame. Each joint's
-# solids are a body of their own: steps in the joint's own space, and a ball around them. A new pose
-# only moves bodies, so a frame of an animation sends a few matrices, not a new grid. The shader
-# (lib/game/shaders/field_view.hlsl) joins the bodies point by point, skipping each body whose ball
-# is too far away to change the union. `BodyPack.distance` does here what the shader does, so tests
-# hold it to `Field.of(solid, pose)`.
+# solids are a body of their own, packed in the joint's own space over a grid of their own (a
+# PackedProto, as a scatter's solids are), with a ball around them. A new pose only moves bodies,
+# so a frame of an animation sends a few matrices, not a new grid, and a point of a body runs only
+# the few steps of its block. The shader (lib/game/shaders/field_view.hlsl) joins the bodies point
+# by point, skipping each body whose ball is too far away to change the union.
+# `BodyPack.distance` does here what the shader does, so tests hold it to `Field.of(solid, pose)`.
 
 use math/scalar
 use math/mat4
@@ -21,27 +22,22 @@ struct PackedBody
     world: [4]f32       # that ball in world space as posed
     extra: [4]f32       # how much a unit of the body's distance is worth in world space, and the
                         # blend that joins it to the bodies before it
-    info: [4]u32        # its first step and how many
+    info: [4]u32        # its solids' index in the grids' `protos`, and 1 if it has solids
 
 # A model's bodies, packed.
 struct BodyPack
-    steps: [..]PackedStep
+    grids: PackedField  # every body's grid, as its `protos`, with their steps, parts and points
     bodies: [..]PackedBody
-    parts: [..]PackedPart
-    points: [..]Vec2
     places: [..]Mat4    # each body's space at rest in its parent's space
     pivots: [..]Vec3    # each body's joint's pivot in its own space
     joints: [..]str     # each body's joint's name, "" for the model's own body
     parents: [..]int    # each body's parent, -1 for the model's own body
     worlds: [..]Mat4    # each body's space in world space, as posed last
-    room: int           # the most values any body's steps hold at once
 
     # Frees the pack's memory.
     fn free_all()
-        steps.free()
+        grids.free_all()
         bodies.free()
-        parts.free()
-        points.free()
         places.free()
         pivots.free()
         joints.free()
@@ -77,25 +73,8 @@ struct BodyPack
             let blend = body.extra[1]
             let bound = (q.distance(Vec3(body.sphere[0], body.sphere[1], body.sphere[2])) - body.sphere[3]) * scale
             if bound >= joined + blend: continue
-            let first = body.info[0] as i64
-            joined = smooth_min(joined, run_steps(steps[first..first + body.info[1] as i64], points, q) * scale, blend)
+            joined = smooth_min(joined, grids.proto_distance(body.info[0] as int, q) * scale, blend)
         return joined
-
-# Returns the value of `steps` at `p`, as a stack machine runs them.
-fn run_steps(steps: []PackedStep, points: []Vec2, p: Vec3) -> f32
-    var stack: [PackedStackRoom]f32 = undefined
-    var top = 0
-    for ref step in steps
-        let arity = step.info[2]
-        if arity == 0
-            stack[top] = packed_leaf(&step, p, points)
-            top += 1
-        elif arity == 1
-            stack[top - 1] = packed_combine(&step, stack[top - 1], 0.0)
-        else
-            top -= 1
-            stack[top - 1] = packed_combine(&step, stack[top - 1], stack[top])
-    return stack[0]
 
 # The work of cutting a model into bodies.
 private struct BodySplit
@@ -151,8 +130,8 @@ private struct BodySplit
 
 extend Solid
     # Returns the solid's bodies packed for a GPU to pose and draw: one for the model and one for
-    # each joint in it.
-    fn bodies() -> BodyPack
+    # each joint in it, each over a grid of `detail` blocks a side.
+    fn bodies(detail: int = 32) -> BodyPack
         var pack: BodyPack
         var split = BodySplit(sculpt: sculpt)
         split.joined.resize(sculpt.nodes.len)
@@ -175,21 +154,15 @@ extend Solid
         for i, ref field in split.fields
             if field.scatters.len > 0: panic("a model with joints cannot hold a scatter yet, at {sculpt.nodes[node].source}")
             var body: PackedBody
-            body.info[0] = pack.steps.len as u32
-            body.info[1] = field.steps.len as u32
             body.extra[1] = split.blends[i]
             if field.steps.len > 0
                 let box = field.bounds()
                 let middle = box.center
                 body.sphere = [middle.x, middle.y, middle.z, (box.max - box.min).length * 0.5 + split.blends[i] * 0.25]
-                var top = 0
-                for ref step in field.steps
-                    if step.left < 0
-                        top += 1
-                        pack.room = max(pack.room, top)
-                    elif step.right >= 0
-                        top -= 1
-                    pack.steps.push(packed_step(&step))
+                var own = pack_field(&field, detail)
+                body.info[0] = pack.grids.add_proto(&own) as u32
+                body.info[1] = 1
+                own.free_all()
             pack.bodies.push(body)
             pack.places.push(split.places[i])
             pack.pivots.push(split.pivots[i])
@@ -197,8 +170,8 @@ extend Solid
             pack.parents.push(split.parents[i])
             pack.worlds.push(Mat4.identity())
             field.free_all()
-        for point in sculpt.points: pack.points.push(point)
-        for ref part in sculpt.parts: pack.parts.push(packed_part(part.color, part.look))
+        for point in sculpt.points: pack.grids.points.push(point)
+        for ref part in sculpt.parts: pack.grids.parts.push(packed_part(part.color, part.look))
         split.fields.free()
         split.rests.free()
         split.blends.free()
