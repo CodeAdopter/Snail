@@ -291,6 +291,10 @@ fn main()
   meadow of 1,600 tufts sends a few meshes to the GPU. A solid thinner than a cell of the
   `detail` it is meshed at, such as a blade of grass a fraction of a millimeter thick, breaks up:
   mesh it at a finer `detail`.
+- Measured at 1280 by 800 on an RTX-class GPU: a meadow 12 meters across of 1,600 tufts of 16
+  ribbon blades, seen from a person's height, draws in 1.7 ms a frame as meshes at `detail` 256,
+  against 20 ms drawn as a field and 7 ms as meshes at full detail without levels. Making its
+  levels takes 5.5 s in a release build, most of it simplifying.
 - `solid.collider(detail = 64)` returns a `SolidCollider`: the field over a grid whose blocks hold
   the few solids near them, so a point near the surface runs those few. `place(m)` puts it in
   the world (moved, turned, scaled alike along every axis), and then, in world space,
@@ -486,7 +490,9 @@ shows.
 ## Not yet
 
 - Making levels of detail checks each collapse against the whole field, on one thread: 0.1 s a
-  level for the fox, more for models of many solids, each time `scene.sculpted` runs.
+  level for the fox, more for models of many solids, each time `scene.sculpted` runs; nothing
+  keeps the meshes between runs yet. Thin solids such as ribbons stop simplifying early: a tuft
+  of 16 blades keeps about 17,000 triangles at every coarser level.
 - Bending: a joint is rigid, so an elbow made of two blended limbs creases where they meet as it
   turns. A bend that follows the blend's weights (`Field.mix`) is the next step; an experiment with
   meshes showed one made once can follow a pose within 1.5% of the true surface.
