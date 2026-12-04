@@ -25,6 +25,9 @@ use sculpt/probe
 # The cells along each edge of a block the surface crosses.
 private const Cells = 4
 
+# The most floating pieces a check measures and reports one by one, the largest first.
+private const MeasuredPieces = 12
+
 # Returns the bit of cell (`x`, `y`, `z`) in a block's cells.
 private fn cell_index(x: int, y: int, z: int) -> int
     return (z * Cells + y) * Cells + x
@@ -224,6 +227,9 @@ private fn sample_cells(search: *PieceSearch)
             if abs(value) > reach: continue
             surface |= bit
             grid.fields[index].pruned(middle, reach, &tight)
+            # A blade or a thread thinner than a cell can pass through it far from its middle:
+            # then the cell is looked into, so that what is thin stays in one piece.
+            if value >= near and reaches_into(&tight, middle, width, 2): solid |= bit
             for ref step in tight.steps
                 if step.left < 0: search.shaping[step.leaf] = true
             # The part that is the surface here.
@@ -238,6 +244,20 @@ private fn sample_cells(search: *PieceSearch)
     for i, ref box in shown: search.shown[i] = search.shown[i].union(box)
     unlock(&search.guard)
     shown.free()
+
+# Returns true when the solid of `field` reaches into the cube `width` wide around `middle`, as
+# far as cubes `depth` halvings smaller can tell: one of them holds the solid or lies within its
+# own width of it. Where the solid passes through the cube, however thin it is there, the smallest
+# cube it passes through says so.
+private fn reaches_into(field: *Field, middle: Vec3, width: f32, depth: int) -> bool
+    if field.distance(middle) > width * 0.8660254: return false
+    if depth == 0: return true
+    let quarter = width * 0.25
+    for corner in 0..8
+        let toward = Vec3((corner & 1) != 0 ? quarter : -quarter, (corner & 2) != 0 ? quarter : -quarter,
+            (corner & 4) != 0 ? quarter : -quarter)
+        if reaches_into(field, middle + toward, width * 0.5, depth - 1): return true
+    return false
 
 # One separate piece of a model.
 private struct Piece
@@ -341,9 +361,23 @@ extend Solid
             body = 0
             for i, ref piece in pieces
                 if piece.cells > pieces[body].cells: body = i as int
+        # Each floating piece is measured against the whole model, so only the largest few are;
+        # the rest are counted in one finding.
+        var floating: [..]int
         for i, ref piece in pieces
-            if i == body: continue
-            report.findings.push(floating_finding(sculpt, &field, &search, &piece))
+            if i != body: floating.push(i as int)
+        floating.sort(|a, b| pieces[a].cells > pieces[b].cells)
+        for at, i in floating
+            if at == MeasuredPieces: break
+            report.findings.push(floating_finding(sculpt, &field, &search, &pieces[i]))
+        if floating.len > MeasuredPieces
+            var rest: Finding
+            let last = &pieces[floating[MeasuredPieces]]
+            rest.at = last.sample
+            rest.source = report.findings[report.findings.len - 1].source
+            rest.text += "{floating.len - MeasuredPieces} more pieces float, each smaller than those above"
+            report.findings.push(rest)
+        floating.free()
         add_hidden_findings(sculpt, &field, &search, &report)
 
         # The model's box, the part its lowest point belongs to, and each part's measures.

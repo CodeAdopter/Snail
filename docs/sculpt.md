@@ -170,7 +170,10 @@ robot: 4 parts, 4 solids, in 2 pieces
 A part's line gives the box around what shows of it on the model's surface, to the nearest cell,
 so a part made by an intersection or half buried in another is measured as it is seen; a part
 none of which shows is listed as `never shows`. Pieces are found on a grid, so a gap narrower than
-a cell (`report.cell`) is not seen, and the volume is right to about two digits. A problem is at the line that named the part, or made the solid when it has no part: a
+a cell (`report.cell`) is not seen, and the volume is right to about two digits. A solid thinner
+than a cell, such as a blade of grass, is still one piece: a cell it passes through far from the
+cell's middle is looked into at a quarter of its width. Only the twelve largest floating pieces
+are measured and reported one by one; one more finding counts the rest. A problem is at the line that named the part, or made the solid when it has no part: a
 solid made in a helper function is reported at the helper's line. A test can hold a model to its
 report: `assert(model.check().ok())`.
 
@@ -194,9 +197,10 @@ it, for what is too small to judge on the whole sheet.
 ## Triangles
 
 `solid.mesh(detail)` returns a `SolidMesh`: positions, normals, colors and triangles, made by
-dual contouring on `detail` cells along the model's longest side. Vertices are placed where the
+dual contouring on `detail` cells along the model's longest side, rounded up to four times a power
+of two (64, 128, 256, 512), on every core. Vertices are placed where the
 surface's planes meet, so edges and corners stay sharp. `mesh.volume()`, `area()` and
-`loose_edges()` measure a mesh. A ball at 64 cells is 35,580 triangles in 11 ms on one thread, and
+`loose_edges()` measure a mesh. A ball at 64 cells is 35,580 triangles, and
 its volume is right to four digits.
 
 That mesh is uniform: a flat face gets as many triangles as a curved one. `mesh.simplify(solid,
@@ -253,7 +257,7 @@ agent the same window:
 | `note make it longer` | Leaves a note on the point picked last |
 | `view front` | Turns the view: `front`, `back`, `left`, `right`, `top` or `corner` |
 | `wire on`, `wire off` | Draws the mesh's triangles as lines |
-| `detail 256` | The cells of the finest mesh |
+| `detail 512` | The cells of the finest mesh: 64, 128, 256 or 512 |
 
 `snailc hot shot` takes a picture of the window, as of any lib/game window.
 
@@ -319,6 +323,5 @@ shows.
 - Solids from 2D outlines (extruded, turned on a lathe), twists and bends, and scattered copies.
 - An ellipsoid's distance is a lower bound, not exact, away from its surface.
 - A sharp corner that passes diagonally through a cell can pinch the mesh there.
-- The mesher runs on one thread.
 - The workshop draws through `lib/engine`, on Windows only for now. The library itself, with
   sheets and checks, runs on Linux too.
