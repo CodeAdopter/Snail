@@ -1,0 +1,206 @@
+# A grid of blocks over a solid. Each block the surface crosses holds the field pruned to the
+# solids that matter there, so a ray or a mesher evaluates a few steps a point however large the
+# model is. The other blocks are known to be wholly outside or wholly inside the solid.
+#
+# The grid is filled from the whole cube down: a cube whose field at its center exceeds the
+# cube's reach holds no surface, and is not looked into further. A cube that may hold surface
+# prunes its field once and hands the shorter field to its eight parts.
+
+use math/scalar
+use math/geometry
+use sculpt/field
+
+const BlockOutside = -1
+const BlockInside = -2
+
+# Where a ray met the surface: how far along the ray, and the index of the pruned field of the
+# block it was in. `field` is BlockInside when the ray began inside the solid, and `distance` is
+# -1 when the ray met nothing.
+struct GridHit
+    distance: f32
+    field: int
+
+    fn missed() -> bool
+        return distance < 0.0
+
+struct FieldGrid
+    corner: Vec3        # the smallest corner of the cube the grid covers
+    block: f32          # the edge of one block
+    count: int          # the blocks along each axis, a power of two
+    blocks: [..]int     # each block's index in `fields`, or BlockOutside or BlockInside
+    fields: [..]Field   # the pruned field of each block the surface crosses
+    levels: [..]Field   # the pruned field of each cube on the way down, reused
+    surface: Aabb       # the box around the blocks the surface crosses
+
+    # Returns the grid of `count` blocks along each axis over the cube around `region`. `count` is
+    # rounded up to a power of two.
+    static fn of(field: *Field, region: Aabb, count: int) -> FieldGrid
+        var grid: FieldGrid
+        grid.count = 1
+        var depth = 0
+        while grid.count < count
+            grid.count *= 2
+            depth += 1
+        let size = region.max - region.min
+        let edge = max(size.x, max(size.y, size.z)) * 1.02 + 0.000001
+        grid.corner = region.center - Vec3.splat(edge * 0.5)
+        grid.block = edge / grid.count as f32
+        grid.blocks.resize(grid.count * grid.count * grid.count)
+        for ref state in grid.blocks: state = BlockOutside
+        grid.levels.resize(depth + 1)
+        grid.surface = Aabb.empty()
+        grid.fill(field, 0, 0, 0, grid.count, 0)
+        return grid
+
+    # Frees the grid's memory.
+    fn free_all()
+        for ref field in fields: field.free_all()
+        for ref level in levels: level.free_all()
+        fields.free()
+        levels.free()
+        blocks.free()
+
+    # Returns how far past a block's corners its pruned field stays right, so slopes can be
+    # measured at a block's faces.
+    fn slack() -> f32
+        return block * 0.25
+
+    # Fills the blocks of the cube of `size` blocks whose smallest block is (`x`, `y`, `z`), from
+    # `parent`, a field that is right throughout that cube.
+    fn fill(parent: *Field, x: int, y: int, z: int, size: int, level: int)
+        let half = block * size as f32 * 0.5
+        let center = corner + Vec3(x as f32 * block + half, y as f32 * block + half, z as f32 * block + half)
+        let radius = half * 1.7320508 + slack()
+        let small = &levels[level]
+        let value = parent.pruned(center, radius, small)
+        if value > radius: return
+        if value < -radius
+            for bz in z..z + size
+                for by in y..y + size
+                    for bx in x..x + size
+                        blocks[(bz * count + by) * count + bx] = BlockInside
+            return
+        if size == 1
+            blocks[(z * count + y) * count + x] = fields.len as int
+            fields.push(small.copy())
+            surface = surface.grow(center - Vec3.splat(half)).grow(center + Vec3.splat(half))
+            return
+        let part = size / 2
+        for corner_index in 0..8
+            fill(small, x + (corner_index & 1) * part, y + ((corner_index >> 1) & 1) * part,
+                z + ((corner_index >> 2) & 1) * part, part, level + 1)
+
+    # Returns the state of the block that holds `p`: its index in `fields`, BlockOutside or
+    # BlockInside. A point outside the grid is outside the solid.
+    fn state_at(p: Vec3) -> int
+        let x = floor((p.x - corner.x) / block) as int
+        let y = floor((p.y - corner.y) / block) as int
+        let z = floor((p.z - corner.z) / block) as int
+        if x < 0 or y < 0 or z < 0 or x >= count or y >= count or z >= count: return BlockOutside
+        return blocks[(z * count + y) * count + x]
+
+    # Returns where the ray from `origin` along the unit `direction` first meets the surface
+    # within `reach`. The march never steps further than the field's value, which is at most the
+    # distance to the surface, so it cannot pass through a wall however thin.
+    fn trace(origin: Vec3, direction: Vec3, reach: f32) -> GridHit
+        var march = GridMarch(grid: self, origin: origin, direction: direction)
+        if not march.enter(reach): return GridHit(-1.0, BlockOutside)
+        let close = block * 0.002
+        while march.next_block()
+            if march.state == BlockInside: return GridHit(march.along, BlockInside)
+            if march.state >= 0
+                let field = &fields[march.state]
+                while march.along <= march.leave
+                    let distance = field.distance(origin + direction * march.along)
+                    if distance < close: return GridHit(march.along, march.state)
+                    march.along = min(march.along + distance, march.leave + march.nudge)
+            else
+                march.along = march.leave + march.nudge
+        return GridHit(-1.0, BlockOutside)
+
+    # Returns how much light reaches `origin` along the unit `direction` from a source `reach`
+    # away: 0 in full shadow, 1 in the open, and between them where the ray passes close to the
+    # surface, closer than `spread` times how far along it is.
+    fn light(origin: Vec3, direction: Vec3, reach: f32, spread: f32) -> f32
+        var march = GridMarch(grid: self, origin: origin, direction: direction)
+        if not march.enter(reach): return 1.0
+        let close = block * 0.002
+        var lit: f32 = 1.0
+        while march.next_block()
+            if march.state == BlockInside: return 0.0
+            if march.state >= 0
+                let field = &fields[march.state]
+                while march.along <= march.leave
+                    let distance = field.distance(origin + direction * march.along)
+                    if distance < close: return 0.0
+                    lit = min(lit, distance / (spread * march.along))
+                    march.along = min(march.along + max(distance, close), march.leave + march.nudge)
+            else
+                march.along = march.leave + march.nudge
+        return clamp(lit, 0.0, 1.0)
+
+    # Returns the unit direction the surface faces at `p`, a point of the block whose pruned field
+    # is `field`: the field's slope there.
+    fn normal(p: Vec3, field: int) -> Vec3
+        let pruned = &fields[field]
+        let h = block * 0.02
+        # Four samples at the corners of a tetrahedron give the slope.
+        let a = pruned.distance(p + Vec3(h, -h, -h))
+        let b = pruned.distance(p + Vec3(-h, -h, h))
+        let c = pruned.distance(p + Vec3(-h, h, -h))
+        let d = pruned.distance(p + Vec3(h, h, h))
+        let slope = Vec3(a - b - c + d, -a - b + c + d, -a + b - c + d)
+        let length = slope.length
+        return length > 0.0 ? slope / length : Vec3.up()
+
+# A ray's walk through a grid, block by block.
+struct GridMarch
+    grid: *FieldGrid
+    origin: Vec3
+    direction: Vec3
+    along: f32          # how far along the ray the walk is
+    far: f32            # where the ray leaves the grid or its reach ends
+    leave: f32          # where the ray leaves the current block
+    state: int          # the current block's state
+    nudge: f32          # a step small beside a block, to land inside the next one
+
+    # Clips the ray to the grid's cube and to `reach`. Returns false if the ray misses the cube.
+    fn enter(reach: f32) -> bool
+        let size = grid.block * grid.count as f32
+        nudge = grid.block * 0.001
+        var near: f32 = 0.0
+        far = reach
+        let from = origin - grid.corner
+        let starts = [from.x, from.y, from.z]
+        let slopes = [direction.x, direction.y, direction.z]
+        for axis in 0..3
+            if abs(slopes[axis]) < 1.0e-12
+                if starts[axis] < 0.0 or starts[axis] > size: return false
+            else
+                let t0 = -starts[axis] / slopes[axis]
+                let t1 = (size - starts[axis]) / slopes[axis]
+                near = max(near, min(t0, t1))
+                far = min(far, max(t0, t1))
+        along = near + nudge
+        return near < far
+
+    # Moves to the block at `along`. Returns false once the ray has left the grid.
+    fn next_block() -> bool
+        if along >= far: return false
+        let p = origin + direction * along - grid.corner
+        let last = grid.count - 1
+        let x = clamp(floor(p.x / grid.block) as int, 0, last)
+        let y = clamp(floor(p.y / grid.block) as int, 0, last)
+        let z = clamp(floor(p.z / grid.block) as int, 0, last)
+        state = grid.blocks[(z * grid.count + y) * grid.count + x]
+        leave = far
+        let cells = [x, y, z]
+        let starts = [origin.x - grid.corner.x, origin.y - grid.corner.y, origin.z - grid.corner.z]
+        let slopes = [direction.x, direction.y, direction.z]
+        for axis in 0..3
+            if abs(slopes[axis]) < 1.0e-12: continue
+            let face = (slopes[axis] > 0.0 ? cells[axis] + 1 : cells[axis]) as f32 * grid.block
+            leave = min(leave, (face - starts[axis]) / slopes[axis])
+        # Rounding can put the face a hair behind a point that lies on it; the walk never goes back.
+        leave = max(leave, along)
+        return true

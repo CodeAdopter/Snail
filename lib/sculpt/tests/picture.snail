@@ -1,0 +1,174 @@
+# Tests of sculpt/picture, sculpt/png and sculpt/sheet: drawing, a PNG file read back by a small
+# decoder of deflate's fixed codes, and a review sheet whose views show what they should.
+
+use base/sys
+use base/paths
+use sculpt
+
+private const LengthStart = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+    131, 163, 195, 227, 258]
+private const LengthExtra = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+private const DistanceStart = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025,
+    1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+private const DistanceExtra = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12,
+    12, 13, 13]
+
+# The bits of a deflate stream, read lowest first.
+private struct BitReader
+    data: []u8
+    at: i64
+
+    fn bit() -> int
+        let value = (data[at >> 3] >> (at & 7) as int) & 1
+        at += 1
+        return value as int
+
+    fn bits(count: int) -> int
+        var value = 0
+        for i in 0..count: value |= bit() << i
+        return value
+
+    # Returns the next `count` bits as a Huffman code, highest bit first.
+    fn code(count: int) -> int
+        var value = 0
+        for i in 0..count: value = (value << 1) | bit()
+        return value
+
+# Returns the bytes packed in `stream`, a zlib stream of one block in deflate's fixed code.
+private fn unpacked(stream: []u8) -> [..]u8
+    var reader = BitReader(data: stream, at: 16)
+    assert(stream[0] == 0x78)
+    assert(reader.bits(1) == 1)
+    assert(reader.bits(2) == 1)
+    var out: [..]u8
+    loop
+        var code = reader.code(7)
+        var symbol = 0
+        if code <= 23
+            symbol = 256 + code
+        else
+            code = (code << 1) | reader.bit()
+            if code >= 0x30 and code <= 0xBF
+                symbol = code - 0x30
+            elif code >= 0xC0 and code <= 0xC7
+                symbol = 280 + code - 0xC0
+            else
+                code = (code << 1) | reader.bit()
+                symbol = 144 + code - 0x190
+        if symbol == 256: break
+        if symbol < 256
+            out.push(symbol as u8)
+            continue
+        let length = LengthStart[symbol - 257] + reader.bits(LengthExtra[symbol - 257])
+        let distance_code = reader.code(5)
+        let distance = DistanceStart[distance_code] + reader.bits(DistanceExtra[distance_code])
+        for i in 0..length: out.push(out[out.len - distance])
+    return out
+
+# Returns the 32-bit value at `at` in `data`, highest byte first.
+private fn u32_at(data: []u8, at: i64) -> u32
+    return data[at] as u32 << 24 | data[at + 1] as u32 << 16 | data[at + 2] as u32 << 8 | data[at + 3] as u32
+
+# Returns the CRC-32 of `data`, a bit at a time.
+private fn slow_crc(data: []u8) -> u32
+    var c: u32 = 0xFFFFFFFF
+    for byte in data
+        c ^= byte as u32
+        for bit in 0..8
+            c = (c & 1) != 0 ? 0xEDB88320 ^ (c >> 1) : c >> 1
+    return c ^ 0xFFFFFFFF
+
+test "a PNG file holds the picture's pixels"
+    var picture = Picture.blank(37, 21, Color(1.0, 1.0, 1.0, 1.0))
+    picture.fill(3, 2, 20, 9, Color(0.2, 0.4, 0.6, 1.0))
+    picture.line(0, 20, 36, 0, Color(1.0, 0.0, 0.0, 1.0))
+    picture.text(5, 12, "Snail 7", Color(0.0, 0.0, 0.0, 1.0))
+    # Some pixels no run of repeats can pack.
+    for i in 0..37: picture.set(i, 0, Color((i * 37 % 256) as f32 / 255.0, (i * 91 % 256) as f32 / 255.0, 0.5, 1.0))
+    var file = png_encoded(picture.rgb.ptr[0..picture.rgb.len], picture.width, picture.height)
+    let bytes = file.ptr[0..file.len]
+    assert(bytes[0] == 0x89 and bytes[1] == 'P' and bytes[2] == 'N' and bytes[3] == 'G')
+
+    # The chunks: IHDR, IDAT and IEND, each with the CRC of its type and data.
+    var at: i64 = 8
+    var packed: []u8
+    var kinds = 0
+    while at < bytes.len
+        let size = u32_at(bytes, at) as i64
+        let kind = str(bytes[at + 4..at + 8])
+        assert(u32_at(bytes, at + 8 + size) == slow_crc(bytes[at + 4..at + 8 + size]))
+        if kind == "IHDR"
+            assert(u32_at(bytes, at + 8) == 37)
+            assert(u32_at(bytes, at + 12) == 21)
+            assert(bytes[at + 16] == 8 and bytes[at + 17] == 2)
+        if kind == "IDAT": packed = bytes[at + 8..at + 8 + size]
+        kinds += 1
+        at += size + 12
+    assert(kinds == 3)
+    assert(at == bytes.len)
+
+    var rows = unpacked(packed)
+    assert(rows.len == (37 * 3 + 1) * 21)
+    for y in 0..21
+        assert(rows[y * (37 * 3 + 1)] == 0)
+        for x in 0..37 * 3
+            assert(rows[y * (37 * 3 + 1) + 1 + x] == picture.rgb[y * 37 * 3 + x])
+    # Flat areas pack to less than the pixels take.
+    assert(file.len < picture.rgb.len)
+
+test "a saved picture is a file"
+    var picture = Picture.blank(8, 8, Color(0.0, 0.5, 1.0, 1.0))
+    let path = combine(temp_dir(), "sculpt_picture_test.png")
+    assert(picture.save(path))
+    let data = read_file(path) or []
+    assert(data.len > 50)
+    delete_file(path)
+
+test "text draws the font's pixels, lowercase as capitals"
+    let white = Color(1.0, 1.0, 1.0, 1.0)
+    let black = Color(0.0, 0.0, 0.0, 1.0)
+    var upper = Picture.blank(20, 9, white)
+    var lower = Picture.blank(20, 9, white)
+    upper.text(1, 1, "LT", black)
+    lower.text(1, 1, "lt", black)
+    var dark = 0
+    for i in 0..upper.rgb.len
+        assert(upper.rgb[i] == lower.rgb[i])
+        if upper.rgb[i] == 0: dark += 1
+    # L has 11 pixels and T has 11, three bytes each.
+    assert(dark == 22 * 3)
+    assert(upper.get(1, 1).r == 0.0)        # the top of the L's stem
+    assert(upper.get(3, 1).r == 1.0)        # beside it
+    assert(text_width("LT") == 12)
+    assert(text_width("LT", 2) == 24)
+
+test "rulers step by 1, 2 or 5"
+    assert(abs(ruler_tick(1.9) - 0.2) < 0.0001)
+    assert(abs(ruler_tick(8.0) - 1.0) < 0.0001)
+    assert(abs(ruler_tick(30.0) - 5.0) < 0.0001)
+    assert(abs(ruler_tick(0.33) - 0.05) < 0.0001)
+
+test "a sheet shows the model in each view"
+    var s: Sculpt
+    let ball = s.sphere(0.5).part("ball", Color(0.9, 0.1, 0.1, 1.0))
+    var picture = ball.sheet(32)
+    assert(picture.width == 3 * SheetPanel and picture.height == 2 * SheetPanel)
+    # The front view is the middle of the top row. The ball's disc fills between a fifth and a
+    # quarter of it: pi * 0.5 * 0.5 over the square of a span a little under 2.
+    var red = 0
+    for y in 16..SheetPanel
+        for x in SheetPanel + 1..2 * SheetPanel
+            let color = picture.get(x, y)
+            if color.r > color.g + 0.3: red += 1
+    assert(red > 50000)
+    assert(red < 62000)
+    # The middle of every view shows the ball; in the view by part it has the part's tint.
+    for view in 0..6
+        let color = picture.get((view % 3) * SheetPanel + SheetPanel / 2, (view / 3) * SheetPanel + SheetPanel / 2)
+        if view == 3
+            assert(abs(color.r - color.g) > 0.2 or abs(color.g - color.b) > 0.2)
+        else
+            assert(color.r > color.g + 0.3)
+    # A corner of a flat view is paper or a grid line.
+    let corner = picture.get(2 * SheetPanel - 30, 40)
+    assert(corner.r > 0.6 and corner.g > 0.6 and corner.b > 0.6)

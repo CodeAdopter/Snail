@@ -1,0 +1,276 @@
+# Review sheets: one picture that shows a model from six sides, drawn on the CPU straight from its
+# field. A sheet is how a model is looked at without a window: three views in depth with light,
+# shadow and outlines, and the front, side and top drawn flat over a grid with rulers, all at one
+# scale, so sizes and positions can be read off the picture. One of the views in depth gives every
+# part a color of its own and lists the parts' names in those colors.
+#
+# The model faces +z, with +y up. Its own left is +x, so +x is on the right of the front view.
+
+use math/scalar
+use math/color
+use math/geometry
+use sculpt/solid
+use sculpt/field
+use sculpt/mix
+use sculpt/grid
+use sculpt/picture
+
+# The pixels along the edge of one view of a sheet. A sheet is three views wide and two high.
+const SheetPanel = 512
+
+# One view of a sheet.
+private struct SheetView
+    title: str
+    eye: Vec3           # the unit direction from the model to the camera
+    up: Vec3            # the direction that is up in the picture
+    flat: bool          # drawn over a grid with rulers, without light
+    by_part: bool       # each part in a color of its own
+
+# What the threads drawing a sheet share.
+private struct SheetWork
+    grid: *FieldGrid
+    sculpt: *Sculpt
+    picture: *Picture
+    views: [6]SheetView
+    center: Vec3        # the point every view looks at
+    span: f32           # the width and height of a view, in the model's units
+    ground: f32         # the height of the ground
+    tick: f32           # the distance between grid lines
+    next_row: int       # the next row of pixels to draw, counted through every view
+    depths: *f32        # for every pixel, how far along its ray the surface is, or -1
+    owners: *int        # for every pixel, the part seen there, -1 for none, -2 for the background
+
+const Paper = Color(0.955, 0.955, 0.945, 1.0)
+const Ink = Color(0.13, 0.14, 0.17, 1.0)
+const FaintLine = Color(0.86, 0.86, 0.85, 1.0)
+const ZeroLine = Color(0.62, 0.64, 0.68, 1.0)
+const PlainPart = Color(0.78, 0.78, 0.78, 1.0)
+
+# Returns a color for part `index` that differs from its neighbors' in the list: the hue steps by
+# the golden ratio, which keeps any run of parts apart on the color wheel.
+fn part_tint(index: int) -> Color
+    if index < 0: return PlainPart
+    let hue = fract(index as f32 * 0.61803398 + 0.08) * 6.0
+    let value: f32 = index % 2 == 0 ? 0.95 : 0.80
+    let low = value * (1.0 - 0.62)
+    let rise = low + (value - low) * fract(hue)
+    let fall = low + (value - low) * (1.0 - fract(hue))
+    return match floor(hue) as int
+        0: Color(value, rise, low, 1.0)
+        1: Color(fall, value, low, 1.0)
+        2: Color(low, value, rise, 1.0)
+        3: Color(low, fall, value, 1.0)
+        4: Color(rise, low, value, 1.0)
+        else: Color(value, low, fall, 1.0)
+
+# Returns the distance between grid lines that puts five to ten of them across `span`: 1, 2 or 5
+# times a power of ten.
+fn ruler_tick(span: f32) -> f32
+    let rough = span / 8.0
+    let power = pow(10.0, floor(log10(rough)))
+    let lead = rough / power
+    return (lead < 1.5 ? 1.0 : lead < 3.5 ? 2.0 : lead < 7.5 ? 5.0 : 10.0) * power
+
+# Returns `color` with its light scaled by `amount`.
+private fn lit(color: Color, amount: f32) -> Color
+    return Color(color.r * amount, color.g * amount, color.b * amount, 1.0)
+
+# Returns true if `value` is within `width` of a multiple of `tick`.
+private fn on_line(value: f32, tick: f32, width: f32) -> bool
+    let offset = abs(value / tick - round(value / tick)) * tick
+    return offset < width
+
+# Returns the right and up directions of the picture for `view`.
+private fn view_axes(view: SheetView) -> (Vec3, Vec3)
+    let right = view.up.cross(view.eye).normalized
+    return right, view.eye.cross(right)
+
+# Draws the pixel (`column`, `row`) of view `index`.
+private fn draw_pixel(work: *SheetWork, index: int, column: int, row: int)
+    let view = work.views[index]
+    let grid = work.grid
+    let (right, up) = view_axes(view)
+    let u = ((column as f32 + 0.5) / SheetPanel as f32 - 0.5) * work.span
+    let v = (0.5 - (row as f32 + 0.5) / SheetPanel as f32) * work.span
+    let origin = work.center + right * u + up * v + view.eye * work.span
+    let direction = -view.eye
+    let pixel = work.span / SheetPanel as f32
+    let x = (index % 3) * SheetPanel + column
+    let y = (index / 3) * SheetPanel + row
+    let at = y * work.picture.width + x
+    let sun = (view.eye * 0.55 + up * 0.75 - right * 0.4).normalized
+
+    let hit = grid.trace(origin, direction, work.span * 2.0)
+    if hit.missed
+        work.depths[at] = -1.0
+        work.owners[at] = -2
+        var color = Paper
+        if view.flat
+            # The grid: the two coordinates that lie in the picture.
+            let p = origin
+            let across = abs(right.x) > 0.5 ? p.x : p.z
+            let along = abs(up.y) > 0.5 ? p.y : p.z
+            if on_line(across, work.tick, pixel * 0.5) or on_line(along, work.tick, pixel * 0.5): color = FaintLine
+            if abs(across) < pixel * 0.75 or abs(along) < pixel * 0.75: color = ZeroLine
+        elif direction.y < -0.001
+            # The ground, as far as a disc under the model, with the model's shadow on it.
+            let reach = (work.ground - origin.y) / direction.y
+            let p = origin + direction * reach
+            let away = Vec3(p.x - work.center.x, 0.0, p.z - work.center.z).length / (work.span * 0.5)
+            if away < 1.0
+                var floor_color = Color(0.90, 0.90, 0.89, 1.0)
+                if on_line(p.x, work.tick, pixel * 0.6) or on_line(p.z, work.tick, pixel * 0.6)
+                    floor_color = Color(0.80, 0.80, 0.80, 1.0)
+                let shade = 0.55 + 0.45 * grid.light(p + Vec3(0.0, pixel, 0.0), sun, work.span * 2.0, 0.08)
+                let fade = smoothstep(0.75, 1.0, away)
+                color = lit(floor_color, shade).lerp(Paper, fade)
+        work.picture.set(x, y, color)
+        return
+
+    let p = origin + direction * hit.distance
+    work.depths[at] = hit.distance
+    if hit.field == BlockInside
+        # The view began inside the solid: a cut face, drawn dark.
+        work.owners[at] = -1
+        work.picture.set(x, y, Color(0.3, 0.1, 0.1, 1.0))
+        return
+    let field = &grid.fields[hit.field]
+    let normal = grid.normal(p, hit.field)
+    let (value, parts) = field.mix(p)
+    work.owners[at] = parts.heaviest
+    let base = view.by_part ? part_tint(parts.heaviest) : parts.color(work.sculpt, PlainPart)
+    if view.flat
+        # A flat view keeps the part's color, darkened a little where the surface turns away, so
+        # the form reads without hiding the rulers' meaning.
+        let facing = max(normal.dot(view.eye), 0.0)
+        work.picture.set(x, y, lit(base, 0.62 + 0.38 * facing))
+        return
+    let above = p + normal * (pixel * 1.5)
+    let direct = max(normal.dot(sun), 0.0) * grid.light(above, sun, work.span * 2.0, 0.08)
+    # How open the surface is: light from straight ahead of it, taken wide.
+    let open = grid.light(above, normal, work.span * 0.35, 0.7)
+    let sky = 0.5 + 0.5 * normal.y
+    let amount = (0.30 + 0.25 * sky) * (0.35 + 0.65 * open) + 0.62 * direct
+    work.picture.set(x, y, lit(base, amount))
+
+# Draws rows of pixels until none is left. Each thread takes the next row not yet drawn.
+private fn draw_rows(work: *SheetWork)
+    loop
+        let row = atomic_add(&work.next_row, 1)
+        if row >= 6 * SheetPanel: return
+        for column in 0..SheetPanel
+            draw_pixel(work, row / SheetPanel, column, row % SheetPanel)
+
+# Darkens the pixels of view `index` where the part or the depth changes to the pixel on the
+# right or below, which outlines every part and every edge that hides what is behind it.
+private fn draw_outlines(work: *SheetWork, index: int)
+    let left = (index % 3) * SheetPanel
+    let top = (index / 3) * SheetPanel
+    let jump = work.span * 0.012
+    for row in 0..SheetPanel - 1
+        for column in 0..SheetPanel - 1
+            let at = (top + row) * work.picture.width + left + column
+            let beside = at + 1
+            let below = at + work.picture.width
+            let edge = (work.owners[at] != work.owners[beside] or work.owners[at] != work.owners[below]
+                or abs(work.depths[at] - work.depths[beside]) > jump
+                or abs(work.depths[at] - work.depths[below]) > jump)
+            if edge: work.picture.set(left + column, top + row, Ink)
+
+# Draws the rulers of the flat view `index`: a label at every other grid line along the left and
+# bottom edges.
+private fn draw_rulers(work: *SheetWork, index: int)
+    let view = work.views[index]
+    let (right, up) = view_axes(view)
+    let left = (index % 3) * SheetPanel
+    let top = (index / 3) * SheetPanel
+    let across_center = right.dot(work.center)
+    let along_center = up.dot(work.center)
+    # The coordinate that grows to the right of the picture, and the one that grows upward. A
+    # negative axis is labeled with the coordinate's own values, which then fall to the right.
+    let across_sign = right.x + right.y + right.z
+    let along_sign = up.x + up.y + up.z
+    let label_step = work.tick * 2.0
+    var mark = ceil((across_center - work.span * 0.5) / label_step) * label_step
+    while mark < across_center + work.span * 0.5
+        let x = left + ((mark - across_center) / work.span + 0.5) * SheetPanel as f32
+        let label = "{mark * across_sign + 0.0:.2}"
+        work.picture.text(x as int - text_width(label) / 2, top + SheetPanel - 10, label, Ink)
+        mark += label_step
+    mark = ceil((along_center - work.span * 0.5) / label_step) * label_step
+    while mark < along_center + work.span * 0.5
+        let y = top + (0.5 - (mark - along_center) / work.span) * SheetPanel as f32
+        if y > (top + 22) as f32 and y < (top + SheetPanel - 16) as f32
+            work.picture.text(left + 3, y as int - 3, "{mark * along_sign + 0.0:.2}", Ink)
+        mark += label_step
+
+# Returns the sheet of `solid`. `detail` is the number of blocks along each axis of the grid the
+# rays run through; more draws thin features better and takes longer.
+private fn sheet_of(solid: Solid, detail: int) -> Picture
+    var field = Field.of(solid)
+    # A coarse grid over the box of the basic solids finds where the surface is; the grid the
+    # rays use then covers just that.
+    var rough = FieldGrid.of(&field, field.bounds(), 16)
+    var region = rough.surface
+    rough.free_all()
+    if region.min.x > region.max.x: region = Aabb.around(Vec3(0.0, 0.0, 0.0), Vec3.splat(0.5))
+    var grid = FieldGrid.of(&field, region, detail)
+    if grid.surface.min.x <= grid.surface.max.x: region = grid.surface
+
+    var picture = Picture.blank(3 * SheetPanel, 2 * SheetPanel, Paper)
+    var work: SheetWork
+    work.grid = &grid
+    work.sculpt = solid.sculpt
+    work.picture = &picture
+    work.center = region.center
+    work.span = (region.max - region.min).length * 1.08
+    work.ground = min(region.min.y, 0.0)
+    work.tick = ruler_tick(work.span)
+    work.views[0] = SheetView("FRONT RIGHT (+X +Z)", Vec3(0.55, 0.42, 0.72).normalized, Vec3.up(), false, false)
+    work.views[1] = SheetView("FRONT: +X RIGHT, +Y UP", Vec3(0.0, 0.0, 1.0), Vec3.up(), true, false)
+    work.views[2] = SheetView("SIDE FROM -X: +Z RIGHT, +Y UP", Vec3(-1.0, 0.0, 0.0), Vec3.up(), true, false)
+    work.views[3] = SheetView("BACK LEFT (-X -Z), BY PART", Vec3(-0.55, 0.42, -0.72).normalized, Vec3.up(), false, true)
+    work.views[4] = SheetView("TOP: +X RIGHT, +Z DOWN", Vec3.up(), Vec3(0.0, 0.0, -1.0), true, false)
+    work.views[5] = SheetView("BACK: -X RIGHT, +Y UP", Vec3(0.0, 0.0, -1.0), Vec3.up(), true, false)
+    let pixels = picture.width * picture.height
+    work.depths = alloc[f32](pixels)
+    work.owners = alloc[int](pixels)
+
+    var threads: [..]u64
+    for i in 0..max(cpu_count() - 1, 1): threads.push(spawn(draw_rows, &work))
+    for thread in threads: join(thread)
+    threads.free()
+
+    for index in 0..6
+        draw_outlines(&work, index)
+        let left = (index % 3) * SheetPanel
+        let top = (index / 3) * SheetPanel
+        if work.views[index].flat: draw_rulers(&work, index)
+        picture.fill(left, top, SheetPanel, 13, Paper)
+        picture.text(left + 4, top + 3, work.views[index].title, Ink)
+        picture.line(left, top, left, top + SheetPanel - 1, ZeroLine)
+        picture.line(left, top, left + SheetPanel - 1, top, ZeroLine)
+
+    # The legend of the view by part: each part's name in its color.
+    let legend_left = 4
+    var legend_top = SheetPanel + 18
+    for i, part in solid.sculpt.parts
+        if legend_top > 2 * SheetPanel - 12
+            picture.text(legend_left, legend_top - 10, "...", Ink)
+            break
+        picture.fill(legend_left, legend_top, 7, 7, part_tint(i as int))
+        picture.text(legend_left + 11, legend_top, part.name, Ink)
+        legend_top += 10
+
+    free(work.depths)
+    free(work.owners)
+    grid.free_all()
+    field.free_all()
+    return picture
+
+extend Solid
+    # Returns the review sheet of the solid: a picture 1536 by 1024 with six views of it, to save
+    # with `save(path)`. `detail` is the number of blocks along each axis of the grid the rays run
+    # through; more draws thin features better and takes longer.
+    fn sheet(detail: int = 64) -> Picture
+        return sheet_of(Solid(sculpt, node), detail)

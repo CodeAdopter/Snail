@@ -1,0 +1,101 @@
+# Tests of a field's box and of sculpt/grid: the blocks' states, and rays through the grid against
+# the whole field.
+
+use math/random
+use sculpt
+use sculpt/tests/models
+
+test "a field's box holds its solid"
+    var s: Sculpt
+    let field = Field.of(busy_model(&s))
+    let box = field.bounds()
+    assert(box.max.x - box.min.x < 4.0)
+    assert(box.max.y - box.min.y < 4.0)
+    var rng = Rng.seeded(5)
+    var inside = 0
+    for i in 0..200000
+        let p = random_point(&rng, 2.5)
+        if field.distance(p) <= 0.0
+            inside += 1
+            assert(box.contains(p))
+    assert(inside > 1000)
+
+test "a cut leaves the box of what it was cut from"
+    var s: Sculpt
+    let whole = s.box(Vec3(1.0, 1.0, 1.0))
+    let field = Field.of(whole - s.sphere(5.0).move(Vec3(5.5, 0.0, 0.0)))
+    let box = field.bounds()
+    assert(box.min == Vec3(-0.5, -0.5, -0.5))
+    assert(box.max == Vec3(0.5, 0.5, 0.5))
+
+test "every block knows which side of the surface it is on"
+    var s: Sculpt
+    var field = Field.of(busy_model(&s))
+    var grid = FieldGrid.of(&field, field.bounds(), 32)
+    assert(grid.count == 32)
+    var rng = Rng.seeded(8)
+    var outside = 0
+    var inside = 0
+    var crossed = 0
+    for i in 0..50000
+        let p = random_point(&rng, 1.6)
+        let state = grid.state_at(p)
+        let distance = field.distance(p)
+        if state == BlockOutside
+            outside += 1
+            assert(distance > 0.0)
+        elif state == BlockInside
+            inside += 1
+            assert(distance < 0.0)
+        else
+            crossed += 1
+            assert(grid.fields[state].distance(p) == distance)
+    assert(outside > 0 and inside > 0 and crossed > 0)
+    # The box around the crossed blocks holds the surface, a block's width or less beyond it.
+    assert(grid.surface.max.y < field.bounds().max.y + grid.block)
+
+test "a ray through the grid stops at the first surface on its way"
+    var s: Sculpt
+    var field = Field.of(busy_model(&s))
+    var grid = FieldGrid.of(&field, field.bounds(), 32)
+    var rng = Rng.seeded(9)
+    var rays = 0
+    while rays < 2000
+        # A ray from outside the model aimed at a point inside it must meet the surface.
+        let target = random_point(&rng, 1.2)
+        if field.distance(target) > -0.02: continue
+        rays += 1
+        var away = random_point(&rng, 1.0)
+        if away.length < 0.1: away = Vec3.up()
+        let origin = target + away.normalized * 5.0
+        let direction = (target - origin).normalized
+        let hit = grid.trace(origin, direction, 10.0)
+        assert(not hit.missed)
+        assert(hit.distance < 5.0)
+        let reached = field.distance(origin + direction * hit.distance)
+        assert(reached >= 0.0)
+        assert(reached < grid.block * 0.004)
+        # Nothing of the solid lies on the ray before the hit.
+        for step in 0..400
+            let before = hit.distance * step as f32 / 400.0
+            assert(field.distance(origin + direction * before) > 0.0)
+    # A ray that points away from the model meets nothing.
+    assert(grid.trace(Vec3(0.0, 5.0, 0.0), Vec3.up(), 10.0).missed)
+    assert(grid.trace(Vec3(3.0, 5.0, 0.0), Vec3(0.0, -1.0, 0.0), 20.0).missed)
+
+test "light is blocked behind the solid and free beside it"
+    var s: Sculpt
+    var field = Field.of(s.sphere(0.5))
+    var grid = FieldGrid.of(&field, field.bounds(), 16)
+    let up = Vec3.up()
+    assert(grid.light(Vec3(0.0, -2.0, 0.0), up, 10.0, 0.1) == 0.0)
+    assert(grid.light(Vec3(2.0, -2.0, 0.0), up, 10.0, 0.1) == 1.0)
+    # Just past the ball's edge, still inside the grid's cube, the light is partly blocked.
+    let grazing = grid.light(Vec3(0.505, -2.0, 0.0), up, 10.0, 0.1)
+    assert(grazing > 0.0)
+    assert(grazing < 1.0)
+    # The slope at the top of the ball points up.
+    let hit = grid.trace(Vec3(0.0, 3.0, 0.0), Vec3(0.0, -1.0, 0.0), 10.0)
+    assert(abs(hit.distance - 2.5) < 0.001)
+    let normal = grid.normal(Vec3(0.0, 0.5, 0.0), hit.field)
+    assert(normal.distance(up) < 0.001)

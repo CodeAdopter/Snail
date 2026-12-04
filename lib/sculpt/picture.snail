@@ -1,0 +1,144 @@
+# A picture drawn on the CPU: pixels of three bytes, filled boxes, lines and text in a built-in
+# font, saved as a PNG file. It is what the review sheets are drawn into, so they need no window
+# and no GPU.
+
+use math/color
+use base/sys
+use sculpt/png
+
+# The built-in font: each character is 5 pixels wide and 7 high, one bit a pixel, row by row from
+# the top with the leftmost pixel lowest. Lowercase letters are drawn as capitals.
+private var glyphs: [128]u64
+
+init
+    glyphs['A'] = 0x4631FC62E
+    glyphs['B'] = 0x3E317C62F
+    glyphs['C'] = 0x3A210862E
+    glyphs['D'] = 0x3E318C62F
+    glyphs['E'] = 0x7C217843F
+    glyphs['F'] = 0x04217843F
+    glyphs['G'] = 0x7A31E862E
+    glyphs['H'] = 0x4631FC631
+    glyphs['I'] = 0x38842108E
+    glyphs['J'] = 0x19284211C
+    glyphs['K'] = 0x452519531
+    glyphs['L'] = 0x7C2108421
+    glyphs['M'] = 0x4631AD771
+    glyphs['N'] = 0x4639ACE31
+    glyphs['O'] = 0x3A318C62E
+    glyphs['P'] = 0x04217C62F
+    glyphs['Q'] = 0x59358C62E
+    glyphs['R'] = 0x45257C62F
+    glyphs['S'] = 0x3E107043E
+    glyphs['T'] = 0x10842109F
+    glyphs['U'] = 0x3A318C631
+    glyphs['V'] = 0x11518C631
+    glyphs['W'] = 0x4775AC631
+    glyphs['X'] = 0x462A22A31
+    glyphs['Y'] = 0x108422A31
+    glyphs['Z'] = 0x7C222221F
+    glyphs['0'] = 0x3A33AE62E
+    glyphs['1'] = 0x3884210C4
+    glyphs['2'] = 0x7C444422E
+    glyphs['3'] = 0x3A304111F
+    glyphs['4'] = 0x211F4A988
+    glyphs['5'] = 0x3A3083C3F
+    glyphs['6'] = 0x3A317844C
+    glyphs['7'] = 0x08422221F
+    glyphs['8'] = 0x3A317462E
+    glyphs['9'] = 0x1910F462E
+    glyphs['.'] = 0x18C000000
+    glyphs[','] = 0x088600000
+    glyphs[':'] = 0x00C6018C0
+    glyphs['-'] = 0x0000F8000
+    glyphs['+'] = 0x0084F9080
+    glyphs['_'] = 0x7C0000000
+    glyphs['/'] = 0x042222210
+    glyphs['('] = 0x208210888
+    glyphs[')'] = 0x088842082
+    glyphs['%'] = 0x632222263
+    glyphs['='] = 0x001F07C00
+    glyphs['#'] = 0x295F57D4A
+    glyphs['!'] = 0x100421084
+    glyphs['?'] = 0x10044422E
+    glyphs['*'] = 0x009575480
+    glyphs['<'] = 0x208208888
+    glyphs['>'] = 0x088882082
+    glyphs[39] = 0x000000084
+
+# The width of one character of the built-in font with the gap after it, and its height, at
+# scale 1.
+const GlyphStep = 6
+const GlyphHeight = 7
+
+struct Picture
+    width: int
+    height: int
+    rgb: [..]u8     # three bytes a pixel, red first, in rows from the top
+
+    # Returns a picture of `width` by `height` pixels, all `color`.
+    static fn blank(width: int, height: int, color: Color) -> Picture
+        var picture: Picture
+        picture.width = width
+        picture.height = height
+        picture.rgb.resize(width * height * 3)
+        picture.fill(0, 0, width, height, color)
+        return picture
+
+    # Frees the pixels.
+    fn free_all()
+        rgb.free()
+
+    # Sets the pixel at (`x`, `y`) to `color`. A pixel outside the picture is left out.
+    fn set(x: int, y: int, color: Color)
+        if x < 0 or y < 0 or x >= width or y >= height: return
+        let (r, g, b, a) = color.bytes()
+        let at = (y * width + x) * 3
+        rgb[at] = r
+        rgb[at + 1] = g
+        rgb[at + 2] = b
+
+    # Returns the color of the pixel at (`x`, `y`), which must be inside the picture.
+    fn get(x: int, y: int) -> Color
+        let at = (y * width + x) * 3
+        return Color(rgb[at] as f32 / 255.0, rgb[at + 1] as f32 / 255.0, rgb[at + 2] as f32 / 255.0, 1.0)
+
+    # Fills the box `w` by `h` whose top-left pixel is (`x`, `y`) with `color`.
+    fn fill(x: int, y: int, w: int, h: int, color: Color)
+        for py in max(y, 0)..min(y + h, height)
+            for px in max(x, 0)..min(x + w, width)
+                set(px, py, color)
+
+    # Draws a line one pixel wide from (`x0`, `y0`) to (`x1`, `y1`).
+    fn line(x0: int, y0: int, x1: int, y1: int, color: Color)
+        let steps = max(abs(x1 - x0), abs(y1 - y0))
+        if steps == 0
+            set(x0, y0, color)
+            return
+        for i in 0..=steps
+            let t = i as f32 / steps as f32
+            set(round(x0 as f32 + (x1 - x0) as f32 * t) as int, round(y0 as f32 + (y1 - y0) as f32 * t) as int, color)
+
+    # Draws `text` with its top-left corner at (`x`, `y`), each font pixel `scale` pixels wide.
+    # Characters the font lacks are left blank.
+    fn text(x: int, y: int, text: str, color: Color, scale: int = 1)
+        var left = x
+        for c in text
+            let code = c >= 'a' and c <= 'z' ? c - 32 : c
+            let glyph = code < 128 ? glyphs[code] : 0
+            for row in 0..GlyphHeight
+                for column in 0..5
+                    if (glyph >> (row * 5 + column)) & 1 != 0
+                        fill(left + column * scale, y + row * scale, scale, scale, color)
+            left += GlyphStep * scale
+
+    # Saves the picture as a PNG file at `path`. Returns false if the file cannot be written.
+    fn save(path: str) -> bool
+        var file = png_encoded(rgb.ptr[0..rgb.len], width, height)
+        let saved = write_file(path, file.ptr[0..file.len])
+        file.free()
+        return saved
+
+# Returns how many pixels wide `text` is at `scale` in the built-in font.
+fn text_width(text: str, scale: int = 1) -> int
+    return (text.len * GlyphStep * scale) as int

@@ -13,6 +13,7 @@
 
 use math/scalar
 use math/mat4
+use math/geometry
 use sculpt/distance
 use sculpt/solid
 
@@ -24,12 +25,14 @@ struct FieldStep
     kind: SolidKind
     left: int = -1      # the step whose value is this step's first input, or -1 for a basic solid
     right: int = -1     # the step of its second input, or -1
-    # A basic solid's own frame: the point there is (row0.dot(p), row1.dot(p), row2.dot(p)) + offset.
+    # A basic solid's own frame: the point there is
+    # (row0.dot(p), row1.dot(p), row2.dot(p)) + offset.
     row0: Vec3
     row1: Vec3
     row2: Vec3
     offset: Vec3
     scale: f32          # the workspace distance one unit of the solid's own distance is worth
+    place: Mat4         # a basic solid's own frame to the workspace, the inverse of the rows above
     # A basic solid's measures. Ball: x radius. Box: half its size, and `round`. Limb: x and y the
     # radii at its two ends, z its length. Cylinder: x radius, y half its height, and `round`.
     # Cone: x and y the radii at the bottom and top, z half its height. Torus: x the radius of the
@@ -52,6 +55,26 @@ struct FieldStep
             Torus: torus_distance(q, size.x, size.y)
             else: 0.0
         return own * scale
+
+    # Returns the box that holds every point within `margin` of this basic solid's surface. The
+    # box is taken in the solid's own frame, where its distance is exact, and then placed.
+    fn leaf_reach(margin: f32) -> Aabb
+        let grown = Vec3.splat(max(margin, 0.0) / scale)
+        var middle = Vec3(0.0, 0.0, 0.0)
+        var half = Vec3(0.0, 0.0, 0.0)
+        match kind
+            Ball: half = Vec3.splat(size.x)
+            Box: half = size
+            Limb
+                let widest = max(size.x, size.y)
+                middle = Vec3(0.0, (size.z + size.y - size.x) * 0.5, 0.0)
+                half = Vec3(widest, (size.z + size.x + size.y) * 0.5, widest)
+            Cylinder: half = Vec3(size.x, size.y, size.x)
+            Cone
+                let widest = max(size.x, size.y)
+                half = Vec3(widest, size.z, widest)
+            Torus: half = Vec3(size.x + size.y, size.y, size.x + size.y)
+        return Aabb.around(middle, half + grown).transformed(place)
 
     # Returns this step's value from the values of its inputs.
     fn combine(a: f32, b: f32) -> f32
@@ -100,13 +123,16 @@ fn least_stretch(m: Mat4) -> f32
 struct Field
     steps: [..]FieldStep
     values: [..]f32     # one value a step, for `pruned`
+    sculpt: *Sculpt     # the workspace the solid came from, for its parts
 
     # Returns the field of `solid`.
     static fn of(solid: Solid) -> Field
         var field: Field
+        field.sculpt = solid.sculpt
         let depth = field.flatten(solid.sculpt, solid.node, Mat4.identity(), -1)
         if depth > FieldStackRoom
-            panic("a solid nests {depth} deep, past the {FieldStackRoom} a field holds: build long chains as (a + b) + c, not a + (b + c)")
+            panic("a solid nests {depth} deep, past the {FieldStackRoom} a field holds: " +
+                "build long chains as (a + b) + c, not a + (b + c)")
         return field
 
     # Frees the field's memory.
@@ -141,7 +167,8 @@ struct Field
                     row1: Vec3(to_own.c0.y, to_own.c1.y, to_own.c2.y),
                     row2: Vec3(to_own.c0.z, to_own.c1.z, to_own.c2.z),
                     offset: Vec3(to_own.c3.x, to_own.c3.y, to_own.c3.z),
-                    scale: least_stretch(to_world), size: node.size, round: node.round, part: part, node: index))
+                    scale: least_stretch(to_world), place: to_world, size: node.size, round: node.round, part: part,
+                    node: index))
                 return 1
 
     # Returns the field's value at `p`: a bound on the distance from `p` to the surface, negative
@@ -182,6 +209,7 @@ struct Field
         values.resize(steps.len)
         let value = sample(center, values.ptr)
         out.steps.clear()
+        out.sculpt = sculpt
         keep((steps.len - 1) as int, radius * 2.0, out)
         return value
 
@@ -217,3 +245,33 @@ struct Field
         step.right = keep(step.right, slack, out)
         out.steps.push(step)
         return (out.steps.len - 1) as int
+
+    # Returns a box that holds the solid. It is the box of the basic solids, grown by what blends
+    # and offsets can add, so it holds the solid but is not the smallest that does.
+    fn bounds() -> Aabb
+        return reach((steps.len - 1) as int, 0.0)
+
+    # Returns a box that holds every point where the value of step `index` is at most `margin`.
+    fn reach(index: int, margin: f32) -> Aabb
+        let step = steps[index]
+        if step.left < 0: return step.leaf_reach(margin)
+        match step.kind
+            # A blend lowers a union by at most a quarter of its radius.
+            Union
+                let wider = margin + step.amount * 0.25
+                return reach(step.left, wider).union(reach(step.right, wider))
+            Intersect
+                let a = reach(step.left, margin)
+                let b = reach(step.right, margin)
+                return Aabb(a.min.max(b.min), a.max.min(b.max))
+            Grow, Shell: return reach(step.left, margin + step.amount)
+            Negate: return Aabb(Vec3.splat(-1.0e30), Vec3.splat(1.0e30))
+            else: return reach(step.left, margin)
+
+    # Returns a copy of the field with steps of its own.
+    fn copy() -> Field
+        var twin: Field
+        twin.sculpt = sculpt
+        twin.steps.reserve(steps.len)
+        for step in steps: twin.steps.push(step)
+        return twin

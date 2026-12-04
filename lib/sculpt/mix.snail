@@ -1,0 +1,136 @@
+# Which parts make the surface at a point, and how much of each.
+#
+# A basic solid is all of one part. A hard union, cut or intersection passes on the parts of the
+# solid whose surface shows. A blend passes on both sides' parts, weighted by how much of each the
+# blend takes, so the weights always sum to one and change smoothly across the blend. The mix
+# colors the surface, and the same weights say which part a point follows when parts move.
+
+use math/color
+use sculpt/solid
+use sculpt/field
+
+# The most parts a mix holds. A blend of more keeps the heaviest.
+const MixRoom = 4
+
+# The parts at one point with their weights, heaviest first. The weights sum to one.
+struct PartMix
+    parts: [MixRoom]int     # indices into the workspace's parts; -1 is a solid with no part
+    weights: [MixRoom]f32
+    count: int
+
+    # Returns the mix that is all `part`.
+    static fn only(part: int) -> PartMix
+        var mix: PartMix
+        mix.parts[0] = part
+        mix.weights[0] = 1.0
+        mix.count = 1
+        return mix
+
+    # Returns the heaviest part, or -1 when the point belongs to no part.
+    fn heaviest() -> int
+        return count > 0 ? parts[0] : -1
+
+    # Adds `weight` of `part`, keeping the parts in order of weight. When the mix is full and
+    # `part` is new, the lightest part gives way if it is lighter.
+    fn add(part: int, weight: f32)
+        var slot = -1
+        for i in 0..count
+            if parts[i] == part: slot = i
+        if slot >= 0
+            weights[slot] += weight
+        elif count < MixRoom
+            slot = count
+            parts[slot] = part
+            weights[slot] = weight
+            count += 1
+        elif weight > weights[count - 1]
+            slot = count - 1
+            parts[slot] = part
+            weights[slot] = weight
+        else
+            return
+        while slot > 0 and weights[slot] > weights[slot - 1]
+            let part_below = parts[slot - 1]
+            let weight_below = weights[slot - 1]
+            parts[slot - 1] = parts[slot]
+            weights[slot - 1] = weights[slot]
+            parts[slot] = part_below
+            weights[slot] = weight_below
+            slot -= 1
+
+    # Returns the colors of the mix's parts in `sculpt`, mixed by their weights. A solid with no
+    # part is `plain`.
+    fn color(sculpt: *Sculpt, plain: Color) -> Color
+        var r: f32 = 0.0
+        var g: f32 = 0.0
+        var b: f32 = 0.0
+        for i in 0..count
+            let c = parts[i] >= 0 ? sculpt.parts[parts[i]].color : plain
+            r += c.r * weights[i]
+            g += c.g * weights[i]
+            b += c.b * weights[i]
+        return Color(r, g, b, 1.0)
+
+    # Scales the weights so they sum to one.
+    fn normalize()
+        var total: f32 = 0.0
+        for i in 0..count: total += weights[i]
+        if total <= 0.0: return
+        for i in 0..count: weights[i] /= total
+
+# Returns `share` of `b` mixed into `a`.
+fn mixed_parts(a: PartMix, b: PartMix, share: f32) -> PartMix
+    if share <= 0.0: return a
+    if share >= 1.0: return b
+    var mix: PartMix
+    for i in 0..a.count: mix.add(a.parts[i], a.weights[i] * (1.0 - share))
+    for i in 0..b.count: mix.add(b.parts[i], b.weights[i] * share)
+    mix.normalize()
+    return mix
+
+# Returns how much of the farther of two blended values a blend of radius `k` takes: none when
+# they are `k` or more apart, half when they are equal.
+fn blend_share(a: f32, b: f32, k: f32) -> f32
+    if k <= 0.0: return 0.0
+    let h = max(k - abs(a - b), 0.0) / k
+    return h * h * 0.5
+
+extend Field
+    # Returns the field's value at `p` and the mix of parts that shapes it there.
+    fn mix(p: Vec3) -> (f32, PartMix)
+        var values: [FieldStackRoom]f32 = undefined
+        var mixes: [FieldStackRoom]PartMix = undefined
+        var top = 0
+        for ref step in steps
+            if step.left < 0
+                values[top] = step.leaf_distance(p)
+                mixes[top] = PartMix.only(step.part)
+                top += 1
+            elif step.right < 0
+                values[top - 1] = step.combine(values[top - 1], 0.0)
+            else
+                top -= 1
+                let a = values[top - 1]
+                let b = values[top]
+                values[top - 1] = step.combine(a, b)
+                match step.kind
+                    Union
+                        let share = blend_share(a, b, step.amount)
+                        mixes[top - 1] = mixed_parts(mixes[top - 1], mixes[top], a < b ? share : 1.0 - share)
+                    Intersect
+                        let share = blend_share(a, b, step.amount)
+                        mixes[top - 1] = mixed_parts(mixes[top - 1], mixes[top], a > b ? share : 1.0 - share)
+                    Subtract
+                        # The wall of a cut shows the cutter's part when it has one, so a mouth
+                        # cut by a red solid is red inside. A cutter with no part leaves the wall
+                        # to the solid it cuts.
+                        if mixes[top].heaviest >= 0
+                            let share = blend_share(a, -b, step.amount)
+                            mixes[top - 1] = mixed_parts(mixes[top - 1], mixes[top], a > -b ? share : 1.0 - share)
+        return values[0], mixes[0]
+
+    # Returns the color of the surface near `p`: the colors of the parts there, mixed by their
+    # weights. A solid with no part is `plain`.
+    fn color(p: Vec3, plain: Color = Color(0.8, 0.8, 0.8, 1.0)) -> Color
+        let (value, parts) = mix(p)
+        return parts.color(sculpt, plain)
