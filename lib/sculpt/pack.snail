@@ -1,0 +1,249 @@
+# A field packed for a GPU to draw straight from: the pruned steps of every block of a grid in one
+# list, and for each block the run of steps it needs. A shader marches a ray block by block and runs
+# only the block's steps at each point, as `FieldGrid.trace` does on the CPU. `PackedField.distance`
+# and `trace` do here what the shader does (lib/game/shaders/field_view.hlsl), so tests hold the
+# packing to the field it came from.
+#
+# Everything is in plain four-byte values in the order the shader's structs declare them.
+
+use math/scalar
+use math/mat4
+use math/color
+use math/geometry
+use sculpt/distance
+use sculpt/solid
+use sculpt/field
+use sculpt/grid
+
+# The kinds of step as the shader numbers them.
+const PackedBall = 0
+const PackedBox = 1
+const PackedLimb = 2
+const PackedCylinder = 3
+const PackedCone = 4
+const PackedTorus = 5
+const PackedStrip = 6
+const PackedUnion = 20
+const PackedSubtract = 21
+const PackedIntersect = 22
+const PackedGrow = 23
+const PackedShell = 24
+const PackedNegate = 25
+
+# A block's count of steps when it is wholly inside the solid.
+const PackedInside: u32 = 0xFFFFFFFF
+
+# The most values a block's steps may hold at once in the shader.
+const PackedStackRoom = 16
+
+# One step as the shader reads it: 96 bytes.
+struct PackedStep
+    rows: [12]f32       # the three rows that take a point to the solid's own frame, each followed by
+                        # its offset
+    size: [4]f32        # the solid's measures and how round it is
+    extra: [4]f32       # how much a unit of its own distance is worth, and a blend's amount
+    info: [4]u32        # its kind, its part plus one (0 for none), and how many values it takes
+
+# One part as the shader reads it: its color in linear light, and how it is lit.
+struct PackedPart
+    color: [4]f32
+    look: [4]f32        # how rough it is, how metallic, how much it glows, and its pattern
+
+# A field packed for drawing.
+struct PackedField
+    steps: [..]PackedStep
+    blocks: [..]u32     # two a block: its first step and how many, or PackedInside
+    parts: [..]PackedPart
+    corner: Vec3        # the smallest corner of the grid's cube
+    block: f32          # the edge of one block
+    count: int          # the blocks along each axis
+    box: Aabb           # the box around the blocks the surface crosses
+    room: int           # the most values any block's steps hold at once
+
+    # Frees the packed field's memory.
+    fn free_all()
+        steps.free()
+        blocks.free()
+        parts.free()
+
+    # Returns the value of block `index`'s steps at `p`: the field's value there when `p` is in the
+    # block, as the shader runs them.
+    fn block_distance(index: int, p: Vec3) -> f32
+        let first = blocks[index * 2]
+        let many = blocks[index * 2 + 1]
+        if many == PackedInside: return -block
+        if many == 0: return block
+        var stack: [PackedStackRoom]f32 = undefined
+        var top = 0
+        for i in first..first + many
+            let step = &steps[i]
+            let arity = step.info[2]
+            if arity == 0
+                stack[top] = packed_leaf(step, p)
+                top += 1
+            elif arity == 1
+                stack[top - 1] = packed_combine(step, stack[top - 1], 0.0)
+            else
+                top -= 1
+                stack[top - 1] = packed_combine(step, stack[top - 1], stack[top])
+        return stack[0]
+
+    # Returns the index of the block that holds `p`, or -1 outside the grid.
+    fn block_at(p: Vec3) -> int
+        let x = floor((p.x - corner.x) / block) as int
+        let y = floor((p.y - corner.y) / block) as int
+        let z = floor((p.z - corner.z) / block) as int
+        if x < 0 or y < 0 or z < 0 or x >= count or y >= count or z >= count: return -1
+        return (z * count + y) * count + x
+
+    # Returns how far along the ray from `origin` along the unit `direction` it first meets the
+    # surface within `reach`, or -1: block by block, marching each crossed block by its own steps,
+    # as the shader does.
+    fn trace(origin: Vec3, direction: Vec3, reach: f32) -> f32
+        let size = block * count as f32
+        let nudge = block * 0.001
+        let close = block * 0.002
+        var near: f32 = 0.0
+        var far = reach
+        let from = origin - corner
+        let starts = [from.x, from.y, from.z]
+        let slopes = [direction.x, direction.y, direction.z]
+        for axis in 0..3
+            if abs(slopes[axis]) < 1.0e-12
+                if starts[axis] < 0.0 or starts[axis] > size: return -1.0
+            else
+                let t0 = -starts[axis] / slopes[axis]
+                let t1 = (size - starts[axis]) / slopes[axis]
+                near = max(near, min(t0, t1))
+                far = min(far, max(t0, t1))
+        if near >= far: return -1.0
+        var along = near + nudge
+        while along < far
+            let p = origin + direction * along - corner
+            let last = count - 1
+            let cells = [clamp(floor(p.x / block) as int, 0, last), clamp(floor(p.y / block) as int, 0, last),
+                clamp(floor(p.z / block) as int, 0, last)]
+            let index = (cells[2] * count + cells[1]) * count + cells[0]
+            var leave = far
+            for axis in 0..3
+                if abs(slopes[axis]) < 1.0e-12: continue
+                let face = (slopes[axis] > 0.0 ? cells[axis] + 1 : cells[axis]) as f32 * block
+                leave = min(leave, (face - starts[axis]) / slopes[axis])
+            leave = max(leave, along)
+            let many = blocks[index * 2 + 1]
+            if many == PackedInside: return along
+            if many > 0
+                while along <= leave
+                    let distance = block_distance(index, origin + direction * along)
+                    if distance < close: return along
+                    along = min(along + distance, leave + nudge)
+            else
+                along = leave + nudge
+        return -1.0
+
+# Returns the distance from `p` to the basic solid of `step`.
+fn packed_leaf(step: *PackedStep, p: Vec3) -> f32
+    let r = &step.rows
+    let q = Vec3(r[0] * p.x + r[1] * p.y + r[2] * p.z + r[3], r[4] * p.x + r[5] * p.y + r[6] * p.z + r[7],
+        r[8] * p.x + r[9] * p.y + r[10] * p.z + r[11])
+    let s = &step.size
+    let own = match step.info[0]
+        PackedBall: ball_distance(q, s[0])
+        PackedBox: box_distance(q, Vec3(s[0], s[1], s[2]), s[3])
+        PackedLimb: limb_distance(q, s[0], s[1], s[2])
+        PackedCylinder: cylinder_distance(q, s[0], s[1], s[3])
+        PackedCone: cone_distance(q, s[0], s[1], s[2])
+        PackedTorus: torus_distance(q, s[0], s[1])
+        PackedStrip: strip_distance(q, s[0], s[1], s[2], s[3])
+        else: 0.0
+    return own * step.extra[0]
+
+# Returns a combining step's value from the values of its inputs.
+fn packed_combine(step: *PackedStep, a: f32, b: f32) -> f32
+    let amount = step.extra[1]
+    return match step.info[0]
+        PackedUnion: smooth_min(a, b, amount)
+        PackedSubtract: smooth_max(a, -b, amount)
+        PackedIntersect: smooth_max(a, b, amount)
+        PackedGrow: a - amount
+        PackedShell: abs(a) - amount
+        PackedNegate: -a
+        else: a
+
+# Returns `step` as the shader reads it.
+fn packed_step(step: *FieldStep) -> PackedStep
+    var packed: PackedStep
+    let rows = [step.row0, step.row1, step.row2]
+    let offsets = [step.offset.x, step.offset.y, step.offset.z]
+    for i in 0..3
+        packed.rows[i * 4] = rows[i].x
+        packed.rows[i * 4 + 1] = rows[i].y
+        packed.rows[i * 4 + 2] = rows[i].z
+        packed.rows[i * 4 + 3] = offsets[i]
+    packed.size = [step.size.x, step.size.y, step.size.z, step.round]
+    packed.extra = [step.scale, step.amount, 0.0, 0.0]
+    let kind = match step.kind
+        Ball: PackedBall
+        Box: PackedBox
+        Limb: PackedLimb
+        Cylinder: PackedCylinder
+        Cone: PackedCone
+        Torus: PackedTorus
+        Strip: PackedStrip
+        Union: PackedUnion
+        Subtract: PackedSubtract
+        Intersect: PackedIntersect
+        Grow: PackedGrow
+        Shell: PackedShell
+        Negate: PackedNegate
+        else: PackedUnion
+    let arity = step.left < 0 ? 0 : step.right < 0 ? 1 : 2
+    packed.info = [kind as u32, (step.part + 1) as u32, arity as u32, 0]
+    return packed
+
+# Returns the most values `steps` hold at once as a stack machine runs them.
+private fn stack_room(steps: []FieldStep) -> int
+    var top = 0
+    var most = 0
+    for ref step in steps
+        if step.left < 0
+            top += 1
+            most = max(most, top)
+        elif step.right >= 0
+            top -= 1
+    return most
+
+# Returns the sRGB value `c` in linear light.
+private fn to_linear(c: f32) -> f32
+    return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+
+extend Solid
+    # Returns the solid packed for drawing on a GPU, over a grid of `detail` blocks along each
+    # axis, rounded up to a power of two.
+    fn packed(detail: int = 32) -> PackedField
+        var pack: PackedField
+        var field = Field.of(Solid(sculpt, node))
+        var grid = FieldGrid.around(&field, detail)
+        pack.corner = grid.corner
+        pack.block = grid.block
+        pack.count = grid.count
+        pack.box = grid.surface
+        pack.blocks.resize(grid.blocks.len * 2)
+        var total: i64 = 0
+        for ref crossed in grid.fields: total += crossed.steps.len
+        pack.steps.reserve(total)
+        for home, state in grid.blocks
+            if state == BlockInside
+                pack.blocks[home * 2 + 1] = PackedInside
+            elif state >= 0
+                let crossed = &grid.fields[state]
+                pack.blocks[home * 2] = pack.steps.len as u32
+                pack.blocks[home * 2 + 1] = crossed.steps.len as u32
+                pack.room = max(pack.room, stack_room(crossed.steps))
+                for ref step in crossed.steps: pack.steps.push(packed_step(&step))
+        for ref part in sculpt.parts
+            pack.parts.push(PackedPart(color: [to_linear(part.color.r), to_linear(part.color.g),
+                to_linear(part.color.b), 1.0], look: [0.6, 0.0, 0.0, 0.0]))
+        grid.free_all()
+        field.free_all()
+        return pack
