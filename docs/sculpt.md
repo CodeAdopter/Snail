@@ -519,7 +519,9 @@ shows.
 - A field drawn among a game's meshes, with the depth they share; and the field's soft shadows on
   the meshes.
 - A sheet shows patterns, not shine, metal or glow. A pattern on a mesh is as fine as its
-  vertices, which keep its edges but blur them across a cell.
+  vertices, which keep its edges but blur them across a cell, and a fine pattern on a large flat
+  face (speckles on a ground) turns into blotchy facets; laying patterns per pixel in the mesh
+  shader, from each part's space, would draw them as the field view does.
 - That two parts touch or stay apart is measured by `gap`, not yet checked.
 - Twists and bends.
 - A scatter inside a model with joints, and a joint inside a scattered solid.
