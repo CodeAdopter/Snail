@@ -319,6 +319,48 @@ fn main()
   joint is joined to the rest by `+` or `union`, blended or not; one cut, intersected, grown or
   shelled poses in a field but cannot be drawn as bodies.
 
+## Looks and styles
+
+A part's surface has a look as well as a color, given as the part is named:
+
+```snail
+use sculpt
+
+fn beetle(s: *Sculpt) -> Solid
+    let shell = s.ellipsoid(Vec3(0.6, 0.35, 0.9)).cut_below(0.0)
+        .part("shell", rgb(40, 120, 60), look: spots(rgb(20, 30, 20), 0.08).shine(0.15))
+    let eyes = s.sphere(0.05).on(shell.front().shift(0.12, 0.05), sink: 0.03).mirror()
+        .part("eyes", rgb(255, 220, 120), look: glow(1.5))
+    let legs = s.capsule(Vec3(0.25, 0.05, 0.1), Vec3(0.45, 0.0, 0.2), 0.02).ring(3, Vec3.up()).mirror()
+        .part("legs", rgb(90, 95, 105), look: metal(0.3))
+    return shell + eyes + legs
+
+fn main()
+    var s: Sculpt
+    let model = beetle(&s)
+    print("{s.parts.len} parts, the shell {s.parts[0].look.rough:.2} rough")
+```
+
+```text
+3 parts, the shell 0.15 rough
+```
+
+| Call | The look |
+|---|---|
+| `Look(rough: 0.6, metal: 0.0, glow: 0.0, pattern: Plain, pattern_color, size)` | How rough (0 like glass, 1 like chalk), how metallic, how much light of its own, and a pattern in a second color whose features are `size` long |
+| `matte()`, `glossy()`, `metal(rough = 0.3)`, `glow(amount = 1.0)` | Dull; shiny; a metal, which mirrors its surroundings in its own color; light of its own |
+| `stripes(color, width)`, `spots(color, size)`, `checks(color, size)`, `speckles(color, size)` | Bands across y; scattered round spots; a checkerboard; fine mottling, as of stone, soil or skin |
+| `look.shine(rough)`, `look.glowing(amount)` | The look with that roughness, or that glow |
+
+A part keeps the look it was first named with. A pattern is laid in the space the part was made
+in, so it stays on the part as it moves. Looks show where the model is drawn on the GPU, in the
+workshop; review sheets show the parts' colors alone.
+
+The workshop draws the whole model in one of four styles, which Tab steps through and `snailc hot
+send "style toon"` sets: `lit`, in light and shadow with each part's look; `parts`, each part in
+its flat color, to see where one ends; `toon`, in flat bands of light with ink outlines; and
+`clay`, all of it in one clay, to judge its form alone.
+
 ## How it works
 
 - **One rule.** A model is flattened into a `Field`: a list of steps for a stack machine, with
@@ -373,9 +415,8 @@ shows.
   meshes showed one made once can follow a pose within 1.5% of the true surface.
 - Moving models in a game: `game/scene3d` draws meshes; drawing a field and its bodies among a
   game's meshes, with the depth they share, is next.
-- Materials: colors are one a vertex, so the edge between two parts of a hard union is as jagged as
-  the mesh, and a part cannot glow or shine. Surface coordinates for each part, and shading that
-  reads the field, are planned.
+- Looks on meshes and sheets: a mesh carries a color a vertex and a sheet the parts' colors, not
+  their looks.
 - Checks of what was meant: that two named parts touch, or stay apart; a sheet or a check of some
   parts only.
 - Solids from 2D outlines (extruded, turned on a lathe), twists and bends, and scattered copies.

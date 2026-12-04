@@ -18,7 +18,8 @@ struct Step
 struct Part
 {
     float4 color;   // linear
-    float4 look;    // roughness, metalness, glow, pattern
+    float4 look;    // roughness, metalness, glow, the pattern's kind
+    float4 pattern; // the pattern's color, linear, and the size of its features
 };
 
 StructuredBuffer<Step> steps : register(t0, space2);
@@ -47,7 +48,8 @@ cbuffer FieldViewUniforms : register(b0, space3)
     float4 right;       // xyz; w the picture's height in pixels
     float4 up;          // xyz; w the height the view shows when it is flat (orthographic), or 0
     float4 grid;        // xyz the grid's smallest corner; w the edge of a block
-    uint4 grid_info;    // x blocks along each axis; y 1 when there is a model; z how it is drawn;
+    uint4 grid_info;    // x blocks along each axis; y 1 when there is a model; z how it is drawn: 0 lit,
+                        // 1 parts in flat colors, 2 toon, 3 clay;
                         // w 1 for a quick picture, without shadows, while the view moves
     float4 sun;         // xyz toward the sun; w how soft its shadow is
     float4 floor_at;    // x the floor's height; y the rulers' spacing; z how far the floor reaches; w 1 to draw it
@@ -335,7 +337,26 @@ Walk enter_grid(float3 origin, float3 direction, float reach)
 // How far along the ray it meets the surface, or -1: block by block, marching each block that
 // holds surface by its own steps. A hit is where the field is under `spread` times how far along
 // it is, half a pixel.
-float grid_march(float3 origin, float3 direction, float reach, float spread)
+// Notes in `graze` whether the ray passes close to a surface and away again, for an outline: `near`
+// while it is within about a pixel, and `edge` once it has left such a pass.
+struct Graze
+{
+    bool near;
+    bool edge;
+};
+
+void watch(inout Graze graze, float d, float along, float spread)
+{
+    float pixels = d / max(spread * along, 1e-9);
+    if (pixels < 3.0) graze.near = true;
+    else if (graze.near && pixels > 4.5)
+    {
+        graze.edge = true;
+        graze.near = false;
+    }
+}
+
+float grid_march(float3 origin, float3 direction, float reach, float spread, inout Graze graze)
 {
     Walk w = enter_grid(origin, direction, reach);
     if (w.near >= w.far) return -1.0;
@@ -361,6 +382,7 @@ float grid_march(float3 origin, float3 direction, float reach, float spread)
                 float d = run_steps(b.x, b.y, origin + direction * along);
                 budget--;
                 if (d < spread * along + grid.w * 0.0005) return along;
+                watch(graze, d, along, spread);
                 along = min(along + d, leave + nudge);
             }
         }
@@ -452,7 +474,7 @@ void bodies_span(float3 origin, float3 direction, out float near, out float far)
 }
 
 // How far along the ray it meets a model with joints, or -1, by sphere tracing.
-float bodies_march(float3 origin, float3 direction, float spread)
+float bodies_march(float3 origin, float3 direction, float spread, inout Graze graze)
 {
     float near;
     float far;
@@ -463,6 +485,7 @@ float bodies_march(float3 origin, float3 direction, float spread)
     {
         float d = bodies_at(origin + direction * along);
         if (d < spread * along + grid.w * 0.0005) return along;
+        watch(graze, d, along, spread);
         along += d;
     }
     return -1.0;
@@ -493,9 +516,9 @@ float field_at(float3 p)
     return with_bodies() ? bodies_at(p) : grid_field_at(p);
 }
 
-float march(float3 origin, float3 direction, float reach, float spread)
+float march(float3 origin, float3 direction, float reach, float spread, inout Graze graze)
 {
-    return with_bodies() ? bodies_march(origin, direction, spread) : grid_march(origin, direction, reach, spread);
+    return with_bodies() ? bodies_march(origin, direction, spread, graze) : grid_march(origin, direction, reach, spread, graze);
 }
 
 float sunlight(float3 origin, float3 direction, float reach)
@@ -540,6 +563,7 @@ struct Look
     float4 look;
     int part;
     float weight;
+    float3 at;      // the point in the space the heaviest part was made in, for its pattern
 };
 
 Look look_of(uint part_plus_one)
@@ -559,6 +583,7 @@ Look look_of(uint part_plus_one)
         l.part = (int)part_plus_one - 1;
     }
     l.weight = 1.0;
+    l.at = float3(0.0, 0.0, 0.0);
     return l;
 }
 
@@ -572,6 +597,7 @@ Look mixed(Look a, Look b, float share)
     float wa = a.weight * (1.0 - share);
     float wb = b.weight * share;
     m.part = wa >= wb ? a.part : b.part;
+    m.at = wa >= wb ? a.at : b.at;
     m.weight = max(wa, wb);
     return m;
 }
@@ -590,6 +616,7 @@ Look steps_look(uint first, uint count, float3 p)
         {
             values[top] = leaf_distance(s, p);
             looks[top] = look_of(s.info.y);
+            looks[top].at = p;
             top++;
         }
         else if (s.info.z == 1)
@@ -659,6 +686,77 @@ Look surface_look(float3 p)
     return steps_look(b.x, b.y, p);
 }
 
+// ---- Patterns -----------------------------------------------------------------------------------
+
+float3 hash3(float3 c)
+{
+    float3 h = float3(dot(c, float3(127.1, 311.7, 74.7)), dot(c, float3(269.5, 183.3, 246.1)),
+        dot(c, float3(113.5, 271.9, 124.6)));
+    return frac(sin(h) * 43758.5453);
+}
+
+float value_noise(float3 x)
+{
+    float3 i = floor(x);
+    float3 f = frac(x);
+    float3 u = f * f * (3.0 - 2.0 * f);
+    float n000 = hash3(i).x;
+    float n100 = hash3(i + float3(1, 0, 0)).x;
+    float n010 = hash3(i + float3(0, 1, 0)).x;
+    float n110 = hash3(i + float3(1, 1, 0)).x;
+    float n001 = hash3(i + float3(0, 0, 1)).x;
+    float n101 = hash3(i + float3(1, 0, 1)).x;
+    float n011 = hash3(i + float3(0, 1, 1)).x;
+    float n111 = hash3(i + float3(1, 1, 1)).x;
+    return lerp(lerp(lerp(n000, n100, u.x), lerp(n010, n110, u.x), u.y),
+        lerp(lerp(n001, n101, u.x), lerp(n011, n111, u.x), u.y), u.z);
+}
+
+// How much of a part's pattern color shows at `at`: 0 to 1. Kinds: 1 stripes, 2 spots, 3 checks,
+// 4 speckles (sculpt/look's Pattern).
+float pattern_amount(uint kind, float3 at, float size)
+{
+    float3 x = at / size;
+    if (kind == 1)
+    {
+        float band = abs(frac(x.y * 0.5) - 0.5) * 2.0;
+        return smoothstep(0.46, 0.54, band);
+    }
+    if (kind == 2)
+    {
+        float3 cell = floor(x);
+        float nearest = 10.0;
+        [unroll] for (int k = 0; k < 27; k++)
+        {
+            float3 at_cell = cell + float3(k % 3 - 1, (k / 3) % 3 - 1, k / 9 - 1);
+            float3 middle = at_cell + 0.15 + hash3(at_cell) * 0.7;
+            nearest = min(nearest, length(x - middle));
+        }
+        return 1.0 - smoothstep(0.3, 0.36, nearest);
+    }
+    if (kind == 3)
+    {
+        float3 cell = floor(x);
+        return fmod(abs(cell.x + cell.y + cell.z), 2.0);
+    }
+    if (kind == 4)
+    {
+        float n = value_noise(x * 2.0) * 0.55 + value_noise(x * 4.1) * 0.3 + value_noise(x * 8.3) * 0.15;
+        return saturate((n - 0.35) * 1.6);
+    }
+    return 0.0;
+}
+
+// The color of the surface: its parts' colors mixed, with the heaviest part's pattern over them.
+float3 patterned(Look l)
+{
+    if (l.part < 0) return l.color;
+    Part p = parts[l.part];
+    uint kind = (uint)p.look.w;
+    if (kind == 0) return l.color;
+    return lerp(l.color, p.pattern.rgb, pattern_amount(kind, l.at, p.pattern.w));
+}
+
 // ---- Light --------------------------------------------------------------------------------------
 
 float3 sky_color(float3 direction)
@@ -685,10 +783,35 @@ float3 shade(float3 p, float3 n, float3 view, float3 color, float4 look, float r
     float spec = pow(saturate(dot(n, halfway)), power) * (power + 8.0) / 25.0;
     float3 sunny = float3(1.25, 1.18, 1.05) * max(facing, 0.0) * lit;
     float3 light = diffuse * (sunny + sky * open) + spec_color * spec * sunny * (1.0 - roughness * 0.7);
+    // What the surface mirrors: the sky above and the floor below, blurred as it is rough, more of
+    // it at a glancing angle (Schlick's Fresnel), and all of a metal's light.
+    float3 mirrored = reflect(view, n);
+    float3 around = lerp(lerp(float3(0.36, 0.35, 0.33), sky_color(mirrored), saturate(mirrored.y * 2.0 + 0.5)),
+        sky * 0.9, roughness);
+    float glancing = pow(1.0 - saturate(dot(n, -view)), 5.0);
+    float3 sheen = spec_color + (1.0 - spec_color) * glancing * (1.0 - roughness);
+    light += around * sheen * open * (1.0 - roughness * 0.5);
     light += color * look.z;
     // A thin rim where the surface turns away keeps a silhouette readable against the floor.
     float rim = pow(1.0 - saturate(dot(n, -view)), 4.0);
     return light + rim * 0.12 * open;
+}
+
+// The light leaving a surface in the toon style: the sun's light in three flat bands, a hard
+// highlight on a shiny part, and the parts' own glow.
+float3 toon_shade(float3 p, float3 n, float3 view, float3 color, float4 look, float reach)
+{
+    float3 to_sun = normalize(sun.xyz);
+    float facing = dot(n, to_sun);
+    bool quick = grid_info.w != 0;
+    float lit = facing > 0.0 && !quick ? sunlight(p + n * grid.w * 0.01, to_sun, reach) : 1.0;
+    float amount = max(facing, 0.0) * step(0.5, lit);
+    float band = amount > 0.55 ? 1.0 : amount > 0.12 ? 0.62 : 0.3;
+    float3 light = color * (0.38 + band * 0.9);
+    float3 halfway = normalize(to_sun - view);
+    if (look.x < 0.45 && pow(saturate(dot(n, halfway)), 2.0 / (look.x * look.x + 0.01)) > 0.5 && lit > 0.5)
+        light += 0.6;
+    return light + color * look.z;
 }
 
 float3 tonemapped(float3 x)
@@ -732,7 +855,11 @@ float4 field_ps(FullscreenOut input) : SV_Target0
     float3 color = sky_color(direction);
     float reach = grid.w * grid_info.x * 2.0;
 
-    float hit = grid_info.y != 0 ? march(origin, direction, 1e30, spread) : -1.0;
+    Graze graze;
+    graze.near = false;
+    graze.edge = false;
+    float hit = grid_info.y != 0 ? march(origin, direction, 1e30, spread, graze) : -1.0;
+    uint style = grid_info.z;
     if (hit >= 0.0) far = hit;
 
     // The floor, with rulers every `spacing` and a darker one every tenth.
@@ -771,12 +898,14 @@ float4 field_ps(FullscreenOut input) : SV_Target0
         float h = max(spread * hit, grid.w * 0.002) * 0.5;
         float3 n = normal_at(p, h);
         Look l = surface_look(p);
-        color = shade(p, n, view, l.color, l.look, reach);
-        if (grid_info.z == 1)
-        {
-            // The parts, each in a flat color of its own.
+        if (style == 1)
             color = l.color;
-        }
+        else if (style == 2)
+            color = toon_shade(p, n, view, patterned(l), l.look, reach);
+        else if (style == 3)
+            color = shade(p, n, view, float3(0.62, 0.58, 0.53), float4(0.85, 0.0, 0.0, 0.0), reach);
+        else
+            color = shade(p, n, view, patterned(l), l.look, reach);
     }
     else if (floor_hit >= 0.0)
     {
@@ -799,5 +928,7 @@ float4 field_ps(FullscreenOut input) : SV_Target0
         float fade = saturate(floor_hit / floor_at.z);
         color = lerp(light, sky_color(direction), fade * fade);
     }
+    // Ink where the ray grazed an edge of the model and went on, in the toon style.
+    if (style == 2 && graze.edge && (marker < 0 || marker_t > far)) return float4(0.07, 0.07, 0.09, 1.0);
     return float4(tonemapped(color), 1.0);
 }

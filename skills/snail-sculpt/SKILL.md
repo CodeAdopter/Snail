@@ -182,6 +182,10 @@ fn main()
 
 - Keep the three lines of `main` as they are: the frame loop must be in `main` for hot changes.
   `show` takes the function that builds the model; it calls it only when the code changes.
+- A part's look goes with its name: `.part("shell", rgb(40, 120, 60), look: spots(rgb(20, 30,
+  20), 0.08).shine(0.15))`; `metal()`, `glow(1.5)`, `stripes(color, width)`, `speckles(color,
+  size)` and the rest are in `docs/sculpt.md`. `snailc hot send "style clay"` (or `toon`,
+  `parts`, `lit`) changes how the window draws the whole model.
 - A model moves by joints: `limb.joint("elbow", elbow_point)` makes a rigid piece, and
   `shop.play(model, move)` with `fn move(pose: *Pose, t: f32)` calling `pose.turn("elbow",
   axis, degrees)` animates it; `snailc hot send "time 0.5"` shows a moment, paused. Join joints
