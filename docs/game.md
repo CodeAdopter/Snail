@@ -175,7 +175,8 @@ fn main()
 - `scene.model(path)` loads a glTF model, a `.gltf` file with the files it names or a `.glb`
   file, as Blender, Poly Haven and Sketchfab export them: its meshes, PNG and JPEG textures, and
   materials. `scene.draw_model(model, place)` draws it this frame, each part placed by the file's
-  node tree and then by `place`. `scene.model_of(model)` gives the `Model` itself, whose
+  node tree and then by `place`. Its parts cast into the renderer's first sun shadow map, all but
+  the blended ones (glass, or a shadow baked under a car), which would cast as solid shapes. `scene.model_of(model)` gives the `Model` itself, whose
   `bounds()` helps to size and place it, and whose `animate(m.animation("Walk"), seconds)` plays
   one of its animations, bending skinned and morphed parts ([engine.md](engine.md), `model`).
 - `scene.show()` draws the scene through `scene.camera` and puts the picture among the 2D drawing
