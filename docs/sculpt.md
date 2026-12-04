@@ -117,7 +117,7 @@ round one with `stretch` has distances that fall short by the squash, so make it
 | `a.flipped(normal, through)` | The mirror image alone |
 | `a.ring(count, axis = +y, through = origin)` | `count` copies turned evenly around a line of the workspace |
 | `a.row(count, step: Vec3)` | `count` copies, each `step` from the last |
-| `a.grow(by)`, `a.shell(thickness)` | The surface moved out (or in), or the solid hollowed to a wall |
+| `a.grow(by)`, `a.shell(thickness)` | The surface moved out (or in), or the solid hollowed to a wall `thickness` thick inside its surface, which stays where it was |
 | `a.cut_below(height = 0.0)` | Everything below `height` cut away: a flat base |
 | `a.part(name: str, color: Color)` | The solid as a named, colored part. Solids given the same name are one part. Where a named solid is named again, its own name holds |
 | `a.bare()` | The solid without its parts: the part it is given next names all of it |

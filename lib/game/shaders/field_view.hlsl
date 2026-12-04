@@ -304,7 +304,7 @@ float combine(Step s, float a, float b)
     if (kind == Subtract) return smooth_max(a, -b, amount);
     if (kind == Intersect) return smooth_max(a, b, amount);
     if (kind == Grow) return a - amount;
-    if (kind == Shell) return abs(a) - amount;
+    if (kind == Shell) return max(a, -a - amount);
     if (kind == Negate) return -a;
     return a;
 }
