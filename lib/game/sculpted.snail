@@ -26,6 +26,7 @@ use game/scene3d
 use engine/mesh/mesh
 use engine/scene/camera
 use engine/platform/files
+use engine/render/material_desc
 use sculpt
 
 # The version of the meshes kept between runs: raised whenever meshing or simplifying changes what
@@ -36,10 +37,53 @@ const SculptedCacheVersion: u32 = 3
 # user's Snail data, or "-" to keep none. `keep_sculpted_meshes_in` sets it.
 var sculpted_cache: [..]u8
 
-# One rigid piece of a sculpted model sent to a scene, the whole model when it has no joints: a mesh
-# for each level of detail, finest first, and how far each was measured to be from its surface.
+# A material a scene draws sculpted meshes of one look with (sculpt/look): the engine's standard
+# material, as rough and metallic as the look, giving off its glow in its part's color.
+struct SculptedMaterial
+    scene: *Scene3D
+    look: [6]f32        # roughness, metalness, and the light given off, in linear light
+    material: int
+
+# The materials made so far, each look once in each scene.
+var sculpted_materials: [..]SculptedMaterial
+
+# Returns the sRGB value `c` in linear light.
+private fn linear_light(c: f32) -> f32
+    return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+
+# Returns what a part of `look` and `color` draws with: roughness, metalness, and the light it gives
+# off.
+private fn look_key(look: Look, color: Color) -> [6]f32
+    let glow = max(look.glow, 0.0)
+    return [clamp(look.rough, 0.04, 1.0), clamp(look.metal, 0.0, 1.0), 0.0, linear_light(color.r) * glow,
+        linear_light(color.g) * glow, linear_light(color.b) * glow]
+
+# Returns true if two looks draw the same.
+private fn same_look(a: *[6]f32, b: *[6]f32) -> bool
+    for i in 0..6
+        if a[i] != b[i]: return false
+    return true
+
+# Returns the scene's material for the look `key`, made the first time it is asked for.
+private fn look_material(scene: *Scene3D, key: [6]f32) -> int
+    var wanted = key
+    for ref made in sculpted_materials
+        if made.scene == scene and same_look(&made.look, &wanted): return made.material
+    var desc = MaterialDesc.three(shader("engine/shaders/three.hlsl", fragment: "standard_ps"))
+    let material = scene.renderer.add_material_desc(&desc)
+    scene.renderer.materials[material].values[0] = Vec4(key[3], key[4], key[5], 0.0)
+    scene.renderer.materials[material].values[1] = Vec4(key[0], key[1], 0.0, 0.0)
+    sculpted_materials.push(SculptedMaterial(scene: scene, look: key, material: material))
+    return material
+
+# One rigid piece of a sculpted model sent to a scene, the whole model when it has no joints: its
+# meshes at each level of detail, finest first, with how far each level was measured to be from its
+# surface. A level is one mesh, or one for each look when its parts' looks differ.
 struct SculptedBody
-    meshes: [..]int     # the scene's mesh numbers; none for a body with no solids of its own
+    meshes: [..]int     # the scene's mesh numbers, level after level; none for a body with no solids
+                        # of its own
+    materials: [..]int  # the material each mesh draws with
+    first: [..]int      # each level's first mesh, and one past the last level's last
     within: [..]f32     # each level's distance from the surface, in the body's own lengths
     triangles: [..]int  # each level's triangles
     middle: Vec3        # the middle of the body's box, in its own space
@@ -95,6 +139,8 @@ struct SculptedModel
 # Frees a body's lists.
 private fn free_levels(body: *SculptedBody)
     body.meshes.free()
+    body.materials.free()
+    body.first.free()
     body.within.free()
     body.triangles.free()
 
@@ -209,15 +255,90 @@ private fn sculpted_body(scene: *Scene3D, field: *Field, levels: int, detail: in
         high = high.max(p)
     body.middle = (low + high) * 0.5
     body.radius = (high - low).length * 0.5
+    # Each part's look, as an index into the looks the body's parts draw with.
+    let sculpt = field.sculpt
+    var keys: [..][6]f32
+    defer keys.free()
+    keys.push(look_key(Look(), Color(0.8, 0.8, 0.8, 1.0)))
+    var look_of: [..]int
+    defer look_of.free()
+    for ref part in sculpt.parts
+        let key = look_key(part.look, part.color)
+        var found = -1
+        for i, ref seen in keys
+            if found < 0 and same_look(&seen, &key): found = i as int
+        if found < 0
+            found = keys.len as int
+            keys.push(key)
+        look_of.push(found)
+    var used: [..]bool
+    defer used.free()
+    used.resize(keys.len)
+    for ref step in field.steps
+        if step.left < 0 and not step.hidden: used[step.part >= 0 ? look_of[step.part] : 0] = true
+    var looks_used = 0
+    var only = 0
+    for i, yes in used
+        if yes
+            looks_used += 1
+            only = i as int
     for ref level in made
-        var built = engine_mesh(&level)
-        body.meshes.push(scene.mesh(&built))
+        body.first.push(body.meshes.len as int)
         body.within.push(level.within)
         body.triangles.push(level.triangle_count())
-        built.free_all()
+        if looks_used <= 1
+            add_piece(scene, &body, &level, look_material(scene, keys[only]))
+        else
+            # Each triangle draws with the look of the part at its middle.
+            var groups: [..]int
+            defer groups.free()
+            var t = 0
+            while t < level.indices.len
+                let middle = (level.positions[level.indices[t]] + level.positions[level.indices[t + 1]] +
+                    level.positions[level.indices[t + 2]]) / 3.0
+                let (value, parts) = field.mix(middle)
+                groups.push(parts.heaviest >= 0 ? look_of[parts.heaviest] : 0)
+                t += 3
+            for look in 0..keys.len
+                if not used[look]: continue
+                var piece = piece_of(&level, groups[0..groups.len], look as int)
+                if piece.indices.len > 0: add_piece(scene, &body, &piece, look_material(scene, keys[look]))
+                piece.free_all()
         level.free_all()
+    body.first.push(body.meshes.len as int)
     made.free()
     return body
+
+# Sends `mesh` to `scene` as one of `body`'s meshes, drawn with `material` and casting into the
+# first sun shadow map.
+private fn add_piece(scene: *Scene3D, body: *SculptedBody, mesh: *SolidMesh, material: int)
+    var built = engine_mesh(mesh)
+    let number = scene.mesh(&built)
+    built.free_all()
+    scene.renderer.casts[number] |= 1
+    body.meshes.push(number)
+    body.materials.push(material)
+
+# Returns the triangles of `mesh` whose group in `groups` is `group`, with the vertices they use.
+private fn piece_of(mesh: *SolidMesh, groups: []int, group: int) -> SolidMesh
+    var piece: SolidMesh
+    piece.cell = mesh.cell
+    piece.within = mesh.within
+    var moved: [..]int
+    defer moved.free()
+    moved.resize(mesh.positions.len)
+    for ref slot in moved: slot = -1
+    for t, g in groups
+        if g != group: continue
+        for k in 0..3
+            let v = mesh.indices[t * 3 + k] as int
+            if moved[v] < 0
+                moved[v] = piece.positions.len as int
+                piece.positions.push(mesh.positions[v])
+                piece.normals.push(mesh.normals[v])
+                piece.colors.push(mesh.colors[v])
+            piece.indices.push(moved[v] as u32)
+    return piece
 
 # Returns the scatter of the field step `step`, which belongs to body `body`, with its solids
 # meshed and sent to `scene` and every copy placed as the field places it (sculpt/scatter).
@@ -304,7 +425,7 @@ extend Scene3D
             model.placed[i] = world
             if body.meshes.len == 0: continue
             let level = body.level_for(world, &camera, high)
-            draw(body.meshes[level], world, color)
+            draw_level(&body, level, world, color)
             if first < 0: first = level
         for ref scatter in model.scatters
             let around = model.placed[scatter.body] * scatter.place
@@ -312,5 +433,14 @@ extend Scene3D
                 let solid = &scatter.solids[scatter.picks[i]]
                 if solid.meshes.len == 0: continue
                 let world = around * copy
-                draw(solid.meshes[solid.level_for(world, &camera, high)], world, color)
+                draw_level(solid, solid.level_for(world, &camera, high), world, color)
         return first
+
+    # Draws level `level` of `body`, each of its meshes with its look's material, placed by `world`.
+    fn draw_level(body: *SculptedBody, level: int, world: Mat4, color: Color)
+        # A look's material takes the sun's shadow when the scene casts one.
+        let shadowed = renderer.shadows[0].on ? 1.0 : 0.0
+        for piece in body.first[level]..body.first[level + 1]
+            let material = body.materials[piece]
+            renderer.materials[material].values[1].w = shadowed
+            renderer.draw_with(material, body.meshes[piece], world, color)
