@@ -661,7 +661,8 @@ float grid_march(float3 origin, float3 direction, float reach, float spread, ino
     float along = w.near + grid.w * 0.001;
     float3 from = origin - grid.xyz;
     float3 safe = select(abs(direction) < 1e-12, 1e-12, direction);
-    int budget = 400;
+    int budget = 500;
+    float last = 1e30;
     [loop] while (along < w.far && budget > 0)
     {
         float3 low;
@@ -680,14 +681,22 @@ float grid_march(float3 origin, float3 direction, float reach, float spread, ino
                 pixel_floor = (spread * along + grid.w * 0.0005) * 1.25;
                 float d = run_steps(b.x, b.y, origin + direction * along);
                 budget--;
+                last = d;
                 if (d < spread * along + grid.w * 0.0005) return along;
                 watch(graze, d, along, spread);
                 along = min(along + d, leave + nudge);
             }
         }
         else
+        {
+            last = 1e30;
             along = leave + nudge;
+        }
     }
+    // A ray that ran out of steps creeping along a crowd of thin things (grass, fur) is taken to
+    // have met them where it ended, when it ended within a few pixels of them, rather than to have
+    // passed through to the sky.
+    if (budget <= 0 && last < (spread * along + grid.w * 0.0005) * 6.0) return along;
     return -1.0;
 }
 
