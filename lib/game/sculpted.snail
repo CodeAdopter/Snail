@@ -52,22 +52,82 @@ struct SculptedBody
             if far * scale * per_unit <= pixels: level = i as int
         return level
 
+# A scatter in a sculpted model (Sculpt.scatter): each solid it picks among meshed once, in a copy's
+# own space, and the place of every copy, so the copies draw as instances of a few meshes.
+struct SculptedScatter
+    body: int           # the body it belongs to
+    place: Mat4         # its own space in the body's
+    solids: [..]SculptedBody    # each solid it picks among
+    copies: [..]Mat4    # each copy's own space in the scatter's
+    picks: [..]int      # each copy's solid
+
 # A sculpted model sent to a scene: its bodies, one for the model and one for each joint in it
-# (Solid.joint), each meshed in its own space, and how they hang together, for a pose to place.
+# (Solid.joint), each meshed in its own space, its scatters' copies, and how the bodies hang
+# together, for a pose to place.
 struct SculptedModel
     bodies: [..]SculptedBody
+    scatters: [..]SculptedScatter
     split: SolidBodies  # each body's place, pivot, joint and parent; its steps are let go
     placed: [..]Mat4    # each body's space in the world, as last drawn
 
     # Frees the model's lists. Its meshes stay with the scene.
     fn free_all()
-        for ref body in bodies
-            body.meshes.free()
-            body.within.free()
-            body.triangles.free()
+        for ref body in bodies: free_levels(&body)
         bodies.free()
+        for ref scatter in scatters
+            for ref solid in scatter.solids: free_levels(&solid)
+            scatter.solids.free()
+            scatter.copies.free()
+            scatter.picks.free()
+        scatters.free()
         split.free_all()
         placed.free()
+
+# Frees a body's lists.
+private fn free_levels(body: *SculptedBody)
+    body.meshes.free()
+    body.within.free()
+    body.triangles.free()
+
+# Returns the body whose steps are `field` meshed at `levels` levels of detail from `detail` cells
+# and sent to `scene`: none when it has no solids that show.
+private fn sculpted_body(scene: *Scene3D, field: *Field, levels: int, detail: int) -> SculptedBody
+    var body: SculptedBody
+    var shows = false
+    for ref step in field.steps
+        if step.left < 0 and not step.hidden: shows = true
+    if not shows: return body
+    var made = field_levels(field, levels, detail: detail)
+    for ref level in made
+        var built = engine_mesh(&level)
+        body.meshes.push(scene.mesh(&built))
+        body.within.push(level.within)
+        body.triangles.push(level.triangle_count())
+        built.free_all()
+        level.free_all()
+    made.free()
+    let box = field.tight_bounds()
+    body.middle = box.center
+    body.radius = (box.max - box.min).length * 0.5
+    return body
+
+# Returns the scatter of the field step `step`, which belongs to body `body`, with its solids
+# meshed and sent to `scene` and every copy placed as the field places it (sculpt/scatter).
+private fn sculpted_scatter(scene: *Scene3D, step: *FieldStep, body: int, levels: int, detail: int) -> SculptedScatter
+    var scatter = SculptedScatter(body: body, place: step.place)
+    for ref solid in step.scattered.solids: scatter.solids.push(sculpted_body(scene, &solid, levels, detail))
+    let spec = &step.scattered.spec
+    for z in 0..spec.counts[2]
+        for y in 0..spec.counts[1]
+            for x in 0..spec.counts[0]
+                let cell = scatter_cell(spec, x, y, z)
+                let middle = Vec3((x as f32 - (spec.counts[0] - 1) as f32 * 0.5) * spec.spacing.x,
+                    (y as f32 - (spec.counts[1] - 1) as f32 * 0.5) * spec.spacing.y,
+                    (z as f32 - (spec.counts[2] - 1) as f32 * 0.5) * spec.spacing.z)
+                scatter.copies.push(Mat4.translation(middle + cell.shift) * Mat4.rotation(Quat.axis_angle(Vec3.up(), cell.turn))
+                    * Mat4.scaling(Vec3.splat(cell.size)))
+                scatter.picks.push(cell.variant)
+    return scatter
 
 # Returns `mesh` as lib/engine draws meshes, its colors packed.
 fn engine_mesh(mesh: *SolidMesh) -> Mesh
@@ -95,26 +155,22 @@ extend Scene3D
 
     # Meshes the sculpted solid `shape` at `levels` levels of detail, from `detail` cells along its
     # longest side (Solid.levels), sends them to the GPU, and returns them for `draw_sculpted`. A
-    # model with joints is meshed a body at a time, each rigid, for a pose to move.
+    # model with joints is meshed a body at a time, each rigid, for a pose to move, and a scatter's
+    # solids once each, in a copy's own space, for its copies to draw as instances.
     fn sculpted(shape: Solid, levels: int = 4, detail: int = 128) -> SculptedModel
         var model: SculptedModel
         model.split = shape.body_fields()
-        for ref field in model.split.fields
-            var body: SculptedBody
-            if field.steps.len > 0
-                var made = field_levels(&field, levels, detail: detail)
-                for ref level in made
-                    var built = engine_mesh(&level)
-                    body.meshes.push(mesh(&built))
-                    body.within.push(level.within)
-                    body.triangles.push(level.triangle_count())
-                    built.free_all()
-                    level.free_all()
-                made.free()
-                let box = field.tight_bounds()
-                body.middle = box.center
-                body.radius = (box.max - box.min).length * 0.5
-            model.bodies.push(body)
+        for i, ref field in model.split.fields
+            # A scatter's copies draw as instances of its solids' meshes; the body's own mesh
+            # leaves them out.
+            for ref step in field.steps
+                if step.left >= 0 or step.kind != Scatter: continue
+                model.scatters.push(sculpted_scatter(self, &step, i as int, levels, detail))
+                step.hidden = true
+                step.kind = Ball
+                step.size = Vec3(-1.0e10, 0.0, 0.0)
+                step.scattered = null
+            model.bodies.push(sculpted_body(self, &field, levels, detail))
             field.free_all()
         model.split.fields.clear()
         model.placed.resize(model.bodies.len)
@@ -138,4 +194,11 @@ extend Scene3D
             let level = body.level_for(world, &camera, high)
             draw(body.meshes[level], world, color)
             if first < 0: first = level
+        for ref scatter in model.scatters
+            let around = model.placed[scatter.body] * scatter.place
+            for i, copy in scatter.copies
+                let solid = &scatter.solids[scatter.picks[i]]
+                if solid.meshes.len == 0: continue
+                let world = around * copy
+                draw(solid.meshes[solid.level_for(world, &camera, high)], world, color)
         return first

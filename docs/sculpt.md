@@ -286,6 +286,11 @@ fn main()
   `scene.draw_sculpted(&model, place, pose: &pose)` places each body by the same `Pose` the
   workshop plays it with. Where two bodies blend into each other at a joint, their meshes meet
   without the blend.
+- A scatter's solids are meshed once each, in a copy's own space, and each copy is drawn as an
+  instance of one of them, placed as the field places it and at its own level of detail, so a
+  meadow of 1,600 tufts sends a few meshes to the GPU. A solid thinner than a cell of the
+  `detail` it is meshed at, such as a blade of grass a fraction of a millimeter thick, breaks up:
+  mesh it at a finer `detail`.
 - `solid.collider(detail = 64)` returns a `SolidCollider`: the field over a grid whose blocks hold
   the few solids near them, so a point near the surface runs those few. `place(m)` puts it in
   the world (moved, turned, scaled alike along every axis), and then, in world space,
