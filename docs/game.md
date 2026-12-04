@@ -148,6 +148,21 @@ win.play(hit)               # or win.play(hit, 0.5) at half the volume
 
 Sounds are WAV files. Up to 16 play at once; a seventeenth cuts the oldest short.
 
+A game with no sound files can make its effects from numbers, as sfxr does:
+
+```snail
+let coin = win.sound_effect(Coin, 3)        # the kind, and a seed that varies it
+let boom = win.sound_effect(Explosion, 1)
+win.play(coin)
+```
+
+The kinds are `Coin`, `Laser`, `Explosion`, `PowerUp`, `Hurt`, `Jump` and `Blip`. The same kind and
+seed always make the same sound, so try seeds until one fits. `sound_recipe(kind, seed)` is the
+`SoundRecipe` of plain numbers behind it, which can be changed and made with `win.sound_of(recipe)`:
+its `wave` (`Square`, `Saw`, `Sine`, `Triangle`, `Noise`), `pitch` in Hz, `slide` in octaves a
+second, `vibrato`, a `jump` in pitch at `jump_at` seconds, the square's `duty`, the loudness's
+`attack`, `sustain`, `punch` and `decay` in seconds, `low_pass`, `high_pass` and `volume`.
+
 ## 3D in the same window
 
 `use game/scene3d` adds 3D to the window, drawn by [lib/engine](engine.md)'s renderer in light and

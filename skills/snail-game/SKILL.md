@@ -160,6 +160,7 @@ Keys: `A`..`Z`, `Num0`..`Num9`, `Space`, `Enter`, `Escape`, `Tab`, `Backspace`, 
 | `let img = win.image("hero.png")`, `win.sprite(img, pos, scale, angle, flip, tint)` | PNG or BMP sprites |
 | `img.cell(n, 16.0, 16.0)`, `img.part(x, y, w, h)` | Frame `n` of a sprite sheet, any part of an image |
 | `let hit = win.sound("hit.wav")`, `win.play(hit)`, `win.play(hit, 0.5)` | WAV sounds, up to 16 at once |
+| `win.sound_effect(Coin, 3)` | A sound effect made from numbers, no file: `Coin`, `Laser`, `Explosion`, `PowerUp`, `Hurt`, `Jump`, `Blip`; the seed varies it; `sound_recipe(kind, seed)` to change its `pitch`, `slide`, `decay`... then `win.sound_of(recipe)` |
 
 Colors: `rgb(r, g, b)` and `rgba(r, g, b, a)` from 0 to 255, `Color.hex(0x336699)`,
 `Color.rgb(1.0, 0.5, 0.0)` from 0 to 1, `c.with_alpha(0.5)`, `a.lerp(b, t)`.

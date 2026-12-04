@@ -1,0 +1,206 @@
+# Sound effects made from numbers, as sfxr makes them, so a game with no sound files can still make
+# noise: a coin picked up, a laser, an explosion, a power-up, a hit, a jump, a menu blip. Each kind
+# is a recipe that a seed varies, which `win.sound_effect` makes into a SoundFile that `play` plays
+# like a WAV's:
+#
+#     let coin = win.sound_effect(Coin, 3)
+#     let boom = win.sound_effect(Explosion, 1)
+#     if picked: win.play(coin)
+#
+# A `SoundRecipe` is plain numbers in plain units, Hz, octaves a second and seconds, so a recipe can
+# be changed before it is made: `var jump = sound_recipe(Jump, 2)`, `jump.pitch *= 1.5`,
+# `win.sound_of(jump)`. The same kind and seed always make the same sound.
+
+use math
+use sdl3
+use game/window
+use game/sound
+
+# The sample rate sound effects are made at.
+const SoundRate = 44100
+
+# The kinds of sound effect `sound_recipe` has recipes for.
+enum SoundKind
+    Coin        # a bright blip that jumps up a step: a coin or a gem picked up
+    Laser       # a tone that falls fast: a shot
+    Explosion   # noise that rumbles down
+    PowerUp     # a tone that rises and wobbles
+    Hurt        # a short harsh fall: a hit taken
+    Jump        # a square tone that rises
+    Blip        # a short beep, for a menu
+
+# The shapes of wave a sound effect is made of.
+enum SoundWave
+    Square      # hollow and bright, its width the `duty`
+    Saw         # buzzing
+    Sine        # smooth
+    Triangle    # soft
+    Noise       # hiss, for explosions and hits
+
+# A sound effect's recipe, in the units of sfxr's sliders made physical.
+struct SoundRecipe
+    wave: SoundWave = Square
+    pitch: f32 = 440.0      # the starting frequency, in Hz
+    slide: f32              # how fast the pitch moves, in octaves a second: below 0 falls
+    slide_change: f32       # how fast `slide` itself changes, in octaves a second each second
+    lowest: f32 = 20.0      # the sound ends once a falling pitch reaches this many Hz
+    vibrato: f32            # how far the pitch wobbles, as a share of it
+    vibrato_speed: f32      # wobbles a second
+    jump: f32 = 1.0         # what the pitch is multiplied by at `jump_at`: 2 is an octave up
+    jump_at: f32            # when the jump comes, in seconds; 0 for none
+    duty: f32 = 0.5         # of a square wave, the share of each cycle that is high
+    duty_slide: f32         # how fast `duty` moves, a share a second
+    attack: f32             # seconds of rising to full loudness
+    sustain: f32 = 0.1      # seconds at full loudness
+    punch: f32              # how much louder the sustain starts, falling back across it
+    decay: f32 = 0.2        # seconds of fading out
+    low_pass: f32 = 1.0     # how much of the sound's change a one-pole filter lets through, 1 for all
+    high_pass: f32          # how much of the slow part a high-pass filter takes out, 0 for none
+    volume: f32 = 0.5
+
+    # Returns how long the sound lasts at most, in seconds.
+    fn length() -> f32
+        return max(attack, 0.0) + max(sustain, 0.0) + max(decay, 0.0)
+
+# Returns the recipe for a sound of `kind`, varied by `seed`: the same kind and seed make the same
+# sound, and each seed a sound of its own.
+fn sound_recipe(kind: SoundKind, seed: u64 = 1) -> SoundRecipe
+    var rng = Rng.seeded(seed * 2654435761 + kind as u64 * 97 + 1)
+    var e = SoundRecipe()
+    match kind
+        Coin
+            e.wave = rng.chance(0.5) ? Square : Saw
+            e.pitch = rng.range(900.0, 1700.0)
+            e.sustain = rng.range(0.02, 0.08)
+            e.punch = rng.range(0.3, 0.6)
+            e.decay = rng.range(0.12, 0.35)
+            if rng.chance(0.7)
+                e.jump = rng.range(1.25, 1.6)
+                e.jump_at = rng.range(0.04, 0.09)
+        Laser
+            e.wave = [SoundWave.Square, SoundWave.Saw, SoundWave.Sine][rng.below(3)]
+            e.pitch = rng.range(800.0, 2000.0)
+            e.slide = -rng.range(5.0, 12.0)
+            e.lowest = rng.range(80.0, 300.0)
+            e.duty = rng.range(0.2, 0.5)
+            e.duty_slide = rng.range(0.0, 0.8)
+            e.sustain = rng.range(0.05, 0.15)
+            e.punch = rng.range(0.0, 0.3)
+            e.decay = rng.range(0.05, 0.2)
+            if rng.chance(0.3): e.high_pass = rng.range(0.0, 0.3)
+        Explosion
+            e.wave = Noise
+            e.pitch = rng.range(100.0, 600.0)
+            e.slide = -rng.range(0.5, 2.5)
+            e.lowest = 10.0
+            e.sustain = rng.range(0.1, 0.3)
+            e.punch = rng.range(0.3, 0.8)
+            e.decay = rng.range(0.3, 0.8)
+            if rng.chance(0.4)
+                e.vibrato = rng.range(0.05, 0.3)
+                e.vibrato_speed = rng.range(5.0, 20.0)
+            e.low_pass = rng.range(0.3, 0.8)
+        PowerUp
+            e.wave = rng.chance(0.5) ? Square : Saw
+            e.pitch = rng.range(200.0, 500.0)
+            e.slide = rng.range(1.0, 3.0)
+            e.duty = rng.range(0.3, 0.5)
+            if rng.chance(0.5)
+                e.vibrato = rng.range(0.05, 0.15)
+                e.vibrato_speed = rng.range(8.0, 16.0)
+            e.sustain = rng.range(0.1, 0.35)
+            e.decay = rng.range(0.15, 0.4)
+        Hurt
+            e.wave = [SoundWave.Square, SoundWave.Saw, SoundWave.Noise][rng.below(3)]
+            e.pitch = rng.range(300.0, 900.0)
+            e.slide = -rng.range(4.0, 9.0)
+            e.lowest = 50.0
+            e.sustain = rng.range(0.02, 0.08)
+            e.decay = rng.range(0.08, 0.2)
+            e.high_pass = rng.range(0.0, 0.3)
+        Jump
+            e.wave = Square
+            e.duty = rng.range(0.3, 0.5)
+            e.pitch = rng.range(250.0, 500.0)
+            e.slide = rng.range(2.0, 4.0)
+            e.sustain = rng.range(0.08, 0.2)
+            e.decay = rng.range(0.08, 0.2)
+            if rng.chance(0.5): e.low_pass = rng.range(0.4, 0.9)
+        Blip
+            e.wave = rng.chance(0.5) ? Square : Saw
+            e.duty = rng.range(0.3, 0.5)
+            e.pitch = rng.range(400.0, 1100.0)
+            e.sustain = rng.range(0.04, 0.1)
+            e.decay = rng.range(0.01, 0.08)
+            e.high_pass = 0.1
+    return e
+
+# Returns the samples of `e` at SoundRate a second, one channel, between -1 and 1.
+fn sound_samples(e: SoundRecipe) -> [..]f32
+    var samples: [..]f32
+    let rate = SoundRate as f32
+    let attack = max(e.attack, 0.0)
+    let sustain = max(e.sustain, 0.0)
+    let decay = max(e.decay, 0.0)
+    let count = (e.length() * rate) as int
+    var noise = Rng.seeded(0x5F3759DF ^ (e.pitch * 1000.0) as u64)
+    var noise_value = noise.range(-1.0, 1.0)
+    var phase: f64 = 0.0
+    var pitch = e.pitch as f64
+    var slide = e.slide as f64
+    var jumped = false
+    var low: f32 = 0.0
+    var slow: f32 = 0.0
+    for i in 0..count
+        let t = i as f32 / rate
+        # The pitch slides, its slide changes, and it jumps once.
+        pitch *= pow(2.0, slide / SoundRate as f64)
+        slide += e.slide_change as f64 / SoundRate as f64
+        if not jumped and e.jump_at > 0.0 and t >= e.jump_at
+            pitch *= e.jump as f64
+            jumped = true
+        if e.slide < 0.0 and pitch < e.lowest as f64: break
+        var heard = pitch
+        if e.vibrato > 0.0: heard *= 1.0 + (e.vibrato * sin(Tau * e.vibrato_speed * t)) as f64
+        let before = phase
+        phase += heard / SoundRate as f64
+        # Noise takes a new value 32 times a cycle, so its pitch moves its hiss as sfxr's does.
+        if floor(phase * 32.0) != floor(before * 32.0): noise_value = noise.range(-1.0, 1.0)
+        phase -= floor(phase)
+        let at = phase as f32
+        let duty = clamp(e.duty + e.duty_slide * t, 0.05, 0.95)
+        let wave = match e.wave
+            Square: at < duty ? 1.0 : -1.0
+            Saw: 1.0 - 2.0 * at
+            Sine: sin(Tau * at)
+            Triangle: 1.0 - 4.0 * abs(at - 0.5)
+            else: noise_value
+        # Loudness: rising over the attack, punched at the start of the sustain, fading over the
+        # decay.
+        var loud: f32 = 1.0
+        if t < attack: loud = t / attack
+        elif t < attack + sustain: loud = 1.0 + e.punch * (1.0 - (t - attack) / max(sustain, 0.000001))
+        else: loud = max(1.0 - (t - attack - sustain) / max(decay, 0.000001), 0.0)
+        # A one-pole low-pass, then a high-pass that takes out a slower low-pass of what is left.
+        low += (wave - low) * clamp(e.low_pass, 0.0, 1.0)
+        slow += (low - slow) * clamp(e.high_pass, 0.0, 1.0) * 0.1
+        let filtered = e.high_pass > 0.0 ? low - slow : low
+        samples.push(clamp(filtered * loud * e.volume, -1.0, 1.0))
+    return samples
+
+extend Window
+    # Makes the sound effect of `kind` that `seed` varies (`sound_recipe`) into a sound that `play`
+    # plays.
+    fn sound_effect(kind: SoundKind, seed: u64 = 1) -> SoundFile
+        return sound_of(sound_recipe(kind, seed))
+
+    # Makes the sound effect `recipe` into a sound that `play` plays.
+    fn sound_of(recipe: SoundRecipe) -> SoundFile
+        var samples = sound_samples(recipe)
+        var s: SoundFile
+        s.spec = SDL_AudioSpec(format: SDL_AUDIO_F32, channels: 1, freq: SoundRate)
+        s.length = (samples.len * 4) as u32
+        s.data = alloc[u8](max(samples.len * 4, 4))
+        if samples.len > 0: SDL_memcpy(s.data as *void, samples.ptr as *void, (samples.len * 4) as u64)
+        samples.free()
+        return s
