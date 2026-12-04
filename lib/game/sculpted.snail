@@ -25,7 +25,16 @@ use game
 use game/scene3d
 use engine/mesh/mesh
 use engine/scene/camera
+use engine/platform/files
 use sculpt
+
+# The version of the meshes kept between runs: raised whenever meshing or simplifying changes what
+# they make, so meshes made the old way are made again.
+const SculptedCacheVersion: u32 = 1
+
+# The folder meshes are kept in between runs, ending in a slash: "" for SDL's folder for this
+# user's Snail data, or "-" to keep none. `keep_sculpted_meshes_in` sets it.
+var sculpted_cache: [..]u8
 
 # One rigid piece of a sculpted model sent to a scene, the whole model when it has no joints: a mesh
 # for each level of detail, finest first, and how far each was measured to be from its surface.
@@ -89,15 +98,117 @@ private fn free_levels(body: *SculptedBody)
     body.within.free()
     body.triangles.free()
 
+# Keeps the meshes `scene.sculpted` makes in `folder` between runs, so a model meshed once loads
+# in a moment after; "" keeps them in SDL's folder for this user's Snail data, as at the start,
+# and "-" keeps none. A mesh is kept under its model's key (Field.key): any change to the model
+# makes it again.
+fn keep_sculpted_meshes_in(folder: str)
+    sculpted_cache.clear()
+    sculpted_cache += folder
+    if folder.len > 0 and folder != "-" and folder[folder.len - 1] != '/' and folder[folder.len - 1] != '\\'
+        sculpted_cache += "/"
+
+# Returns the path, ended by a zero byte, that the levels of the field with key `key` are kept at,
+# or an empty list when none are kept.
+private fn cache_path(key: u64, levels: int, detail: int) -> [..]u8
+    var path: [..]u8
+    if str(sculpted_cache) == "-": return path
+    if sculpted_cache.len > 0
+        SDL_CreateDirectory("{str(sculpted_cache)}")
+        path += str(sculpted_cache)
+    else
+        let folder = SDL_GetPrefPath("Snail", "sculpted")
+        if folder == null: return path
+        path += str(folder as cstr)
+        SDL_free(folder)
+    path += "{key:x}-{levels}-{detail}-v{SculptedCacheVersion}.mesh"
+    path.push(0)
+    return path
+
+# Appends `bytes` bytes at `data` to `out`.
+private fn put(out: *[..]u8, data: *void, bytes: i64)
+    if bytes <= 0: return
+    let at = out.len
+    out.resize(at + bytes)
+    SDL_memcpy(&out[at] as *void, data, bytes as u64)
+
+# Copies `bytes` bytes of `data` from `at` to `into`, and returns where the next start, or -1 when
+# `data` ends first.
+private fn take_bytes(data: []u8, at: i64, into: *void, bytes: i64) -> i64
+    if at < 0 or at + bytes > data.len: return -1
+    if bytes > 0: SDL_memcpy(into, &data[at] as *void, bytes as u64)
+    return at + bytes
+
+# Writes `meshes` to the file at `path`.
+private fn save_levels(path: [..]u8, meshes: *[..]SolidMesh)
+    var out: [..]u8
+    let head = [0x534C4353 as u32, SculptedCacheVersion, meshes.len as u32, sizeof(Vec3) as u32, sizeof(Color) as u32]
+    put(&out, &head as *void, sizeof([5]u32) as i64)
+    for ref mesh in meshes
+        let sizes = [mesh.within.bits, mesh.cell.bits, mesh.positions.len as u32, mesh.indices.len as u32]
+        put(&out, &sizes as *void, sizeof([4]u32) as i64)
+        put(&out, mesh.positions.ptr as *void, mesh.positions.len * sizeof(Vec3))
+        put(&out, mesh.normals.ptr as *void, mesh.normals.len * sizeof(Vec3))
+        put(&out, mesh.colors.ptr as *void, mesh.colors.len * sizeof(Color))
+        put(&out, mesh.indices.ptr as *void, mesh.indices.len * sizeof(u32))
+    save_file(path.ptr as cstr, out[0..out.len])
+    out.free()
+
+# Reads the meshes `save_levels` wrote at `path` into `meshes`. Returns false, with `meshes` left
+# empty, if there are none or they are not whole.
+private fn load_levels(path: [..]u8, meshes: *[..]SolidMesh) -> bool
+    let data = load_file(path.ptr as cstr)
+    defer free_file(data)
+    var head: [5]u32
+    var at = take_bytes(data, 0, &head as *void, sizeof([5]u32) as i64)
+    let matches = head[0] == 0x534C4353 and head[1] == SculptedCacheVersion and head[3] == sizeof(Vec3) as u32 and
+        head[4] == sizeof(Color) as u32
+    if at < 0 or not matches: return false
+    for level in 0..head[2]
+        var sizes: [4]u32
+        at = take_bytes(data, at, &sizes as *void, sizeof([4]u32) as i64)
+        if at < 0: break
+        var mesh: SolidMesh
+        mesh.within = f32.from_bits(sizes[0])
+        mesh.cell = f32.from_bits(sizes[1])
+        mesh.positions.resize(sizes[2] as i64)
+        mesh.normals.resize(sizes[2] as i64)
+        mesh.colors.resize(sizes[2] as i64)
+        mesh.indices.resize(sizes[3] as i64)
+        at = take_bytes(data, at, mesh.positions.ptr as *void, mesh.positions.len * sizeof(Vec3))
+        at = take_bytes(data, at, mesh.normals.ptr as *void, mesh.normals.len * sizeof(Vec3))
+        at = take_bytes(data, at, mesh.colors.ptr as *void, mesh.colors.len * sizeof(Color))
+        at = take_bytes(data, at, mesh.indices.ptr as *void, mesh.indices.len * sizeof(u32))
+        meshes.push(mesh)
+        if at < 0: break
+    if at < 0 or meshes.len != head[2] as i64
+        for ref mesh in meshes: mesh.free_all()
+        meshes.clear()
+        return false
+    return true
+
 # Returns the body whose steps are `field` meshed at `levels` levels of detail from `detail` cells
-# and sent to `scene`: none when it has no solids that show.
+# and sent to `scene`, read from the meshes kept between runs when they hold it: none when it has
+# no solids that show.
 private fn sculpted_body(scene: *Scene3D, field: *Field, levels: int, detail: int) -> SculptedBody
     var body: SculptedBody
     var shows = false
     for ref step in field.steps
         if step.left < 0 and not step.hidden: shows = true
     if not shows: return body
-    var made = field_levels(field, levels, detail: detail)
+    var path = cache_path(field.key(), levels, detail)
+    defer path.free()
+    var made: [..]SolidMesh
+    if path.len == 0 or not load_levels(path, &made)
+        made = field_levels(field, levels, detail: detail)
+        if path.len > 0: save_levels(path, &made)
+    var low = Vec3.splat(1.0e30)
+    var high = Vec3.splat(-1.0e30)
+    for p in made[0].positions
+        low = low.min(p)
+        high = high.max(p)
+    body.middle = (low + high) * 0.5
+    body.radius = (high - low).length * 0.5
     for ref level in made
         var built = engine_mesh(&level)
         body.meshes.push(scene.mesh(&built))
@@ -106,9 +217,6 @@ private fn sculpted_body(scene: *Scene3D, field: *Field, levels: int, detail: in
         built.free_all()
         level.free_all()
     made.free()
-    let box = field.tight_bounds()
-    body.middle = box.center
-    body.radius = (box.max - box.min).length * 0.5
     return body
 
 # Returns the scatter of the field step `step`, which belongs to body `body`, with its solids
