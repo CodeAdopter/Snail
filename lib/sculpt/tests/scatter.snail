@@ -1,0 +1,151 @@
+# Tests of Sculpt.scatter and Sculpt.repeat: copies over a grid of cells, each found by the point's
+# own cell, equal to the copies made one by one.
+
+use math/random
+use base/text
+use sculpt
+
+# Returns the copies of `solids` that `spec` lays out, made one by one.
+fn one_by_one(s: *Sculpt, solids: []Solid, spec: ScatterSpec) -> Solid
+    var all: Solid
+    for z in 0..spec.counts[2]
+        for y in 0..spec.counts[1]
+            for x in 0..spec.counts[0]
+                var spec_copy = spec
+                let cell = scatter_cell(&spec_copy, x, y, z)
+                let middle = Vec3((x as f32 - (spec.counts[0] - 1) as f32 * 0.5) * spec.spacing.x,
+                    (y as f32 - (spec.counts[1] - 1) as f32 * 0.5) * spec.spacing.y,
+                    (z as f32 - (spec.counts[2] - 1) as f32 * 0.5) * spec.spacing.z)
+                # The point at the workspace's origin goes to the cell's middle.
+                all = all + solids[cell.variant].pivot(Vec3(0.0, 0.0, 0.0)).scale(cell.size)
+                    .turn(Vec3.up(), cell.turn * (180.0 / Pi)).move(middle + cell.shift)
+    return all
+
+test "a scatter is the copies made one by one, near and far"
+    var s: Sculpt
+    # Two solids that are not round, so a turn shows.
+    let post = s.box(Vec3(0.1, 0.4, 0.06)).move(Vec3(0.0, 0.2, 0.0))
+    let cone = s.cone(0.07, 0.3).move(Vec3(0.03, 0.15, 0.0))
+    let field_solid = s.scatter([post, cone], Vec3(0.5, 1.0, 0.5), [5, 1, 4], 0.2, true, 0.8, 1.2, 7)
+    var s2: Sculpt
+    let post2 = s2.box(Vec3(0.1, 0.4, 0.06)).move(Vec3(0.0, 0.2, 0.0))
+    let cone2 = s2.cone(0.07, 0.3).move(Vec3(0.03, 0.15, 0.0))
+    let copies = one_by_one(&s2, [post2, cone2], s.scatters[0])
+    var scattered = Field.of(field_solid)
+    var made = Field.of(copies)
+    var rng = Rng.seeded(5)
+    var exact = 0
+    let margin = scattered.scatters[0].margin
+    for i in 0..20000
+        let p = Vec3(rng.range(-1.6, 1.6), rng.range(-0.3, 0.7), rng.range(-1.3, 1.3))
+        let want = made.distance(p)
+        let got = scattered.distance(p)
+        # Never further than the surface.
+        assert(got <= want + 0.0001)
+        # Exact where the point is nearer its own copy than any other copy can be.
+        let place = scatter_place(&s.scatters[0], p)
+        if want < place.face + margin - 0.0001
+            exact += 1
+            assert(abs(got - want) < 0.0001)
+    assert(exact > 3000)
+    scattered.free_all()
+    made.free_all()
+
+test "a scatter's value changes no faster than its point moves"
+    var s: Sculpt
+    let tuft = s.cone(0.08, 0.3, 0.01).move(Vec3(0.0, 0.15, 0.0))
+    let meadow = s.scatter([tuft], Vec3(0.3, 1.0, 0.3), [8, 1, 8], 0.12, true, 0.7, 1.1, 3)
+    var field = Field.of(meadow)
+    var rng = Rng.seeded(6)
+    for i in 0..20000
+        let p = Vec3(rng.range(-1.5, 1.5), rng.range(-0.2, 0.5), rng.range(-1.5, 1.5))
+        let q = p + rng.unit_vector() * 0.01
+        assert(abs(field.distance(p) - field.distance(q)) <= p.distance(q) * 1.001 + 0.00001)
+    field.free_all()
+
+test "repeat is a grid of the same solid"
+    var s: Sculpt
+    let brick = s.box(Vec3(0.2, 0.1, 0.1), 0.01)
+    let wall = s.repeat(brick, Vec3(0.21, 0.11, 1.0), [6, 4, 1])
+    var s2: Sculpt
+    var made: Solid
+    for y in 0..4
+        for x in 0..6
+            made = made + s2.box(Vec3(0.2, 0.1, 0.1), 0.01).move(Vec3((x as f32 - 2.5) * 0.21, (y as f32 - 1.5) * 0.11, 0.0))
+    var a = Field.of(wall)
+    var b = Field.of(made)
+    var rng = Rng.seeded(7)
+    let margin = a.scatters[0].margin
+    for i in 0..10000
+        let p = Vec3(rng.range(-0.8, 0.8), rng.range(-0.4, 0.4), rng.range(-0.2, 0.2))
+        let want = b.distance(p)
+        let place = scatter_place(&s.scatters[0], p)
+        if want < place.face + margin - 0.0001: assert(abs(a.distance(p) - want) < 0.0001)
+        assert(a.distance(p) <= want + 0.0001)
+    assert(abs(wall.size().x - (5.0 * 0.21 + 0.2)) < 0.002)
+    a.free_all()
+    b.free_all()
+
+test "a meadow scattered on the ground is one piece with its copies' own parts"
+    var s: Sculpt
+    let ground = s.box(Vec3(3.0, 0.1, 3.0)).move(Vec3(0.0, -0.05, 0.0)).part("ground", rgb(90, 70, 50))
+    let tuft = s.cone(0.08, 0.3, 0.01).move(Vec3(0.0, 0.13, 0.0)).part("grass", rgb(60, 140, 50))
+    let meadow = ground + s.scatter([tuft], Vec3(0.3, 1.0, 0.3), [9, 1, 9], 0.12, true, 0.7, 1.1)
+    var report = meadow.check()
+    assert(report.pieces == 1)
+    assert(report.ok())
+    # The copies are of their own part, where the ground is of its own.
+    assert(report.measures[1].name == "grass" and report.measures[1].shows)
+    assert(report.measures[1].box.max.y > 0.2)
+    report.free_all()
+
+test "copies that fit their cells are taken"
+    # A cone 0.16 across, moved by up to a tenth of a 0.3 cell, fits.
+    var s: Sculpt
+    let tuft = s.cone(0.08, 0.3, 0.01)
+    let fits = s.scatter([tuft], Vec3(0.3, 1.0, 0.3), [4, 1, 4], 0.1, false)
+    assert(not fits.is_nothing())
+
+test "a packed scatter gives the field's values, its copies packed once"
+    var s: Sculpt
+    let ground = s.box(Vec3(2.0, 0.1, 2.0)).move(Vec3(0.0, -0.05, 0.0))
+    let tuft = s.cone(0.07, 0.3, 0.01).move(Vec3(0.0, 0.13, 0.0)) + s.sphere(0.03).move(Vec3(0.02, 0.29, 0.0))
+    # Solids with exact distances, so the field gives the true distance to compare with.
+    let stone = s.box(Vec3(0.1, 0.06, 0.08), 0.02)
+    let meadow = ground + s.scatter([tuft, stone], Vec3(0.3, 1.0, 0.3), [6, 1, 6], 0.08, true, 0.8, 1.1, 4)
+    var field = Field.of(meadow)
+    var pack = meadow.packed(32)
+    assert(pack.protos.len == 2 and pack.scatters.len == 1)
+    var rng = Rng.seeded(8)
+    var crossed = 0
+    for i in 0..30000
+        let p = Vec3(rng.range(-1.0, 1.0), rng.range(-0.1, 0.4), rng.range(-1.0, 1.0))
+        let (index, low, edge) = pack.entry_at(p)
+        if index < 0: continue
+        let many = pack.blocks[index * 2 + 1]
+        if many == 0 or many == PackedInside or many == PackedSplit: continue
+        crossed += 1
+        let got = pack.entry_distance(index, p)
+        let want = field.distance(p)
+        # A copy's grid bounds what it cannot reach: outside the solid a packed value is never above
+        # the true distance, inside it is below zero too, and it is never near zero where the
+        # surface is not, so a ray stops nowhere else.
+        if want > 0.0: assert(got <= want + 0.0001)
+        if want < -0.0001: assert(got < 0.0)
+        if want > 0.0025: assert(got > 0.0005)
+    assert(crossed > 2000)
+    var grid = FieldGrid.around(&field, 32)
+    var hits = 0
+    for i in 0..1500
+        let origin = Vec3(rng.range(-1.0, 1.0), 1.5, rng.range(-1.0, 1.0))
+        let toward = (Vec3(rng.range(-0.9, 0.9), 0.0, rng.range(-0.9, 0.9)) - origin).normalized
+        let mine = pack.trace(origin, toward, 5.0)
+        let theirs = grid.trace(origin, toward, 5.0)
+        assert((mine < 0.0) == theirs.missed())
+        if mine >= 0.0
+            hits += 1
+            assert(abs(mine - theirs.distance) < 0.002)
+    assert(hits > 1000)
+    grid.free_all()
+    pack.free_all()
+    field.free_all()

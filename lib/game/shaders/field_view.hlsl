@@ -45,6 +45,25 @@ StructuredBuffer<Body> bodies : register(t4, space2);
 // EmptyChunk plus how many chunks away the nearest that is not empty is.
 StructuredBuffer<uint> chunks : register(t5, space2);
 
+// A scattered solid packed in its own space (lib/sculpt/pack.snail's PackedProto), and a scatter's
+// layout (PackedScatterInfo).
+struct Proto
+{
+    float4 grid;    // its grid's smallest corner, and a block's edge
+    uint4 info;     // its blocks a side, a chunk's blocks a side, its first chunk
+};
+
+struct ScatterInfo
+{
+    float4 spacing; // the cells' size, and how far every copy stays inside its cell
+    float4 shape;   // the smallest and largest scale, the jitter, 1 if copies turn
+    uint4 counts;   // the cells along x, y and z, and the seed
+    uint4 first;    // its first solid in `protos`, and how many it picks among
+};
+
+StructuredBuffer<Proto> protos : register(t6, space2);
+StructuredBuffer<ScatterInfo> scatters : register(t7, space2);
+
 cbuffer FieldViewUniforms : register(b0, space3)
 {
     float4 eye;         // xyz the eye; w tan of half the vertical field of view
@@ -72,6 +91,7 @@ static const uint Torus = 5;
 static const uint Strip = 6;
 static const uint Slab = 7;
 static const uint Lathe = 8;
+static const uint ScatterKind = 9;
 static const uint Union = 20;
 static const uint Subtract = 21;
 static const uint Intersect = 22;
@@ -217,7 +237,8 @@ float slab_distance(float3 p, uint first, uint count, float half_thickness, floa
     return min(max(flat_part, off), 0.0) + length(max(float2(flat_part, off), 0.0)) - round;
 }
 
-float leaf_distance(Step s, float3 p)
+// The distance from `p` to a basic solid other than a scatter, in its own frame `q`.
+float base_leaf_distance(Step s, float3 p)
 {
     float3 q = float3(dot(s.r0.xyz, p) + s.r0.w, dot(s.r1.xyz, p) + s.r1.w, dot(s.r2.xyz, p) + s.r2.w);
     float own = 0.0;
@@ -247,9 +268,256 @@ float combine(Step s, float a, float b)
     return a;
 }
 
-// ---- The field, block by block ------------------------------------------------------------------
+// ---- Scatters (lib/sculpt/scatter.snail) ------------------------------------------------------
 
 static const int StackRoom = 16;
+
+uint mix_bits(uint x)
+{
+    x ^= x >> 16;
+    x *= 0x7feb352d;
+    x ^= x >> 15;
+    x *= 0x846ca68b;
+    x ^= x >> 16;
+    return x;
+}
+
+float unit_of(uint h)
+{
+    return (float)(h >> 8) * (1.0 / 16777216.0);
+}
+
+// Where a point of a scatter's own space falls: the point in its cell's copy's own space, how far
+// it is from a face with a cell beyond it, the copy's scale and which solid it is.
+struct Place
+{
+    float3 local;
+    float face;
+    float size;
+    uint variant;
+};
+
+Place scatter_place(ScatterInfo info, float3 p)
+{
+    Place place;
+    place.face = 1e30;
+    int3 index = int3(0, 0, 0);
+    float3 mids = float3(0.0, 0.0, 0.0);
+    [unroll] for (int axis = 0; axis < 3; axis++)
+    {
+        int n = (int)info.counts[axis];
+        if (n <= 1) continue;
+        float half_n = (n - 1) * 0.5;
+        int i = clamp((int)round(p[axis] / info.spacing[axis] + half_n), 0, n - 1);
+        index[axis] = i;
+        mids[axis] = (i - half_n) * info.spacing[axis];
+        if (i > 0) place.face = min(place.face, p[axis] - (mids[axis] - info.spacing[axis] * 0.5));
+        if (i < n - 1) place.face = min(place.face, mids[axis] + info.spacing[axis] * 0.5 - p[axis]);
+    }
+    uint h = mix_bits(info.counts.w + 0x9e3779b9u * (uint)(index.x + 1));
+    h = mix_bits(h + 0x85ebca6bu * (uint)(index.y + 1));
+    h = mix_bits(h + 0xc2b2ae35u * (uint)(index.z + 1));
+    float a = unit_of(mix_bits(h + 1));
+    float b = unit_of(mix_bits(h + 2));
+    float c = unit_of(mix_bits(h + 3));
+    float d = unit_of(mix_bits(h + 4));
+    float jx = info.counts.x > 1 ? (a * 2.0 - 1.0) * info.shape.z * info.spacing.x : 0.0;
+    float jz = info.counts.z > 1 ? (b * 2.0 - 1.0) * info.shape.z * info.spacing.z : 0.0;
+    float turn = info.shape.w > 0.5 ? c * 6.28318530718 : 0.0;
+    place.size = info.shape.x + (info.shape.y - info.shape.x) * d;
+    place.variant = mix_bits(h + 5) % info.first.y;
+    float3 moved = p - mids - float3(jx, 0.0, jz);
+    float co = cos(turn);
+    float si = sin(turn);
+    place.local = float3(co * moved.x - si * moved.z, moved.y, si * moved.x + co * moved.z) / place.size;
+    return place;
+}
+
+// How far `p`, inside the cube of edge `edge` from `low`, is from the cube's nearest face.
+float inner_reach(float3 p, float3 low, float edge)
+{
+    float3 a = p - low;
+    float3 b = low + edge - p;
+    return max(min(min(a.x, a.y), min(min(a.z, b.x), min(b.y, b.z))), 0.0);
+}
+
+// The value at `p` of steps that hold no scatter.
+float run_base_steps(uint first, uint count, float3 p)
+{
+    float stack[StackRoom];
+    int top = 0;
+    [loop] for (uint i = first; i < first + count; i++)
+    {
+        Step s = steps[i];
+        if (s.info.z == 0)
+        {
+            stack[top] = base_leaf_distance(s, p);
+            top++;
+        }
+        else if (s.info.z == 1)
+            stack[top - 1] = combine(s, stack[top - 1], 0.0);
+        else
+        {
+            top--;
+            stack[top - 1] = combine(s, stack[top - 1], stack[top]);
+        }
+    }
+    return stack[0];
+}
+
+// The entry of the cell of scattered solid `index` that holds `q`, or a bound where it holds none:
+// `steps_first` and `steps_count` give its steps when `crossed`.
+float proto_cell(uint index, float3 q, out bool crossed, out uint steps_first, out uint steps_count)
+{
+    crossed = false;
+    steps_first = 0;
+    steps_count = 0;
+    Proto pr = protos[index];
+    float edge = pr.grid.w;
+    int n = (int)pr.info.x;
+    int side = (int)pr.info.y;
+    float3 rel = q - pr.grid.xyz;
+    float size = edge * n;
+    float3 out_by = max(max(-rel, rel - size), 0.0);
+    if (any(out_by > 0.0)) return length(out_by) + edge * 0.25;
+    int3 c = clamp(int3(floor(rel / edge)), 0, n - 1);
+    int per = n / side;
+    int3 k = c / side;
+    uint top = chunks[pr.info.z + (k.z * per + k.y) * per + k.x];
+    if (top >= EmptyChunk)
+    {
+        float inner = max(inner_reach(rel, float3(k * side) * edge, edge * side), edge * 0.25);
+        if (top == Inside) return -inner;
+        return inner + max((float)(top - EmptyChunk) - 1.0, 0.0) * edge * side;
+    }
+    int3 r = c - k * side;
+    uint2 b = blocks[top + (r.z * side + r.y) * side + r.x];
+    float3 block_low = float3(c) * edge;
+    if (b.y == 0) return max(inner_reach(rel, block_low, edge), edge * 0.25) + max((float)b.x - 1.0, 0.0) * edge;
+    if (b.y == Inside) return -max(inner_reach(rel, block_low, edge), edge * 0.25);
+    if (b.y == Split)
+    {
+        float small = edge / SplitCells;
+        int3 sc = clamp(int3(floor((rel - block_low) / small)), 0, SplitCells - 1);
+        uint2 sb = blocks[b.x + (sc.z * SplitCells + sc.y) * SplitCells + sc.x];
+        float3 sub_low = block_low + float3(sc) * small;
+        if (sb.y == 0) return max(inner_reach(rel, sub_low, small), edge * 0.25);
+        if (sb.y == Inside) return -max(inner_reach(rel, sub_low, small), edge * 0.25);
+        b = sb;
+    }
+    crossed = true;
+    steps_first = b.x;
+    steps_count = b.y;
+    return 0.0;
+}
+
+// The least a ray may step through a copy's empty cell: about a pixel where the ray is, set by
+// the march before it asks for a value. A copy's empty cell only promises the surface is a
+// quarter of a block away, which far off is less than a pixel, and a march would stop there as
+// if on the surface; stepping a pixel skips only what is too small to see (cone marching).
+static float pixel_floor = 0.0;
+
+// The point `p` of a scatter's own space in the own space of the copy in cell `c`, with that
+// copy's scale and solid (lib/sculpt/scatter.snail's scatter_copy).
+float3 scatter_copy(ScatterInfo info, float3 p, int3 c, out float size, out uint variant)
+{
+    uint h = mix_bits(info.counts.w + 0x9e3779b9u * (uint)(c.x + 1));
+    h = mix_bits(h + 0x85ebca6bu * (uint)(c.y + 1));
+    h = mix_bits(h + 0xc2b2ae35u * (uint)(c.z + 1));
+    float a = unit_of(mix_bits(h + 1));
+    float b = unit_of(mix_bits(h + 2));
+    float t = unit_of(mix_bits(h + 3));
+    float d = unit_of(mix_bits(h + 4));
+    float jx = info.counts.x > 1 ? (a * 2.0 - 1.0) * info.shape.z * info.spacing.x : 0.0;
+    float jz = info.counts.z > 1 ? (b * 2.0 - 1.0) * info.shape.z * info.spacing.z : 0.0;
+    float turn = info.shape.w > 0.5 ? t * 6.28318530718 : 0.0;
+    size = info.shape.x + (info.shape.y - info.shape.x) * d;
+    variant = mix_bits(h + 5) % info.first.y;
+    float3 middle = (float3(c) - (float3(info.counts.xyz) - 1.0) * 0.5) * info.spacing.xyz;
+    float3 moved = p - middle - float3(jx, 0.0, jz);
+    float co = cos(turn);
+    float si = sin(turn);
+    return float3(co * moved.x - si * moved.z, moved.y, si * moved.x + co * moved.z) / size;
+}
+
+// The value of the copy of scatter `info` in cell `c` at `p`, a point of the scatter's own space.
+// Where the copy's grid only bounds it, the value is at least `pixel_floor`.
+float copy_value(ScatterInfo info, float3 p, int3 c)
+{
+    float size;
+    uint variant;
+    float3 local = scatter_copy(info, p, c, size, variant);
+    bool crossed;
+    uint first;
+    uint count;
+    float v = proto_cell(info.first.x + variant, local, crossed, first, count);
+    if (crossed) return run_base_steps(first, count, local) * size;
+    return max(v * size, pixel_floor);
+}
+
+
+// The value of scatter `index` at `q`, a point of its own space (lib/sculpt/scatter.snail's
+// scatter_value): the copy in its cell, the copies across the nearer faces and corners where they
+// could be nearer, and beyond those how far every other copy keeps at least.
+float scatter_value(uint index, float3 q)
+{
+    ScatterInfo info = scatters[index];
+    int3 cell = int3(0, 0, 0);
+    int3 side = int3(0, 0, 0);
+    float3 near_face = float3(1e30, 1e30, 1e30);
+    float3 far_face = float3(1e30, 1e30, 1e30);
+    [unroll] for (int axis = 0; axis < 3; axis++)
+    {
+        int n = (int)info.counts[axis];
+        if (n <= 1) continue;
+        float half_n = (n - 1) * 0.5;
+        int i = clamp((int)round(q[axis] / info.spacing[axis] + half_n), 0, n - 1);
+        cell[axis] = i;
+        float middle = (i - half_n) * info.spacing[axis];
+        float low = i > 0 ? q[axis] - (middle - info.spacing[axis] * 0.5) : 1e30;
+        float high = i < n - 1 ? middle + info.spacing[axis] * 0.5 - q[axis] : 1e30;
+        if (low >= 1e30 && high >= 1e30) continue;
+        side[axis] = low <= high ? -1 : 1;
+        near_face[axis] = min(low, high);
+        far_face[axis] = max(low, high);
+    }
+    float margin = info.spacing.w;
+    // The cell's own copy. A face is crossed where that copy is further than the face and the
+    // margin; every copy not looked at keeps at least `bound` away.
+    float best = copy_value(info, q, cell);
+    float bound = 1e30;
+    uint cross = 0;
+    [unroll] for (int a = 0; a < 3; a++)
+    {
+        if (far_face[a] < 1e30) bound = min(bound, far_face[a] + margin);
+        if (side[a] == 0) continue;
+        if (best > near_face[a] + margin)
+        {
+            cross |= 1u << a;
+            bound = min(bound, near_face[a] + info.spacing[a] + margin);
+        }
+        else
+            bound = min(bound, near_face[a] + margin);
+    }
+    // The copies across the crossed faces and the corners between them, from one call in a loop.
+    // (A shader copies a function into every place it is called, so one place keeps it small.)
+    [loop] for (uint m = 1; m < 8; m++)
+    {
+        if ((m & cross) != m) continue;
+        int3 c = cell + int3((m & 1) != 0 ? side.x : 0, (m & 2) != 0 ? side.y : 0, (m & 4) != 0 ? side.z : 0);
+        best = min(best, copy_value(info, q, c));
+    }
+    return min(best, bound);
+}
+
+float leaf_distance(Step s, float3 p)
+{
+    if (s.info.x != ScatterKind) return base_leaf_distance(s, p);
+    float3 q = float3(dot(s.r0.xyz, p) + s.r0.w, dot(s.r1.xyz, p) + s.r1.w, dot(s.r2.xyz, p) + s.r2.w);
+    return scatter_value(s.info.w, q) * s.extra.x;
+}
+
+// ---- The field, block by block ------------------------------------------------------------------
 
 // The value of the steps of block (`first`, `count`) at `p`.
 float run_steps(uint first, uint count, float3 p)
@@ -397,6 +665,7 @@ float grid_march(float3 origin, float3 direction, float reach, float spread, ino
         {
             [loop] while (along <= leave && budget > 0)
             {
+                pixel_floor = (spread * along + grid.w * 0.0005) * 1.25;
                 float d = run_steps(b.x, b.y, origin + direction * along);
                 budget--;
                 if (d < spread * along + grid.w * 0.0005) return along;
@@ -438,6 +707,8 @@ float grid_sunlight(float3 origin, float3 direction, float reach)
         {
             [loop] while (along <= leave && budget > 0)
             {
+                // A soft shadow only tells apart what is nearer than its own softness there.
+                pixel_floor = max(close * 1.25, soft * along);
                 float d = run_steps(b.x, b.y, origin + direction * along);
                 budget--;
                 if (d < close) return 0.0;
@@ -517,6 +788,7 @@ float bodies_sunlight(float3 origin, float3 direction, float reach)
     float close = grid.w * 0.002;
     [loop] for (int i = 0; i < 96 && along < reach; i++)
     {
+        pixel_floor = max(close * 1.25, sun.w * along);
         float d = bodies_at(origin + direction * along);
         if (d < close) return 0.0;
         lit = min(lit, d / (sun.w * along));
@@ -548,10 +820,18 @@ float sunlight(float3 origin, float3 direction, float reach)
 // tetrahedron.
 float3 normal_at(float3 p, float h)
 {
-    float a = field_at(p + float3(h, -h, -h));
-    float b = field_at(p + float3(-h, -h, h));
-    float c = field_at(p + float3(-h, h, -h));
-    float d = field_at(p + float3(h, h, h));
+    pixel_floor = 0.0;
+    // The four corners of a tetrahedron, sampled in a loop so the field is copied in once.
+    float4 v;
+    [unroll] for (int k = 0; k < 4; k++)
+    {
+        float3 corner = k == 0 ? float3(1, -1, -1) : k == 1 ? float3(-1, -1, 1) : k == 2 ? float3(-1, 1, -1) : float3(1, 1, 1);
+        v[k] = field_at(p + corner * h);
+    }
+    float a = v.x;
+    float b = v.y;
+    float c = v.z;
+    float d = v.w;
     float3 n = float3(a - b - c + d, -a - b + c + d, -a + b - c + d);
     float len = length(n);
     return len > 0.0 ? n / len : float3(0.0, 1.0, 0.0);
@@ -562,9 +842,11 @@ float openness(float3 p, float3 n, float reach)
 {
     float shut = 0.0;
     float weight = 1.0;
-    [unroll] for (int i = 1; i <= 5; i++)
+    [loop] for (int i = 1; i <= 5; i++)
     {
         float h = reach * i / 5.0;
+        // Only what is nearer than h shuts the point off at h.
+        pixel_floor = h;
         shut += weight * max(h - field_at(p + n * h), 0.0) / reach;
         weight *= 0.6;
     }
@@ -620,6 +902,58 @@ Look mixed(Look a, Look b, float share)
     return m;
 }
 
+// The look the steps `first` to `first + count`, which hold no scatter, give the surface at `p`.
+Look base_steps_look(uint first, uint count, float3 p)
+{
+    float values[StackRoom];
+    Look looks[StackRoom];
+    int top = 0;
+    [loop] for (uint i = first; i < first + count; i++)
+    {
+        Step s = steps[i];
+        if (s.info.z == 0)
+        {
+            values[top] = base_leaf_distance(s, p);
+            looks[top] = look_of(s.info.y);
+            looks[top].at = p;
+            top++;
+        }
+        else if (s.info.z == 1)
+            values[top - 1] = combine(s, values[top - 1], 0.0);
+        else
+        {
+            top--;
+            float a = values[top - 1];
+            float c = values[top];
+            values[top - 1] = combine(s, a, c);
+            uint kind = s.info.x;
+            float k = s.extra.y;
+            float share = kind == Subtract ? blend_share(a, -c, k) : blend_share(a, c, k);
+            if (kind == Union) looks[top - 1] = mixed(looks[top - 1], looks[top], a < c ? share : 1.0 - share);
+            else if (kind == Intersect) looks[top - 1] = mixed(looks[top - 1], looks[top], a > c ? share : 1.0 - share);
+            else if (kind == Subtract && looks[top].part >= 0)
+                looks[top - 1] = mixed(looks[top - 1], looks[top], a > -c ? share : 1.0 - share);
+        }
+    }
+    return looks[0];
+}
+
+// The look of a scatter's copy at `p`: its own solid's parts there, in its own space for patterns.
+Look scatter_look(Step s, float3 p)
+{
+    float3 q = float3(dot(s.r0.xyz, p) + s.r0.w, dot(s.r1.xyz, p) + s.r1.w, dot(s.r2.xyz, p) + s.r2.w);
+    ScatterInfo info = scatters[s.info.w];
+    Place place = scatter_place(info, q);
+    bool crossed;
+    uint first;
+    uint count;
+    proto_cell(info.first.x + place.variant, place.local, crossed, first, count);
+    if (!crossed) return look_of(s.info.y);
+    Look l = base_steps_look(first, count, place.local);
+    if (l.part < 0) return look_of(s.info.y);
+    return l;
+}
+
 // The look the steps `first` to `first + count` give the surface at `p`, as lib/sculpt's Field.mix
 // weighs the parts.
 Look steps_look(uint first, uint count, float3 p)
@@ -633,8 +967,12 @@ Look steps_look(uint first, uint count, float3 p)
         if (s.info.z == 0)
         {
             values[top] = leaf_distance(s, p);
-            looks[top] = look_of(s.info.y);
-            looks[top].at = p;
+            if (s.info.x == ScatterKind) looks[top] = scatter_look(s, p);
+            else
+            {
+                looks[top] = look_of(s.info.y);
+                looks[top].at = p;
+            }
             top++;
         }
         else if (s.info.z == 1)
@@ -744,7 +1082,7 @@ float pattern_amount(uint kind, float3 at, float size)
     {
         float3 cell = floor(x);
         float nearest = 10.0;
-        [unroll] for (int k = 0; k < 27; k++)
+        [loop] for (int k = 0; k < 27; k++)
         {
             float3 at_cell = cell + float3(k % 3 - 1, (k / 3) % 3 - 1, k / 9 - 1);
             float3 middle = at_cell + 0.15 + hash3(at_cell) * 0.7;

@@ -17,6 +17,7 @@ use math/geometry
 use sculpt/distance
 use sculpt/solid
 use sculpt/pose
+use sculpt/scatter
 
 # The most values a field's steps may hold at once. Chains of unions need two.
 const FieldStackRoom = 64
@@ -50,6 +51,7 @@ struct FieldStep
     owner: *Sculpt      # a slab's or lathe's workspace, which holds its outline
     outline: int = -1
     outline_len: int
+    scattered: *FieldScatter    # a scatter's copies, held by the field it was made for
 
     # Returns a slab's or lathe's outline.
     fn outline_points() -> []Vec2
@@ -68,6 +70,7 @@ struct FieldStep
             Strip: strip_distance(q, size.x, size.y, size.z, round)
             Slab: slab_distance(q, outline_points(), size.x, round)
             Lathe: lathe_distance(q, outline_points())
+            Scatter: scattered.distance(q)
             else: 0.0
         return own * scale
 
@@ -93,6 +96,7 @@ struct FieldStep
                 let widest = max(size.x, size.y)
                 middle = Vec3(0.0, (size.z + size.y - size.x) * 0.5, 0.0)
                 half = Vec3(widest, (size.z + size.x + size.y) * 0.5, round)
+            Scatter: return scattered.reach(max(margin, 0.0) / scale).transformed(place)
             Slab, Lathe
                 var low = Vec2(1.0e30, 1.0e30)
                 var high = Vec2(-1.0e30, -1.0e30)
@@ -117,6 +121,43 @@ struct FieldStep
             Shell: abs(a) - amount
             Negate: -a
             else: a
+
+# A scatter's copies (Sculpt.scatter) in a field: the field of each solid it picks among, in that
+# solid's own space.
+struct FieldScatter
+    spec: ScatterSpec
+    solids: [..]Field
+    margin: f32         # how far every copy stays inside its cell
+    packed_as: int      # its index among a packed field's scatters
+
+    # Returns the value at `p`, a point of the scatter's own space (see `scatter_value`).
+    fn distance(p: Vec3) -> f32
+        return scatter_value(&spec, margin, p, field_copy, self)
+
+    # Returns the box around every copy, in the scatter's own space.
+    fn reach(margin_more: f32) -> Aabb
+        var widest = Vec3(0.0, 0.0, 0.0)
+        for ref solid in solids
+            let box = solid.bounds()
+            var across = Vec3(max(abs(box.min.x), abs(box.max.x)), max(abs(box.min.y), abs(box.max.y)),
+                max(abs(box.min.z), abs(box.max.z)))
+            if spec.turn
+                let level = Vec2(across.x, across.z).length
+                across = Vec3(level, across.y, level)
+            widest = widest.max(across)
+        let half = Vec3((spec.counts[0] - 1) as f32 * 0.5 * spec.spacing.x, (spec.counts[1] - 1) as f32 * 0.5 * spec.spacing.y,
+            (spec.counts[2] - 1) as f32 * 0.5 * spec.spacing.z)
+        let jitter = Vec3(spec.jitter * spec.spacing.x, 0.0, spec.jitter * spec.spacing.z)
+        return Aabb.around(Vec3(0.0, 0.0, 0.0), half + widest * spec.largest + jitter + Vec3.splat(margin_more))
+
+    fn free_all()
+        for ref solid in solids: solid.free_all()
+        solids.free()
+
+# Returns the value of solid `variant` of the scatter `data` (a *FieldScatter) at `p`.
+private fn field_copy(data: *void, variant: int, p: Vec3) -> f32
+    let scatter = data as *FieldScatter
+    return scatter.solids[variant].distance(p)
 
 # Returns the least factor by which `m` stretches a length: the smallest singular value of its
 # upper 3x3 part, the square root of the smallest eigenvalue of its Gram matrix. A turn with one
@@ -188,6 +229,8 @@ struct Field
     values: [..]f32     # one value a step, for `pruned`
     sculpt: *Sculpt     # the workspace the solid came from, for its parts
     pose: *Pose         # how the solid's joints are posed, or null as it was made
+    scatters: [..]*FieldScatter     # the scatters this field made, which its steps and the steps
+                                    # of fields pruned from it point to
 
     # Returns the field of `solid`, its joints posed by `pose` when one is given.
     static fn of(solid: Solid, pose: *Pose = null) -> Field
@@ -205,6 +248,10 @@ struct Field
     fn free_all()
         steps.free()
         values.free()
+        for scatter in scatters
+            scatter.free_all()
+            free(scatter)
+        scatters.free()
 
     # Appends the steps of the workspace node `index`, placed by `to_world` inside the part `part`.
     # `cuts` is true for what a subtraction takes away, and `bare` under a solid whose own parts
@@ -235,6 +282,21 @@ struct Field
                 return depth
             else
                 let to_own = to_world.inverse
+                var copies: *FieldScatter = null
+                if node.kind == Scatter
+                    copies = alloc[FieldScatter](1)
+                    copies.spec = sculpt.scatters[node.scatter]
+                    copies.margin = node.amount
+                    for v in 0..copies.spec.variants
+                        var solid: Field
+                        solid.sculpt = sculpt
+                        solid.pose = pose
+                        let depth = solid.flatten(sculpt, sculpt.scattered[copies.spec.first + v], Mat4.identity(), part,
+                            cuts, bare)
+                        if depth > FieldStackRoom or solid.scatters.len > 0
+                            panic("a scatter's solid nests too deep or holds a scatter of its own, at {node.source}")
+                        copies.solids.push(solid)
+                    scatters.push(copies)
                 steps.push(FieldStep(kind: node.kind,
                     row0: Vec3(to_own.c0.x, to_own.c1.x, to_own.c2.x),
                     row1: Vec3(to_own.c0.y, to_own.c1.y, to_own.c2.y),
@@ -242,7 +304,7 @@ struct Field
                     offset: Vec3(to_own.c3.x, to_own.c3.y, to_own.c3.z),
                     scale: least_stretch(to_world), place: to_world, size: node.size, round: node.round, part: part,
                     cuts: cuts, leaf: steps.len as int, node: index, owner: sculpt, outline: node.outline,
-                    outline_len: node.outline_len))
+                    outline_len: node.outline_len, scattered: copies))
                 return 1
 
     # Returns the field's value at `p`: a bound on the distance from `p` to the surface, negative
@@ -368,6 +430,14 @@ struct Field
                 for point in step.outline_points()
                     hash = hashed(hash, point.x.bits)
                     hash = hashed(hash, point.y.bits)
+            if step.scattered != null
+                let spec = &step.scattered.spec
+                for value in [spec.spacing.x, spec.spacing.y, spec.spacing.z, spec.jitter, spec.smallest, spec.largest]
+                    hash = hashed(hash, value.bits)
+                for value in [spec.counts[0] as u32, spec.counts[1] as u32, spec.counts[2] as u32, spec.seed,
+                        spec.turn ? 1 : 0]
+                    hash = hashed(hash, value)
+                for ref solid in step.scattered.solids: hash = hashed(hash, solid.key() as u32)
         for ref part in sculpt.parts
             for letter in part.name: hash = hashed(hash, letter as u32)
             hash = hashed(hash, part.color.r.bits)

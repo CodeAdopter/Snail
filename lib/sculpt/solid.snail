@@ -35,6 +35,7 @@ enum SolidKind: u8
     Part
     Bare
     Joint
+    Scatter
 
 struct SolidNode
     kind: SolidKind
@@ -55,8 +56,22 @@ struct SolidNode
     outline: int = -1   # a slab's or lathe's first point in the workspace's points
     outline_len: int    # and how many
     joint: int = -1     # Joint: its index in the workspace's joints; its pivot is `size`
+    scatter: int = -1   # Scatter: its layout in the workspace's scatters; `amount` is how far every
+                        # copy stays inside its cell
     path: int = -1      # a capsule's, tube's or ribbon's points in the workspace's paths, from its
     path_len: int       # first to its last, as placed: what `along` and `side` follow
+
+# How a scatter lays out its copies (Sculpt.scatter).
+struct ScatterSpec
+    first: int          # its solids, in the workspace's `scattered`
+    variants: int       # how many solids it picks among
+    spacing: Vec3       # the cells' size
+    counts: [3]int      # the cells along x, y and z, around the origin
+    jitter: f32         # how far a copy moves from its cell's middle, as a share of the cell
+    turn: bool          # whether each copy turns at random around y
+    smallest: f32       # the range of a copy's scale
+    largest: f32
+    seed: u32
 
 # A named piece of a model. Solids given the same name are one part.
 struct SolidPart
@@ -80,6 +95,8 @@ struct Sculpt
     joints: [..]str     # the names of the joints, which a pose turns and moves by name
     joint_names: [..][..]u8
     paths: [..]Vec3     # the points capsules, tubes and ribbons run through
+    scatters: [..]ScatterSpec
+    scattered: [..]int  # the nodes scatters pick their copies from
 
     # Removes every solid and part, keeping the memory. Solids made before it are no longer valid.
     fn clear()
@@ -92,6 +109,8 @@ struct Sculpt
         for ref name in joint_names: name.free()
         joint_names.clear()
         paths.clear()
+        scatters.clear()
+        scattered.clear()
 
     # Frees the workspace's memory.
     fn free_all()
@@ -103,6 +122,8 @@ struct Sculpt
         joints.free()
         joint_names.free()
         paths.free()
+        scatters.free()
+        scattered.free()
 
     # Returns a copy of the workspace with memory of its own, for work on another thread while
     # this one changes: a solid of this workspace is `Solid(&copy, solid.node)` in the copy.
@@ -112,6 +133,8 @@ struct Sculpt
         for ref node in nodes: twin.nodes.push(node)
         for point in points: twin.points.push(point)
         for point in paths: twin.paths.push(point)
+        for spec in scatters: twin.scatters.push(spec)
+        for index in scattered: twin.scattered.push(index)
         for i, name in joints
             var kept: [..]u8
             kept += name
@@ -285,6 +308,51 @@ struct Sculpt
         let at = points.len as int
         for point in outline: points.push(point)
         return at
+
+    # Returns copies of `solids` over a grid of cells `spacing` apart, `counts` of them along x, y
+    # and z, around the origin: in each cell one of the solids, picked at random, moved from the
+    # cell's middle by up to `jitter` of the cell, turned at random around y when `turn`, and
+    # scaled between `smallest` and `largest`. A meadow of tufts, a forest, a wall of bricks.
+    # However many copies there are, a point of the model runs one, the copy in its cell, so a
+    # thousand cost about what one does; each copy must therefore stay inside its cell, which the
+    # call checks. `seed` picks another arrangement. Its origin is the grid's middle.
+    fn scatter(solids: []Solid, spacing: Vec3, counts: [3]int, jitter: f32 = 0.3, turn: bool = true,
+        smallest: f32 = 1.0, largest: f32 = 1.0, seed: u32 = 1, source: str = caller()) -> Solid
+        require(solids.len >= 1, "a scatter needs a solid to copy", source)
+        require(counts[0] >= 1 and counts[1] >= 1 and counts[2] >= 1, "a scatter needs a cell or more along each axis",
+            source)
+        require(smallest > 0.0 and largest >= smallest, "a scatter's scale needs 0 < smallest <= largest", source)
+        let wide = Vec3(counts[0] > 1 ? spacing.x : 1.0e30, counts[1] > 1 ? spacing.y : 1.0e30,
+            counts[2] > 1 ? spacing.z : 1.0e30)
+        require(wide.x > 0.0 and wide.y > 0.0 and wide.z > 0.0, "a scatter's spacing must be above zero", source)
+        # How far every copy stays inside its cell, however it is moved, turned and scaled.
+        var margin: f32 = 1.0e30
+        for solid in solids
+            require(not solid.is_nothing(), "a scatter cannot copy nothing", source)
+            let box = solid.bounds()
+            let across = turn ? solid.level_reach() : 0.0
+            let reach_x = (turn ? across : max(abs(box.min.x), abs(box.max.x))) * largest + jitter * wide.x
+            let reach_z = (turn ? across : max(abs(box.min.z), abs(box.max.z))) * largest + jitter * wide.z
+            let reach_y = max(abs(box.min.y), abs(box.max.y)) * largest
+            if counts[0] > 1: margin = min(margin, spacing.x * 0.5 - reach_x)
+            if counts[1] > 1: margin = min(margin, spacing.y * 0.5 - reach_y)
+            if counts[2] > 1: margin = min(margin, spacing.z * 0.5 - reach_z)
+        require(margin > 0.0, "a scatter's copies would reach out of their cells (by {-margin:.4}): space the cells " +
+            "wider, or make the copies smaller or move them less", source)
+        let first = scattered.len as int
+        for solid in solids
+            require(solid.sculpt == self, "a scatter copies solids of its own workspace", source)
+            scattered.push(solid.node)
+        scatters.push(ScatterSpec(first: first, variants: solids.len as int, spacing: spacing, counts: counts,
+            jitter: jitter, turn: turn, smallest: smallest, largest: largest, seed: seed))
+        return add(SolidNode(kind: Scatter, scatter: (scatters.len - 1) as int, amount: min(margin, 1.0e20),
+            frame: Mat4.identity(), source: source))
+
+    # Returns `counts` copies of `solid` along x, y and z, `spacing` apart around the origin, each
+    # just as it is: a row of posts, a wall of bricks, a grid of windows. They cost about what one
+    # does (see `scatter`), so each copy must stay inside its cell.
+    fn repeat(solid: Solid, spacing: Vec3, counts: [3]int, source: str = caller()) -> Solid
+        return scatter([solid], spacing, counts, 0.0, false, 1.0, 1.0, 1, source)
 
     # Returns a cylinder with its middle at the origin, along the y axis, `height` tall from end
     # to end, its two rims rounded by `round`.

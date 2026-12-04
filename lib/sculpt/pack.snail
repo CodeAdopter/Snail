@@ -19,6 +19,7 @@ use sculpt/look
 use sculpt/solid
 use sculpt/field
 use sculpt/grid
+use sculpt/scatter
 
 # The kinds of step as the shader numbers them.
 const PackedBall = 0
@@ -30,6 +31,7 @@ const PackedTorus = 5
 const PackedStrip = 6
 const PackedSlab = 7
 const PackedLathe = 8
+const PackedScatter = 9
 const PackedUnion = 20
 const PackedSubtract = 21
 const PackedIntersect = 22
@@ -75,12 +77,25 @@ struct PackedPart
     look: [4]f32        # how rough it is, how metallic, how much it glows, and its pattern's kind
     pattern: [4]f32     # the pattern's color in linear light, and the size of its features
 
+# A scattered solid packed in its own space, its blocks and steps among the rest: 32 bytes.
+struct PackedProto
+    grid: [4]f32        # the smallest corner of its grid's cube, and a block's edge
+    info: [4]u32        # its blocks along each side, a chunk's blocks along each side, its first
+                        # chunk in `chunks`
+
+# A scatter (Sculpt.scatter) as the shader reads it: 64 bytes.
+struct PackedScatterInfo
+    spacing: [4]f32     # its cells' size, and how far every copy stays inside its cell
+    shape: [4]f32       # the smallest and largest scale, the jitter, and 1 if copies turn
+    counts: [4]u32      # its cells along x, y and z, and its seed
+    protos: [4]u32      # its first solid in `protos`, and how many it picks among
+
 # A field packed for drawing.
 struct PackedField
     steps: [..]PackedStep
     blocks: [..]u32     # two an entry: its first step and how many; PackedInside; PackedSplit and
-                        # its first smaller block's entry; or, empty, how many blocks away the
-                        # nearest that is not empty is, and 0. The entries of each chunk that is
+                        # its first smaller block's entry; or, empty, 1 (the nearest block that is
+                        # not empty may be next to it) and 0. The entries of each chunk that is
                         # not all empty or all inside, x fastest, then the smaller blocks
     chunks: [..]u32     # each chunk's first entry; PackedInside; or PackedEmptyChunk plus how many
                         # chunks away the nearest that is not empty is
@@ -88,6 +103,8 @@ struct PackedField
     subs_from: int      # the first entry of the smaller blocks
     parts: [..]PackedPart
     points: [..]Vec2    # the outlines of slabs and lathes
+    protos: [..]PackedProto
+    scatters: [..]PackedScatterInfo
     corner: Vec3        # the smallest corner of the grid's cube
     block: f32          # the edge of one block
     count: int          # the blocks along each axis
@@ -101,6 +118,8 @@ struct PackedField
         chunks.free()
         parts.free()
         points.free()
+        protos.free()
+        scatters.free()
 
     # Returns the value of entry `index`'s steps at `p`: the field's value there when `p` is in the
     # entry's block, as the shader runs them.
@@ -115,7 +134,7 @@ struct PackedField
             let step = &steps[i]
             let arity = step.info[2]
             if arity == 0
-                stack[top] = packed_leaf(step, p, points)
+                stack[top] = packed_leaf(step, p, points, self)
                 top += 1
             elif arity == 1
                 stack[top - 1] = packed_combine(step, stack[top - 1], 0.0)
@@ -227,6 +246,9 @@ private fn split_blocks(work: *SplitWork)
     # As far as a smaller block's pruned field must stay right: its corners and a quarter of its
     # edge beyond them, for slopes measured at its faces.
     let reach = small * 0.5 * 1.7320508 + small * 0.25
+    # A smaller block is empty, or all inside, only when the surface is a quarter of the whole
+    # block from all of it, as it is for a block, so a value there is never under that.
+    let firm = small * 0.5 * 1.7320508 + grid.block * 0.25
     var tight: Field
     loop
         let at = atomic_add(&work.next, 1)
@@ -241,10 +263,10 @@ private fn split_blocks(work: *SplitWork)
                 for x in 0..PackedSplitCells
                     let middle = low + Vec3(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5) * small
                     let value = field.pruned(middle, reach, &tight)
-                    if value > reach
+                    if value > firm
                         cut.firsts.push(0)
                         cut.counts.push(0)
-                    elif value < -reach
+                    elif value < -firm
                         cut.firsts.push(0)
                         cut.counts.push(PackedInside)
                     else
@@ -255,16 +277,115 @@ private fn split_blocks(work: *SplitWork)
     tight.free_all()
 
 extend PackedField
+    # Packs the solids of `scatter` each over a grid of its own after the rest, and the scatter's
+    # layout.
+    fn add_scatter(scatter: *FieldScatter, detail: int)
+        let first_proto = protos.len as u32
+        for ref solid in scatter.solids
+            var own = pack_field(&solid, max(detail / 4, 16))
+            let chunk_base = chunks.len as u32
+            let entry_base = (blocks.len / 2) as u32
+            let step_base = steps.len as u32
+            for top in own.chunks: chunks.push(top < PackedEmptyChunk ? top + entry_base : top)
+            for i in 0..own.blocks.len / 2
+                let first = own.blocks[i * 2]
+                let many = own.blocks[i * 2 + 1]
+                if many == PackedSplit
+                    blocks.push(first + entry_base)
+                elif many == 0 or many == PackedInside
+                    blocks.push(first)
+                else
+                    blocks.push(first + step_base)
+                blocks.push(many)
+            for step in own.steps: steps.push(step)
+            room = max(room, own.room)
+            protos.push(PackedProto(grid: [own.corner.x, own.corner.y, own.corner.z, own.block],
+                info: [own.count as u32, own.chunk as u32, chunk_base, 0]))
+            own.free_all()
+        let spec = &scatter.spec
+        scatters.push(PackedScatterInfo(spacing: [spec.spacing.x, spec.spacing.y, spec.spacing.z, scatter.margin],
+            shape: [spec.smallest, spec.largest, spec.jitter, spec.turn ? 1.0 : 0.0],
+            counts: [spec.counts[0] as u32, spec.counts[1] as u32, spec.counts[2] as u32, spec.seed],
+            protos: [first_proto, spec.variants as u32, 0, 0]))
+
+    # Returns the value of scatter `index` at `q`, a point of its own space, as the shader finds it.
+    fn scatter_distance(index: int, q: Vec3) -> f32
+        let info = &scatters[index]
+        let spec = ScatterSpec(variants: info.protos[1] as int, spacing: Vec3(info.spacing[0], info.spacing[1], info.spacing[2]),
+            counts: [info.counts[0] as int, info.counts[1] as int, info.counts[2] as int], jitter: info.shape[2],
+            turn: info.shape[3] > 0.5, smallest: info.shape[0], largest: info.shape[1], seed: info.counts[3])
+        var found = ProtoCopy(pack: self, first: info.protos[0] as int)
+        return scatter_value(&spec, info.spacing[3], q, proto_copy, &found)
+
+    # Returns the value of the scattered solid `index` at `q`, a point of its own space, as the
+    # shader finds it: its steps in a block that holds surface, and elsewhere how far the block's or
+    # chunk's faces and the blocks beyond them keep the surface, which is no further than it is. A
+    # block or a smaller block is only empty when the surface is a quarter of a block or more from
+    # all of it (the grid's slack), so no value there is under that, and a ray stops nowhere else.
+    fn proto_distance(index: int, q: Vec3) -> f32
+        let proto = &protos[index]
+        let low = Vec3(proto.grid[0], proto.grid[1], proto.grid[2])
+        let edge = proto.grid[3]
+        let n = proto.info[0] as int
+        let side = proto.info[1] as int
+        let rel = q - low
+        let size = edge * n as f32
+        let out = Vec3(max(max(-rel.x, rel.x - size), 0.0), max(max(-rel.y, rel.y - size), 0.0),
+            max(max(-rel.z, rel.z - size), 0.0))
+        # The cube is a fiftieth wider than the solid is long, so the surface is more than a quarter
+        # of a block inside every face.
+        if out.length > 0.0: return out.length + edge * 0.25
+        let x = clamp(floor(rel.x / edge) as int, 0, n - 1)
+        let y = clamp(floor(rel.y / edge) as int, 0, n - 1)
+        let z = clamp(floor(rel.z / edge) as int, 0, n - 1)
+        let per = n / side
+        let top = chunks[proto.info[2] as int + ((z / side) * per + y / side) * per + x / side]
+        if top >= PackedEmptyChunk
+            let chunk_low = low + Vec3((x / side * side) as f32, (y / side * side) as f32, (z / side * side) as f32) * edge
+            let inner = max(inner_reach(q, chunk_low, edge * side as f32), edge * 0.25)
+            if top == PackedInside: return -inner
+            return inner + max((top - PackedEmptyChunk) as f32 - 1.0, 0.0) * edge * side as f32
+        let entry = top as int + ((z % side) * side + y % side) * side + x % side
+        let block_low = low + Vec3(x as f32, y as f32, z as f32) * edge
+        let first = blocks[entry * 2]
+        let many = blocks[entry * 2 + 1]
+        if many == 0: return max(inner_reach(q, block_low, edge), edge * 0.25) + max(first as f32 - 1.0, 0.0) * edge
+        if many == PackedInside: return -max(inner_reach(q, block_low, edge), edge * 0.25)
+        if many != PackedSplit: return run_entry(first, many, q)
+        let small = edge / PackedSplitCells as f32
+        let last = PackedSplitCells - 1
+        let sx = clamp(floor((q.x - block_low.x) / small) as int, 0, last)
+        let sy = clamp(floor((q.y - block_low.y) / small) as int, 0, last)
+        let sz = clamp(floor((q.z - block_low.z) / small) as int, 0, last)
+        let sub = first as int + (sz * PackedSplitCells + sy) * PackedSplitCells + sx
+        let sub_low = block_low + Vec3(sx as f32, sy as f32, sz as f32) * small
+        let sub_many = blocks[sub * 2 + 1]
+        if sub_many == 0: return max(inner_reach(q, sub_low, small), edge * 0.25)
+        if sub_many == PackedInside: return -max(inner_reach(q, sub_low, small), edge * 0.25)
+        return run_entry(blocks[sub * 2], sub_many, q)
+
+    # Returns the value at `p` of the `many` steps from `first`.
+    fn run_entry(first: u32, many: u32, p: Vec3) -> f32
+        var stack: [PackedStackRoom]f32 = undefined
+        var top = 0
+        for i in first..first + many
+            let step = &steps[i]
+            let arity = step.info[2]
+            if arity == 0
+                stack[top] = packed_leaf(step, p, points, self)
+                top += 1
+            elif arity == 1
+                stack[top - 1] = packed_combine(step, stack[top - 1], 0.0)
+            else
+                top -= 1
+                stack[top - 1] = packed_combine(step, stack[top - 1], stack[top])
+        return stack[0]
+
     # Keeps the grid's blocks in chunks, as the type's comment says, from `blocks` as one entry a
     # block of the grid, in order, followed by the smaller blocks.
     fn compact()
         let n = count
         let total = n * n * n
-        # How many blocks each empty block is from the nearest that is not empty.
-        var far: [..]i32
-        far.resize(total)
-        for i in 0..total: far[i] = blocks[i * 2 + 1] == 0 ? 1 << 20 : 0
-        chamfer(&far, n)
         chunk = min(PackedChunkBlocks, n)
         let per = n / chunk
         let chunk_count = per * per * per
@@ -309,8 +430,10 @@ extend PackedField
                             for x in cx * chunk..(cx + 1) * chunk
                                 let i = (z * n + y) * n + x
                                 let many = blocks[i * 2 + 1]
+                                # An empty block in a chunk with surface promises only that the
+                                # nearest block that is not empty may be next to it.
                                 if many == 0
-                                    kept.push(min(far[i], 0xFFFF) as u32)
+                                    kept.push(1)
                                 elif many == PackedSplit
                                     kept.push(blocks[i * 2] - total as u32 + subs_now as u32)
                                 else
@@ -320,9 +443,24 @@ extend PackedField
         for i in total * 2..blocks.len: kept.push(blocks[i])
         blocks.free()
         blocks = kept
-        far.free()
         near.free()
         kind.free()
+
+# A packed scatter's solids, for `scatter_value`.
+private struct ProtoCopy
+    pack: *PackedField
+    first: int
+
+# Returns the value of packed solid `variant` of the scatter `data` (a *ProtoCopy) at `p`.
+private fn proto_copy(data: *void, variant: int, p: Vec3) -> f32
+    let found = data as *ProtoCopy
+    return found.pack.proto_distance(found.first + variant, p)
+
+# Returns how far `p`, inside the cube of edge `edge` from `low`, is from the cube's nearest face.
+fn inner_reach(p: Vec3, low: Vec3, edge: f32) -> f32
+    let a = p - low
+    let b = low + Vec3.splat(edge) - p
+    return max(min(min(a.x, a.y), min(min(a.z, b.x), min(b.y, b.z))), 0.0)
 
 # Sets each cell of the `n` x `n` x `n` grid `far` that is not 0 to how many cells away the nearest
 # 0 is, counting a step to any of the 26 cells around as one (a chamfer, in two passes).
@@ -350,8 +488,8 @@ private fn chamfer(far: *[..]i32, n: int)
             far[i] = best
 
 # Returns the distance from `p` to the basic solid of `step`, whose outline, if it has one, is in
-# `points`.
-fn packed_leaf(step: *PackedStep, p: Vec3, points: []Vec2) -> f32
+# `points`, and whose copies, for a scatter, are in `pack`.
+fn packed_leaf(step: *PackedStep, p: Vec3, points: []Vec2, pack: *PackedField = null) -> f32
     let r = &step.rows
     let q = Vec3(r[0] * p.x + r[1] * p.y + r[2] * p.z + r[3], r[4] * p.x + r[5] * p.y + r[6] * p.z + r[7],
         r[8] * p.x + r[9] * p.y + r[10] * p.z + r[11])
@@ -366,6 +504,7 @@ fn packed_leaf(step: *PackedStep, p: Vec3, points: []Vec2) -> f32
         PackedStrip: strip_distance(q, s[0], s[1], s[2], s[3])
         PackedSlab: slab_distance(q, points[step.info[3]..step.info[3] + step.extra[2] as u32], s[0], s[3])
         PackedLathe: lathe_distance(q, points[step.info[3]..step.info[3] + step.extra[2] as u32])
+        PackedScatter: pack.scatter_distance(step.info[3] as int, q)
         else: 0.0
     return own * step.extra[0]
 
@@ -403,6 +542,7 @@ fn packed_step(step: *FieldStep) -> PackedStep
         Strip: PackedStrip
         Slab: PackedSlab
         Lathe: PackedLathe
+        Scatter: PackedScatter
         Union: PackedUnion
         Subtract: PackedSubtract
         Intersect: PackedIntersect
@@ -411,7 +551,8 @@ fn packed_step(step: *FieldStep) -> PackedStep
         Negate: PackedNegate
         else: PackedUnion
     let arity = step.left < 0 ? 0 : step.right < 0 ? 1 : 2
-    packed.info = [kind as u32, (step.part + 1) as u32, arity as u32, max(step.outline, 0) as u32]
+    let extra_index = step.scattered != null ? step.scattered.packed_as : max(step.outline, 0)
+    packed.info = [kind as u32, (step.part + 1) as u32, arity as u32, extra_index as u32]
     return packed
 
 # Returns the most values `steps` hold at once as a stack machine runs them.
@@ -441,56 +582,64 @@ extend Solid
     # Returns the solid packed for drawing on a GPU, over a grid of `detail` blocks along each
     # axis, rounded up to a power of two.
     fn packed(detail: int = 32) -> PackedField
-        var pack: PackedField
         var field = Field.of(Solid(sculpt, node))
-        var grid = FieldGrid.around(&field, detail)
-        pack.corner = grid.corner
-        pack.block = grid.block
-        pack.count = grid.count
-        pack.box = grid.surface
-        pack.blocks.resize(grid.blocks.len * 2)
-        var total: i64 = 0
-        for ref crossed in grid.fields: total += crossed.steps.len
-        pack.steps.reserve(total)
-        # The blocks that need many steps are cut on every core.
-        var work = SplitWork(grid: &grid)
-        for home, state in grid.blocks
-            if state >= 0 and grid.fields[state].steps.len > PackedSplitAbove
-                work.cuts.push(SplitBlock(home: home as int))
-        var threads: [..]u64
-        for i in 0..min(cpu_count() - 1, work.cuts.len as int - 1): threads.push(spawn(split_blocks, &work))
-        split_blocks(&work)
-        for thread in threads: join(thread)
-        threads.free()
-        var cut_at = 0
-        for home, state in grid.blocks
-            if state == BlockInside
-                pack.blocks[home * 2 + 1] = PackedInside
-            elif state >= 0
-                let crossed = &grid.fields[state]
-                if cut_at < work.cuts.len and work.cuts[cut_at].home == home
-                    let cut = &work.cuts[cut_at]
-                    cut_at += 1
-                    pack.blocks[home * 2] = (pack.blocks.len / 2) as u32
-                    pack.blocks[home * 2 + 1] = PackedSplit
-                    for i in 0..cut.counts.len
-                        let many = cut.counts[i]
-                        pack.blocks.push(many > 0 and many != PackedInside ? pack.steps.len as u32 + cut.firsts[i] : 0)
-                        pack.blocks.push(many)
-                    for ref step in cut.steps: pack.steps.push(packed_step(&step))
-                    pack.room = max(pack.room, cut.room)
-                    cut.steps.free()
-                    cut.firsts.free()
-                    cut.counts.free()
-                    continue
-                pack.blocks[home * 2] = pack.steps.len as u32
-                pack.blocks[home * 2 + 1] = crossed.steps.len as u32
-                pack.room = max(pack.room, stack_room(crossed.steps))
-                for ref step in crossed.steps: pack.steps.push(packed_step(&step))
-        work.cuts.free()
-        pack.compact()
+        var pack = pack_field(&field, detail)
         for point in sculpt.points: pack.points.push(point)
         for ref part in sculpt.parts: pack.parts.push(packed_part(part.color, part.look))
-        grid.free_all()
         field.free_all()
         return pack
+
+# Returns `field` packed over a grid of `detail` blocks along each axis, with the solids of its
+# scatters packed after it, each over a grid of its own.
+fn pack_field(field: *Field, detail: int) -> PackedField
+    var pack: PackedField
+    for i, scatter in field.scatters: scatter.packed_as = i as int
+    var grid = FieldGrid.around(field, detail)
+    pack.corner = grid.corner
+    pack.block = grid.block
+    pack.count = grid.count
+    pack.box = grid.surface
+    pack.blocks.resize(grid.blocks.len * 2)
+    var total: i64 = 0
+    for ref crossed in grid.fields: total += crossed.steps.len
+    pack.steps.reserve(total)
+    # The blocks that need many steps are cut on every core.
+    var work = SplitWork(grid: &grid)
+    for home, state in grid.blocks
+        if state >= 0 and grid.fields[state].steps.len > PackedSplitAbove
+            work.cuts.push(SplitBlock(home: home as int))
+    var threads: [..]u64
+    for i in 0..min(cpu_count() - 1, work.cuts.len as int - 1): threads.push(spawn(split_blocks, &work))
+    split_blocks(&work)
+    for thread in threads: join(thread)
+    threads.free()
+    var cut_at = 0
+    for home, state in grid.blocks
+        if state == BlockInside
+            pack.blocks[home * 2 + 1] = PackedInside
+        elif state >= 0
+            let crossed = &grid.fields[state]
+            if cut_at < work.cuts.len and work.cuts[cut_at].home == home
+                let cut = &work.cuts[cut_at]
+                cut_at += 1
+                pack.blocks[home * 2] = (pack.blocks.len / 2) as u32
+                pack.blocks[home * 2 + 1] = PackedSplit
+                for i in 0..cut.counts.len
+                    let many = cut.counts[i]
+                    pack.blocks.push(many > 0 and many != PackedInside ? pack.steps.len as u32 + cut.firsts[i] : 0)
+                    pack.blocks.push(many)
+                for ref step in cut.steps: pack.steps.push(packed_step(&step))
+                pack.room = max(pack.room, cut.room)
+                cut.steps.free()
+                cut.firsts.free()
+                cut.counts.free()
+                continue
+            pack.blocks[home * 2] = pack.steps.len as u32
+            pack.blocks[home * 2 + 1] = crossed.steps.len as u32
+            pack.room = max(pack.room, stack_room(crossed.steps))
+            for ref step in crossed.steps: pack.steps.push(packed_step(&step))
+    work.cuts.free()
+    pack.compact()
+    grid.free_all()
+    for scatter in field.scatters: pack.add_scatter(scatter, detail)
+    return pack

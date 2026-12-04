@@ -111,6 +111,8 @@ round one with `stretch` has distances that fall short by the squash, so make it
 | `a.aim(direction: Vec3)` | Turned about its origin, the shortest way, so its y axis points along `direction` |
 | `a.scale(factor)`, `a.stretch(factors: Vec3)` | Scaled about its own origin |
 | `a.pivot(point: Vec3)` | The same solid with its origin set to `point`: what it turns about from then on, as a door about its hinge |
+| `s.scatter(solids, spacing, counts: [3]int, jitter = 0.3, turn = true, smallest = 1.0, largest = 1.0, seed = 1)` | Copies over a grid of cells `spacing` apart, `counts` along x, y and z around the origin: in each cell one of `solids` picked at random, the point at its origin moved from the cell's middle by up to `jitter` of the cell, turned at random around y when `turn`, scaled between `smallest` and `largest`. A meadow of tufts, a forest, a scree of stones. A point of the model runs only the copies in and next to its cell, so a thousand copies draw about as fast as a few; each copy must stay inside its cell, and the call says by how much one would not |
+| `s.repeat(solid, spacing, counts)` | The same solid over a grid of cells, unmoved: posts, bricks, windows. A `scatter` without the chance |
 | `a.mirror(normal = +x, through = origin)` | The solid with its mirror image across a plane of the workspace: x = 0 unless given |
 | `a.flipped(normal, through)` | The mirror image alone |
 | `a.ring(count, axis = +y, through = origin)` | `count` copies turned evenly around a line of the workspace |
@@ -424,8 +426,10 @@ shows.
   their looks.
 - Checks of what was meant: that two named parts touch, or stay apart; a sheet or a check of some
   parts only.
-- Twists and bends, and scattered copies of one solid drawn as instances rather than as solids of
-  their own.
+- Twists and bends.
+- A scatter inside a model with joints, and a joint inside a scattered solid.
+- Copies far away still run their full steps; a coarse field of distances for them (a texture the
+  GPU filters) would draw a meadow seen to the horizon several times faster.
 - An ellipsoid's distance is a lower bound, not exact, away from its surface: a long thin one
   draws more slowly than a capsule of its shape.
 - Packing a model of a thousand solids for the workshop takes a quarter of a second in a release

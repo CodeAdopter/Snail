@@ -189,6 +189,10 @@ fn main()
   20), 0.08).shine(0.15))`; `metal()`, `glow(1.5)`, `stripes(color, width)`, `speckles(color,
   size)` and the rest are in `docs/sculpt.md`. `snailc hot send "style clay"` (or `toon`,
   `parts`, `lit`) changes how the window draws the whole model.
+- Many copies (a meadow, a forest, a wall) are one `s.scatter([tuft, stone], Vec3(0.3, 1.0,
+  0.3), [40, 1, 40], jitter: 0.1)`, not a loop of unions: a point runs only the copies near it, so
+  1,600 tufts cost about what a few do. Each copy must stay inside its cell; the call says by how
+  much one would not.
 - A model moves by joints: `limb.joint("elbow", elbow_point)` makes a rigid piece, and
   `shop.play(model, move)` with `fn move(pose: *Pose, t: f32)` calling `pose.turn("elbow",
   axis, degrees)` animates it; `snailc hot send "time 0.5"` shows a moment, paused. Join joints

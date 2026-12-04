@@ -1,0 +1,156 @@
+# Where a scatter's copies are (Sculpt.scatter): which cell a point is in, and how that cell's copy
+# is moved, turned, scaled and picked. The shader (lib/game/shaders/field_view.hlsl) computes the
+# same, from the same integer hash, so the CPU and the GPU agree on every copy.
+
+use math/scalar
+use sculpt/solid
+
+# Returns `x` well mixed: Wellons's lowbias32.
+fn mix_bits(x: u32) -> u32
+    var h = x
+    h ^= h >> 16
+    h *= 0x7feb352d
+    h ^= h >> 15
+    h *= 0x846ca68b
+    h ^= h >> 16
+    return h
+
+# Returns a number from 0 up to but not including 1 from `h`'s high 24 bits.
+fn unit_of(h: u32) -> f32
+    return (h >> 8) as f32 * (1.0 / 16777216.0)
+
+# One cell's copy: where its middle is moved, how far it is turned around y and scaled, and which
+# of the scatter's solids it is.
+struct ScatterCell
+    shift: Vec3
+    turn: f32           # radians
+    size: f32
+    variant: int
+
+# Returns the copy in cell (`x`, `y`, `z`) of `spec`.
+fn scatter_cell(spec: *ScatterSpec, x: int, y: int, z: int) -> ScatterCell
+    var h = mix_bits(spec.seed + 0x9e3779b9 * (x as u32 + 1))
+    h = mix_bits(h + 0x85ebca6b * (y as u32 + 1))
+    h = mix_bits(h + 0xc2b2ae35 * (z as u32 + 1))
+    let a = unit_of(mix_bits(h + 1))
+    let b = unit_of(mix_bits(h + 2))
+    let c = unit_of(mix_bits(h + 3))
+    let d = unit_of(mix_bits(h + 4))
+    var cell: ScatterCell
+    let jx = spec.counts[0] > 1 ? (a * 2.0 - 1.0) * spec.jitter * spec.spacing.x : 0.0
+    let jz = spec.counts[2] > 1 ? (b * 2.0 - 1.0) * spec.jitter * spec.spacing.z : 0.0
+    cell.shift = Vec3(jx, 0.0, jz)
+    cell.turn = spec.turn ? c * Tau : 0.0
+    cell.size = spec.smallest + (spec.largest - spec.smallest) * d
+    cell.variant = (mix_bits(h + 5) % spec.variants as u32) as int
+    return cell
+
+# Where a point `p` of a scatter's own space falls: its cell, that cell's copy, the point in the
+# copy's own space, and how far `p` is from a face of its cell beyond which other copies lie (or
+# 1e30 where there are none).
+struct ScatterPlace
+    cell: ScatterCell
+    local: Vec3
+    face: f32
+
+# Returns where `p` falls among the copies of `spec`.
+fn scatter_place(spec: *ScatterSpec, p: Vec3) -> ScatterPlace
+    var place: ScatterPlace
+    var middle = Vec3(0.0, 0.0, 0.0)
+    var index = [0, 0, 0]
+    place.face = 1.0e30
+    let at = [p.x, p.y, p.z]
+    let apart = [spec.spacing.x, spec.spacing.y, spec.spacing.z]
+    var mids = [0.0, 0.0, 0.0]
+    for axis in 0..3
+        let n = spec.counts[axis]
+        if n <= 1: continue
+        let half = (n - 1) as f32 * 0.5
+        let i = clamp(round(at[axis] / apart[axis] + half) as int, 0, n - 1)
+        index[axis] = i
+        mids[axis] = (i as f32 - half) * apart[axis]
+        # A face with a cell beyond it.
+        if i > 0: place.face = min(place.face, at[axis] - (mids[axis] - apart[axis] * 0.5))
+        if i < n - 1: place.face = min(place.face, mids[axis] + apart[axis] * 0.5 - at[axis])
+    middle = Vec3(mids[0], mids[1], mids[2])
+    place.cell = scatter_cell(spec, index[0], index[1], index[2])
+    let moved = p - middle - place.cell.shift
+    # Turned back by the copy's turn around y, and scaled back by its size.
+    let c = cos(place.cell.turn)
+    let s = sin(place.cell.turn)
+    place.local = Vec3(c * moved.x - s * moved.z, moved.y, s * moved.x + c * moved.z) / place.cell.size
+    return place
+
+# A point's cell in a scatter, and the faces around it along each axis: which way the nearer face
+# with a cell beyond it lies (-1, 1, or 0 where there is none), how far it is, and how far the face
+# on the other side is when a cell lies beyond that one (1e30 when none does).
+struct ScatterNear
+    index: [3]int
+    side: [3]int
+    near: [3]f32
+    far: [3]f32
+
+# Returns the cell `p`, a point of `spec`'s own space, is in and the faces around it.
+fn scatter_near(spec: *ScatterSpec, p: Vec3) -> ScatterNear
+    var near: ScatterNear
+    let at = [p.x, p.y, p.z]
+    let apart = [spec.spacing.x, spec.spacing.y, spec.spacing.z]
+    for axis in 0..3
+        near.near[axis] = 1.0e30
+        near.far[axis] = 1.0e30
+        let n = spec.counts[axis]
+        if n <= 1: continue
+        let half = (n - 1) as f32 * 0.5
+        let i = clamp(round(at[axis] / apart[axis] + half) as int, 0, n - 1)
+        near.index[axis] = i
+        let middle = (i as f32 - half) * apart[axis]
+        let low = i > 0 ? at[axis] - (middle - apart[axis] * 0.5) : 1.0e30
+        let high = i < n - 1 ? middle + apart[axis] * 0.5 - at[axis] : 1.0e30
+        if low >= 1.0e30 and high >= 1.0e30: continue
+        near.side[axis] = low <= high ? -1 : 1
+        near.near[axis] = min(low, high)
+        near.far[axis] = max(low, high)
+    return near
+
+# Returns the point `p` of `spec`'s own space in the own space of the copy in cell (`x`, `y`, `z`),
+# with that copy's scale and solid.
+fn scatter_copy(spec: *ScatterSpec, p: Vec3, x: int, y: int, z: int) -> (Vec3, f32, int)
+    let cell = scatter_cell(spec, x, y, z)
+    let middle = Vec3((x as f32 - (spec.counts[0] - 1) as f32 * 0.5) * spec.spacing.x,
+        (y as f32 - (spec.counts[1] - 1) as f32 * 0.5) * spec.spacing.y,
+        (z as f32 - (spec.counts[2] - 1) as f32 * 0.5) * spec.spacing.z)
+    let moved = p - middle - cell.shift
+    let c = cos(cell.turn)
+    let s = sin(cell.turn)
+    return Vec3(c * moved.x - s * moved.z, moved.y, s * moved.x + c * moved.z) / cell.size, cell.size, cell.variant
+
+# Returns a scatter's value at `p`, a point of its own space, from `copy`, which gives the value of
+# the copy in a cell at a point of that copy's own space (`data` passed on). The copy in `p`'s cell
+# counts, and, where that copy is further than the nearer face of a cell beyond and the margin, the
+# copies across those faces too, and across the corners between them; every other copy lies beyond
+# a face the point is half a cell or more from, a margin further on. So the value is exact wherever
+# a copy is near, and never small where none is. The shader does the same.
+fn scatter_value(spec: *ScatterSpec, margin: f32, p: Vec3, copy: fn(*void, int, Vec3) -> f32, data: *void) -> f32
+    let near = scatter_near(spec, p)
+    let i = near.index
+    let (local, size, variant) = scatter_copy(spec, p, i[0], i[1], i[2])
+    var best = copy(data, variant, local) * size
+    var bound: f32 = 1.0e30
+    var cross = 0
+    let apart = [spec.spacing.x, spec.spacing.y, spec.spacing.z]
+    for axis in 0..3
+        if near.far[axis] < 1.0e30: bound = min(bound, near.far[axis] + margin)
+        if near.side[axis] == 0: continue
+        if best > near.near[axis] + margin
+            cross |= 1 << axis
+            bound = min(bound, near.near[axis] + apart[axis] + margin)
+        else
+            bound = min(bound, near.near[axis] + margin)
+    for m in 1..8
+        if (m & cross) != m: continue
+        let x = i[0] + ((m & 1) != 0 ? near.side[0] : 0)
+        let y = i[1] + ((m & 2) != 0 ? near.side[1] : 0)
+        let z = i[2] + ((m & 4) != 0 ? near.side[2] : 0)
+        let (there, there_size, there_variant) = scatter_copy(spec, p, x, y, z)
+        best = min(best, copy(data, there_variant, there) * there_size)
+    return min(best, bound)
