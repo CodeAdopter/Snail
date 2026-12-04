@@ -8,7 +8,8 @@ description: Make 3D models in Snail with lib/sculpt, from code - solids joined,
 `lib/sculpt` builds a model from basic solids and tells you, in text and pictures, what you built.
 You do not see the model while you write it, so work in a loop: build, read the report, look at
 the sheet, change the code. The language is in `snailc guide`; the full reference is
-`docs/sculpt.md`, and `snailc api sculpt` lists every call with its comment.
+`docs/sculpt.md`, and `snailc api sculpt solid` and `snailc api sculpt anchor` list the calls with
+their comments. Helper functions of a model are global names: declare them `private fn`.
 
 ```toml
 main = "main.snail"
@@ -23,7 +24,8 @@ use sculpt
 fn lamp(s: *Sculpt, shade_lift: f32) -> Solid
     let brass = rgb(200, 160, 70)
     let foot = s.cylinder(0.3, 0.06, 0.02).grounded().part("foot", brass)
-    let stem = s.capsule(foot.top().sink(0.02), Vec3(0.0, 1.0, 0.0), 0.03).part("stem", brass)
+    let stem_top = Vec3(0.0, 1.0, 0.0)                          # a point: a capsule runs from one point to another
+    let stem = s.capsule(foot.top().sink(0.02), stem_top, 0.03).part("stem", brass)
     let shade = s.cone(0.35, 0.3, 0.15)
         .shell(0.02)
         .on(stem.tip(), lift: shade_lift)
@@ -50,9 +52,10 @@ fn main()
 1 piece, 0 problems, lowest part 'foot'
 ```
 
-- `report.print_all("lamp")` prints the size of the model and of each part, and every problem at
-  the line of your program that made the solid. Read the parts' sizes: a check finds what floats,
-  is buried or cuts nothing, but not a leg twice too thin or two legs melted into one.
+- `report.print_all("lamp")` prints the size of the model, a line for each part with the box of
+  what shows of it, and every problem at the line of your program that made the solid. Read the
+  parts' lines: a check finds what floats, is buried or cuts nothing, but not a leg twice too
+  thin or two legs melted into one.
 - The sheet is a PNG, 1536 by 1024: look at it with your image tool after every change. It has
   two views in depth and the front, side, top and back flat over rulers. `model.sheet(focus:
   "shade")` closes in on one part when it is too small to judge.
@@ -66,15 +69,22 @@ fn main()
   cone of height 1 spans y -0.5 to 0.5. `s.capsule(from, to, r)` and `s.tube(points, r)` are the
   exceptions: their origin is their first point.
 - **`on` stands a solid on an anchor by its base**, its y axis along the way the surface faces.
-  To set it into the surface use `sink`: `.on(anchor, sink: 0.05)`. A limb that should grow out
-  of a body starts inside it: `s.capsule(hip.sink(0.05), foot, 0.1)`. To put a solid's middle on a
-  point without turning it, use `.at(anchor.position)`.
+  `.on(anchor, sink: 0.05)` sets it into the surface, `lift:` raises it, `roll: 30.0` turns it
+  about the surface's direction and `lean: 12.0` tips it forward about the point it stands on (a
+  hat). A limb that should grow out of a body starts inside it: `s.capsule(hip.sink(0.05), foot,
+  0.1)`. To put a solid's middle on a point without turning it, use `.at(anchor.position)`.
+- **`sink` and `lift` give a point, `sunk` and `lifted` an anchor.** `anchor.sink(0.05)` is a
+  `Vec3` for a capsule's end; `anchor.sunk(0.05)` is the anchor moved in, to stand something on.
+- **A spot, a badge or a panel on a curved surface is a `patch`**, not a flat solid pressed
+  against it: `skin.patch(anchor, width, height)` is the skin itself there, raised a little. Take
+  it of the skin alone (the body, before the rest is joined), name it, and join it.
 - **Left is `+x`.** The model faces `+z`, so its own left is on the right of the front view.
   Build one side and `.mirror()` it.
 - **`top()`, `front()` and the other sides are the furthest points that way.** For a point
-  elsewhere use `surface(direction)` (from the solid's middle), `anchor.shift(right, up)` (slid
-  along the surface), `top_at(x, z)` and `bottom_at(x, z)` (above a ground point), or on a limb
-  `side(share, toward)` and `tip()`.
+  elsewhere use `anchor.shift(right, up)` (slid along the surface: the way to spread things over
+  a long body), `top_at(x, z)` and `bottom_at(x, z)` (above a ground point), `cast(from, toward)`
+  (where a ray meets the solid), `surface(direction)` (from the solid's middle, which on a long
+  solid crowds toward its middle), or on a limb `side(share, toward)` and `tip()`.
 - **Solids given the same name are one part.** Name each thing once, or give copies the same
   name on purpose.
 - **A blend swells the surface** by up to a quarter of its distance. Call `.grounded()` on the
@@ -107,6 +117,8 @@ fn main()
     let cut = joined - can.turn(Vec3(1.0, 0.0, 0.0), 90.0)
     let shared = ball & crate
     let hollow = egg.shell(0.03).cut_below(0.0)
+    let puffed = crate.grow(0.03)                               # the surface moved out by 0.03, edges rounded
+    let lid = crate.pivot(crate.back().position).turn(Vec3(1.0, 0.0, 0.0), -30.0)   # turned about its back edge
 
     # Anchors: a point of the surface and the way it faces.
     let chest = crate.front().shift(0.2, 0.1)                   # slid 0.2 right and 0.1 up on the front face
@@ -116,6 +128,9 @@ fn main()
     let elbow = limb.side(0.5, Vec3(1.0, 0.0, 0.0))             # half way up the limb, on its +x side
     let hand = s.sphere(0.08).at(limb.end())                    # middle on the limb's far end
     let leaf = s.sphere(0.1).on(tail.tip(), sink: 0.05)
+    let spot = egg.patch(egg.front().shift(0.1, 0.2), 0.15, 0.1).part("spots", rgb(120, 70, 30))
+    let hat = s.cylinder(0.1, 0.15).on(ball.top(), lean: 15.0)  # tipped forward about where it sits
+    let spike = horn.aim(Vec3(0.0, 0.0, 1.0))                   # turned so its y axis points to +z
 
     # Copies.
     let pair = hand.mirror()                                    # with its image across x = 0
@@ -129,7 +144,8 @@ fn main()
     let size = joined.size()                                    # 1.05 wide: the blend swells the 1.0 crate
     let middle = joined.center()
     print("{size.x:.2} wide, middle at y {middle.y:.2}, limb ends at y {limb.end().y:.1}")
-    let all = s.all([cut, shared, hollow, badge, dial, knob, hand, leaf, pair, legs, spokes, slots, bumps])
+    let all = s.all([cut, shared, hollow, puffed, lid, badge, dial, knob, hand, leaf, spot, hat, spike, pair, legs,
+        spokes, slots, bumps])
     print("{s.nodes.len > 0} {not all.is_nothing()} {elbow.normal.x:.1} {ring.size().y:.1}")
 ```
 

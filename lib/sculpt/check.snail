@@ -38,7 +38,9 @@ struct Finding
 # A part's measures in a report.
 struct PartMeasure
     name: str
-    box: Aabb           # the smallest box around the part's basic solids, before blends and cuts
+    box: Aabb           # the box around what shows of the part on the model's surface, to the
+                        # nearest cell; the box of its basic solids when none of it shows
+    shows: bool         # whether any of the part is on the model's surface
     solids: int         # the basic solids of the part, copies made by mirror, ring and row counted
 
 # What `check` found out about a model.
@@ -75,11 +77,14 @@ struct ModelReport
         let owner = lowest.len > 0 ? " (of '{lowest}')" : ""
         print("  volume {volume:.3}, lowest point y = {low.y:.3}{owner}")
         for ref measure in measures
+            if not measure.shows
+                print("  '{measure.name}': never shows")
+                continue
             let part_size = measure.box.max - measure.box.min
             let from = tidy(measure.box.min)
             let to = tidy(measure.box.max)
-            print("  '{measure.name}': {part_size.x:.3} x {part_size.y:.3} x {part_size.z:.3}, " +
-                "x {from.x:.3} to {to.x:.3}, y {from.y:.3} to {to.y:.3}, z {from.z:.3} to {to.z:.3}")
+            print("  '{measure.name}': {part_size.x:.2} x {part_size.y:.2} x {part_size.z:.2}, " +
+                "x {from.x:.2} to {to.x:.2}, y {from.y:.2} to {to.y:.2}, z {from.z:.2} to {to.z:.2}")
         for ref finding in findings
             print("  problem: {finding.source}: {str(finding.text)}")
         if findings.len == 0: print("  no problems found (gaps narrower than {cell:.4} are not seen)")
@@ -111,6 +116,8 @@ private struct PieceSearch
     surface_cells: [..]u64  # for each crossed block, a bit for each cell the surface passes through
     shaping: [..]bool       # for each step of the whole field, whether it shapes the surface in
                             # some cell
+    shown: [..]Aabb         # for each part, the box around the cells where it is the surface
+    guard: int              # held while a thread adds its boxes to `shown`
     parents: [..]int        # union-find over the blocks, then the cells of the crossed blocks
     next_field: int         # the next crossed block whose cells are to be sampled
 
@@ -198,6 +205,10 @@ private fn sample_cells(search: *PieceSearch)
     let near = width / 3.0
     let reach = width * 0.8660254
     var tight: Field
+    var shown: [..]Aabb
+    shown.resize(search.shown.len)
+    for ref box in shown: box = Aabb.empty()
+    let half_cell = Vec3.splat(width * 0.5)
     loop
         let index = atomic_add(&search.next_field, 1)
         if index >= grid.fields.len: break
@@ -215,10 +226,18 @@ private fn sample_cells(search: *PieceSearch)
             grid.fields[index].pruned(middle, reach, &tight)
             for ref step in tight.steps
                 if step.left < 0: search.shaping[step.leaf] = true
+            # The part that is the surface here.
+            let (near_value, parts) = tight.mix(middle)
+            if parts.heaviest >= 0
+                shown[parts.heaviest] = shown[parts.heaviest].union(Aabb(middle - half_cell, middle + half_cell))
         search.solid_cells[index] = solid
         search.inside_cells[index] = inside
         search.surface_cells[index] = surface
     tight.free_all()
+    lock(&search.guard)
+    for i, ref box in shown: search.shown[i] = search.shown[i].union(box)
+    unlock(&search.guard)
+    shown.free()
 
 # One separate piece of a model.
 private struct Piece
@@ -245,6 +264,8 @@ extend Solid
         search.inside_cells.resize(grid.fields.len)
         search.surface_cells.resize(grid.fields.len)
         search.shaping.resize(field.steps.len)
+        search.shown.resize(sculpt.parts.len)
+        for ref box in search.shown: box = Aabb.empty()
         var threads: [..]u64
         for i in 0..max(cpu_count() - 1, 1): threads.push(spawn(sample_cells, &search))
         for thread in threads: join(thread)
@@ -329,18 +350,22 @@ extend Solid
         report.box = field.tight_bounds()
         let (lowest_value, lowest_parts) = field.mix(field.furthest(Vec3(0.0, -1.0, 0.0)))
         if lowest_parts.heaviest >= 0: report.lowest = sculpt.parts[lowest_parts.heaviest].name
-        for ref part in sculpt.parts
-            report.measures.push(PartMeasure(name: part.name, box: Aabb.empty()))
+        for i, ref part in sculpt.parts
+            let shows = search.shown[i].min.x <= search.shown[i].max.x
+            report.measures.push(PartMeasure(name: part.name, box: shows ? search.shown[i] : Aabb.empty(),
+                shows: shows))
         for ref step in field.steps
             if step.left >= 0 or step.part < 0: continue
-            report.measures[step.part].box = report.measures[step.part].box.union(step.leaf_box())
             report.measures[step.part].solids += 1
+            if not report.measures[step.part].shows
+                report.measures[step.part].box = report.measures[step.part].box.union(step.leaf_box())
 
         pieces.free()
         search.solid_cells.free()
         search.inside_cells.free()
         search.surface_cells.free()
         search.shaping.free()
+        search.shown.free()
         search.parents.free()
         grid.free_all()
         field.free_all()
@@ -471,7 +496,7 @@ private fn floating_finding(sculpt: *Sculpt, field: *Field, search: *PieceSearch
         let h = grid.block * 0.02
         var on_piece = finding.at
         var on_other = other_at
-        for round in 0..48
+        for round in 0..160
             let near_piece = on_piece.lerp(on_other, 0.25)
             on_piece = near_piece - field.slope(near_piece, h) * field.distance(near_piece)
             let near_other = on_other.lerp(on_piece, 0.25)

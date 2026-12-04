@@ -37,12 +37,14 @@ struct Anchor
     fn sunk(by: f32) -> Anchor
         return Anchor(position - normal * by, normal, sculpt, node)
 
-    # Returns the direction that is up along the surface at the anchor: the workspace's up, laid
-    # into the surface. On a surface that faces straight up or down it is -z, away from the front.
+    # Returns the direction that is up along the surface at the anchor. On a surface that faces
+    # mostly sideways it is the workspace's up, laid into the surface. On one that faces mostly up
+    # or down it is -z, away from the model's front, laid into the surface, as up is in a picture
+    # taken from above.
     fn upward() -> Vec3
-        let up = Vec3(0.0, 1.0, 0.0)
-        let flat = up - normal * up.dot(normal)
-        return flat.length > 0.05 ? flat.normalized : Vec3(0.0, 0.0, -1.0)
+        let toward = abs(normal.y) > 0.7 ? Vec3(0.0, 0.0, -1.0) : Vec3(0.0, 1.0, 0.0)
+        let flat = toward - normal * toward.dot(normal)
+        return flat.length > 0.0001 ? flat.normalized : Vec3(0.0, 0.0, -1.0)
 
     # Returns the direction that is to the right along the surface at the anchor, for someone
     # facing the surface from outside.
@@ -129,7 +131,9 @@ extend Solid
         let outside = box.center + way * reach
         let back = field.trace(outside, -way, reach)
         let in_line = outside - way * back
-        let position = back >= 0.0 and in_line.dot(way) >= furthest.dot(way) - reach * 0.005 ? in_line : furthest
+        # In line with the middle only where that point is as far out as the furthest: on a flat
+        # face. On a curved side the furthest point is the side, wherever it lies.
+        let position = back >= 0.0 and in_line.dot(way) >= furthest.dot(way) - reach * 0.00002 ? in_line : furthest
         return anchor_at(Solid(sculpt, node), &field, position, reach)
 
     # Return the anchors on the six sides of the solid: its highest point, its lowest, and its
@@ -223,15 +227,40 @@ extend Solid
     # faces, and moved so its base, its lowest point along that axis, rests on the anchor's point
     # with its origin straight above. `lift` raises it off the surface and `sink` lowers it into
     # it: a capsule sunk by its radius grows out of the surface, a ball sunk by its radius is a
-    # dome. `roll` turns it by that many degrees about the anchor's direction.
-    fn on(anchor: Anchor, lift: f32 = 0.0, sink: f32 = 0.0, roll: f32 = 0.0) -> Solid
+    # dome. `roll` turns it by that many degrees about the anchor's direction. `lean` then tips
+    # it by that many degrees about the anchor's point, toward the direction `toward`, as a hat
+    # is tipped forward.
+    fn on(anchor: Anchor, lift: f32 = 0.0, sink: f32 = 0.0, roll: f32 = 0.0, lean: f32 = 0.0,
+        toward: Vec3 = Vec3(0.0, 0.0, 1.0)) -> Solid
         var standing = aim(anchor.normal)
         if roll != 0.0: standing = standing.turn(anchor.normal, roll)
         var field = Field.of(standing)
         let lowest = field.furthest(-anchor.normal)
         field.free_all()
         let under = (standing.origin() - lowest).dot(anchor.normal)
-        return standing.at(anchor.position + anchor.normal * (under + lift - sink))
+        standing = standing.at(anchor.position + anchor.normal * (under + lift - sink))
+        let hinge = anchor.normal.cross(toward)
+        if lean == 0.0 or hinge.length < 0.0001: return standing
+        let tipped = Mat4.rotation(Quat.axis_angle(hinge.normalized, lean * (Pi / 180.0)))
+        return standing.placed(Mat4.translation(anchor.position) * tipped * Mat4.translation(-anchor.position))
+
+    # Returns a patch of the solid's own skin at `anchor`: the surface there, raised a little,
+    # `width` across and `height` up along the surface (see `Anchor.across` and `upward`), its
+    # corners rounded by `round` (a third of its smaller side unless given), turned by `roll`
+    # degrees. It follows the surface however it curves. It has no part of its own: name it, as a
+    # spot or a badge, and join it to the model. Each patch holds a copy of the solid, so make
+    # patches of the skin alone, not of a finished model.
+    fn patch(anchor: Anchor, width: f32, height: f32, roll: f32 = 0.0, round: f32 = -1.0,
+        source: str = caller()) -> Solid
+        let x = anchor.across()
+        let y = anchor.normal
+        let z = x.cross(y)
+        let place = Mat4(Vec4(x.x, x.y, x.z, 0.0), Vec4(y.x, y.y, y.z, 0.0), Vec4(z.x, z.y, z.z, 0.0),
+            Vec4(anchor.position.x, anchor.position.y, anchor.position.z, 1.0))
+        let corner = round < 0.0 ? min(width, height) * 0.33 : round
+        var stamp = sculpt.box(Vec3(width, max(width, height) * 2.0, height), corner, source).placed(place)
+        if roll != 0.0: stamp = stamp.turn(anchor.normal, roll)
+        return grow(size().length * 0.004).intersect(stamp).bare()
 
     # Returns the solid moved straight up or down so its lowest point is at `height`.
     fn grounded(height: f32 = 0.0) -> Solid

@@ -50,10 +50,10 @@ fn main()
 snowman: 4 parts, 5 solids, in one piece
   size 1.731 x 1.500 x 1.080, from (-0.866, 0.000, -0.500) to (0.866, 1.500, 0.580)
   volume 0.635, lowest point y = 0.000 (of 'body')
-  'body': 1.000 x 1.000 x 1.000, x -0.500 to 0.500, y 0.000 to 1.000, z -0.500 to 0.500
-  'head': 0.600 x 0.600 x 0.600, x -0.300 to 0.300, y 0.900 to 1.500, z -0.300 to 0.300
-  'nose': 0.100 x 0.100 x 0.300, x -0.050 to 0.050, y 1.150 to 1.250, z 0.280 to 0.580
-  'arms': 1.731 x 0.427 x 0.060, x -0.866 to 0.866, y 0.637 to 1.064, z -0.030 to 0.030
+  'body': 1.01 x 0.98 x 1.01, x -0.51 to 0.51, y -0.01 to 0.97, z -0.51 to 0.50
+  'head': 0.61 x 0.54 x 0.61, x -0.31 to 0.31, y 0.96 to 1.51, z -0.31 to 0.31
+  'nose': 0.10 x 0.10 x 0.29, x -0.05 to 0.05, y 1.15 to 1.25, z 0.29 to 0.58
+  'arms': 1.74 x 0.40 x 0.07, x -0.87 to 0.87, y 0.67 to 1.07, z -0.04 to 0.03
   no problems found (gaps narrower than 0.0071 are not seen)
 ```
 
@@ -109,7 +109,8 @@ All but `capsule` and `tube` are made around the workspace's origin and then mov
 | `a.row(count, step: Vec3)` | `count` copies, each `step` from the last |
 | `a.grow(by)`, `a.shell(thickness)` | The surface moved out (or in), or the solid hollowed to a wall |
 | `a.cut_below(height = 0.0)` | Everything below `height` cut away: a flat base |
-| `a.part(name: str, color: Color)` | The solid as a named, colored part. Solids given the same name are one part |
+| `a.part(name: str, color: Color)` | The solid as a named, colored part. Solids given the same name are one part. Where a named solid is named again, its own name holds |
+| `a.bare()` | The solid without its parts: the part it is given next names all of it |
 
 A combined solid keeps the frame of its first solid.
 
@@ -126,12 +127,13 @@ there (`normal`). Models are placed by anchors, so a change to one solid carries
 | `a.cast(from: Vec3, toward: Vec3)` | Where a ray first meets the solid |
 | `a.side(share, toward: Vec3)` | On the side of a capsule or tube, `share` of the way along it, facing `toward`: a branch's root on a trunk |
 | `a.tip()` | At the very end of a capsule or tube |
-| `anchor.shift(right, up)` | The anchor slid along the surface, for someone facing it from outside: `torso.front().shift(0.4, 0.45)` is a chest's upper corner |
+| `anchor.shift(right, up)` | The anchor slid along the surface, for someone facing it from outside: `torso.front().shift(0.4, 0.45)` is a chest's upper corner. On a surface that faces mostly up, right is `+x` and up is `-z`, as in a picture taken from above |
 | `anchor.sunk(by)`, `anchor.lifted(by)` | The anchor moved under or off the surface: the floor of a hole that deep |
 
 | Call | Gives |
 |---|---|
-| `b.on(anchor, lift = 0.0, sink = 0.0, roll = 0.0)` | `b` standing on the anchor: its y axis along the way the surface faces, its base (its lowest point along that axis) on the anchor's point. `sink` lowers it into the surface: a capsule sunk by its radius grows out of it, a ball sunk by its radius is a dome. `roll` turns it about the anchor's direction, in degrees |
+| `b.on(anchor, lift = 0.0, sink = 0.0, roll = 0.0, lean = 0.0, toward = +z)` | `b` standing on the anchor: its y axis along the way the surface faces, its base (its lowest point along that axis) on the anchor's point. `sink` lowers it into the surface: a capsule sunk by its radius grows out of it, a ball sunk by its radius is a dome. `roll` turns it about the anchor's direction, and `lean` tips it about the anchor's point toward `toward`, as a hat is tipped, both in degrees |
+| `a.patch(anchor, width, height, roll = 0.0, round)` | A patch of `a`'s own skin at the anchor, raised a little, following the surface however it curves: a spot, a badge, a panel. It has no part: name it and join it to the model. Each patch holds a copy of `a`, so take patches of the skin, not of a finished model |
 | `b.at(anchor.position)` | `b` with its origin on the point, not turned |
 | `anchor.lift(by)`, `anchor.sink(by)` | The point `by` outside or inside the surface, along the way it faces: `s.capsule(hip.sink(0.05), foot, 0.1)` starts a leg inside the body. A point straight under an anchor is `anchor.position - Vec3(0.0, by, 0.0)` |
 | `a.drill(anchor, radius, depth)` | `a` with a round hole cut straight in at the anchor |
@@ -152,12 +154,12 @@ solid, as a compiler's error does:
 robot: 4 parts, 4 solids, in 2 pieces
   size 1.000 x 1.000 x 1.030, from (-0.500, -0.500, -0.500) to (0.500, 0.500, 0.530)
   volume 0.978, lowest point y = -0.500 (of 'head')
-  'head': 1.000 x 1.000 x 1.000, x -0.500 to 0.500, y -0.500 to 0.500, z -0.500 to 0.500
-  'sockets': 0.400 x 0.400 x 0.400, x -0.200 to 0.200, y -0.200 to 0.200, z 0.300 to 0.700
-  'eyes': 0.160 x 0.160 x 0.160, x -0.080 to 0.080, y -0.080 to 0.080, z 0.370 to 0.530
-  'button': 0.100 x 0.100 x 0.100, x 0.150 to 0.250, y -0.250 to -0.150, z 0.250 to 0.350
-  problem: main.snail:20:63: 'eyes' floats: it is 0.070 from 'sockets'; moving it by (0.000, -0.001, -0.070) closes the gap
-  problem: main.snail:21:27: this sphere of 'button' never shows: it is buried in the model or cut away
+  'head': 1.00 x 1.00 x 1.01, x -0.50 to 0.50, y -0.50 to 0.50, z -0.50 to 0.50
+  'sockets': 0.41 x 0.41 x 0.21, x -0.20 to 0.20, y -0.20 to 0.20, z 0.29 to 0.50
+  'eyes': 0.17 x 0.17 x 0.17, x -0.08 to 0.08, y -0.08 to 0.08, z 0.37 to 0.53
+  'button': never shows
+  problem: main.snail:7:63: 'eyes' floats: it is 0.070 from 'sockets'; moving it by (0.000, 0.000, -0.070) closes the gap
+  problem: main.snail:8:27: this sphere of 'button' never shows: it is buried in the model or cut away
 ```
 
 - **A piece that floats** is joined to nothing. The finding names its part, the part whose surface
@@ -165,9 +167,10 @@ robot: 4 parts, 4 solids, in 2 pieces
 - **A solid that never shows** shapes the surface nowhere: it is buried, or cut away.
 - **A cut that cuts nothing** does not reach the model.
 
-A part's line gives the box around its basic solids, before blends and cuts. Pieces are found on
-a grid, so a gap narrower than a cell (`report.cell`) is not seen, and the volume is right to about
-two digits. A problem is at the line that named the part, or made the solid when it has no part: a
+A part's line gives the box around what shows of it on the model's surface, to the nearest cell,
+so a part made by an intersection or half buried in another is measured as it is seen; a part
+none of which shows is listed as `never shows`. Pieces are found on a grid, so a gap narrower than
+a cell (`report.cell`) is not seen, and the volume is right to about two digits. A problem is at the line that named the part, or made the solid when it has no part: a
 solid made in a helper function is reported at the helper's line. A test can hold a model to its
 report: `assert(model.check().ok())`.
 
@@ -292,6 +295,11 @@ sheet and changing the code. Of their 24 builds, two failed to compile, both on 
 after a `+`, which the language now accepts. Their reports are why `on` places a solid by its
 base, why parts merge by name, and why there are `tube`, `side`, `tip`, `shift`, `drill`,
 `recess`, `row`, `pivot`, `nothing`, per-part lines in the report and close-ups in the sheet.
+
+A fourth agent then modeled a giraffe in a top hat from the changed library and its guide: five
+builds, none failed, and four rounds of looking. It found that `top()` of a tilted egg was not its
+highest point, and asked for what became `patch`, `lean` and a part's line that measures what
+shows.
 
 ## Not yet
 
