@@ -17,6 +17,7 @@ use base/maps
 use sculpt/solid
 use sculpt/field
 use sculpt/mix
+use sculpt/pattern
 use sculpt/grid
 
 # The cells along each edge of a block, and the corners.
@@ -272,7 +273,7 @@ private struct MeshWork
                     vertices[slot] = run.positions.len as int
                     run.positions.push(position)
                     run.normals.push(field_slope(field, position, h))
-                    run.colors.push(parts.color(sculpt, Color(0.8, 0.8, 0.8, 1.0)))
+                    run.colors.push(parts.patterned(sculpt, Color(0.8, 0.8, 0.8, 1.0)))
 
     # Returns the vertex of the cell (`x`, `y`, `z`), counted in cells across the whole grid, or
     # -1 when the cell has none.
@@ -364,6 +365,76 @@ private struct MeshWork
 # A thread's start: takes `work`'s runs.
 private fn take_runs_of(work: *MeshWork)
     work.take_runs()
+
+extend SolidMesh
+    # Returns the mesh with its sharp edges kept sharp when it is lit: each corner of a triangle
+    # takes the average normal of the triangles around its vertex that face within `degrees` of
+    # its own, so a box's faces are flat up to its edges while a ball stays smooth. A corner whose
+    # normal that way differs from its vertex's gets a vertex of its own; the rest keep theirs.
+    fn with_creases(degrees: f32 = 40.0) -> SolidMesh
+        let vertex_count = positions.len as int
+        let triangle_count = (indices.len / 3) as int
+        let near = cos(degrees * (Pi / 180.0))
+        var faces: [..]Vec3
+        defer faces.free()
+        for t in 0..triangle_count
+            let a = positions[indices[t * 3]]
+            let b = positions[indices[t * 3 + 1]]
+            let c = positions[indices[t * 3 + 2]]
+            # Not made unit: a larger triangle weighs more in the average.
+            faces.push((b - a).cross(c - a))
+        # Each vertex's triangles, as a list of starts and the triangles in order.
+        var starts: [..]int
+        defer starts.free()
+        starts.resize(vertex_count + 1)
+        for i in 0..indices.len: starts[indices[i] as int + 1] += 1
+        for v in 0..vertex_count: starts[v + 1] += starts[v]
+        var filled: [..]int
+        defer filled.free()
+        filled.resize(vertex_count)
+        var around: [..]int
+        defer around.free()
+        around.resize(indices.len)
+        for i in 0..indices.len
+            let v = indices[i] as int
+            around[starts[v] + filled[v]] = (i / 3) as int
+            filled[v] += 1
+        var out: SolidMesh
+        out.cell = cell
+        out.within = within
+        for v in 0..vertex_count
+            out.positions.push(positions[v])
+            out.normals.push(normals[v])
+            out.colors.push(colors[v])
+        # The vertices added for each vertex, chained from its first, each with its normal.
+        var first_added: [..]int
+        defer first_added.free()
+        first_added.resize(vertex_count)
+        for ref first in first_added: first = -1
+        var next_added: [..]int
+        defer next_added.free()
+        for i in 0..indices.len
+            let v = indices[i] as int
+            let own = faces[i / 3].normalized
+            var sum = Vec3(0.0, 0.0, 0.0)
+            for k in starts[v]..starts[v + 1]
+                let face = faces[around[k]]
+                if face.normalized.dot(own) >= near: sum = sum + face
+            let normal = sum.length > 0.0 ? sum.normalized : own
+            if normal.dot(normals[v]) >= 0.985
+                out.indices.push(v as u32)
+                continue
+            var found = first_added[v]
+            while found >= 0 and out.normals[found].dot(normal) < 0.9999: found = next_added[found - vertex_count]
+            if found < 0
+                found = out.positions.len as int
+                out.positions.push(positions[v])
+                out.normals.push(normal)
+                out.colors.push(colors[v])
+                next_added.push(first_added[v])
+                first_added[v] = found
+            out.indices.push(found as u32)
+        return out
 
 extend Solid
     # Returns the solid as a mesh of triangles. `detail` is the number of cells along the longest
