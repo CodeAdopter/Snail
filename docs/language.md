@@ -249,7 +249,9 @@ type Celsius = i32
 - `[N]T` is a fixed-size array; `[E]T`, where `E` is an enum, has one element per member and is
   indexed by `E`. Arrays copy by value: `let b = a`. A function may return an array; the result
   lasts until the end of its statement, so it may be stored, indexed, iterated or passed, but not
-  sliced or pointed into.
+  sliced or pointed into. An array is copied whole, so its items do not convert: a `[4]f64` is no
+  `[4]f32`. A literal takes the items' type wanted where it is written, as in `take([0.5, 1.0])`,
+  and `let a: [4]f32 = [...]` gives one kept in a variable its type.
 - An `[E]T` literal may name each item's member: `const Cost: [Tower]f32 = [Spire: 9.0,
   Bomb: 6.5, else: 1.0]`. Members are named at most once, in any order, and a last `else: value`
   gives every member not named; without it every member must be named, so a member added to the
