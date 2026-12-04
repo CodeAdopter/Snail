@@ -88,7 +88,7 @@ along:
 | `s.cone(radius, height, top_radius = 0.0)` | A cone along y, `radius` at the bottom | Its middle, half way up |
 | `s.torus(radius, thickness)` | A ring around the y axis: a tube `thickness` across on a circle of `radius` | Its middle |
 | `s.capsule(from: Vec3, to: Vec3, radius, end_radius = radius)` | A round limb between two points | `from`; its y axis points to `to` |
-| `s.tube(points: []Vec3, radius, end_radius = radius)` | A bent limb through the points, its bends rounded | The first point |
+| `s.tube(points: []Vec3, radius, end_radius = radius)` | A bent limb through the points, its bends rounded | The first point, its y axis along the first run, so `on` stands that run up from a surface, as a horn grows; make a tube that lies along a surface, such as a coiled rope, with its points where they go, or place it with `at` |
 | `s.ribbon(points: []Vec3, width, end_width = width, thickness = a tenth of the width, across)` | A flat strip through the points, tapering from one width to the other: a blade of grass, a leaf, a strap. Its width lies along `across`, level and square to its run when left out. Its distance is exact however thin it is, where a squashed capsule's falls short | The first point |
 | `s.slab(outline: []Vec2, thickness, round = 0.0)` | A 2D outline of the xy plane, x right and y up, made `thickness` thick along z: a leaf, a gear, a sign, a letter. The outline closes from its last point to its first, may run either way round, and must not cross itself; `round` rounds the edges of its faces | Where its points are measured from |
 | `s.lathe(outline: []Vec2)` | The solid an outline sweeps turning around the y axis: a vase, a bottle, a bowl, a chess piece. Each point is (distance from the axis, height); an outline that starts and ends on the axis is solid, one that does not is a ring | On the axis, where its points are measured from |
@@ -155,8 +155,9 @@ there (`normal`). Models are placed by anchors, so a change to one solid carries
 
 ## Checks
 
-`solid.check()` returns a `ModelReport`: the model's `parts`, `solids` (basic solids, with the
-copies `mirror`, `ring` and `row` make), `pieces`, `box`, `volume`, the part its `lowest` point
+`solid.check(detail = 64, pose = null, hide = [])` returns a `ModelReport`, found on a grid of
+`detail` blocks along each side of the model's box: the model's `parts`, `solids` (basic solids,
+with the copies `mirror`, `ring` and `row` make), `pieces`, `box`, `volume`, the part its `lowest` point
 belongs to, a `PartMeasure` for each part, and its `findings`. `report.print_all(name)` prints
 them, each problem on a line that starts with the file and line of the program that made the
 solid, as a compiler's error does:
@@ -196,7 +197,8 @@ part left out has the line `left out`.
 What a check cannot know is what was meant: two legs that have melted into one, or a model that
 dips under the ground, are valid solids. The report's lines for the parts and its lowest point
 are there to read those off, and `model.gap("hat", "head")` says how far apart two parts' surfaces
-are, 0 or less where they touch, so a test can hold a model to what it means:
+are, 0 where they touch and, where they overlap, minus how deep the first goes into the second
+(a hat sunk 0.02 into a head is -0.02), so a test can hold a model to what it means:
 `assert(model.gap("hat", "head") <= 0.0)`.
 
 ## Pictures
@@ -316,13 +318,17 @@ fn main()
         shop.play(arm, wave)
 ```
 
+- A pose is a plain value: `var pose: Pose`, filled by `turn` and `move`, emptied by
+  `pose.clear()` and freed by `pose.free_all()`.
 - `pose.turn(name, axis, degrees)` turns a joint about its pivot along the axes of the space it
   was made in, after any turn it has; `pose.move(name, by)` moves it. A joint the pose does not
-  name stays as made. `swing(t, period)` goes from -1 to 1 and back every `period` seconds.
+  name stays as made. `swing(t, period)` is a sine: 0 at `t` 0, 1 a quarter of `period` later,
+  back through 0 to -1, and round again every `period` seconds.
 - `shop.play(model, move)` builds the model when the code changes, as `show` does, and calls
   `move` at every frame with the time in seconds. Space plays and pauses; `snailc hot send` takes
   `play`, `pause`, `time 1.5` (that moment, paused) and `speed 0.5`.
-- `model.check(64, &pose)` and `model.sheet(64, "", &pose)` check and draw the model posed, so a
+- `model.check(64, &pose)` and `model.sheet(64, "", &pose)` check and draw the model posed (64 is
+  the default detail: the blocks along each side of the grid they work on), so a
   pose that pulls a piece off is a floating piece; `Field.of(solid, &pose)` is its field. A pose
   keeps its own copy of each joint's name.
 - `solid.bodies()` packs the model for a GPU as bodies, one for the model and one for each joint,
