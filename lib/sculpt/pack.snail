@@ -67,8 +67,8 @@ struct PackedStep
     rows: [12]f32       # the three rows that take a point to the solid's own frame, each followed by
                         # its offset
     size: [4]f32        # the solid's measures and how round it is
-    extra: [4]f32       # how much a unit of its own distance is worth, a blend's amount, and how
-                        # many points a slab's or lathe's outline has
+    extra: [4]f32       # how much a unit of its own distance is worth, a blend's amount, how many
+                        # points a slab's or lathe's outline has, and a basic solid's frame
     info: [4]u32        # its kind, its part plus one (0 for none), how many values it takes, and
                         # where a slab's or lathe's outline starts in `points`
 
@@ -77,6 +77,12 @@ struct PackedPart
     color: [4]f32
     look: [4]f32        # how rough it is, how metallic, how much it glows, and its pattern's kind
     pattern: [4]f32     # the pattern's color in linear light, and the size of its features
+
+# The space a part was named in, where its pattern is laid, as the map from the space a step is
+# evaluated in into it, by rows, each followed by its offset: 48 bytes, a PackedPart's size, as the
+# shader reads the frames from the parts' buffer after the parts.
+struct PackedFrame
+    rows: [12]f32
 
 # A scattered solid packed in its own space, its blocks and steps among the rest: 32 bytes.
 struct PackedProto
@@ -103,6 +109,7 @@ struct PackedField
     chunk: int          # the blocks along each side of a chunk
     subs_from: int      # the first entry of the smaller blocks
     parts: [..]PackedPart
+    frames: [..]PackedFrame # the spaces the parts were named in; a basic solid's is its `extra[3]`
     points: [..]Vec2    # the outlines of slabs and lathes
     protos: [..]PackedProto
     scatters: [..]PackedScatterInfo
@@ -118,6 +125,7 @@ struct PackedField
         blocks.free()
         chunks.free()
         parts.free()
+        frames.free()
         points.free()
         protos.free()
         scatters.free()
@@ -309,7 +317,12 @@ extend PackedField
             else
                 blocks.push(first + step_base)
             blocks.push(many)
-        for step in own.steps: steps.push(step)
+        let frame_base = frames.len as f32
+        for frame in own.frames: frames.push(frame)
+        for step in own.steps
+            var moved = step
+            if moved.info[2] == 0: moved.extra[3] += frame_base
+            steps.push(moved)
         room = max(room, own.room)
         protos.push(PackedProto(grid: [own.corner.x, own.corner.y, own.corner.z, own.block],
             info: [own.count as u32, own.chunk as u32, chunk_base, 0]))
@@ -539,7 +552,7 @@ fn packed_step(step: *FieldStep) -> PackedStep
         packed.rows[i * 4 + 2] = rows[i].z
         packed.rows[i * 4 + 3] = offsets[i]
     packed.size = [step.size.x, step.size.y, step.size.z, step.round]
-    packed.extra = [step.scale, step.amount, step.outline_len as f32, 0.0]
+    packed.extra = [step.scale, step.amount, step.outline_len as f32, step.frame as f32]
     let kind = match step.kind
         Ball: PackedBall
         Ellipsoid: PackedEllipsoid
@@ -603,6 +616,7 @@ extend Solid
 fn pack_field(field: *Field, detail: int) -> PackedField
     var pack: PackedField
     for i, scatter in field.scatters: scatter.packed_as = i as int
+    add_frames(field, &pack)
     var grid = FieldGrid.around(field, detail)
     pack.corner = grid.corner
     pack.block = grid.block
@@ -652,3 +666,27 @@ fn pack_field(field: *Field, detail: int) -> PackedField
     grid.free_all()
     for scatter in field.scatters: pack.add_scatter(scatter, detail)
     return pack
+
+# Gives each basic solid of `field` the index of its part's space among `pack`'s frames, adding
+# each space once: the solids of one part, made one after another, share it.
+private fn add_frames(field: *Field, pack: *PackedField)
+    for ref step in field.steps
+        if step.left >= 0: continue
+        let m = &step.to_part
+        let frame = PackedFrame(rows: [m.c0.x, m.c1.x, m.c2.x, m.c3.x, m.c0.y, m.c1.y, m.c2.y, m.c3.y, m.c0.z, m.c1.z,
+            m.c2.z, m.c3.z])
+        step.frame = -1
+        for back in 0..min(pack.frames.len as int, 8)
+            let at = pack.frames.len as int - 1 - back
+            if same_rows(&pack.frames[at].rows, &frame.rows)
+                step.frame = at
+                break
+        if step.frame < 0
+            step.frame = pack.frames.len as int
+            pack.frames.push(frame)
+
+# Returns true if two frames' rows are the same.
+private fn same_rows(a: *[12]f32, b: *[12]f32) -> bool
+    for i in 0..12
+        if a[i] != b[i]: return false
+    return true

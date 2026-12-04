@@ -365,8 +365,12 @@ fn main()
 | `stripes(color, width)`, `spots(color, size)`, `checks(color, size)`, `speckles(color, size)` | Bands across y; scattered round spots; a checkerboard; fine mottling, as of stone, soil or skin |
 | `look.shine(rough)`, `look.glowing(amount)` | The look with that roughness, or that glow |
 
-A part keeps the look it was first named with. A pattern is laid in the space the part was made
-in, so it stays on the part as it moves. Looks show where the model is drawn on the GPU, in the
+A part keeps the look it was first named with. A pattern is laid in the space where the part was
+named: whatever moves, turns, scales or poses the solid after `.part(...)` carries the pattern with
+it, and what was done before does not. Stripes run across y, so for grain along a plank, name the
+plank standing on its edge and lay it flat after:
+`s.box(Vec3(1.4, 0.24, 0.035)).part("seat", wood, look: stripes(grain, 0.04)).turn(Vec3(1.0, 0.0, 0.0), 90.0)`.
+Looks show where the model is drawn on the GPU, in the
 workshop. Review sheets show a part's pattern too, the same spots in the same places, from the
 hash the shader uses, but not its shine, metal or glow; a report's line for a part says its look
 in words: `'shell': ...; glossy, spots of rgb(20, 30, 20) 0.080 across`.
@@ -433,8 +437,6 @@ shows.
 - Looks on meshes: a mesh carries a color a vertex, not its parts' looks. A sheet shows patterns,
   not shine, metal or glow.
 - That two parts touch or stay apart is measured by `gap`, not yet checked.
-- On a part inside a joint of a model that plays (`shop.play`), the workshop lays a pattern in
-  the joint's own space and a sheet in the model's, so their spots differ there.
 - Twists and bends.
 - A scatter inside a model with joints, and a joint inside a scattered solid.
 - Copies far away still run their full steps; a coarse field of distances for them (a texture the

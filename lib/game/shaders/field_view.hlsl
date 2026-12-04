@@ -77,7 +77,8 @@ cbuffer FieldViewUniforms : register(b0, space3)
     float4 sun;         // xyz toward the sun; w how soft its shadow is
     float4 floor_at;    // x the floor's height; y the rulers' spacing; z how far the floor reaches; w 1 to draw it
     uint4 mode_info;    // x 0 for a grid of blocks, 1 for bodies; y how many bodies; z the blocks
-                        // along each side of a chunk
+                        // along each side of a chunk; w how many parts, after which `parts` holds
+                        // the spaces they were named in
     float4 markers[8];  // xyz a marker's middle, w its radius (0 for none)
     float4 marker_colors[8];
 };
@@ -929,6 +930,14 @@ struct Look
     float3 at;      // the point in the space the heaviest part was made in, for its pattern
 };
 
+// The point `p` in the space the part of the basic solid `s` was named in, where its pattern is
+// laid: the step's frame, three rows of the size of a Part, after the parts in `parts`.
+float3 part_point(Step s, float3 p)
+{
+    Part f = parts[mode_info.w + (uint)s.extra.w];
+    return float3(dot(f.color.xyz, p) + f.color.w, dot(f.look.xyz, p) + f.look.w, dot(f.pattern.xyz, p) + f.pattern.w);
+}
+
 Look look_of(uint part_plus_one)
 {
     Look l;
@@ -978,7 +987,7 @@ Look base_steps_look(uint first, uint count, float3 p)
         {
             values[top] = base_leaf_distance(s, p);
             looks[top] = look_of(s.info.y);
-            looks[top].at = p;
+            looks[top].at = part_point(s, p);
             top++;
         }
         else if (s.info.z == 1)
@@ -1034,7 +1043,7 @@ Look steps_look(uint first, uint count, float3 p)
             else
             {
                 looks[top] = look_of(s.info.y);
-                looks[top].at = p;
+                looks[top].at = part_point(s, p);
             }
             top++;
         }

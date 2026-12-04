@@ -48,6 +48,10 @@ struct FieldStep
     part: int = -1      # the innermost part the step belongs to, or -1
     cuts: bool          # a basic solid that takes away: under the cut side of a subtraction
     hidden: bool        # a basic solid left out by hide_parts
+    to_part: Mat4       # a basic solid's map from the workspace into the space its part was named
+                        # in, where the part's pattern is laid, so the pattern goes with whatever
+                        # moves, turns or poses the part after it was named
+    frame: int          # the index of `to_part` among a packed field's frames (pack_field)
     leaf: int           # a basic solid's index among the whole field's steps, kept when pruned
     node: int           # the workspace node the step came from
     owner: *Sculpt      # a slab's or lathe's workspace, which holds its outline
@@ -242,7 +246,7 @@ struct Field
         var field: Field
         field.sculpt = solid.sculpt
         field.pose = pose
-        let depth = field.flatten(solid.sculpt, solid.node, Mat4.identity(), -1, false, false)
+        let depth = field.flatten(solid.sculpt, solid.node, Mat4.identity(), -1, false, false, Mat4.identity())
         if depth > FieldStackRoom
             panic("a solid nests {depth} deep, past the {FieldStackRoom} a field holds: " +
                 "build long chains as (a + b) + c, not a + (b + c)")
@@ -259,28 +263,33 @@ struct Field
 
     # Appends the steps of the workspace node `index`, placed by `to_world` inside the part `part`.
     # `cuts` is true for what a subtraction takes away, and `bare` under a solid whose own parts
-    # are left out.
+    # are left out. `part_space` places the space the part was named in, where its pattern is laid.
     # Returns how many values the steps hold at once.
-    fn flatten(sculpt: *Sculpt, index: int, to_world: Mat4, part: int, cuts: bool, bare: bool) -> int
+    fn flatten(sculpt: *Sculpt, index: int, to_world: Mat4, part: int, cuts: bool, bare: bool, part_space: Mat4) -> int
         let node = sculpt.nodes[index]
         match node.kind
-            Place: return flatten(sculpt, node.left, to_world * node.place, part, cuts, bare)
-            Part: return flatten(sculpt, node.left, to_world, bare ? part : node.part, cuts, bare)
-            Bare: return flatten(sculpt, node.left, to_world, part, cuts, true)
+            Place: return flatten(sculpt, node.left, to_world * node.place, part, cuts, bare, part_space)
+            Part
+                if bare: return flatten(sculpt, node.left, to_world, part, cuts, bare, part_space)
+                return flatten(sculpt, node.left, to_world, node.part, cuts, bare, to_world)
+            Bare: return flatten(sculpt, node.left, to_world, part, cuts, true, part_space)
             Joint
                 let posed = pose == null ? Mat4.identity() : pose.matrix(sculpt.joints[node.joint], node.size)
-                return flatten(sculpt, node.left, to_world * posed, part, cuts, bare)
+                # A part named above the joint has its pattern moved with what the joint moves.
+                let moved = to_world * posed * to_world.inverse
+                return flatten(sculpt, node.left, to_world * posed, part, cuts, bare, moved * part_space)
             Union, Subtract, Intersect
-                let left_depth = flatten(sculpt, node.left, to_world, part, cuts, bare)
+                let left_depth = flatten(sculpt, node.left, to_world, part, cuts, bare, part_space)
                 let left = (steps.len - 1) as int
                 let right_cuts = node.kind == Subtract ? not cuts : cuts
-                let right_depth = flatten(sculpt, node.right, to_world, part, right_cuts, bare)
+                let right_depth = flatten(sculpt, node.right, to_world, part, right_cuts, bare, part_space)
                 let right = (steps.len - 1) as int
                 steps.push(FieldStep(kind: node.kind, left: left, right: right,
                     amount: node.amount * least_stretch(to_world), part: part, node: index))
                 return max(left_depth, right_depth + 1)
             Grow, Shell, Negate
-                let depth = flatten(sculpt, node.left, to_world, part, node.kind == Negate ? not cuts : cuts, bare)
+                let depth = flatten(sculpt, node.left, to_world, part, node.kind == Negate ? not cuts : cuts, bare,
+                    part_space)
                 steps.push(FieldStep(kind: node.kind, left: (steps.len - 1) as int,
                     amount: node.amount * least_stretch(to_world), part: part, node: index))
                 return depth
@@ -296,7 +305,7 @@ struct Field
                         solid.sculpt = sculpt
                         solid.pose = pose
                         let depth = solid.flatten(sculpt, sculpt.scattered[copies.spec.first + v], Mat4.identity(), part,
-                            cuts, bare)
+                            cuts, bare, Mat4.identity())
                         if depth > FieldStackRoom or solid.scatters.len > 0
                             panic("a scatter's solid nests too deep or holds a scatter of its own, at {node.source}")
                         copies.solids.push(solid)
@@ -308,7 +317,7 @@ struct Field
                     offset: Vec3(to_own.c3.x, to_own.c3.y, to_own.c3.z),
                     scale: least_stretch(to_world), place: to_world, size: node.size, round: node.round, part: part,
                     cuts: cuts, leaf: steps.len as int, node: index, owner: sculpt, outline: node.outline,
-                    outline_len: node.outline_len, scattered: copies))
+                    outline_len: node.outline_len, scattered: copies, to_part: part_space.inverse))
                 return 1
 
     # Returns the field's value at `p`: a bound on the distance from `p` to the surface, negative
