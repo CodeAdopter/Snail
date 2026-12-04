@@ -209,6 +209,8 @@ fn main()
 | `scene.model("car.glb")` | A model number: a glTF file (`.gltf` or `.glb`, as Blender, Poly Haven and Sketchfab export them) with its meshes, PNG or JPEG textures and materials |
 | `scene.draw_model(model, Mat4 place)` | The model this frame, each part placed by the file's own node tree, then by `place` |
 | `scene.model_of(model)` | The `Model`: `bounds()` (an `Aabb`) to size or place it, `nodes` to move its parts, `animate(m.animation("Walk"), seconds)` to play an animation, skins and morph targets included |
+| `scene.sculpted(solid)`, `scene.draw_sculpted(&model, Mat4 place)` | With `use game/sculpted`: a model made with lib/sculpt, meshed at levels of detail, drawn at the coarsest that looks the same on screen |
+| `solid.collider()` | Collisions from a sculpted model's field: `place(m)`, then `distance(p)`, `normal(p)`, `ray(o, dir, reach)`, `push_out(center, radius)` |
 | `scene.camera` | `position`, `look_at(target)`, `fov_y`, `rotation` (a `Quat`) |
 | `scene.renderer` | lib/engine's renderer: materials, fog, bloom, sky (docs/engine.md) |
 

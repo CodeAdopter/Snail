@@ -182,6 +182,10 @@ fn main()
 - `scene.show()` draws the scene through `scene.camera` and puts the picture among the 2D drawing
   at that point, filling the drawing area: 2D drawn after it is on top, as a score wants, and 2D
   drawn before it is covered. A frame that does not call it is plain 2D.
+- `use game/sculpted` draws models made with lib/sculpt: `scene.sculpted(solid)` meshes one at
+  levels of detail and `scene.draw_sculpted(&model, place)` draws the coarsest that shows no
+  difference on screen; `solid.collider()` answers collisions from its field
+  ([sculpt.md](sculpt.md), "In a game").
 - `scene.renderer` is the engine's `Renderer`, with its materials, fog, bloom and sky.
 - Under `snailc run --hot`, a change patched in leaves the scene drawing as it was. A reset hands
   the program starting over the same scenes again, with a new camera, and a mesh asked for again

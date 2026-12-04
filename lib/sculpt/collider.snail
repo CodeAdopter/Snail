@@ -1,0 +1,96 @@
+# A solid as a game asks about it: how far a point is from its surface and which way the surface
+# faces there, where a ray first meets it, and where a ball that sinks into it must go to rest
+# against it. A game draws a sculpted model as triangles (game/sculpted) and asks its field about
+# collisions, which the field answers exactly, however the model curves:
+#
+#     var rock = boulder(&s).collider()
+#     rock.place(Mat4.translation(Vec3(4.0, 0.0, 2.0)))
+#     player = rock.push_out(player, 0.4)
+#
+# The solid is packed over a grid (Solid.packed's blocks), each block holding the few basic solids
+# near it, so a point near the surface runs those few; a point elsewhere runs the whole solid.
+
+use math/scalar
+use math/mat4
+use math/geometry
+use sculpt/solid
+use sculpt/field
+use sculpt/pack
+
+# A solid's field placed in a game's world, for collisions.
+struct SolidCollider
+    pack: PackedField   # the field's steps by block
+    field: Field        # the whole field, for points away from the surface
+    to_own: Mat4        # world space into the solid's own
+    place_matrix: Mat4  # the solid's own space into the world
+    scale: f32          # how much a unit of the solid's own distance is worth in the world
+
+    # Frees the collider's memory.
+    fn free_all()
+        pack.free_all()
+        field.free_all()
+
+    # Puts the solid where `place` puts it in the world: moved, turned and scaled. Distances stay
+    # exact under a scale that is the same along every axis.
+    fn place(place: Mat4)
+        place_matrix = place
+        to_own = place.inverse
+        scale = least_stretch(place)
+
+    # Returns the distance from the world point `p` to the solid's surface, below 0 inside it.
+    fn distance(p: Vec3) -> f32
+        let q = to_own.transform_point(p)
+        let (entry, low, edge) = pack.entry_at(q)
+        if entry >= 0
+            let many = pack.blocks[entry * 2 + 1]
+            if many != 0 and many != PackedInside and many != PackedSplit
+                return pack.entry_distance(entry, q) * scale
+        return field.distance(q) * scale
+
+    # Returns which way the surface nearest the world point `p` faces: the field's slope there, a
+    # unit vector.
+    fn normal(p: Vec3) -> Vec3
+        let h = pack.block * 0.002 * scale
+        let x = distance(p + Vec3(h, 0.0, 0.0)) - distance(p - Vec3(h, 0.0, 0.0))
+        let y = distance(p + Vec3(0.0, h, 0.0)) - distance(p - Vec3(0.0, h, 0.0))
+        let z = distance(p + Vec3(0.0, 0.0, h)) - distance(p - Vec3(0.0, 0.0, h))
+        let slope = Vec3(x, y, z)
+        return slope.length > 0.0 ? slope.normalized : Vec3(0.0, 1.0, 0.0)
+
+    # Returns how far along the ray from the world point `origin` along the unit `direction` it
+    # first meets the surface within `reach`, or -1 if it does not.
+    fn ray(origin: Vec3, direction: Vec3, reach: f32) -> f32
+        var along: f32 = 0.0
+        let close = pack.block * 0.0005 * scale
+        for i in 0..512
+            if along > reach: return -1.0
+            let d = distance(origin + direction * along)
+            if d < close: return along
+            along += d
+        return -1.0
+
+    # Returns where a ball of `radius` around the world point `center` rests once moved out of the
+    # solid along the surface's normal, or `center` when it does not touch the solid. Each push
+    # looks again, so a ball in a corner is pushed out of both faces.
+    fn push_out(center: Vec3, radius: f32) -> Vec3
+        var at = center
+        for round in 0..4
+            let d = distance(at)
+            if d >= radius: return at
+            at = at + normal(at) * (radius - d)
+        return at
+
+    # Returns true if a ball of `radius` around the world point `center` touches the solid.
+    fn touches(center: Vec3, radius: f32) -> bool
+        return distance(center) < radius
+
+extend Solid
+    # Returns the solid as a game asks about it for collisions, over a grid of `detail` blocks
+    # along its longest side, placed in the world as it was made until `place` moves it.
+    fn collider(detail: int = 64) -> SolidCollider
+        var collider: SolidCollider
+        collider.field = Field.of(Solid(sculpt, node))
+        collider.pack = pack_field(&collider.field, detail)
+        for point in sculpt.points: collider.pack.points.push(point)
+        collider.place(Mat4.identity())
+        return collider

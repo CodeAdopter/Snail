@@ -246,6 +246,50 @@ hand.
 `mesh.picture()` draws a mesh on the CPU with its triangles' edges, and `mesh.draw_into(picture,
 left, top, size, eye)` draws it into part of a picture, to compare levels side by side.
 
+### In a game
+
+A model is made as a field, in the workshop, and a game draws it as triangles, which cost a
+fraction of what drawing the field does, and asks the field about collisions:
+
+```snail
+use game
+use game/sculpted
+
+fn boulder(s: *Sculpt) -> Solid
+    let body = s.ellipsoid(Vec3(1.2, 0.8, 1.0)).part("rock", rgb(130, 120, 110))
+    return body.union(s.sphere(0.3).move(Vec3(0.4, 0.3, 0.2)).part("rock"), blend: 0.1)
+
+fn main()
+    var win = window("Rocks", 1280, 720)
+    let scene = win.scene3d()
+    var s: Sculpt
+    let shape = boulder(&s)
+    var rock = scene.sculpted(shape)
+    var ground = shape.collider()
+    var ball = Vec3(0.0, 3.0, 0.0)
+    scene.camera.position = Vec3(0.0, 2.0, 6.0)
+    scene.camera.look_at(Vec3(0.0, 0.0, 0.0))
+    while win.frame()
+        ball = ground.push_out(ball - Vec3(0.0, 0.02, 0.0), 0.2)
+        for i in 0..20: scene.draw_sculpted(&rock, Mat4.translation(Vec3((i - 10) as f32 * 3.0, 0.0, -i as f32 * 4.0)))
+        scene.show()
+```
+
+- `scene.sculpted(shape, levels = 4, detail = 128)` meshes the model at levels of detail
+  (`solid.levels`) and sends them to the GPU. `scene.draw_sculpted(&model, place, color)` draws
+  the coarsest level whose measured distance from the true surface covers at most half a pixel
+  where the model comes nearest the camera, and returns the level it drew, 0 the finest: a model
+  far away costs a few hundred triangles, with no distances tuned by hand. `model.triangles` and
+  `model.within` give each level's triangles and distance. `scene.solid(shape, detail)` is one
+  mesh, as fine as it was made.
+- `solid.collider(detail = 64)` returns a `SolidCollider`: the field over a grid whose blocks hold
+  the few solids near them, so a point near the surface runs those few. `place(m)` puts it in
+  the world (moved, turned, scaled alike along every axis), and then, in world space,
+  `distance(p)` (below 0 inside), `normal(p)`, `ray(origin, direction, reach)` (how far to the
+  surface, or -1), `touches(center, radius)` and `push_out(center, radius)` (where a ball sunk
+  into the solid rests against it, pushed out of each face it is in) answer exactly, however the
+  model curves.
+
 ## The workshop
 
 `game/workshop` shows a model in a window while the code that builds it changes:
@@ -432,9 +476,8 @@ shows.
 
 ## Not yet
 
-- Levels of detail for meshes are made (`solid.levels`) but not yet chosen: `game/scene3d` draws
-  one mesh. Simplifying checks each collapse against the whole field, on one thread: 0.1 s for the
-  fox, more for models of many solids.
+- Making levels of detail checks each collapse against the whole field, on one thread: 0.1 s a
+  level for the fox, more for models of many solids, each time `scene.sculpted` runs.
 - Bending: a joint is rigid, so an elbow made of two blended limbs creases where they meet as it
   turns. A bend that follows the blend's weights (`Field.mix`) is the next step; an experiment with
   meshes showed one made once can follow a pose within 1.5% of the true surface.

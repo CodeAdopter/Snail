@@ -1,0 +1,110 @@
+# Sculpted models (lib/sculpt) in a game's 3D scene, drawn as triangles: a model is made as a field
+# in the workshop, and a game draws meshes made from it, which cost a fraction of what drawing the
+# field does.
+#
+#     use game/sculpted
+#
+#     fn main()
+#         var win = window("Rocks", 1280, 720)
+#         let scene = win.scene3d()
+#         var s: Sculpt
+#         var rock = scene.sculpted(boulder(&s))
+#         while win.frame()
+#             for i in 0..50: scene.draw_sculpted(&rock, Mat4.translation(Vec3(i as f32 * 3.0, 0.0, 0.0)))
+#             scene.show()
+#
+# `sculpted` meshes the model at levels of detail, finest first, each simplified as far as it can
+# go while staying within a distance of the true surface that it measures. `draw_sculpted` draws
+# the coarsest level whose distance covers at most half a pixel where the model is on screen, so a
+# model far away costs a few hundred triangles and one close up as many as it needs, with no
+# distances tuned by hand. For collisions, `solid.collider()` (sculpt/collider) answers from the
+# field itself.
+
+use game
+use game/scene3d
+use engine/mesh/mesh
+use engine/scene/camera
+use sculpt
+
+# A sculpted model sent to a scene: a mesh for each level of detail, finest first, and how far each
+# was measured to be from the model's surface.
+struct SculptedModel
+    meshes: [..]int     # the scene's mesh numbers
+    within: [..]f32     # each level's distance from the surface, in the model's own lengths
+    triangles: [..]int  # each level's triangles
+    middle: Vec3        # the middle of the model's box, in its own space
+    radius: f32         # half its box's diagonal
+
+    # Frees the model's lists. Its meshes stay with the scene.
+    fn free_all()
+        meshes.free()
+        within.free()
+        triangles.free()
+
+    # Returns the level to draw when the model is placed by `place` and seen by `camera` in a
+    # picture `height` pixels high: the coarsest whose distance from the surface covers at most
+    # `pixels` on screen, measured where the model comes nearest the camera.
+    fn level_for(place: Mat4, camera: *Camera, height: f32, pixels: f32 = 0.5) -> int
+        let scale = most_stretch(place)
+        var per_unit: f32 = 0.0
+        if camera.ortho > 0.0
+            per_unit = height / camera.ortho
+        else
+            let nearest = place.transform_point(middle).distance(camera.position) - radius * scale
+            per_unit = height / (2.0 * tan(camera.fov_y * 0.5) * max(nearest, 0.000001))
+        var level = 0
+        for i, far in within
+            if far * scale * per_unit <= pixels: level = i as int
+        return level
+
+# Returns `mesh` as lib/engine draws meshes, its colors packed.
+fn engine_mesh(mesh: *SolidMesh) -> Mesh
+    var built: Mesh
+    built.init(mesh.positions.len as int, mesh.indices.len as int)
+    for i in 0..mesh.positions.len
+        built.color = pack_color(mesh.colors[i])
+        built.vertex(mesh.positions[i], mesh.normals[i], Vec2(0.0, 0.0))
+    built.reserve(0, mesh.indices.len as int)
+    for i in 0..mesh.indices.len: built.indices[i] = mesh.indices[i]
+    built.index_count = mesh.indices.len as int
+    return built
+
+extend Scene3D
+    # Meshes the sculpted solid `shape` with `detail` cells along its longest side, sends the
+    # mesh to the GPU and returns the number to draw it by, colored by its parts: one mesh, as
+    # fine as it was made. `sculpted` makes levels of detail that `draw_sculpted` chooses among.
+    fn solid(shape: Solid, detail: int = 96) -> int
+        var sculpted = shape.mesh(detail)
+        var built = engine_mesh(&sculpted)
+        let number = mesh(&built)
+        built.free_all()
+        sculpted.free_all()
+        return number
+
+    # Meshes the sculpted solid `shape` at `levels` levels of detail, from `detail` cells along its
+    # longest side (Solid.levels), sends them to the GPU, and returns them for `draw_sculpted`.
+    fn sculpted(shape: Solid, levels: int = 4, detail: int = 128) -> SculptedModel
+        var made = shape.levels(levels, detail: detail)
+        var model: SculptedModel
+        for ref level in made
+            var built = engine_mesh(&level)
+            model.meshes.push(mesh(&built))
+            model.within.push(level.within)
+            model.triangles.push(level.triangle_count())
+            built.free_all()
+            level.free_all()
+        made.free()
+        let box = shape.bounds()
+        model.middle = box.center
+        model.radius = (box.max - box.min).length * 0.5
+        return model
+
+    # Draws `model` this frame placed by `place` and tinted `color`, at the coarsest level of
+    # detail that shows no difference from the finest: its distance from the surface covers at
+    # most half a pixel. Returns the level drawn, 0 the finest.
+    fn draw_sculpted(model: *SculptedModel, place: Mat4, color: Color = Color(1.0, 1.0, 1.0, 1.0)) -> int
+        if model.meshes.len == 0: return -1
+        let high = picture_height > 0 ? picture_height as f32 : win.height
+        let level = model.level_for(place, &camera, high)
+        draw(model.meshes[level], place, color)
+        return level
