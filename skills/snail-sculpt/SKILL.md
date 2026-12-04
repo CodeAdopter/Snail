@@ -77,6 +77,9 @@ fn main()
   about the surface's direction and `lean: 12.0` tips it forward about the point it stands on (a
   hat). A limb that should grow out of a body starts inside it: `s.capsule(hip.sink(0.05), foot,
   0.1)`. To put a solid's middle on a point without turning it, use `.at(anchor.position)`.
+- **`on` turns a solid the shortest way**, so a flat one (a slab leaf, a ribbon) keeps facing
+  as near as it can to how it was made: add `roll:` to face it where it should, and check the
+  side view of the sheet.
 - **`sink` and `lift` give a point, `sunk` and `lifted` an anchor.** `anchor.sink(0.05)` is a
   `Vec3` for a capsule's end; `anchor.sunk(0.05)` is the anchor moved in, to stand something on.
 - **A spot, a badge or a panel on a curved surface is a `patch`**, not a flat solid pressed

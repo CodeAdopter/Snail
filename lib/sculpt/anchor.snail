@@ -184,28 +184,58 @@ extend Solid
         let back = field.trace(from + axis() * reach, -axis(), reach)
         return back < 0.0 ? from : from + axis() * (reach - back)
 
-    # Returns the point `share` of the way from the solid's origin to its `end`, on the line
-    # between them: along a capsule, 0 is the middle of its first ball and 1 of its second.
+    # Returns the point `share` of the way along a capsule, tube or ribbon, following its bends:
+    # 0 is the middle of its first ball and 1 of its last. For any other solid it is on the line
+    # from the solid's origin to its `end`.
     fn along(share: f32) -> Vec3
-        return origin().lerp(end(), share)
+        let (point, way) = on_path(share)
+        return point
 
-    # Returns the anchor on the side of a capsule or other long solid, `share` of the way along it
-    # (see `along`), where its surface faces `toward` most nearly: a knot on a trunk, a branch's
-    # root. `toward` is a direction of the workspace.
+    # Returns the point `share` of the way along the solid's path, by its length, and the way the
+    # path runs there.
+    fn on_path(share: f32) -> (Vec3, Vec3)
+        let made = sculpt.nodes[node]
+        if made.path < 0 or made.path_len < 2
+            let start = origin()
+            let last = end()
+            let run = last - start
+            return start.lerp(last, share), run.length > 0.0 ? run.normalized : axis()
+        let points = sculpt.paths[made.path..made.path + made.path_len]
+        var whole: f32 = 0.0
+        for i in 1..points.len: whole += points[i].distance(points[i - 1])
+        var left = clamp(share, 0.0, 1.0) * whole
+        for i in 1..points.len
+            let piece = points[i].distance(points[i - 1])
+            if left <= piece or i == points.len - 1
+                let way = piece > 0.0 ? (points[i] - points[i - 1]) / piece : axis()
+                return points[i - 1].lerp(points[i], piece > 0.0 ? clamp(left / piece, 0.0, 1.0) : 0.0), way
+            left -= piece
+        return points[points.len - 1], axis()
+
+    # Returns the anchor on the side of a capsule, tube, ribbon or other long solid, `share` of the
+    # way along it (see `along`, which follows a tube's bends), where its surface faces `toward`
+    # most nearly: a knot on a trunk, a branch's root, a leaf on a stem. `toward` is a direction of
+    # the workspace.
     fn side(share: f32, toward: Vec3, source: str = caller()) -> Anchor
-        let from = along(share)
-        let run = (end() - origin()).normalized
+        let (from, run) = on_path(share)
         var out = toward - run * toward.dot(run)
         if out.length < 0.0001: out = run.cross(Vec3(1.0, 0.0, 0.0))
         if out.length < 0.0001: out = run.cross(Vec3(0.0, 0.0, 1.0))
-        let reach = size().length + 0.001
+        # From a little outside the surface there, so the ray meets this stretch of a curling
+        # solid and not another: the path's point is inside, as deep as the solid is thick there.
+        var field = Field.of(Solid(sculpt, node))
+        let depth = -field.distance(from)
+        field.free_all()
+        let reach = depth > 0.0 ? depth * 3.0 + 0.0001 : size().length + 0.001
         return cast(from + out.normalized * reach, -out, source)
 
     # Returns the anchor at the very end of a capsule or tube, facing the way it runs there: where
     # a hand, a leaf or the next limb goes.
     fn tip() -> Anchor
         let last = end()
-        var way = last - origin()
+        # The way the last stretch runs, for a tube that bends.
+        let (end_point, last_way) = on_path(1.0)
+        var way = last_way
         if way.length < 0.0001: way = axis()
         var field = Field.of(Solid(sculpt, node))
         defer field.free_all()

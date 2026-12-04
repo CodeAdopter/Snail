@@ -14,6 +14,8 @@ use sculpt/field
 use sculpt/mix
 use sculpt/grid
 use sculpt/picture
+use sculpt/check
+use sculpt/pose
 
 # The pixels along the edge of one view of a sheet. A sheet is three views wide and two high.
 const SheetPanel = 512
@@ -211,32 +213,47 @@ private fn draw_rulers(work: *SheetWork, index: int)
     var mark = ceil((across_center - view.span * 0.5) / label_step) * label_step
     while mark < across_center + view.span * 0.5
         let x = left + ((mark - across_center) / view.span + 0.5) * SheetPanel as f32
-        let label = "{round(mark * across_sign * 100.0) / 100.0 + 0.0:.2}"
+        var label = ruler_label(mark * across_sign, label_step)
         # No label where it would run into the next view's.
         if x > (left + 34) as f32 and x < (left + SheetPanel - 22) as f32
-            work.picture.text(x as int - text_width(label) / 2, top + SheetPanel - 10, label, Ink)
+            work.picture.text(x as int - text_width(str(label)) / 2, top + SheetPanel - 10, str(label), Ink)
+        label.free()
         mark += label_step
     mark = ceil((along_center - view.span * 0.5) / label_step) * label_step
     while mark < along_center + view.span * 0.5
         let y = top + (0.5 - (mark - along_center) / view.span) * SheetPanel as f32
         if y > (top + 22) as f32 and y < (top + SheetPanel - 16) as f32
-            work.picture.text(left + 3, y as int - 3, "{round(mark * along_sign * 100.0) / 100.0 + 0.0:.2}", Ink)
+            var label = ruler_label(mark * along_sign, label_step)
+            work.picture.text(left + 3, y as int - 3, str(label), Ink)
+            label.free()
         mark += label_step
+
+# Returns `value` as a ruler's label, with as many places after the point as tell marks `step`
+# apart: 0.005 for a step of 0.005, 2 for a step of 2.
+fn ruler_label(value: f32, step: f32) -> [..]u8
+    let places = clamp(ceil(-log10(step) - 0.001) as int, 0, 6)
+    let shown = abs(value) < step * 0.01 ? 0.0 : value
+    var label: [..]u8
+    match places
+        0: label += "{shown:.0}"
+        1: label += "{shown:.1}"
+        2: label += "{shown:.2}"
+        3: label += "{shown:.3}"
+        4: label += "{shown:.4}"
+        5: label += "{shown:.5}"
+        else: label += "{shown:.6}"
+    return label
 
 # Returns the sheet of `solid`. `detail` is the number of blocks along each axis of the grid the
 # rays run through. With `focus`, the name of a part, every view closes in on that part.
-private fn sheet_of(solid: Solid, detail: int, focus: str) -> Picture
-    var field = Field.of(solid)
+private fn sheet_of(solid: Solid, detail: int, focus: str, pose: *Pose) -> Picture
+    var field = Field.of(solid, pose)
     var grid = FieldGrid.around(&field, detail)
     var region = grid.surface
     if region.min.x > region.max.x: region = Aabb.around(Vec3(0.0, 0.0, 0.0), Vec3.splat(0.5))
     let whole = region
     if focus.len > 0
-        # The box around the basic solids of the part, with some room around it.
-        var found = Aabb.empty()
-        for ref step in field.steps
-            if step.left < 0 and step.part >= 0 and solid.sculpt.parts[step.part].name == focus
-                found = found.union(step.leaf_box())
+        let found = solid.focus_box(focus, pose)
         if found.min.x > found.max.x
             var known: [..]u8
             for i, ref part in solid.sculpt.parts
@@ -308,10 +325,27 @@ private fn sheet_of(solid: Solid, detail: int, focus: str) -> Picture
     return picture
 
 extend Solid
+    # Returns the box a close-up of the part `name` frames: around what shows of the part, as a
+    # check measures it, or around its basic solids when none of it shows. Empty when the model
+    # has no such part. (The basic solids' boxes alone would take in the part's cuts and what it is
+    # intersected with, which can be the size of the world.)
+    fn focus_box(name: str, pose: *Pose = null) -> Aabb
+        var found = Aabb.empty()
+        var known = false
+        for ref part in sculpt.parts
+            if part.name == name: known = true
+        if not known: return found
+        var report = Solid(sculpt, node).check(64, pose)
+        for ref measure in report.measures
+            if measure.name == name: found = measure.box
+        report.free_all()
+        return found
+
     # Returns the review sheet of the solid: a picture 1536 by 1024 with six views of it, to save
     # with `save(path)`. `detail` is the number of blocks along each axis of the grid the rays run
     # through; more is quicker for a model of many solids. With `focus`, the name of a part,
     # every view closes in on that part, still drawn with the whole model around it. Panics,
-    # listing the model's parts, if it has no part of that name.
-    fn sheet(detail: int = 64, focus: str = "") -> Picture
-        return sheet_of(Solid(sculpt, node), detail, focus)
+    # listing the model's parts, if it has no part of that name. With `pose`, the model's joints
+    # are posed (`Field.of(solid, pose)`).
+    fn sheet(detail: int = 64, focus: str = "", pose: *Pose = null) -> Picture
+        return sheet_of(Solid(sculpt, node), detail, focus, pose)

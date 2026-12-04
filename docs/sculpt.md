@@ -133,20 +133,20 @@ there (`normal`). Models are placed by anchors, so a change to one solid carries
 | `a.surface(direction: Vec3)` | Where the line from the middle of the solid's box along `direction` leaves the solid |
 | `a.top_at(x, z)`, `a.bottom_at(x, z)` | On top of the solid, or on its underside, straight above the ground point: where a leg meets a body |
 | `a.cast(from: Vec3, toward: Vec3)` | Where a ray first meets the solid |
-| `a.side(share, toward: Vec3)` | On the side of a capsule or tube, `share` of the way along it, facing `toward`: a branch's root on a trunk |
+| `a.side(share, toward: Vec3)` | On the side of a capsule, tube or ribbon, `share` of the way along it, following its bends, facing `toward`: a branch's root on a trunk, a leaf on a bent stem |
 | `a.tip()` | At the very end of a capsule or tube |
 | `anchor.shift(right, up)` | The anchor slid along the surface, for someone facing it from outside: `torso.front().shift(0.4, 0.45)` is a chest's upper corner. On a surface that faces mostly up, right is `+x` and up is `-z`, as in a picture taken from above |
 | `anchor.sunk(by)`, `anchor.lifted(by)` | The anchor moved under or off the surface: the floor of a hole that deep |
 
 | Call | Gives |
 |---|---|
-| `b.on(anchor, lift = 0.0, sink = 0.0, roll = 0.0, lean = 0.0, toward = +z)` | `b` standing on the anchor: its y axis along the way the surface faces, its base (its lowest point along that axis) on the anchor's point. `sink` lowers it into the surface: a capsule sunk by its radius grows out of it, a ball sunk by its radius is a dome. `roll` turns it about the anchor's direction, and `lean` tips it about the anchor's point toward `toward`, as a hat is tipped, both in degrees |
+| `b.on(anchor, lift = 0.0, sink = 0.0, roll = 0.0, lean = 0.0, toward = +z)` | `b` standing on the anchor: its y axis along the way the surface faces, its base (its lowest point along that axis) on the anchor's point. `sink` lowers it into the surface: a capsule sunk by its radius grows out of it, a ball sunk by its radius is a dome. It is turned the shortest way, so a flat solid (a slab, a ribbon) keeps facing as near as it can to how it was made: `roll` turns it about the anchor's direction to face where it should, and `lean` tips it about the anchor's point toward `toward`, as a hat is tipped, both in degrees |
 | `a.patch(anchor, width, height, roll = 0.0, round)` | A patch of `a`'s own skin at the anchor, raised a little, following the surface however it curves: a spot, a badge, a panel. It has no part: name it and join it to the model. Each patch holds a copy of `a`, so take patches of the skin, not of a finished model |
 | `b.at(anchor.position)` | `b` with its origin on the point, not turned |
 | `anchor.lift(by)`, `anchor.sink(by)` | The point `by` outside or inside the surface, along the way it faces: `s.capsule(hip.sink(0.05), foot, 0.1)` starts a leg inside the body. A point straight under an anchor is `anchor.position - Vec3(0.0, by, 0.0)` |
 | `a.drill(anchor, radius, depth)` | `a` with a round hole cut straight in at the anchor |
 | `a.recess(anchor, width, height, depth, round = 0.0)` | `a` with a box-shaped hollow cut straight in |
-| `a.end()`, `a.along(share)`, `a.axis()` | A capsule's or tube's far end, a point on the line from its origin to its end, and the way its y axis points, each a `Vec3` |
+| `a.end()`, `a.along(share)`, `a.axis()` | A capsule's, tube's or ribbon's far end, the point `share` of the way along it by its length, following its bends, and the way its y axis points, each a `Vec3` |
 | `a.grounded(height = 0.0)` | Moved straight up or down so its lowest point is at `height` |
 | `a.bounds()`, `a.size()`, `a.center()` | The smallest box around the solid (an `Aabb` with `min` and `max`), its size and its middle |
 
@@ -314,7 +314,9 @@ fn main()
 - `shop.play(model, move)` builds the model when the code changes, as `show` does, and calls
   `move` at every frame with the time in seconds. Space plays and pauses; `snailc hot send` takes
   `play`, `pause`, `time 1.5` (that moment, paused) and `speed 0.5`.
-- `Field.of(solid, &pose)` is the posed model's field, for a check, a sheet or a pick of a pose.
+- `model.check(64, &pose)` and `model.sheet(64, "", &pose)` check and draw the model posed, so a
+  pose that pulls a piece off is a floating piece; `Field.of(solid, &pose)` is its field. A pose
+  keeps its own copy of each joint's name.
 - `solid.bodies()` packs the model for a GPU as bodies, one for the model and one for each joint,
   each with its own steps and a ball around them, so a new pose sends only the joints' places. The
   shader joins the bodies point by point and skips a body whose ball is too far away to matter. A
@@ -356,7 +358,8 @@ fn main()
 
 A part keeps the look it was first named with. A pattern is laid in the space the part was made
 in, so it stays on the part as it moves. Looks show where the model is drawn on the GPU, in the
-workshop; review sheets show the parts' colors alone.
+workshop; review sheets show the parts' colors alone, and a report's line for a part says its
+look in words: `'shell': ...; glossy, spots of rgb(20, 30, 20) 0.080 across`.
 
 The workshop draws the whole model in one of four styles, which Tab steps through and `snailc hot
 send "style toon"` sets: `lit`, in light and shadow with each part's look; `parts`, each part in
