@@ -429,11 +429,33 @@ private fn piece_of(mesh: *SolidMesh, groups: []int, group: int) -> SolidMesh
             piece.indices.push(moved[v] as u32)
     return piece
 
-# Returns the scatter of the field step `step`, which belongs to body `body`, with its solids
-# meshed and every copy placed as the field places it (sculpt/scatter).
-private fn sculpted_scatter(step: *FieldStep, body: int, levels: int, detail: int) -> SculptedScatter
+# A field to mesh at levels of detail, and where its body goes: one of the meshing a model shares
+# out among threads.
+private struct MeshingJob
+    field: *Field
+    out: *SculptedBody
+
+# The fields of a model to mesh, taken by threads one at a time.
+private struct MeshingWork
+    jobs: [..]MeshingJob
+    next: int
+    levels: int
+    detail: int
+
+# A thread's start: meshes the jobs of `work` not yet taken until none is left.
+private fn take_meshing(work: *MeshingWork)
+    loop
+        let i = atomic_add(&work.next, 1)
+        if i >= work.jobs.len as int: return
+        let job = work.jobs[i]
+        job.out[0] = sculpted_body(job.field, work.levels, work.detail)
+
+# Returns the scatter of the field step `step`, which belongs to body `body`, with every copy placed
+# as the field places it (sculpt/scatter), and its solids added to `work`'s jobs to mesh.
+private fn sculpted_scatter(step: *FieldStep, body: int, work: *MeshingWork) -> SculptedScatter
     var scatter = SculptedScatter(body: body, place: step.place)
-    for ref solid in step.scattered.solids: scatter.solids.push(sculpted_body(&solid, levels, detail))
+    scatter.solids.resize(step.scattered.solids.len)
+    for v, ref solid in step.scattered.solids: work.jobs.push(MeshingJob(field: &solid, out: &scatter.solids[v]))
     let spec = &step.scattered.spec
     for z in 0..spec.counts[2]
         for y in 0..spec.counts[1]
@@ -533,18 +555,27 @@ fn make_sculpted(shape: Solid, levels: int = 4, detail: int = 128) -> SculptedMo
         model.skinned = sculpted_skinned(shape, &model.split, levels, detail, blend)
         model.placed.resize(model.split.fields.len)
         return model
+    var work = MeshingWork(levels: levels, detail: detail)
+    model.bodies.resize(model.split.fields.len)
     for i, ref field in model.split.fields
         # A scatter's copies draw as instances of its solids' meshes; the body's own mesh leaves
         # them out.
         for ref step in field.steps
             if step.left >= 0 or step.kind != Scatter: continue
-            model.scatters.push(sculpted_scatter(&step, i as int, levels, detail))
+            model.scatters.push(sculpted_scatter(&step, i as int, &work))
             step.hidden = true
             step.kind = Ball
             step.size = Vec3(-1.0e10, 0.0, 0.0)
             step.scattered = null
-        model.bodies.push(sculpted_body(&field, levels, detail))
-        field.free_all()
+        work.jobs.push(MeshingJob(field: &field, out: &model.bodies[i]))
+    # The bodies and the scatters' solids are meshed side by side, a thread each at most.
+    var threads: [..]u64
+    for t in 0..min(cpu_count(), work.jobs.len as int) - 1: threads.push(spawn(take_meshing, &work))
+    take_meshing(&work)
+    for thread in threads: join(thread)
+    threads.free()
+    work.jobs.free()
+    for ref field in model.split.fields: field.free_all()
     model.split.fields.clear()
     model.placed.resize(model.bodies.len)
     return model
