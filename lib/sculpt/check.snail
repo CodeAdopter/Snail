@@ -6,6 +6,13 @@
 # crosses is cut into 4 x 4 x 4 cells, each solid or empty by the field at its middle. Cells and
 # blocks that touch are joined, and what stays unjoined is a separate piece. A gap narrower than
 # a cell is not seen, and the report says how wide that is.
+#
+# A model in several pieces has a body, the piece that holds the first solid the program made,
+# and the other pieces float.
+#
+# In each cell the surface passes through, the field is pruned once more to the cell alone: the
+# basic solids that are left there are the ones that shape the surface. One that is left in no
+# cell does nothing, and the ones left in a piece's cells are what the piece is made of.
 
 use math/scalar
 use math/geometry
@@ -28,14 +35,22 @@ struct Finding
     text: [..]u8        # what is wrong
     at: Vec3            # a point of the model to look at
 
+# A part's measures in a report.
+struct PartMeasure
+    name: str
+    box: Aabb           # the smallest box around the part's basic solids, before blends and cuts
+    solids: int         # the basic solids of the part, copies made by mirror, ring and row counted
+
 # What `check` found out about a model.
 struct ModelReport
     findings: [..]Finding
+    measures: [..]PartMeasure   # one for each part, in the order the parts were named
     parts: int          # the named parts
-    solids: int         # the basic solids
+    solids: int         # the basic solids, copies made by mirror, ring and row counted
     pieces: int         # the separate pieces the model is in: 1 for a model in one piece
     box: Aabb           # the smallest box around the model
-    volume: f32
+    lowest: str         # the part the model's lowest point belongs to, or "" for none
+    volume: f32         # counted in cells, so right to about two digits
     cell: f32           # the width of a cell: gaps and walls thinner than this are not seen
 
     # Returns true if no problem was found.
@@ -46,9 +61,10 @@ struct ModelReport
     fn free_all()
         for ref finding in findings: finding.text.free()
         findings.free()
+        measures.free()
 
-    # Prints the model's measures and every problem, each on a line that starts with where the
-    # program made the solid it is about.
+    # Prints the model's measures, a line for each part, and every problem, each on a line that
+    # starts with where the program made the solid it is about.
     fn print_all(name: str = "model")
         let size = box.max - box.min
         let low = tidy(box.min)
@@ -56,7 +72,14 @@ struct ModelReport
         print("{name}: {parts} parts, {solids} solids, {pieces == 1 ? "in one piece" : "in {pieces} pieces"}")
         print("  size {size.x:.3} x {size.y:.3} x {size.z:.3}, " +
             "from ({low.x:.3}, {low.y:.3}, {low.z:.3}) to ({high.x:.3}, {high.y:.3}, {high.z:.3})")
-        print("  volume {volume:.4}, lowest point y = {low.y:.3}")
+        let owner = lowest.len > 0 ? " (of '{lowest}')" : ""
+        print("  volume {volume:.3}, lowest point y = {low.y:.3}{owner}")
+        for ref measure in measures
+            let part_size = measure.box.max - measure.box.min
+            let from = tidy(measure.box.min)
+            let to = tidy(measure.box.max)
+            print("  '{measure.name}': {part_size.x:.3} x {part_size.y:.3} x {part_size.z:.3}, " +
+                "x {from.x:.3} to {to.x:.3}, y {from.y:.3} to {to.y:.3}, z {from.z:.3} to {to.z:.3}")
         for ref finding in findings
             print("  problem: {finding.source}: {str(finding.text)}")
         if findings.len == 0: print("  no problems found (gaps narrower than {cell:.4} are not seen)")
@@ -85,15 +108,26 @@ private struct PieceSearch
     solid_cells: [..]u64    # for each crossed block, a bit for each cell that is solid or within
                             # a third of a cell of the solid, so a thin wall still joins
     inside_cells: [..]u64   # for each crossed block, a bit for each cell whose middle is inside
+    surface_cells: [..]u64  # for each crossed block, a bit for each cell the surface passes through
+    shaping: [..]bool       # for each step of the whole field, whether it shapes the surface in
+                            # some cell
     parents: [..]int        # union-find over the blocks, then the cells of the crossed blocks
     next_field: int         # the next crossed block whose cells are to be sampled
+
+    # Returns the width of a cell.
+    fn cell_width() -> f32
+        return grid.block / Cells as f32
 
     # Returns the middle of cell (`x`, `y`, `z`) of the block whose index is `home`.
     fn cell_middle(home: int, x: int, y: int, z: int) -> Vec3
         let count = grid.count
         let corner = grid.block_corner(home % count, (home / count) % count, home / (count * count))
-        let step = grid.block / Cells as f32
+        let step = cell_width()
         return corner + Vec3((x as f32 + 0.5) * step, (y as f32 + 0.5) * step, (z as f32 + 0.5) * step)
+
+    # Returns the middle of cell `cell` of the crossed block with field `field_index`.
+    fn middle_of(field_index: int, cell: int) -> Vec3
+        return cell_middle(grid.homes[field_index], cell % Cells, (cell / Cells) % Cells, cell / (Cells * Cells))
 
     # Returns the union-find node of cell `cell` of the crossed block with field `field_index`.
     fn cell_node(field_index: int, cell: int) -> int
@@ -127,7 +161,8 @@ private struct PieceSearch
         for u in 0..Cells
             for v in 0..Cells
                 let last = Cells - 1
-                let mine = axis == 0 ? cell_index(last, v, u) : axis == 1 ? cell_index(v, last, u) : cell_index(v, u, last)
+                let mine = (axis == 0 ? cell_index(last, v, u) : axis == 1 ? cell_index(v, last, u)
+                    : cell_index(v, u, last))
                 let theirs = axis == 0 ? cell_index(0, v, u) : axis == 1 ? cell_index(v, 0, u) : cell_index(v, u, 0)
                 let here = state == BlockInside or (solid_cells[state] >> mine) & 1 != 0
                 let there = other == BlockInside or (solid_cells[other] >> theirs) & 1 != 0
@@ -135,37 +170,67 @@ private struct PieceSearch
                     join(state == BlockInside ? home : cell_node(state, mine),
                         other == BlockInside ? beside : cell_node(other, theirs))
 
-# Samples the cells of crossed blocks until none is left. Each thread takes the next block.
+    # Returns the root of the piece that holds `p`, or -1 when `p` is in no piece.
+    fn piece_at(p: Vec3) -> int
+        let count = grid.count
+        let x = floor((p.x - grid.corner.x) / grid.block) as int
+        let y = floor((p.y - grid.corner.y) / grid.block) as int
+        let z = floor((p.z - grid.corner.z) / grid.block) as int
+        if x < 0 or y < 0 or z < 0 or x >= count or y >= count or z >= count: return -1
+        let home = (z * count + y) * count + x
+        let state = grid.blocks[home]
+        if state == BlockOutside: return -1
+        if state == BlockInside: return root(home)
+        let corner = grid.block_corner(x, y, z)
+        let step = cell_width()
+        let cell = cell_index(clamp(floor((p.x - corner.x) / step) as int, 0, Cells - 1),
+            clamp(floor((p.y - corner.y) / step) as int, 0, Cells - 1),
+            clamp(floor((p.z - corner.z) / step) as int, 0, Cells - 1))
+        if (solid_cells[state] >> cell) & 1 == 0: return -1
+        return root(cell_node(state, cell))
+
+# Samples the cells of crossed blocks until none is left. Each thread takes the next block. In a
+# cell the surface passes through, the block's field is pruned to the cell, and the basic solids
+# left are marked as shaping the surface. Threads mark the same flags only with true.
 private fn sample_cells(search: *PieceSearch)
     let grid = search.grid
-    let reach = grid.block / Cells as f32 / 3.0
+    let width = search.cell_width()
+    let near = width / 3.0
+    let reach = width * 0.8660254
+    var tight: Field
     loop
         let index = atomic_add(&search.next_field, 1)
-        if index >= grid.fields.len: return
+        if index >= grid.fields.len: break
         var solid: u64 = 0
         var inside: u64 = 0
-        for z in 0..Cells
-            for y in 0..Cells
-                for x in 0..Cells
-                    let value = grid.fields[index].distance(search.cell_middle(grid.homes[index], x, y, z))
-                    let bit = (1 as u64) << ((z * Cells + y) * Cells + x)
-                    if value < reach: solid |= bit
-                    if value < 0.0: inside |= bit
+        var surface: u64 = 0
+        for cell in 0..Cells * Cells * Cells
+            let middle = search.middle_of(index, cell)
+            let value = grid.fields[index].distance(middle)
+            let bit = (1 as u64) << cell
+            if value < near: solid |= bit
+            if value < 0.0: inside |= bit
+            if abs(value) > reach: continue
+            surface |= bit
+            grid.fields[index].pruned(middle, reach, &tight)
+            for ref step in tight.steps
+                if step.left < 0: search.shaping[step.leaf] = true
         search.solid_cells[index] = solid
         search.inside_cells[index] = inside
+        search.surface_cells[index] = surface
+    tight.free_all()
 
 # One separate piece of a model.
 private struct Piece
     root: int
-    cells: i64          # its size, in cells
+    cells: i64          # its size: the cells whose middles are inside it
     box: Aabb
     sample: Vec3        # the middle of one of its cells
-    sample_field: int   # the crossed block that cell is in, or -1 when the piece has none
 
 extend Solid
-    # Returns what can be found out about the solid without looking at it: its measures, whether
-    # it is in one piece, and the solids that never shape its surface. `detail` is the number of
-    # blocks along each axis of the grid the pieces are found on.
+    # Returns what can be found out about the solid without looking at it: its measures, those of
+    # its parts, whether it is in one piece, and the solids that never shape its surface. `detail`
+    # is the number of blocks along each axis of the grid the pieces are found on.
     fn check(detail: int = 64) -> ModelReport
         var report: ModelReport
         var field = Field.of(Solid(sculpt, node))
@@ -178,6 +243,8 @@ extend Solid
         var search = PieceSearch(grid: &grid, field: &field)
         search.solid_cells.resize(grid.fields.len)
         search.inside_cells.resize(grid.fields.len)
+        search.surface_cells.resize(grid.fields.len)
+        search.shaping.resize(field.steps.len)
         var threads: [..]u64
         for i in 0..max(cpu_count() - 1, 1): threads.push(spawn(sample_cells, &search))
         for thread in threads: join(thread)
@@ -222,177 +289,220 @@ extend Solid
             if state == BlockInside
                 inside_cells += per_block
                 add_to_piece(&pieces, search.root(home), per_block, Aabb(corner, corner + Vec3.splat(grid.block)),
-                    corner + Vec3.splat(grid.block * 0.5), -1)
+                    corner + Vec3.splat(grid.block * 0.5))
                 continue
             for cell in 0..per_block
                 if (search.inside_cells[state] >> cell) & 1 != 0: inside_cells += 1
                 if (search.solid_cells[state] >> cell) & 1 == 0: continue
-                let middle = search.cell_middle(home, cell % Cells, (cell / Cells) % Cells, cell / (Cells * Cells))
-                add_to_piece(&pieces, search.root(search.cell_node(state, cell)), 1,
-                    Aabb(middle - cell_size * 0.5, middle + cell_size * 0.5), middle, state)
+                # A piece's size counts the cells whose middles are inside it, so a thin shell does
+                # not outweigh a solid body by its surface.
+                let middle = search.middle_of(state, cell)
+                add_to_piece(&pieces, search.root(search.cell_node(state, cell)),
+                    (search.inside_cells[state] >> cell) & 1 != 0 ? 1 : 0,
+                    Aabb(middle - cell_size * 0.5, middle + cell_size * 0.5), middle)
         report.volume = inside_cells as f32 * report.cell * report.cell * report.cell
         report.pieces = pieces.len as int
 
-        # Every piece but the largest floats.
-        var largest = 0
-        for i, ref piece in pieces
-            if piece.cells > pieces[largest].cells: largest = i as int
-        if pieces.len > 1
-            # The basic solids that make the largest piece: a floating piece is measured to them.
-            var in_largest: [..]bool
-            in_largest.resize(field.steps.len)
-            for index in 0..grid.fields.len as int
-                for cell in 0..per_block step 3
-                    if (search.solid_cells[index] >> cell) & 1 == 0: continue
-                    if search.root(search.cell_node(index, cell)) != pieces[largest].root: continue
-                    let middle = search.cell_middle(grid.homes[index], cell % Cells, (cell / Cells) % Cells,
-                        cell / (Cells * Cells))
-                    let nearest = nearest_solid(&grid.fields[index], middle)
-                    if nearest >= 0: in_largest[grid.fields[index].steps[nearest].leaf] = true
+        # The model's body is the piece that holds the first solid the program made that adds to
+        # the model, which is the trunk of a tree or the torso of a figure far more often than
+        # not. Where that solid shows in no piece, the body is the largest piece. Every other
+        # piece floats.
+        var body = -1
+        for ref step in field.steps
+            if step.left >= 0 or step.cuts: continue
+            for way in [Vec3(0.0, 1.0, 0.0), Vec3(0.0, -1.0, 0.0), Vec3(1.0, 0.0, 0.0), Vec3(-1.0, 0.0, 0.0),
+                    Vec3(0.0, 0.0, 1.0), Vec3(0.0, 0.0, -1.0)]
+                let root = search.piece_at(step.leaf_furthest(way))
+                for i, ref piece in pieces
+                    if body < 0 and piece.root == root: body = i as int
+            break
+        if body < 0
+            body = 0
             for i, ref piece in pieces
-                if i == largest: continue
-                report.findings.push(floating_finding(sculpt, &field, &grid, &search, &piece, &in_largest))
-            in_largest.free()
-        report.box = field.tight_bounds()
+                if piece.cells > pieces[body].cells: body = i as int
+        for i, ref piece in pieces
+            if i == body: continue
+            report.findings.push(floating_finding(sculpt, &field, &search, &piece))
+        add_hidden_findings(sculpt, &field, &search, &report)
 
-        add_hidden_findings(sculpt, &field, &grid, &report)
+        # The model's box, the part its lowest point belongs to, and each part's measures.
+        report.box = field.tight_bounds()
+        let (lowest_value, lowest_parts) = field.mix(field.furthest(Vec3(0.0, -1.0, 0.0)))
+        if lowest_parts.heaviest >= 0: report.lowest = sculpt.parts[lowest_parts.heaviest].name
+        for ref part in sculpt.parts
+            report.measures.push(PartMeasure(name: part.name, box: Aabb.empty()))
+        for ref step in field.steps
+            if step.left >= 0 or step.part < 0: continue
+            report.measures[step.part].box = report.measures[step.part].box.union(step.leaf_box())
+            report.measures[step.part].solids += 1
 
         pieces.free()
         search.solid_cells.free()
         search.inside_cells.free()
+        search.surface_cells.free()
+        search.shaping.free()
         search.parents.free()
         grid.free_all()
         field.free_all()
         return report
 
 # Adds `cells` cells within `box` to the piece whose union-find root is `root`, making the piece
-# if it is new. `middle` is the middle of a cell of the piece, in the crossed block `field_index`
-# or in a whole block when that is -1.
-private fn add_to_piece(pieces: *[..]Piece, root: int, cells: i64, box: Aabb, middle: Vec3, field_index: int)
+# if it is new. `middle` is the middle of a cell of the piece.
+private fn add_to_piece(pieces: *[..]Piece, root: int, cells: i64, box: Aabb, middle: Vec3)
     for ref piece in pieces
         if piece.root == root
             piece.cells += cells
             piece.box = piece.box.union(box)
-            if piece.sample_field < 0 and field_index >= 0
-                piece.sample = middle
-                piece.sample_field = field_index
             return
-    pieces.push(Piece(root: root, cells: cells, box: box, sample: middle, sample_field: field_index))
+    pieces.push(Piece(root: root, cells: cells, box: box, sample: middle))
 
-# Returns the step of the basic solid nearest to `p` among those that add to the model.
-private fn nearest_solid(field: *Field, p: Vec3) -> int
+# Returns what the surface at `p` is called in a message: its part, or else the basic solid
+# nearest to it with the line that made it. `pruned` is the field of the block that holds `p`.
+private fn name_at(sculpt: *Sculpt, pruned: *Field, p: Vec3) -> [..]u8
+    var name: [..]u8
+    let (value, parts) = pruned.mix(p)
+    if parts.heaviest >= 0
+        name += "'{sculpt.parts[parts.heaviest].name}'"
+        return name
     var nearest = -1
     var least: f32 = 1.0e30
-    for i, ref step in field.steps
-        if step.left >= 0 or step.cuts: continue
-        let distance = step.leaf_distance(p)
+    for i, ref step in pruned.steps
+        if step.left >= 0: continue
+        let distance = abs(step.leaf_distance(p))
         if distance < least
             least = distance
             nearest = i as int
-    return nearest
+    if nearest >= 0
+        let step = pruned.steps[nearest]
+        name += "the {kind_name(step.kind)} at {sculpt.nodes[step.node].source}"
+    else
+        name += "the model"
+    return name
 
-# Returns the distance from `p` to the nearest of the basic solids marked in `own`, or to the
-# basic solid at step `only` when `own` is null.
-private fn own_distance(field: *Field, own: *[..]bool, only: int, p: Vec3) -> f32
-    if own == null: return field.steps[only].leaf_distance(p)
-    var least: f32 = 1.0e30
-    for i, ref step in field.steps
-        if step.left < 0 and own[i]: least = min(least, step.leaf_distance(p))
-    return least
-
-# Returns the unit direction in which `own_distance` grows fastest at `p`, measured over `h`.
-private fn slope_at(field: *Field, own: *[..]bool, only: int, p: Vec3, h: f32) -> Vec3
-    let x = Vec3(h, 0.0, 0.0)
-    let y = Vec3(0.0, h, 0.0)
-    let z = Vec3(0.0, 0.0, h)
-    let slope = Vec3(own_distance(field, own, only, p + x) - own_distance(field, own, only, p - x),
-        own_distance(field, own, only, p + y) - own_distance(field, own, only, p - y),
-        own_distance(field, own, only, p + z) - own_distance(field, own, only, p - z))
-    return slope.length > 0.0 ? slope.normalized : Vec3(0.0, 1.0, 0.0)
-
-# Returns the finding for `piece`, a piece that is not joined to the largest: what it is made of,
-# how far it is from the nearest solid of the largest piece, and the move that would close the
-# gap. The distance is measured to the basic solids themselves, where it is exact. `in_largest`
-# marks the steps of the basic solids that make the largest piece.
-private fn floating_finding(sculpt: *Sculpt, field: *Field, grid: *FieldGrid, search: *PieceSearch, piece: *Piece,
-    in_largest: *[..]bool) -> Finding
-    # The middles of the piece's cells, a few hundred at most, and the basic solids nearest to
-    # them: those are what the piece is made of.
-    var samples: [..]Vec3
-    var own: [..]bool
-    own.resize(field.steps.len)
+# Returns the finding for `piece`, a piece that is not joined to the model's body: what it is made
+# of, how far it is from the nearest surface of another piece, whose that is, and the move that
+# would close the gap.
+private fn floating_finding(sculpt: *Sculpt, field: *Field, search: *PieceSearch, piece: *Piece) -> Finding
+    let grid = search.grid
     let per_block = Cells * Cells * Cells
-    var first_own = -1
+    var finding: Finding
+    finding.at = piece.sample
+
+    # The cells of the piece that the surface passes through, a few hundred at most.
+    var cells: [..]int
     for index in 0..grid.fields.len as int
         for cell in 0..per_block
+            if (search.surface_cells[index] >> cell) & 1 == 0: continue
             if (search.solid_cells[index] >> cell) & 1 == 0: continue
             if search.root(search.cell_node(index, cell)) != piece.root: continue
-            let middle = search.cell_middle(grid.homes[index], cell % Cells, (cell / Cells) % Cells,
-                cell / (Cells * Cells))
-            let nearest = nearest_solid(&grid.fields[index], middle)
-            if nearest >= 0
-                let leaf = grid.fields[index].steps[nearest].leaf
-                own[leaf] = true
-                if first_own < 0: first_own = leaf
-            samples.push(middle)
-    let stride = max(samples.len / 400, 1)
+            cells.push(index * per_block + cell)
+    let stride = max(cells.len / 400, 1)
 
-    # The nearest basic solid of the largest piece that is not also the piece's own.
-    var gap: f32 = 1.0e30
-    var nearest_leaf = -1
-    var from = piece.sample
-    for i, ref step in field.steps
-        if step.left >= 0 or step.cuts or own[i] or not in_largest[i]: continue
-        var index: i64 = 0
-        while index < samples.len
-            let distance = step.leaf_distance(samples[index])
-            if distance < gap
-                gap = distance
-                nearest_leaf = i as int
-                from = samples[index]
-            index += stride
-
-    var finding: Finding
-    finding.at = from
-    let made_of = field.steps[max(first_own, 0)]
-    if made_of.part >= 0
-        finding.source = sculpt.parts[made_of.part].source
-        finding.text += "'{sculpt.parts[made_of.part].name}' floats"
+    # What the piece is made of: the basic solid that adds to the model and shapes the surface in
+    # one of its cells.
+    var made_of = -1
+    var tight: Field
+    let width = search.cell_width()
+    var at: i64 = 0
+    while at < cells.len and made_of < 0
+        let index = cells[at] / per_block
+        grid.fields[index].pruned(search.middle_of(index, cells[at] % per_block), width * 0.8660254, &tight)
+        for ref step in tight.steps
+            if step.left < 0 and not step.cuts and made_of < 0: made_of = step.leaf
+        at += stride
+    tight.free_all()
+    if made_of >= 0 and field.steps[made_of].part >= 0
+        finding.source = sculpt.parts[field.steps[made_of].part].source
+        finding.text += "'{sculpt.parts[field.steps[made_of].part].name}' floats"
+    elif made_of >= 0
+        finding.source = sculpt.nodes[field.steps[made_of].node].source
+        finding.text += "this {kind_name(field.steps[made_of].kind)} floats"
     else
-        finding.source = sculpt.nodes[made_of.node].source
-        finding.text += "this {kind_name(made_of.kind)} floats"
-    if nearest_leaf >= 0
-        # The nearest points of the piece and of that solid: from a point of one, the nearest
-        # point of the other lies down its slope, as far as its distance. A few rounds settle.
-        let other = field.steps[nearest_leaf]
-        let h = grid.block * 0.01
-        var on_piece = from
-        var on_other = from
-        for round in 0..8
-            on_other = on_piece - slope_at(field, null, nearest_leaf, on_piece, h) * other.leaf_distance(on_piece)
-            on_piece = on_other - slope_at(field, &own, -1, on_other, h) * own_distance(field, &own, -1, on_other)
-        let move = tidy(on_other - on_piece)
-        let name = (other.part >= 0 ? "'{sculpt.parts[other.part].name}'"
-            : "the {kind_name(other.kind)} at {sculpt.nodes[other.node].source}")
+        finding.source = sculpt.nodes[field.steps[field.steps.len - 1].node].source
+        finding.text += "a piece of the model floats"
+
+    # The nearest surface of another piece: first the nearest pair of cells, one of the piece's
+    # and one of another piece's, among the cells the surface passes through, then each cell's
+    # middle set onto the surface in it.
+    var nearest: f32 = 1.0e30
+    var own_cell = -1
+    var other_cell = -1
+    let count = grid.count
+    at = 0
+    while at < cells.len
+        let from = search.middle_of(cells[at] / per_block, cells[at] % per_block)
+        for index in 0..grid.fields.len as int
+            # A block whose nearest point is no nearer than the best pair so far holds no better.
+            let home = grid.homes[index]
+            let corner = grid.block_corner(home % count, (home / count) % count, home / (count * count))
+            let closest = from.max(corner).min(corner + Vec3.splat(grid.block))
+            if from.distance_squared(closest) >= nearest: continue
+            let crossed = search.surface_cells[index] & search.solid_cells[index]
+            if crossed == 0: continue
+            for cell in 0..per_block
+                if (crossed >> cell) & 1 == 0: continue
+                if search.root(search.cell_node(index, cell)) == piece.root: continue
+                let apart = from.distance_squared(search.middle_of(index, cell))
+                if apart < nearest
+                    nearest = apart
+                    own_cell = cells[at]
+                    other_cell = index * per_block + cell
+        at += stride
+    var gap: f32 = 1.0e30
+    var way = Vec3(0.0, 0.0, 0.0)
+    var other_field = -1
+    var other_at = Vec3(0.0, 0.0, 0.0)
+    if other_cell >= 0
+        let h = grid.block * 0.02
+        let own_field = &grid.fields[own_cell / per_block]
+        var on_piece = search.middle_of(own_cell / per_block, own_cell % per_block)
+        on_piece = on_piece - own_field.slope(on_piece, h) * own_field.distance(on_piece)
+        other_field = other_cell / per_block
+        other_at = search.middle_of(other_field, other_cell % per_block)
+        other_at = other_at - grid.fields[other_field].slope(other_at, h) * grid.fields[other_field].distance(other_at)
+        gap = on_piece.distance(other_at)
+        if gap > 0.0: way = (other_at - on_piece) / gap
         finding.at = on_piece
-        finding.text += ": it is {on_piece.distance(on_other):.3} from {name}; "
+    if other_field >= 0
+        # The two nearest points, one on each surface. A point of the gap near the piece has the
+        # piece's surface as its nearest, and a step down the field's slope lands on the nearest
+        # point of that surface; the same holds near the other surface. Stepping from a quarter of
+        # the way across, in turn from each side, draws the two points together.
+        let h = grid.block * 0.02
+        var on_piece = finding.at
+        var on_other = other_at
+        for round in 0..48
+            let near_piece = on_piece.lerp(on_other, 0.25)
+            on_piece = near_piece - field.slope(near_piece, h) * field.distance(near_piece)
+            let near_other = on_other.lerp(on_piece, 0.25)
+            on_other = near_other - field.slope(near_other, h) * field.distance(near_other)
+        if on_piece.distance(on_other) <= gap and search.piece_at(on_piece - way * (width * 0.5)) == piece.root
+            gap = on_piece.distance(on_other)
+            if gap > 0.0: way = (on_other - on_piece) / gap
+            other_at = on_other
+            finding.at = on_piece
+        var name = name_at(sculpt, &grid.fields[other_field], other_at)
+        let move = tidy(way * gap)
+        finding.text += ": it is {gap:.3} from {str(name)}; "
         finding.text += "moving it by ({move.x:.3}, {move.y:.3}, {move.z:.3}) closes the gap"
-    samples.free()
-    own.free()
+        name.free()
+    else
+        finding.text += ": no other piece of the model lies the way its surface faces"
+    cells.free()
     return finding
 
-# Adds a finding for each basic solid that shapes the surface in no block, so it could be left
-# out without changing the model: one buried in the model, or a cut that meets nothing.
-private fn add_hidden_findings(sculpt: *Sculpt, field: *Field, grid: *FieldGrid, report: *ModelReport)
-    var seen: [..]bool
-    seen.resize(sculpt.nodes.len)
-    for ref pruned in grid.fields
-        for ref step in pruned.steps
-            if step.left < 0: seen[step.node] = true
+# Adds a finding for each basic solid that shapes the surface in no cell, so it could be left out
+# without changing the model: one buried in the model, or a cut that meets nothing.
+private fn add_hidden_findings(sculpt: *Sculpt, field: *Field, search: *PieceSearch, report: *ModelReport)
+    # A solid placed several times, as by `mirror`, shows if any of its copies does, and is
+    # reported once.
+    var shows: [..]bool
+    shows.resize(sculpt.nodes.len)
+    for i, ref step in field.steps
+        if step.left < 0 and search.shaping[i]: shows[step.node] = true
     for ref step in field.steps
-        if step.left >= 0 or seen[step.node]: continue
-        # A solid placed several times, as by `mirror`, is reported once.
-        seen[step.node] = true
+        if step.left >= 0 or shows[step.node]: continue
+        shows[step.node] = true
         var finding: Finding
         finding.source = sculpt.nodes[step.node].source
         finding.at = step.place.transform_point(Vec3(0.0, 0.0, 0.0))
@@ -402,4 +512,4 @@ private fn add_hidden_findings(sculpt: *Sculpt, field: *Field, grid: *FieldGrid,
         else
             finding.text += "this {kind_name(step.kind)}{owner} never shows: it is buried in the model or cut away"
         report.findings.push(finding)
-    seen.free()
+    shows.free()

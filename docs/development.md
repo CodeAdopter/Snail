@@ -46,5 +46,8 @@ The state of work on `main` that is not in a release yet. Released versions list
   (only files carried in the program are served), cookies and sessions, and CORS. Routes are tried
   one by one in the order they were added, which suits tens of routes, not thousands.
 - **From the plan:** the friction measure (small programs written cold by an agent from the skill,
-  counting compile attempts) has not been run; `snailc fmt` and loops at compile time are not
-  started; `snailc fix` waits for the next change that breaks code.
+  counting compile attempts) has been run once, for `lib/sculpt` ([sculpt.md](sculpt.md#how-it-was-tried)):
+  two failed builds in 24, both on a line wrapped after an operator, which the language now
+  accepts. It has not been run for the language guide alone. `snailc fmt` and loops at compile
+  time are not started; `snailc fix` waits for the next change that breaks code.
+- **`lib/sculpt`** is new: what it lacks is listed in [sculpt.md](sculpt.md#not-yet).

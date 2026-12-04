@@ -18,7 +18,8 @@ libs = ["sculpt"]
 
 The library is plain Snail over `lib/math` and `lib/base`, and runs on Windows and Linux. The
 window that shows a model while its code changes is `game/workshop`, in `lib/game`. The library
-is new and not yet stable; its interfaces will change.
+is new and not yet stable; its interfaces will change. `snailc api sculpt` lists every call with
+its comment.
 
 ## A snowman
 
@@ -28,10 +29,12 @@ use sculpt
 fn snowman(s: *Sculpt) -> Solid
     let white = rgb(245, 245, 250)
     let body = s.sphere(0.5).move(Vec3(0.0, 0.5, 0.0)).part("body", white)
-    let head = s.sphere(0.3).on(body.top(), lift: 0.2).part("head", white)
-    let nose = s.cone(0.05, 0.3).on(head.front()).part("nose", rgb(240, 130, 40))
-    let arm = s.capsule(body.left().sink(0.05), body.left().lift(0.4) + Vec3(0.0, 0.2, 0.0), 0.03).part("arms",
-        rgb(90, 60, 40)).mirror()
+    let head = s.sphere(0.3).on(body.top(), sink: 0.1).part("head", white)
+    let nose = s.cone(0.05, 0.3).on(head.front(), sink: 0.02).part("nose", rgb(240, 130, 40))
+    let shoulder = body.surface(Vec3(1.0, 0.4, 0.0))
+    let arm = s.capsule(shoulder.sink(0.05), shoulder.lift(0.4) + Vec3(0.0, 0.2, 0.0), 0.03)
+        .part("arms", rgb(90, 60, 40))
+        .mirror()
     return body.union(head, blend: 0.05) + nose + arm
 
 fn main()
@@ -45,90 +48,145 @@ fn main()
 
 ```text
 snowman: 4 parts, 5 solids, in one piece
-  size 1.860 x 1.500 x 1.000, from (-0.930, 0.000, -0.500) to (0.930, 1.500, 0.500)
-  volume 0.6345, lowest point y = 0.000
-  no problems found (gaps narrower than 0.0076 are not seen)
+  size 1.731 x 1.500 x 1.080, from (-0.866, 0.000, -0.500) to (0.866, 1.500, 0.580)
+  volume 0.635, lowest point y = 0.000 (of 'body')
+  'body': 1.000 x 1.000 x 1.000, x -0.500 to 0.500, y 0.000 to 1.000, z -0.500 to 0.500
+  'head': 0.600 x 0.600 x 0.600, x -0.300 to 0.300, y 0.900 to 1.500, z -0.300 to 0.300
+  'nose': 0.100 x 0.100 x 0.300, x -0.050 to 0.050, y 1.150 to 1.250, z 0.280 to 0.580
+  'arms': 1.731 x 0.427 x 0.060, x -0.866 to 0.866, y 0.637 to 1.064, z -0.030 to 0.030
+  no problems found (gaps narrower than 0.0071 are not seen)
 ```
 
-`+y` is up and a model faces `+z`. Its own left is `+x`, as glTF has it, so `+x` is on the right
-of a picture taken from the front. Lengths are whatever the model says they are; angles are
-degrees.
+## Conventions
+
+- `+y` is up and a model faces `+z`. Its own left is `+x`, as glTF has it, so `+x` is on the
+  right of a picture taken from the front, and `left()` is the `+x` side.
+- Lengths are whatever the model says they are. Sizes are from side to side (a box's `size`, a
+  cylinder's `height`, a torus's `thickness`), except where a call says radius. Angles are degrees.
+- A direction is any `Vec3` (`Vec3(0.0, 1.0, 0.5)`, `Vec3.up()`, `-direction`); it need not be a
+  unit vector. Directions and axes are the workspace's own, never a solid's.
+- Colors are lib/math's `Color`: `rgb(240, 130, 40)`, or `Color(1.0, 0.5, 0.2, 1.0)`.
+- One `Sculpt` holds one model: its parts are the workspace's. Build a second model in a second
+  `Sculpt`, or after `s.clear()`.
 
 ## Solids
 
 A `Sculpt` is the workspace solids are made in, and a `Solid` is a handle to one of them. A solid
 never changes: every operation returns a new one, so a solid can be used in several places.
 
-| | |
-|---|---|
-| `s.sphere(radius)` | A ball around the origin |
-| `s.box(size, round)` | A box `size` along each axis, its edges rounded by `round` |
-| `s.capsule(from, to, radius, end_radius)` | A round limb between two points, as thick as `radius` at `from` and `end_radius` at `to` |
-| `s.cylinder(radius, height, round)`, `s.cone(radius, height, top_radius)` | Around the origin, along y |
-| `s.torus(radius, thickness)` | A ring around the y axis |
-| `s.ellipsoid(size)` | A ball stretched to `size` along each axis |
-| `a.union(b, blend)`, `a + b` | Both as one. With `blend`, they melt into each other over that distance |
-| `a.subtract(b, blend)`, `a - b` | `a` with `b` cut out |
-| `a.intersect(b, blend)`, `a & b` | What both share |
-| `a.move(by)`, `a.at(point)` | Moved by a vector, or so that its origin is at a point |
-| `a.turn(axis, degrees)`, `a.scale(factor)`, `a.stretch(factors)` | Turned or scaled about its own origin |
-| `a.mirror(normal)`, `a.flipped(normal)` | The solid with its mirror image across a plane through the origin (x = 0 unless given), or the image alone |
-| `a.ring(count, axis)` | `count` copies turned evenly around an axis |
-| `a.grow(by)`, `a.shell(thickness)` | The surface moved out (or in), or the solid hollowed to a wall |
-| `a.part(name, color)` | The solid as a named, colored part of the model |
+Every solid has a frame, its own origin and y axis, which it turns and scales about and stands
+along:
 
-A solid has a frame, its own origin and axes: a ball's origin is its middle, and a capsule's is
-its first point, with its y axis along it, so a capsule turns about its first end as a bone turns
-about its joint. A combined solid keeps the frame of its first solid.
+| Call | The solid | Its origin |
+|---|---|---|
+| `s.sphere(radius: f32)` | A ball | Its middle |
+| `s.box(size: Vec3, round: f32 = 0.0)` | A box `size` from side to side, its edges rounded by `round` | Its middle |
+| `s.ellipsoid(size: Vec3)` | A ball stretched to `size` from side to side | Its middle |
+| `s.cylinder(radius, height, round = 0.0)` | A cylinder along y, `height` from end to end | Its middle |
+| `s.cone(radius, height, top_radius = 0.0)` | A cone along y, `radius` at the bottom | Its middle, half way up |
+| `s.torus(radius, thickness)` | A ring around the y axis: a tube `thickness` across on a circle of `radius` | Its middle |
+| `s.capsule(from: Vec3, to: Vec3, radius, end_radius = radius)` | A round limb between two points | `from`; its y axis points to `to` |
+| `s.tube(points: []Vec3, radius, end_radius = radius)` | A bent limb through the points, its bends rounded | The first point |
+| `s.nothing()` | No solid: what a union in a loop starts from, as a `var all: Solid` does | |
+| `s.all(solids: []Solid, blend = 0.0)` | The solids as one | The first solid's |
+
+All but `capsule` and `tube` are made around the workspace's origin and then moved.
+
+| Call | Gives |
+|---|---|
+| `a.union(b, blend = 0.0)`, `a + b` | Both as one. With `blend`, they melt into each other over that distance, and the surface between them swells by up to a quarter of it |
+| `a.subtract(b, blend = 0.0)`, `a - b` | `a` with `b` cut out. The walls of the cut are of `b`'s part and color when it has one |
+| `a.intersect(b, blend = 0.0)`, `a & b` | What both share |
+| `a.move(by: Vec3)` | Moved; its origin moves with it |
+| `a.at(point: Vec3)` | Moved so its origin is at `point`, not turned |
+| `a.turn(axis: Vec3, degrees)` | Turned about its own origin around a workspace direction, right-handed: counterclockwise seen from the tip of `axis` |
+| `a.aim(direction: Vec3)` | Turned about its origin, the shortest way, so its y axis points along `direction` |
+| `a.scale(factor)`, `a.stretch(factors: Vec3)` | Scaled about its own origin |
+| `a.pivot(point: Vec3)` | The same solid with its origin set to `point`: what it turns about from then on, as a door about its hinge |
+| `a.mirror(normal = +x, through = origin)` | The solid with its mirror image across a plane of the workspace: x = 0 unless given |
+| `a.flipped(normal, through)` | The mirror image alone |
+| `a.ring(count, axis = +y, through = origin)` | `count` copies turned evenly around a line of the workspace |
+| `a.row(count, step: Vec3)` | `count` copies, each `step` from the last |
+| `a.grow(by)`, `a.shell(thickness)` | The surface moved out (or in), or the solid hollowed to a wall |
+| `a.cut_below(height = 0.0)` | Everything below `height` cut away: a flat base |
+| `a.part(name: str, color: Color)` | The solid as a named, colored part. Solids given the same name are one part |
+
+A combined solid keeps the frame of its first solid.
 
 ## Placing by anchors
 
-An anchor is a point of a solid's surface with the direction the surface faces there. Models are
-placed by anchors, so a change to one solid carries what stands on it.
+An `Anchor` is a point of a solid's surface (`position`) with the unit direction the surface faces
+there (`normal`). Models are placed by anchors, so a change to one solid carries what stands on it.
 
-| | |
+| Call | The anchor |
 |---|---|
-| `a.surface(direction)` | The anchor where the line from the solid's middle along `direction` leaves it |
-| `a.top()`, `bottom()`, `left()`, `right()`, `front()`, `back()` | The six sides |
-| `anchor.lift(by)`, `anchor.sink(by)` | The point `by` outside the surface, or inside it: where a limb that grows out of the solid starts |
-| `b.on(anchor, lift)` | `b` with its origin on the anchor and its y axis along the anchor's direction, so it stands out of the surface |
-| `a.end()`, `a.along(share)`, `a.axis()` | A capsule's far end, a point along it, and the way it runs |
-| `a.aim(direction)` | Turned so its y axis points along `direction` |
-| `a.grounded(height)` | Moved straight up or down so its lowest point is at `height` |
-| `a.bounds()`, `a.size()`, `a.center()` | The smallest box around the solid, its size and its middle |
+| `a.top()`, `bottom()`, `left()`, `right()`, `front()`, `back()` | The solid's furthest point up, down, to `+x`, `-x`, `+z` and `-z`. Where a whole face is furthest, as on a box, its point in line with the solid's middle |
+| `a.surface(direction: Vec3)` | Where the line from the middle of the solid's box along `direction` leaves the solid |
+| `a.top_at(x, z)`, `a.bottom_at(x, z)` | On top of the solid, or on its underside, straight above the ground point: where a leg meets a body |
+| `a.cast(from: Vec3, toward: Vec3)` | Where a ray first meets the solid |
+| `a.side(share, toward: Vec3)` | On the side of a capsule or tube, `share` of the way along it, facing `toward`: a branch's root on a trunk |
+| `a.tip()` | At the very end of a capsule or tube |
+| `anchor.shift(right, up)` | The anchor slid along the surface, for someone facing it from outside: `torso.front().shift(0.4, 0.45)` is a chest's upper corner |
+| `anchor.sunk(by)`, `anchor.lifted(by)` | The anchor moved under or off the surface: the floor of a hole that deep |
+
+| Call | Gives |
+|---|---|
+| `b.on(anchor, lift = 0.0, sink = 0.0, roll = 0.0)` | `b` standing on the anchor: its y axis along the way the surface faces, its base (its lowest point along that axis) on the anchor's point. `sink` lowers it into the surface: a capsule sunk by its radius grows out of it, a ball sunk by its radius is a dome. `roll` turns it about the anchor's direction, in degrees |
+| `b.at(anchor.position)` | `b` with its origin on the point, not turned |
+| `anchor.lift(by)`, `anchor.sink(by)` | The point `by` outside or inside the surface, along the way it faces: `s.capsule(hip.sink(0.05), foot, 0.1)` starts a leg inside the body. A point straight under an anchor is `anchor.position - Vec3(0.0, by, 0.0)` |
+| `a.drill(anchor, radius, depth)` | `a` with a round hole cut straight in at the anchor |
+| `a.recess(anchor, width, height, depth, round = 0.0)` | `a` with a box-shaped hollow cut straight in |
+| `a.end()`, `a.along(share)`, `a.axis()` | A capsule's or tube's far end, a point on the line from its origin to its end, and the way its y axis points, each a `Vec3` |
+| `a.grounded(height = 0.0)` | Moved straight up or down so its lowest point is at `height` |
+| `a.bounds()`, `a.size()`, `a.center()` | The smallest box around the solid (an `Aabb` with `min` and `max`), its size and its middle |
 
 ## Checks
 
-`solid.check()` returns a `ModelReport`: the model's parts, basic solids, pieces, box, volume, and
-its `findings`. `report.print_all(name)` prints them, each problem on a line that starts with the
-file and line of the program that made the solid, as a compiler's error does:
+`solid.check()` returns a `ModelReport`: the model's `parts`, `solids` (basic solids, with the
+copies `mirror`, `ring` and `row` make), `pieces`, `box`, `volume`, the part its `lowest` point
+belongs to, a `PartMeasure` for each part, and its `findings`. `report.print_all(name)` prints
+them, each problem on a line that starts with the file and line of the program that made the
+solid, as a compiler's error does:
 
 ```text
-broken fox: 12 parts, 18 solids, in 3 pieces
-  size 0.340 x 1.024 x 1.514, from (-0.170, 0.000, -0.892) to (0.170, 1.024, 0.622)
-  volume 0.0988, lowest point y = 0.000
-  problem: main.snail:20:95: 'ears' floats: it is 0.035 from 'head'; moving it by (0.013, -0.032, 0.005) closes the gap
-  problem: main.snail:38:29: this sphere never shows: it is buried in the model or cut away
-  problem: main.snail:39:26: this box cuts nothing: it does not reach the model
+robot: 4 parts, 4 solids, in 2 pieces
+  size 1.000 x 1.000 x 1.030, from (-0.500, -0.500, -0.500) to (0.500, 0.500, 0.530)
+  volume 0.978, lowest point y = -0.500 (of 'head')
+  'head': 1.000 x 1.000 x 1.000, x -0.500 to 0.500, y -0.500 to 0.500, z -0.500 to 0.500
+  'sockets': 0.400 x 0.400 x 0.400, x -0.200 to 0.200, y -0.200 to 0.200, z 0.300 to 0.700
+  'eyes': 0.160 x 0.160 x 0.160, x -0.080 to 0.080, y -0.080 to 0.080, z 0.370 to 0.530
+  'button': 0.100 x 0.100 x 0.100, x 0.150 to 0.250, y -0.250 to -0.150, z 0.250 to 0.350
+  problem: main.snail:20:63: 'eyes' floats: it is 0.070 from 'sockets'; moving it by (0.000, -0.001, -0.070) closes the gap
+  problem: main.snail:21:27: this sphere of 'button' never shows: it is buried in the model or cut away
 ```
 
-- **A piece that floats** is joined to nothing. The finding names its part, the part of the model
-  nearest to it, the exact distance between them, and the move that closes the gap.
+- **A piece that floats** is joined to nothing. The finding names its part, the part whose surface
+  is nearest to it, the distance between them, and the move that closes the gap.
 - **A solid that never shows** shapes the surface nowhere: it is buried, or cut away.
 - **A cut that cuts nothing** does not reach the model.
 
-Pieces are found on a grid, so a gap narrower than a cell (`report.cell`) is not seen; the
-distance of a floating piece is then measured between the basic solids themselves, where it is
-exact. A test can hold a model to its report: `assert(model.check().ok())`.
+A part's line gives the box around its basic solids, before blends and cuts. Pieces are found on
+a grid, so a gap narrower than a cell (`report.cell`) is not seen, and the volume is right to about
+two digits. A problem is at the line that named the part, or made the solid when it has no part: a
+solid made in a helper function is reported at the helper's line. A test can hold a model to its
+report: `assert(model.check().ok())`.
+
+What a check cannot know is what was meant: two legs that have melted into one, or a model that
+dips under the ground, are valid solids. The report's lines for the parts and its lowest point
+are there to read those off.
 
 ## Pictures
 
 `solid.sheet()` returns a `Picture`, 1536 by 1024, with six views of the model, and
-`picture.save(path)` writes it as a PNG. Two views are in depth, with light, shadows and outlines,
-one of them from behind with every part in a color of its own and the parts' names listed in those
-colors. The front, side, top and back are flat, over a grid with rulers at one scale, so sizes and
-positions can be read off. The sheet is drawn on the CPU straight from the field, on every core,
-with no window and no GPU: about 90 ms for a model of 16 solids.
+`picture.save(path)` writes it as a PNG. Two views are in depth, with light, shadows and outlines:
+one from the front right, and one from the front left with every part in a color of its own and
+the parts' names listed beside those colors. The front, side, top and back are flat, over a grid
+with rulers at one scale, so sizes and positions can be read off. The sheet is drawn on the CPU
+straight from the field, on every core, with no window and no GPU: about 90 ms for a model of 16
+solids.
+
+`solid.sheet(focus: "head")` closes every view in on one part, still drawn with the model around
+it, for what is too small to judge on the whole sheet.
 
 ## Triangles
 
@@ -185,7 +243,7 @@ agent the same window:
 
 | Message | Answer |
 |---|---|
-| `sheet model.png` | Saves the model's review sheet |
+| `sheet model.png`, `sheet model.png head` | Saves the model's review sheet, or a close-up of a part |
 | `report` | The model's measures and problems |
 | `click 640 400` | Picks the point there, as a mouse click does (lib/game's own message) |
 | `notes`, `notes clear` | The notes left on the model: `'head', made at main.snail:13:27, at (0.078, 0.797, 0.405): make the head a bit bigger` |
@@ -209,18 +267,31 @@ agent the same window:
   nearer one matters there, and the other is left out (`Field.pruned`). A `FieldGrid` cuts space
   into blocks, each with the field pruned to what matters in it: in a blended model of 1,000 balls,
   blocks 1/32 of the model's size run 12 of its 1,999 steps. This is the pruning of Barbier,
-  Sanchez, Paris, Michel, Lambert, Coeurjolly and Galin's "Lipschitz Pruning" (2025).
+  Sanchez, Paris, Michel, Lambert, Coeurjolly and Galin's "Lipschitz Pruning" (2025). Pruned to one
+  small cell at the surface, what is left is exactly the solids that shape the surface there,
+  which is how a check knows a buried solid and what a floating piece is made of.
 - **Parts through blends.** `Field.mix` gives the parts that make the surface at a point, with
   weights that sum to one and change smoothly across a blend. They color the surface, and are the
   weights by which a point will follow its parts when a model is posed.
 - **Exact answers where they exist.** Each basic solid knows its distance and its furthest point
-  along a direction in closed form, so a model's box, a floating piece's gap and an anchor are
-  exact where no blend is involved, and searched for with the field's own bound where one is.
+  along a direction in closed form, so a model's box and an anchor are exact where no blend is
+  involved, and searched for with the field's own bound where one is.
 - **A model is data.** A change to a model makes new steps, not new machine code or shaders, so it
   shows as fast as the steps can be meshed.
 
 The basic solids' distances and the smooth minimum are Inigo Quilez's; dual contouring is Ju,
-Losasso, Schaefer and Warren's (2002).
+Losasso, Schaefer and Warren's (2002); the quadric error of a collapse is Garland and Heckbert's
+(1997).
+
+## How it was tried
+
+Three agents that had never seen the library were each given this page and the language's guide,
+and asked for a model: a tree with branches and a hollow, an elephant, a toy robot. All three had
+a recognizable model on their first build and a finished one within six rounds of looking at the
+sheet and changing the code. Of their 24 builds, two failed to compile, both on a sum wrapped
+after a `+`, which the language now accepts. Their reports are why `on` places a solid by its
+base, why parts merge by name, and why there are `tube`, `side`, `tip`, `shift`, `drill`,
+`recess`, `row`, `pivot`, `nothing`, per-part lines in the report and close-ups in the sheet.
 
 ## Not yet
 
@@ -233,8 +304,11 @@ Losasso, Schaefer and Warren's (2002).
   vertices near the joint onto the field of the bent arm brought them within 1.5%, with the
   volume restored and no triangle turned over. So one mesh, made once, can follow a pose exactly.
 - Materials: colors are one a vertex, so the edge between two parts of a hard union is as jagged as
-  the mesh. Surface coordinates for each part, and shading that reads the field, are planned.
-- Solids from 2D outlines (extruded, turned on a lathe), and twists and bends.
+  the mesh, and a part cannot glow or shine. Surface coordinates for each part, and shading that
+  reads the field, are planned.
+- Checks of what was meant: that two named parts touch, or stay apart; a sheet or a check of some
+  parts only.
+- Solids from 2D outlines (extruded, turned on a lathe), twists and bends, and scattered copies.
 - An ellipsoid's distance is a lower bound, not exact, away from its surface.
 - A sharp corner that passes diagonally through a cell can pinch the mesh there.
 - The mesher runs on one thread.

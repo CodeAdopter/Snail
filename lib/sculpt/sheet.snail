@@ -25,6 +25,7 @@ private struct SheetView
     up: Vec3            # the direction that is up in the picture
     flat: bool          # drawn over a grid with rulers, without light
     by_part: bool       # each part in a color of its own
+    span: f32           # the width and height of the view, in the model's units
 
 # What the threads drawing a sheet share.
 private struct SheetWork
@@ -33,7 +34,7 @@ private struct SheetWork
     picture: *Picture
     views: [6]SheetView
     center: Vec3        # the point every view looks at
-    span: f32           # the width and height of a view, in the model's units
+    reach: f32          # the distance from one corner of the whole model's box to the other
     ground: f32         # the height of the ground
     tick: f32           # the distance between grid lines
     next_row: int       # the next row of pixels to draw, counted through every view
@@ -75,6 +76,11 @@ fn ruler_tick(span: f32) -> f32
 private fn lit(color: Color, amount: f32) -> Color
     return Color(color.r * amount, color.g * amount, color.b * amount, 1.0)
 
+# Returns 1 if the ray from `from` along the unit `way` leaves the model's grid without meeting
+# the surface, and 0 if the surface is in its way: whether a point sees the sun.
+private fn sees(grid: *FieldGrid, from: Vec3, way: Vec3, reach: f32) -> f32
+    return grid.trace(from, way, reach).missed ? 1.0 : 0.0
+
 # Returns true if `value` is within `width` of a multiple of `tick`.
 private fn on_line(value: f32, tick: f32, width: f32) -> bool
     let offset = abs(value / tick - round(value / tick)) * tick
@@ -90,17 +96,17 @@ private fn draw_pixel(work: *SheetWork, index: int, column: int, row: int)
     let view = work.views[index]
     let grid = work.grid
     let (right, up) = view_axes(view)
-    let u = ((column as f32 + 0.5) / SheetPanel as f32 - 0.5) * work.span
-    let v = (0.5 - (row as f32 + 0.5) / SheetPanel as f32) * work.span
-    let origin = work.center + right * u + up * v + view.eye * work.span
+    let u = ((column as f32 + 0.5) / SheetPanel as f32 - 0.5) * view.span
+    let v = (0.5 - (row as f32 + 0.5) / SheetPanel as f32) * view.span
+    let origin = work.center + right * u + up * v + view.eye * work.reach
     let direction = -view.eye
-    let pixel = work.span / SheetPanel as f32
+    let pixel = view.span / SheetPanel as f32
     let x = (index % 3) * SheetPanel + column
     let y = (index / 3) * SheetPanel + row
     let at = y * work.picture.width + x
     let sun = (view.eye * 0.55 + up * 0.75 - right * 0.4).normalized
 
-    let hit = grid.trace(origin, direction, work.span * 2.0)
+    let hit = grid.trace(origin, direction, work.reach * 2.0)
     if hit.missed
         work.depths[at] = -1.0
         work.owners[at] = -2
@@ -116,12 +122,12 @@ private fn draw_pixel(work: *SheetWork, index: int, column: int, row: int)
             # The ground, as far as a disc under the model, with the model's shadow on it.
             let reach = (work.ground - origin.y) / direction.y
             let p = origin + direction * reach
-            let away = Vec3(p.x - work.center.x, 0.0, p.z - work.center.z).length / (work.span * 0.5)
+            let away = Vec3(p.x - work.center.x, 0.0, p.z - work.center.z).length / (view.span * 0.5)
             if away < 1.0
                 var floor_color = Color(0.90, 0.90, 0.89, 1.0)
                 if on_line(p.x, work.tick, pixel * 0.6) or on_line(p.z, work.tick, pixel * 0.6)
                     floor_color = Color(0.80, 0.80, 0.80, 1.0)
-                let shade = 0.55 + 0.45 * grid.light(p + Vec3(0.0, pixel, 0.0), sun, work.span * 2.0, 0.08)
+                let shade = 0.55 + 0.45 * sees(grid, p + Vec3(0.0, pixel, 0.0), sun, work.reach * 2.0)
                 let fade = smoothstep(0.75, 1.0, away)
                 color = lit(floor_color, shade).lerp(Paper, fade)
         work.picture.set(x, y, color)
@@ -146,9 +152,9 @@ private fn draw_pixel(work: *SheetWork, index: int, column: int, row: int)
         work.picture.set(x, y, lit(base, 0.62 + 0.38 * facing))
         return
     let above = p + normal * (pixel * 1.5)
-    let direct = max(normal.dot(sun), 0.0) * grid.light(above, sun, work.span * 2.0, 0.08)
+    let direct = max(normal.dot(sun), 0.0) * sees(grid, above, sun, work.reach * 2.0)
     # How open the surface is: light from straight ahead of it, taken wide.
-    let open = grid.light(above, normal, work.span * 0.35, 0.7)
+    let open = grid.light(above, normal, work.reach * 0.38, 0.7)
     let sky = 0.5 + 0.5 * normal.y
     let amount = (0.30 + 0.25 * sky) * (0.35 + 0.65 * open) + 0.62 * direct
     work.picture.set(x, y, lit(base, amount))
@@ -174,7 +180,7 @@ private fn differ(work: *SheetWork, index: int, a: int, b: int) -> bool
 private fn draw_outlines(work: *SheetWork, index: int)
     let left = (index % 3) * SheetPanel
     let top = (index / 3) * SheetPanel
-    let jump = work.span * 0.012
+    let jump = work.views[index].span * 0.012
     for row in 0..SheetPanel - 1
         for column in 0..SheetPanel - 1
             let at = (top + row) * work.picture.width + left + column
@@ -199,27 +205,46 @@ private fn draw_rulers(work: *SheetWork, index: int)
     # negative axis is labeled with the coordinate's own values, which then fall to the right.
     let across_sign = right.x + right.y + right.z
     let along_sign = up.x + up.y + up.z
-    let label_step = work.tick * 2.0
-    var mark = ceil((across_center - work.span * 0.5) / label_step) * label_step
-    while mark < across_center + work.span * 0.5
-        let x = left + ((mark - across_center) / work.span + 0.5) * SheetPanel as f32
-        let label = "{mark * across_sign + 0.0:.2}"
-        work.picture.text(x as int - text_width(label) / 2, top + SheetPanel - 10, label, Ink)
+    # A label at every grid line where they are far enough apart to read, else at every other.
+    let apart = work.tick / view.span * SheetPanel as f32
+    let label_step = apart >= 44.0 ? work.tick : work.tick * 2.0
+    var mark = ceil((across_center - view.span * 0.5) / label_step) * label_step
+    while mark < across_center + view.span * 0.5
+        let x = left + ((mark - across_center) / view.span + 0.5) * SheetPanel as f32
+        let label = "{round(mark * across_sign * 100.0) / 100.0 + 0.0:.2}"
+        # No label where it would run into the next view's.
+        if x > (left + 34) as f32 and x < (left + SheetPanel - 22) as f32
+            work.picture.text(x as int - text_width(label) / 2, top + SheetPanel - 10, label, Ink)
         mark += label_step
-    mark = ceil((along_center - work.span * 0.5) / label_step) * label_step
-    while mark < along_center + work.span * 0.5
-        let y = top + (0.5 - (mark - along_center) / work.span) * SheetPanel as f32
+    mark = ceil((along_center - view.span * 0.5) / label_step) * label_step
+    while mark < along_center + view.span * 0.5
+        let y = top + (0.5 - (mark - along_center) / view.span) * SheetPanel as f32
         if y > (top + 22) as f32 and y < (top + SheetPanel - 16) as f32
-            work.picture.text(left + 3, y as int - 3, "{mark * along_sign + 0.0:.2}", Ink)
+            work.picture.text(left + 3, y as int - 3, "{round(mark * along_sign * 100.0) / 100.0 + 0.0:.2}", Ink)
         mark += label_step
 
 # Returns the sheet of `solid`. `detail` is the number of blocks along each axis of the grid the
-# rays run through; more draws thin features better and takes longer.
-private fn sheet_of(solid: Solid, detail: int) -> Picture
+# rays run through. With `focus`, the name of a part, every view closes in on that part.
+private fn sheet_of(solid: Solid, detail: int, focus: str) -> Picture
     var field = Field.of(solid)
     var grid = FieldGrid.around(&field, detail)
     var region = grid.surface
     if region.min.x > region.max.x: region = Aabb.around(Vec3(0.0, 0.0, 0.0), Vec3.splat(0.5))
+    let whole = region
+    if focus.len > 0
+        # The box around the basic solids of the part, with some room around it.
+        var found = Aabb.empty()
+        for ref step in field.steps
+            if step.left < 0 and step.part >= 0 and solid.sculpt.parts[step.part].name == focus
+                found = found.union(step.leaf_box())
+        if found.min.x > found.max.x
+            var known: [..]u8
+            for i, ref part in solid.sculpt.parts
+                if i > 0: known += ", "
+                known += part.name
+            panic("the model has no part '{focus}' to focus on; its parts are: {str(known)}")
+        let room = (found.max - found.min) * 0.2
+        region = Aabb(found.min - room, found.max + room)
 
     var picture = Picture.blank(3 * SheetPanel, 2 * SheetPanel, Paper)
     var work: SheetWork
@@ -227,15 +252,22 @@ private fn sheet_of(solid: Solid, detail: int) -> Picture
     work.sculpt = solid.sculpt
     work.picture = &picture
     work.center = region.center
-    work.span = (region.max - region.min).length * 1.08
-    work.ground = min(region.min.y, 0.0)
-    work.tick = ruler_tick(work.span)
-    work.views[0] = SheetView("FRONT RIGHT (+X +Z)", Vec3(0.55, 0.42, 0.72).normalized, Vec3.up(), false, false)
-    work.views[1] = SheetView("FRONT: +X RIGHT, +Y UP", Vec3(0.0, 0.0, 1.0), Vec3.up(), true, false)
-    work.views[2] = SheetView("SIDE FROM -X: +Z RIGHT, +Y UP", Vec3(-1.0, 0.0, 0.0), Vec3.up(), true, false)
-    work.views[3] = SheetView("BACK LEFT (-X -Z), BY PART", Vec3(-0.55, 0.42, -0.72).normalized, Vec3.up(), false, true)
-    work.views[4] = SheetView("TOP: +X RIGHT, +Z DOWN", Vec3.up(), Vec3(0.0, 0.0, -1.0), true, false)
-    work.views[5] = SheetView("BACK: -X RIGHT, +Y UP", Vec3(0.0, 0.0, -1.0), Vec3.up(), true, false)
+    work.ground = min(whole.min.y, 0.0)
+    work.reach = (whole.max - whole.min).length
+    # The flat views share one scale, fitted to the longest side; the views in depth fit the
+    # box seen from a corner.
+    let size = region.max - region.min
+    let flat_span = max(size.x, max(size.y, size.z)) * 1.2
+    let deep_span = size.length * 1.05
+    work.tick = ruler_tick(flat_span)
+    let up = Vec3.up()
+    work.views[0] = SheetView("FRONT RIGHT (+X +Z)", Vec3(0.55, 0.42, 0.72).normalized, up, false, false, deep_span)
+    work.views[1] = SheetView("FRONT: +X RIGHT, +Y UP", Vec3(0.0, 0.0, 1.0), up, true, false, flat_span)
+    work.views[2] = SheetView("SIDE FROM -X: +Z RIGHT, +Y UP", Vec3(-1.0, 0.0, 0.0), up, true, false, flat_span)
+    work.views[3] = SheetView("FRONT LEFT (-X +Z), BY PART", Vec3(-0.55, 0.42, 0.72).normalized, up, false, true,
+        deep_span)
+    work.views[4] = SheetView("TOP: +X RIGHT, +Z DOWN", up, Vec3(0.0, 0.0, -1.0), true, false, flat_span)
+    work.views[5] = SheetView("BACK: -X RIGHT, +Y UP", Vec3(0.0, 0.0, -1.0), up, true, false, flat_span)
     let pixels = picture.width * picture.height
     work.depths = alloc[f32](pixels)
     work.owners = alloc[int](pixels)
@@ -254,17 +286,20 @@ private fn sheet_of(solid: Solid, detail: int) -> Picture
         picture.text(left + 4, top + 3, work.views[index].title, Ink)
         picture.line(left, top, left, top + SheetPanel - 1, ZeroLine)
         picture.line(left, top, left + SheetPanel - 1, top, ZeroLine)
+    if focus.len > 0
+        let note = "CLOSE-UP OF {focus}"
+        picture.text(SheetPanel - text_width(note) - 6, 3, note, Ink)
 
-    # The legend of the view by part: each part's name in its color.
-    let legend_left = 4
+    # The legend of the view by part: each part's name beside its color.
+    let legend_left = 5
     var legend_top = SheetPanel + 18
     for i, part in solid.sculpt.parts
-        if legend_top > 2 * SheetPanel - 12
+        if legend_top > 2 * SheetPanel - 14
             picture.text(legend_left, legend_top - 10, "...", Ink)
             break
-        picture.fill(legend_left, legend_top, 7, 7, part_tint(i as int))
-        picture.text(legend_left + 11, legend_top, part.name, Ink)
-        legend_top += 10
+        picture.fill(legend_left, legend_top - 1, 9, 9, part_tint(i as int))
+        picture.text(legend_left + 13, legend_top, part.name, Ink)
+        legend_top += 11
 
     free(work.depths)
     free(work.owners)
@@ -275,6 +310,8 @@ private fn sheet_of(solid: Solid, detail: int) -> Picture
 extend Solid
     # Returns the review sheet of the solid: a picture 1536 by 1024 with six views of it, to save
     # with `save(path)`. `detail` is the number of blocks along each axis of the grid the rays run
-    # through; more draws thin features better and takes longer.
-    fn sheet(detail: int = 64) -> Picture
-        return sheet_of(Solid(sculpt, node), detail)
+    # through; more is quicker for a model of many solids. With `focus`, the name of a part,
+    # every view closes in on that part, still drawn with the whole model around it. Panics,
+    # listing the model's parts, if it has no part of that name.
+    fn sheet(detail: int = 64, focus: str = "") -> Picture
+        return sheet_of(Solid(sculpt, node), detail, focus)
