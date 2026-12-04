@@ -6,9 +6,14 @@
 # While bodies are checked, each method call on a value that may not be changed is noted
 # (`note_receiver`). Once every body is checked, a method writes its struct if its body changes the
 # struct's own storage (`writes_self`): it assigns a field, changes a list field's length, takes a
-# field by ref or by address, loops over an array field by ref, passes `self` on, or calls a method
-# that writes the struct on `self` or on a field. A list's items and what a field points to are
-# elsewhere, so changing them does not count, as assigning them through a `let` is allowed too.
+# field by ref or by address, loops over an array field by ref, copies `self` into a local, passes
+# `self` on to a pointer parameter that is written through, or calls a method that writes the
+# struct on `self` or on a field. A list's items and what a field points to are elsewhere, so
+# changing them does not count, as assigning them through a `let` is allowed too.
+#
+# A pointer parameter is written through by the same rules (`writes_param`), so a method that hands
+# `self` to a helper that only reads it, such as `distance(self, p)`, still only reads. A function
+# with no body of its own, as C's are, may write through any pointer it takes.
 
 use base/mem
 use base/text
@@ -27,14 +32,20 @@ struct HeldReceiver
 
 var held_receivers: [..]HeldReceiver
 
-# Self-write states of `FnSym.self_writes`.
+# Self-write states of `FnSym.self_writes` and `LocalSym.writes`.
 const WritesUnknown: u8 = 0
 const WritesNot: u8 = 1
 const WritesSelf: u8 = 2
 const WritesComputing: u8 = 3
 
-# Set when a method being computed was reached again, so the answers found meanwhile may lack it.
+# Set when a function being computed was reached again, so the answers found meanwhile may lack it.
 var writes_cycle = false
+
+# The storage a body is searched for writes to: what the local `sym` points to, a method's `self`
+# or a pointer parameter, and for `self` also the fields its body names bare.
+struct WriteTarget
+    sym: *LocalSym
+    bare_fields: bool
 
 # Notes `call`, a call of the struct `method`, if its `receiver` is a value that may not be changed.
 fn note_receiver(call: *CallExpr, method: *FnSym, receiver: *Expr)
@@ -95,171 +106,225 @@ fn writes_self(method: *FnSym) -> bool
     let outer_cycle = writes_cycle
     writes_cycle = false
     method.self_writes = WritesComputing
-    let yes = block_writes(method.body, method)
-    # A "no" found while a method it reaches was still being computed is kept only by the first.
+    let yes = block_writes(method.body, WriteTarget(method.self, true))
+    # A "no" found while a function it reaches was still being computed is kept only by the first.
     method.self_writes = yes ? WritesSelf : (writes_cycle ? WritesUnknown : WritesNot)
     writes_cycle = outer_cycle or writes_cycle
     return yes
 
-# Returns true if `e` names storage of the own struct of `method`: `self`, a field read bare or
-# through `self`, or an element or field of one, not reached through another pointer.
-fn is_self_storage(e: *Expr, method: *FnSym) -> bool
+# Returns true if `function` may change what its pointer parameter number `index` points to. One
+# with no body checked here, as C's functions have none, may.
+fn writes_param(function: *FnSym, index: i64) -> bool
+    let param = function.params[index]
+    if param.writes == WritesSelf: return true
+    if param.writes == WritesNot: return false
+    if param.writes == WritesComputing
+        writes_cycle = true
+        return false
+    if function.body == null or not function.checked
+        param.writes = WritesSelf
+        return true
+    let outer_cycle = writes_cycle
+    writes_cycle = false
+    param.writes = WritesComputing
+    let yes = block_writes(function.body, WriteTarget(param, false))
+    param.writes = yes ? WritesSelf : (writes_cycle ? WritesUnknown : WritesNot)
+    writes_cycle = outer_cycle or writes_cycle
+    return yes
+
+# Returns true if `e` names the storage `t` stands for: what its local points to, a field read bare
+# when that counts, or an element or field of one, not reached through another pointer.
+fn is_self_storage(e: *Expr, t: WriteTarget) -> bool
     if e == null: return false
     match e.kind
         EName
             let ident = e as *NameExpr
-            if ident.name_kind == NSelfField: return true
-            return ident.name_kind == NLocal and ident.target == method.self
+            if ident.name_kind == NSelfField: return t.bare_fields
+            return ident.name_kind == NLocal and ident.target == t.sym
         EMember
             let member = e as *MemberExpr
             if member.member_kind != MField and member.member_kind != MTupleField and member.member_kind != MPackedField
                 return false
             if member.through_pointer
-                return member.target.kind == EName and (member.target as *NameExpr).target == method.self
-            return is_self_storage(member.target, method)
+                return member.target.kind == EName and (member.target as *NameExpr).target == t.sym
+            return is_self_storage(member.target, t)
         EIndex
             let index_expr = e as *IndexExpr
-            return index_expr.target.ty.kind == KArray and is_self_storage(index_expr.target, method)
+            if index_expr.target.ty.kind == KPtr: return is_self(index_expr.target, t)
+            return index_expr.target.ty.kind == KArray and is_self_storage(index_expr.target, t)
+        EDeref: return is_self((e as *OperandExpr).operand, t)
     return false
 
-# Returns true if `e` is the name `self` of `method`.
-fn is_self(e: *Expr, method: *FnSym) -> bool
+# Returns true if `e` is the name of the local `t` stands for.
+fn is_self(e: *Expr, t: WriteTarget) -> bool
     if e == null or e.kind != EName: return false
     let ident = e as *NameExpr
-    return ident.name_kind == NLocal and ident.target == method.self
+    return ident.name_kind == NLocal and ident.target == t.sym
 
-# Returns true if a statement of `block` changes the struct of `method`.
-fn block_writes(block: *Block, method: *FnSym) -> bool
+# Returns true if a statement of `block` changes the storage `t` stands for.
+fn block_writes(block: *Block, t: WriteTarget) -> bool
     if block == null: return false
     for stmt in block.stmts
-        if stmt_writes(stmt, method): return true
+        if stmt_writes(stmt, t): return true
     return false
 
-# Returns true if `stmt` changes the struct of `method`.
-fn stmt_writes(stmt: *Stmt, method: *FnSym) -> bool
+# Returns true if `stmt` changes the storage `t` stands for.
+fn stmt_writes(stmt: *Stmt, t: WriteTarget) -> bool
     match stmt.kind
-        SLet: return expr_writes((stmt as *LetStmt).init, method)
+        SLet
+            # A copy of the pointer may be written through under another name.
+            let init = (stmt as *LetStmt).init
+            if is_self(init, t): return true
+            return expr_writes(init, t)
         SAssign
             let assign = stmt as *AssignStmt
-            if is_self_storage(assign.target, method): return true
-            return expr_writes(assign.target, method) or expr_writes(assign.value, method)
-        SExpr: return expr_writes((stmt as *ExprStmt).expr, method)
+            if is_self_storage(assign.target, t): return true
+            return expr_writes(assign.target, t) or expr_writes(assign.value, t)
+        SExpr: return expr_writes((stmt as *ExprStmt).expr, t)
         SIf
             let if_stmt = stmt as *IfStmt
             for arm in if_stmt.arms
-                if expr_writes(arm.cond, method) or block_writes(arm.body, method): return true
-            return block_writes(if_stmt.else_body, method)
+                if expr_writes(arm.cond, t) or block_writes(arm.body, t): return true
+            return block_writes(if_stmt.else_body, t)
         SFor
             let for_stmt = stmt as *ForStmt
             let iter = for_stmt.iter
-            if for_stmt.is_ref and iter != null and iter.ty.kind == KArray and is_self_storage(iter, method)
+            if for_stmt.is_ref and iter != null and iter.ty.kind == KArray and is_self_storage(iter, t)
                 return true
-            return (expr_writes(iter, method) or expr_writes(for_stmt.step, method) or
-                expr_writes(for_stmt.filter, method) or block_writes(for_stmt.body, method))
+            return (expr_writes(iter, t) or expr_writes(for_stmt.step, t) or expr_writes(for_stmt.filter, t) or
+                block_writes(for_stmt.body, t))
         SWhile
             let while_stmt = stmt as *WhileStmt
-            return expr_writes(while_stmt.cond, method) or block_writes(while_stmt.body, method)
-        SLoop: return block_writes((stmt as *LoopStmt).body, method)
-        SReturn: return expr_writes((stmt as *ReturnStmt).value, method)
-        SYield: return expr_writes((stmt as *YieldStmt).value, method)
-        SDefer: return stmt_writes((stmt as *DeferStmt).inner, method)
-        SBlock: return block_writes((stmt as *BlockStmt).body, method)
+            return expr_writes(while_stmt.cond, t) or block_writes(while_stmt.body, t)
+        SLoop: return block_writes((stmt as *LoopStmt).body, t)
+        SReturn: return expr_writes((stmt as *ReturnStmt).value, t)
+        SYield: return expr_writes((stmt as *YieldStmt).value, t)
+        SDefer: return stmt_writes((stmt as *DeferStmt).inner, t)
+        SBlock: return block_writes((stmt as *BlockStmt).body, t)
         SWith
             let with_stmt = stmt as *WithStmt
-            if with_stmt.lowered != null: return stmt_writes(with_stmt.lowered as *Stmt, method)
-            return expr_writes(with_stmt.value, method) or block_writes(with_stmt.body, method)
+            if with_stmt.lowered != null: return stmt_writes(with_stmt.lowered as *Stmt, t)
+            return expr_writes(with_stmt.value, t) or block_writes(with_stmt.body, t)
         SMatch
             let match_stmt = stmt as *MatchStmt
-            if expr_writes(match_stmt.subject, method): return true
+            if expr_writes(match_stmt.subject, t): return true
             for arm in match_stmt.arms
-                if block_writes(arm.body, method): return true
-            return block_writes(match_stmt.else_body, method)
+                if block_writes(arm.body, t): return true
+            return block_writes(match_stmt.else_body, t)
     return false
 
-# Returns true if any expression of `list` changes the struct of `method`.
-fn exprs_write(list: []*Expr, method: *FnSym) -> bool
+# Returns true if any expression of `list` changes the storage `t` stands for.
+fn exprs_write(list: []*Expr, t: WriteTarget) -> bool
     for e in list
-        if expr_writes(e, method): return true
+        if expr_writes(e, t): return true
     return false
 
-# Returns true if the expression `e` changes the struct of `method`.
-fn expr_writes(e: *Expr, method: *FnSym) -> bool
+# Returns true if the expression `e` changes the storage `t` stands for.
+fn expr_writes(e: *Expr, t: WriteTarget) -> bool
     if e == null: return false
     match e.kind
         ECall
             let call = e as *CallExpr
-            if call_writes(call, method): return true
-            if call.callee != null and call.callee.kind != EName and expr_writes(call.callee, method): return true
+            if call_writes(call, t): return true
+            if call.callee != null and call.callee.kind != EName and expr_writes(call.callee, t): return true
             for arg in call.args
-                if expr_writes(arg.value, method): return true
+                if expr_writes(arg.value, t): return true
             return false
         EMember
             # A method read like a field is a call.
             let member = e as *MemberExpr
-            if member.member_kind == MMethod and member.info != null and call_writes(member.info as *CallExpr, method)
+            if member.member_kind == MMethod and member.info != null and call_writes(member.info as *CallExpr, t)
                 return true
-            return expr_writes(member.target, method)
+            return expr_writes(member.target, t)
         EName
             let ident = e as *NameExpr
-            return ident.name_kind == NSelfMethod and expr_writes(ident.target as *Expr, method)
+            return ident.name_kind == NSelfMethod and expr_writes(ident.target as *Expr, t)
         EIndex
             let index_expr = e as *IndexExpr
-            return expr_writes(index_expr.target, method) or exprs_write(index_expr.indices, method)
-        EUnary: return expr_writes((e as *UnaryExpr).operand, method)
-        EChain: return exprs_write((e as *ChainExpr).operands, method)
+            return expr_writes(index_expr.target, t) or exprs_write(index_expr.indices, t)
+        EUnary: return expr_writes((e as *UnaryExpr).operand, t)
+        EChain: return exprs_write((e as *ChainExpr).operands, t)
         EBinary
             # `x in c` may call `c.contains(x)`, a method that could change `c`.
             let binary = e as *BinaryExpr
-            if binary.op == In and binary.op_call != null and call_writes(binary.op_call, method): return true
-            return expr_writes(binary.left, method) or expr_writes(binary.right, method)
+            if binary.op == In and binary.op_call != null and call_writes(binary.op_call, t): return true
+            return expr_writes(binary.left, t) or expr_writes(binary.right, t)
         ETernary
             let ternary = e as *TernaryExpr
-            return (expr_writes(ternary.cond, method) or expr_writes(ternary.then, method) or
-                expr_writes(ternary.otherwise, method))
-        ECast: return expr_writes((e as *CastExpr).value, method)
+            return expr_writes(ternary.cond, t) or expr_writes(ternary.then, t) or expr_writes(ternary.otherwise, t)
+        ECast: return expr_writes((e as *CastExpr).value, t)
         ERange
             let range = e as *RangeExpr
-            return expr_writes(range.lo, method) or expr_writes(range.hi, method)
-        ETuple: return exprs_write((e as *ListExpr).items, method)
-        EArray: return exprs_write((e as *ListExpr).items, method)
+            return expr_writes(range.lo, t) or expr_writes(range.hi, t)
+        ETuple: return exprs_write((e as *ListExpr).items, t)
+        EArray: return exprs_write((e as *ListExpr).items, t)
         EAddrOf
             # A field's address may be written through.
             let operand = (e as *OperandExpr).operand
-            return is_self_storage(operand, method) or expr_writes(operand, method)
-        EDeref: return expr_writes((e as *OperandExpr).operand, method)
+            return is_self_storage(operand, t) or expr_writes(operand, t)
+        EDeref: return expr_writes((e as *OperandExpr).operand, t)
         EMatch
             let match_expr = e as *MatchExpr
-            if expr_writes(match_expr.subject, method): return true
+            if expr_writes(match_expr.subject, t): return true
             for arm in match_expr.arms
-                if expr_writes(arm.value, method): return true
-            return expr_writes(match_expr.else_value, method)
+                if expr_writes(arm.value, t): return true
+            return expr_writes(match_expr.else_value, t)
         ELambda
             let lambda_expr = e as *LambdaExpr
-            if lambda_expr.assign != null and stmt_writes(lambda_expr.assign as *Stmt, method): return true
-            return expr_writes(lambda_expr.body, method)
+            if lambda_expr.assign != null and stmt_writes(lambda_expr.assign as *Stmt, t): return true
+            return expr_writes(lambda_expr.body, t)
         EStr
             for part in (e as *StrLit).parts
-                if part.is_interp and expr_writes(part.expr, method): return true
+                if part.is_interp and expr_writes(part.expr, t): return true
     return false
 
-# Returns true if `call` changes the struct of `method`. That is a method of the struct that writes
-# it, called on `self` or a field; a built-in that changes a list field's length, an array field's
-# order or an integer field's bits; a field passed by ref; or `self` passed on as a pointer.
-fn call_writes(call: *CallExpr, method: *FnSym) -> bool
+# Returns true if `call` changes the storage `t` stands for. That is a method of the struct that
+# writes it, called on the local or a field; a built-in that changes a list field's length, an
+# array field's order or an integer field's bits; a field passed by ref; or the local passed on to
+# a pointer parameter that is written through.
+fn call_writes(call: *CallExpr, t: WriteTarget) -> bool
     if call.call_kind == CMethod and call.fn_sym != null and call.receiver != null
         let receiver = call.receiver
-        let on_self = is_self(receiver, method) or (receiver.ty.kind != KPtr and is_self_storage(receiver, method))
+        let on_self = is_self(receiver, t) or (receiver.ty.kind != KPtr and is_self_storage(receiver, t))
         if on_self and writes_self(call.fn_sym): return true
     if call.call_kind == CBuiltin and call.callee != null and call.callee.kind == EMember
         let target = (call.callee as *MemberExpr).target
         let builtin = call.builtin
         let changes = (starts_with(builtin, "list.") or builtin == "pop" or
             (builtin == "sort" and target.ty.kind == KArray))
-        if changes and is_self_storage(target, method): return true
+        if changes and is_self_storage(target, t): return true
     for arg in call.args
-        if arg.is_ref and is_self_storage(arg.value, method): return true
+        if arg.is_ref and is_self_storage(arg.value, t): return true
     if call.fn_sym != null
+        let params = call.fn_sym.params
         for i, arg_value in call.ordered
-            let params = call.fn_sym.params
-            if i < params.len and params[i].ty.kind == KPtr and is_self(arg_value, method): return true
+            if i < params.len and params[i].ty.kind == KPtr and is_self(arg_value, t) and writes_param(call.fn_sym, i)
+                return true
+    return false
+
+# Returns what is known of whether `function` writes its struct and what each of its first 31
+# parameters points to, two bits each with its struct first, for `writes_changed` to compare with
+# once its body changes.
+fn known_writes(function: *FnSym) -> u64
+    var known = function.self_writes as u64 & 3
+    for i, param in function.params
+        if i < 31: known |= (param.writes as u64 & 3) << ((i + 1) * 2) as u64
+    return known
+
+# Forgets what was known of the writes of `function`, whose body changed.
+fn forget_writes(function: *FnSym)
+    function.self_writes = WritesUnknown
+    for param in function.params: param.writes = WritesUnknown
+
+# Returns true if `function` now writes its struct or a parameter otherwise than `known`, from
+# `known_writes`, held before its body changed. What was not known then decided nothing.
+fn writes_changed(function: *FnSym, known: u64) -> bool
+    let before_self = (known & 3) as u8
+    if (before_self == WritesSelf or before_self == WritesNot) and writes_self(function) != (before_self == WritesSelf)
+        return true
+    for i, param in function.params
+        if i >= 31: break
+        let before = ((known >> ((i + 1) * 2) as u64) & 3) as u8
+        if (before == WritesSelf or before == WritesNot) and writes_param(function, i) != (before == WritesSelf)
+            return true
     return false
