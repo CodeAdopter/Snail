@@ -17,8 +17,9 @@
 # go while staying within a distance of the true surface that it measures. `draw_sculpted` draws
 # the coarsest level whose distance covers at most half a pixel where the model is on screen, so a
 # model far away costs a few hundred triangles and one close up as many as it needs, with no
-# distances tuned by hand. For collisions, `solid.collider()` (sculpt/collider) answers from the
-# field itself.
+# distances tuned by hand. A model with joints is meshed a body at a time and drawn posed by the
+# same `Pose` the workshop plays it with. For collisions, `solid.collider()` (sculpt/collider)
+# answers from the field itself.
 
 use game
 use game/scene3d
@@ -26,24 +27,18 @@ use engine/mesh/mesh
 use engine/scene/camera
 use sculpt
 
-# A sculpted model sent to a scene: a mesh for each level of detail, finest first, and how far each
-# was measured to be from the model's surface.
-struct SculptedModel
-    meshes: [..]int     # the scene's mesh numbers
-    within: [..]f32     # each level's distance from the surface, in the model's own lengths
+# One rigid piece of a sculpted model sent to a scene, the whole model when it has no joints: a mesh
+# for each level of detail, finest first, and how far each was measured to be from its surface.
+struct SculptedBody
+    meshes: [..]int     # the scene's mesh numbers; none for a body with no solids of its own
+    within: [..]f32     # each level's distance from the surface, in the body's own lengths
     triangles: [..]int  # each level's triangles
-    middle: Vec3        # the middle of the model's box, in its own space
+    middle: Vec3        # the middle of the body's box, in its own space
     radius: f32         # half its box's diagonal
 
-    # Frees the model's lists. Its meshes stay with the scene.
-    fn free_all()
-        meshes.free()
-        within.free()
-        triangles.free()
-
-    # Returns the level to draw when the model is placed by `place` and seen by `camera` in a
+    # Returns the level to draw when the body is placed by `place` and seen by `camera` in a
     # picture `height` pixels high: the coarsest whose distance from the surface covers at most
-    # `pixels` on screen, measured where the model comes nearest the camera.
+    # `pixels` on screen, measured where the body comes nearest the camera.
     fn level_for(place: Mat4, camera: *Camera, height: f32, pixels: f32 = 0.5) -> int
         let scale = most_stretch(place)
         var per_unit: f32 = 0.0
@@ -56,6 +51,23 @@ struct SculptedModel
         for i, far in within
             if far * scale * per_unit <= pixels: level = i as int
         return level
+
+# A sculpted model sent to a scene: its bodies, one for the model and one for each joint in it
+# (Solid.joint), each meshed in its own space, and how they hang together, for a pose to place.
+struct SculptedModel
+    bodies: [..]SculptedBody
+    split: SolidBodies  # each body's place, pivot, joint and parent; its steps are let go
+    placed: [..]Mat4    # each body's space in the world, as last drawn
+
+    # Frees the model's lists. Its meshes stay with the scene.
+    fn free_all()
+        for ref body in bodies
+            body.meshes.free()
+            body.within.free()
+            body.triangles.free()
+        bodies.free()
+        split.free_all()
+        placed.free()
 
 # Returns `mesh` as lib/engine draws meshes, its colors packed.
 fn engine_mesh(mesh: *SolidMesh) -> Mesh
@@ -82,29 +94,48 @@ extend Scene3D
         return number
 
     # Meshes the sculpted solid `shape` at `levels` levels of detail, from `detail` cells along its
-    # longest side (Solid.levels), sends them to the GPU, and returns them for `draw_sculpted`.
+    # longest side (Solid.levels), sends them to the GPU, and returns them for `draw_sculpted`. A
+    # model with joints is meshed a body at a time, each rigid, for a pose to move.
     fn sculpted(shape: Solid, levels: int = 4, detail: int = 128) -> SculptedModel
-        var made = shape.levels(levels, detail: detail)
         var model: SculptedModel
-        for ref level in made
-            var built = engine_mesh(&level)
-            model.meshes.push(mesh(&built))
-            model.within.push(level.within)
-            model.triangles.push(level.triangle_count())
-            built.free_all()
-            level.free_all()
-        made.free()
-        let box = shape.bounds()
-        model.middle = box.center
-        model.radius = (box.max - box.min).length * 0.5
+        model.split = shape.body_fields()
+        for ref field in model.split.fields
+            var body: SculptedBody
+            if field.steps.len > 0
+                var made = field_levels(&field, levels, detail: detail)
+                for ref level in made
+                    var built = engine_mesh(&level)
+                    body.meshes.push(mesh(&built))
+                    body.within.push(level.within)
+                    body.triangles.push(level.triangle_count())
+                    built.free_all()
+                    level.free_all()
+                made.free()
+                let box = field.tight_bounds()
+                body.middle = box.center
+                body.radius = (box.max - box.min).length * 0.5
+            model.bodies.push(body)
+            field.free_all()
+        model.split.fields.clear()
+        model.placed.resize(model.bodies.len)
         return model
 
-    # Draws `model` this frame placed by `place` and tinted `color`, at the coarsest level of
-    # detail that shows no difference from the finest: its distance from the surface covers at
-    # most half a pixel. Returns the level drawn, 0 the finest.
-    fn draw_sculpted(model: *SculptedModel, place: Mat4, color: Color = Color(1.0, 1.0, 1.0, 1.0)) -> int
-        if model.meshes.len == 0: return -1
+    # Draws `model` this frame placed by `place`, tinted `color`, and with its joints posed by
+    # `pose` (Solid.joint, sculpt/pose), or as made with none: each body at the coarsest level of
+    # detail that shows no difference from the finest, its distance from the surface covering at
+    # most half a pixel. Returns the level drawn of the first body, 0 the finest.
+    fn draw_sculpted(model: *SculptedModel, place: Mat4, color: Color = Color(1.0, 1.0, 1.0, 1.0),
+        pose: *Pose = null) -> int
         let high = picture_height > 0 ? picture_height as f32 : win.height
-        let level = model.level_for(place, &camera, high)
-        draw(model.meshes[level], place, color)
-        return level
+        let split = &model.split
+        var first = -1
+        for i, ref body in model.bodies
+            var world = split.parents[i] >= 0 ? model.placed[split.parents[i]] : place
+            world = world * split.places[i]
+            if pose != null and split.joints[i].len > 0: world = world * pose.matrix(split.joints[i], split.pivots[i])
+            model.placed[i] = world
+            if body.meshes.len == 0: continue
+            let level = body.level_for(world, &camera, high)
+            draw(body.meshes[level], world, color)
+            if first < 0: first = level
+        return first

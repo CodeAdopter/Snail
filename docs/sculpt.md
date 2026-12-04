@@ -279,9 +279,13 @@ fn main()
   (`solid.levels`) and sends them to the GPU. `scene.draw_sculpted(&model, place, color)` draws
   the coarsest level whose measured distance from the true surface covers at most half a pixel
   where the model comes nearest the camera, and returns the level it drew, 0 the finest: a model
-  far away costs a few hundred triangles, with no distances tuned by hand. `model.triangles` and
-  `model.within` give each level's triangles and distance. `scene.solid(shape, detail)` is one
-  mesh, as fine as it was made.
+  far away costs a few hundred triangles, with no distances tuned by hand. `model.bodies[0]`'s
+  `triangles` and `within` give each level's triangles and distance. `scene.solid(shape, detail)`
+  is one mesh, as fine as it was made.
+- A model with joints is meshed a body at a time (`solid.body_fields()`), each rigid, and
+  `scene.draw_sculpted(&model, place, pose: &pose)` places each body by the same `Pose` the
+  workshop plays it with. Where two bodies blend into each other at a joint, their meshes meet
+  without the blend.
 - `solid.collider(detail = 64)` returns a `SolidCollider`: the field over a grid whose blocks hold
   the few solids near them, so a point near the surface runs those few. `place(m)` puts it in
   the world (moved, turned, scaled alike along every axis), and then, in world space,
@@ -481,8 +485,8 @@ shows.
 - Bending: a joint is rigid, so an elbow made of two blended limbs creases where they meet as it
   turns. A bend that follows the blend's weights (`Field.mix`) is the next step; an experiment with
   meshes showed one made once can follow a pose within 1.5% of the true surface.
-- Moving models in a game: `game/scene3d` draws meshes; drawing a field and its bodies among a
-  game's meshes, with the depth they share, is next.
+- A field drawn among a game's meshes, with the depth they share; and the field's soft shadows on
+  the meshes.
 - Looks on meshes: a mesh carries a color a vertex, not its parts' looks. A sheet shows patterns,
   not shine, metal or glow.
 - That two parts touch or stay apart is measured by `gap`, not yet checked.

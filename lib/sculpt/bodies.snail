@@ -132,11 +132,41 @@ private struct BodySplit
                     "not cut, intersected, grown or shelled, at {node.source}")
         return false
 
+# A model cut at its joints into rigid bodies, each with its steps in its own space: what a GPU
+# poses (Solid.bodies) and what a game meshes a body at a time (game/sculpted).
+struct SolidBodies
+    fields: [..]Field   # each body's steps, in its own space; the model's own body first, which
+                        # may have none
+    places: [..]Mat4    # each body's space at rest in its parent's space
+    pivots: [..]Vec3    # each body's joint's pivot in its own space
+    joints: [..]str     # each body's joint's name, "" for the model's own body
+    parents: [..]int    # each body's parent, -1 for the model's own body
+    blends: [..]f32     # the blend that joins each body to the rest, in world space
+
+    # Frees the bodies' memory.
+    fn free_all()
+        for ref field in fields: field.free_all()
+        fields.free()
+        places.free()
+        pivots.free()
+        joints.free()
+        parents.free()
+        blends.free()
+
+    # Returns each body's space in the model's space, posed by `pose`, or as made with none.
+    fn worlds(pose: *Pose = null) -> [..]Mat4
+        var placed: [..]Mat4
+        for i in 0..fields.len
+            var world = parents[i] >= 0 ? placed[parents[i]] : Mat4.identity()
+            world = world * places[i]
+            if pose != null and joints[i].len > 0: world = world * pose.matrix(joints[i], pivots[i])
+            placed.push(world)
+        return placed
+
 extend Solid
-    # Returns the solid's bodies packed for a GPU to pose and draw: one for the model and one for
-    # each joint in it, each over a grid of `detail` blocks a side.
-    fn bodies(detail: int = 32) -> BodyPack
-        var pack: BodyPack
+    # Returns the solid cut at its joints into bodies, each with its steps in its own space: one
+    # for the model and one for each joint in it.
+    fn body_fields() -> SolidBodies
         var split = BodySplit(sculpt: sculpt)
         split.joined.resize(sculpt.nodes.len)
         # A node's inputs are made before it, so one pass in order finds every joint above.
@@ -155,6 +185,16 @@ extend Solid
         split.names.push("")
         split.parents.push(-1)
         split.add(node, Mat4.identity(), 0, -1, false, 0.0, Mat4.identity())
+        split.rests.free()
+        split.joined.free()
+        return SolidBodies(fields: split.fields, places: split.places, pivots: split.pivots, joints: split.names,
+            parents: split.parents, blends: split.blends)
+
+    # Returns the solid's bodies packed for a GPU to pose and draw: one for the model and one for
+    # each joint in it, each over a grid of `detail` blocks a side.
+    fn bodies(detail: int = 32) -> BodyPack
+        var pack: BodyPack
+        var split = body_fields()
         for i, ref field in split.fields
             if field.scatters.len > 0: panic("a model with joints cannot hold a scatter yet, at {sculpt.nodes[node].source}")
             var body: PackedBody
@@ -170,19 +210,11 @@ extend Solid
             pack.bodies.push(body)
             pack.places.push(split.places[i])
             pack.pivots.push(split.pivots[i])
-            pack.joints.push(split.names[i])
+            pack.joints.push(split.joints[i])
             pack.parents.push(split.parents[i])
             pack.worlds.push(Mat4.identity())
-            field.free_all()
         for point in sculpt.points: pack.grids.points.push(point)
         for ref part in sculpt.parts: pack.grids.parts.push(packed_part(part.color, part.look))
-        split.fields.free()
-        split.rests.free()
-        split.blends.free()
-        split.joined.free()
-        split.places.free()
-        split.pivots.free()
-        split.names.free()
-        split.parents.free()
+        split.free_all()
         pack.pose(null)
         return pack
