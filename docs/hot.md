@@ -72,6 +72,21 @@ code changes, as [tooling.md](tooling.md) shows from the outside. The parts:
   crash. `snailc hot shot` saves a picture of the next frame and prints its path, so an agent can
   look at what its change did. `snailc hot reset`, `snailc hot resume` and `snailc hot status` do
   what they say. They talk to the session through files in its folder (`driver/hot_files.snail`).
+  Each save is numbered, and `hot wait` names it with its files first (`Change  save 7:
+  models.snail`), so an agent that saved several times knows which save it hears of.
+- **Values by name** (`runtime/snail_hot_get.c`). `snailc hot get score pos.x drops.len drops[0]`
+  prints values of the running program: the runtime finds each global or local of `main` by its
+  Snail name in the build's table of roots, follows the path through fields, list items and
+  pointers by the types the build describes for moving values, and writes it as Snail prints it,
+  at the program's next hot point or while it is paused. A pointer that dangles prints as one
+  rather than ending the program.
+- **A frame that takes long.** While `main` has not come back to a hot point for a second, as a
+  first frame that meshes a game's sculpted models in a debug build does, the watchdog writes the
+  frame, how long it has run and where `main` is to the session's `busy.txt`; on Windows it holds
+  the thread still and unwinds its stack for the functions it is in. A message sent meanwhile,
+  `shot` and `get` included, waits for the frame to end, up to a minute, and the session prints
+  `Busy  frame 1 has run 4.2 s, in Scene3D_sculpted > make_sculpted > ...` instead of giving up;
+  `snailc hot status` shows the same.
 - **Messages to the program.** `snailc hot send <message>` reaches the program's own code, which
   takes it with the built-in `hot_message()` at its next hot point and answers with `hot_reply()`.
   lib/game's `Window.frame` and lib/engine's `App.frame` take `shot <file.png>`, which is how

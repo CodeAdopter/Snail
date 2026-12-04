@@ -9,6 +9,9 @@
 #                             a program with lib/game's or lib/engine's frame loop
 #   snailc hot send <text>    sends the program a message, which its code takes with hot_message()
 #                             and answers with hot_reply(), and prints the answer
+#   snailc hot get <name>...  prints values of the running program by name, between frames: a
+#                             global or a local of main, and a path into it, such as score,
+#                             pos.x, drops.len or drops[0].pos
 #   snailc hot reset          starts the running program over, in the same process and window
 #   snailc hot resume         lets a program paused after a crash go on with the code it has
 #   snailc hot save [name]    saves the program's whole state as a checkpoint, "1" unless named
@@ -34,7 +37,7 @@ use driver/hot_files
 # reported an error, a crash or no answer, 2 for a wrong command line.
 fn hot_command_run(args: *[..]str) -> int
     if args.len < 2
-        write_stderr(cat2("usage: snailc hot wait|shot|send|reset|resume|save|restore|loop|status [...]",
+        write_stderr(cat2("usage: snailc hot wait|shot|send|get|reset|resume|save|restore|loop|status [...]",
             " [file.snail | project folder]\n"))
         return 2
     let what = args[1]
@@ -61,6 +64,7 @@ fn hot_command_run(args: *[..]str) -> int
     if what == "reset" or what == "resume": return hot_ask(folder, what)
     if what == "save" or what == "restore" or what == "loop": return hot_checkpoint(folder, what, rest.view())
     if what == "shot": return hot_shot(folder, rest.view())
+    if what == "get": return hot_get(folder, rest.view())
     if what == "send"
         if rest.len == 0
             write_stderr("usage: snailc hot send <message> [file.snail | project folder]\n")
@@ -70,7 +74,7 @@ fn hot_command_run(args: *[..]str) -> int
         write_stdout(cat2(reply, "\n"))
         return 0
     write_stderr(cat3("snailc hot: unknown command '", what,
-        "'; the commands are wait, shot, send, reset, resume, save, restore, loop and status\n"))
+        "'; the commands are wait, shot, send, get, reset, resume, save, restore, loop and status\n"))
     return 2
 
 # Returns the main file of the program that `target` names, as run finds it. Returns null after
@@ -141,6 +145,9 @@ fn hot_status(folder: str) -> int
     if state[0] == "paused" and not paused
         status("Paused", "the program waits for a fix after a crash", -1.0)
         paused = true
+    # A frame that takes long, as a first frame that builds a game's models does, is said too.
+    let busy = busy_now(folder)
+    if busy.busy and state[0] != "paused": status("Busy", busy_words(busy), -1.0)
     return failed or paused ? 1 : 0
 
 # Asks the session for a reset or to resume, and prints its answer. Returns 1 if it did not answer
@@ -168,6 +175,26 @@ fn hot_checkpoint(folder: str, what: str, name: str) -> int
     else: status("Loop", cat3("each change starts at checkpoint ", named, "; snailc hot loop off ends it"), -1.0)
     return 0
 
+# Asks the program for the values named in `names`, which spaces separate, and prints each as
+# "name = value" on a line of its own. Returns 1 if the program did not answer or named none of them.
+fn hot_get(folder: str, names: str) -> int
+    if names.len == 0
+        write_stderr("usage: snailc hot get <name> [name.field] [list.len] [list[0]] ... [file.snail | project folder]\n")
+        return 2
+    let (ok, reply) = ask_session(folder, cat2("get ", names))
+    if not ok: return 1
+    var found = 0
+    var start: i64 = 0
+    var i: i64 = 0
+    while i <= reply.len
+        if i == reply.len or reply[i] == '\t'
+            let entry = reply[start..i]
+            if index_of_text(entry, ": error ") < 0: found += 1
+            write_stdout(cat2(entry, "\n"))
+            start = i + 1
+        i += 1
+    return found > 0 ? 0 : 1
+
 # Asks the program for a picture of its next frame, saved at `path` or in the session's folder,
 # and prints where it is once it is written. Returns 1 if the picture did not appear within 5
 # seconds.
@@ -191,15 +218,17 @@ fn hot_shot(folder: str, path: str) -> int
     return 1
 
 # Writes a request for the session. Returns true if the program answered "ok", and the rest of its
-# answer. An answer that is not "ok" is printed.
+# answer. An answer that is not "ok" is printed. It waits 10 seconds, or up to 75 while the program
+# is in a frame that takes long, which the session waits up to a minute for before it answers.
 fn ask_session(folder: str, what: str) -> (bool, str)
     let path = combine(folder, "requests.txt")
     let old = read_file(path) or []
     let serial = text_lines(old as str).len + 1
     write_text(path, cat5(old as str, int_text(serial), " ", what, "\n"))
     let want = cat2(int_text(serial), " ")
-    let until = now_ms() + 10000.0
-    while now_ms() < until
+    let start = now_ms()
+    while now_ms() < start + 75000.0
+        if now_ms() > start + 10000.0 and not busy_now(folder).busy: break
         let replies = read_file(combine(folder, "replies.txt")) or []
         for line in text_lines(replies as str)
             if not starts_with(line, want): continue

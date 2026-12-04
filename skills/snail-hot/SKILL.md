@@ -21,7 +21,9 @@ It works on Windows and Linux. The language is in `snailc guide`, games in `snai
    after `Compiling` and no `Hot` line means the program did not build: fix it and start again.
 3. After each save, run `snailc hot wait`. It waits until the session has taken every change saved
    so far and prints what it said about the last one: `Patched` and `Kept`, the compile's errors,
-   `Note`s, or `Paused` when the new code crashed. It exits 1 after an error or a crash.
+   `Note`s, or `Paused` when the new code crashed. It exits 1 after an error or a crash. Its first
+   line, `Change  save 7: models.snail`, names the save it took, so after several quick saves you
+   know whether your latest one is in.
 4. Every write of a file is a save. Make each save one small step that compiles, then run
    `snailc hot wait` and look; order a change that needs several edits so each one compiles where
    you can, a function or a field before its first use. An edit that leaves the code half-written
@@ -31,20 +33,28 @@ It works on Windows and Linux. The language is in `snailc guide`, games in `snai
    `snailc hot send "press Space"`, `"hold Right 30"` (frames) or `"click 400 300"`; then take a
    shot to see what happened. A lib/engine game also takes its remote's commands, such as `"pause"`,
    `"step 1"`, `"speed 0.5"` or `"set name value"` for a knob.
-6. `snailc hot reset` starts the program over in the same window, and `snailc hot status` prints
+6. `snailc hot get score lives pos.x drops.len drops[0]` prints the game's values by name, between
+   frames: globals and `main`'s locals, fields, list lengths and items. Use it instead of prints
+   and guessing from shots.
+7. A frame that takes long, such as a first frame that meshes sculpted models in a debug build,
+   delays `shot`, `send` and `get` until it ends (up to a minute); the session prints `Busy  frame 1
+   has run 4.2 s, in Scene3D_sculpted > make_sculpted > ...` meanwhile, and `snailc hot status`
+   shows it too.
+8. `snailc hot reset` starts the program over in the same window, and `snailc hot status` prints
    the session's last lines again. Each takes the program as `run` does, or the current project.
-7. To work on one moment of a game, such as a boss fight, get there and run `snailc hot save`;
+9. To work on one moment of a game, such as a boss fight, get there and run `snailc hot save`;
    `snailc hot restore` puts that state back whenever you want, under the newest code. `snailc hot
    loop` saves it and then starts every change there, until `snailc hot loop off`; a lib/engine
    game also plays the input since the checkpoint again, so the change is seen in the same play.
-8. The session ends when the program does: when the window is closed or the program's process is
-   stopped. The program runs as `main.exe` (named after the main file) in
-   `%LOCALAPPDATA%\snailc\builds\main-hot-<hash>\`. Stop it by its id:
-   `Get-Process main | Select-Object Id, Path`, then `Stop-Process -Id <id>`. On Linux it is `main`
-   in `~/.cache/snailc/builds/main-hot-<hash>/`: `pgrep -af main-hot`, then `kill <id>`.
+10. The session ends when the program does: when the window is closed or the program's process is
+    stopped. The program runs as `main.exe` (named after the main file) in
+    `%LOCALAPPDATA%\snailc\builds\main-hot-<hash>\`. Stop it by its id:
+    `Get-Process main | Select-Object Id, Path`, then `Stop-Process -Id <id>`. On Linux it is `main`
+    in `~/.cache/snailc/builds/main-hot-<hash>/`: `pgrep -af main-hot`, then `kill <id>`.
 
 | Line | Means |
 |---|---|
+| `Change  save 7: models.snail` | First line of `snailc hot wait` and `status`: the save they tell of, and the files in it |
 | `Patched  main (main.snail:6), twice (main.snail:2)  92 ms` | The running program has the new code: these functions, and the time from the save |
 | `Kept  world; Shot: new speed, kind gone` | A struct changed, and these variables' values moved to its new layout |
 | `<path>:12:5: error: ...`, then `Error  the program goes on with its last good code` | Fix the error and save again; nothing else changed |
@@ -54,6 +64,7 @@ It works on Windows and Linux. The language is in `snailc guide`, games in `snai
 | `Saved  1: 23 values and 349 blocks, 113.4 MB, in 22.7 ms` | `snailc hot save`: a checkpoint of the whole state |
 | `Restored  1, in 8.7 ms` | A checkpoint came back, by `snailc hot restore` or after a change in a loop |
 | `Unchanged  the running program has this code already` | The save changed nothing that runs, such as a comment, or it undid an error |
+| `Busy  frame 1 has run 4.2 s, in Scene3D_sculpted > make_sculpted > ...` | A frame is taking long, such as one meshing models in a debug build; messages, shots and `get` wait for it to end |
 | `Waiting  the program has not reached a hot point...` | The program is not in its frame loop: it is paused in a dialog, or it is not a game |
 | `Restarting  <reason>`, then `Built  <name>  450 ms` | Rare: a crash outside main's frame loop, or a change the program cannot take; a new process |
 

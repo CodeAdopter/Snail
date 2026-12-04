@@ -106,6 +106,7 @@ struct HotSession
     requests_size: i64
     paused: bool
     saved: [..]str      # the files saved since the last change was taken
+    saves: int          # the saves taken so far, which `snailc hot wait` names its change by
     bases: int          # the patches' files made, which name them
     server: Process     # the compile server (driver/hot_serve.snail)
     server_state: int   # ServerNone, ServerBusy or ServerReady
@@ -122,6 +123,7 @@ struct HotSession
         write_text(combine(folder, "index.txt"), ok ? index as str : "")
         write_text(combine(folder, "patches.txt"), "")
         write_text(combine(folder, "applied.txt"), "")
+        write_text(combine(folder, "busy.txt"), "")
         # Patches compile against the build's own header until the C headers change.
         write_text(combine(folder, "pch.txt"), "")
         listed.clear()
@@ -151,6 +153,12 @@ struct HotSession
     fn say(step: str, text: str, elapsed_ms: f64)
         status(step, text, elapsed_ms)
         log.add(cat(["", int_text(change), "\t", step, "\t", text, "\t", int_text(elapsed_ms as i64), "\n"]))
+        write_text(combine(folder, "log.txt"), log.view())
+
+    # Keeps a line in the log, under the change being taken, without printing it: what `snailc hot
+    # wait` and `status` print besides the session's own lines.
+    fn note(step: str, text: str)
+        log.add(cat(["", int_text(change), "\t", step, "\t", text, "\t-1\n"]))
         write_text(combine(folder, "log.txt"), log.view())
 
     # Writes the session's state.txt (driver/hot_files.snail).
@@ -184,6 +192,28 @@ struct HotSession
             let (ended, _) = program.ended(2)
             if ended: return answer_now(serial)
         return ""
+
+    # Returns the answer to the message `serial` once the program takes it, when it did not answer at
+    # once: a frame that takes long, as a first frame that builds a game's models does, is waited
+    # for up to a minute, the program taking messages between frames; otherwise, or after that,
+    # an answer that says why there was none.
+    fn answer_after_frame(serial: int) -> str
+        var busy = busy_now(folder)
+        if not busy.busy
+            # A frame that ended just now answers in a moment.
+            let late = answer(serial, 500.0)
+            if late.len > 0: return late
+            return "no answer: the program takes messages in its frame loop, as lib/game and lib/engine do"
+        say("Busy", cat2(busy_words(busy), "; the message waits for the frame to end"), -1.0)
+        let until = now_ms() + 60000.0
+        while now_ms() < until and busy.busy
+            let found = answer(serial, 250.0)
+            if found.len > 0: return found
+            busy = busy_now(folder)
+        let found = answer(serial, 1000.0)
+        if found.len > 0: return found
+        if busy.busy: return cat3("no answer: ", busy_words(busy), "; ask again when it ends")
+        return "no answer: the program takes messages in its frame loop, as lib/game and lib/engine do"
 
     # Returns the program's answer for request `serial` in applied.txt, or "" if it has not
     # answered.
@@ -233,6 +263,14 @@ struct HotSession
         let clock = now_ms()
         change += 1
         set_state(cat2("busy ", int_text(change)))
+        # The save's number and files, so an agent that saved several times knows which it hears of.
+        saves += 1
+        var names: Text
+        for path in saved
+            if names.len > 0: names.add(", ")
+            names.add(file_name_of(path))
+        note("Change", cat3(cat2("save ", int_text(saves)), names.len > 0 ? ": " : "", names.view()))
+        names.free_all()
         if not running
             restart("the last build failed")
             set_idle()
@@ -538,12 +576,16 @@ struct HotSession
                 if starts_with(reply, "ok ")
                     loop_name = keep(name)
                     say("Loop", cat3("each change starts at checkpoint ", name, "; snailc hot loop off ends it"), -1.0)
+            elif starts_with(what, "get ")
+                # Values read by name (runtime/snail_hot_get.c), at the program's next hot point.
+                let serial = request("g", what[4..what.len])
+                reply = answer(serial, 3000.0)
+                if reply.len == 0: reply = answer_after_frame(serial)
             elif starts_with(what, "send ")
                 # A message for the program's own code, which hot_message() gives it.
                 let serial = request("m", what[5..what.len])
                 reply = answer(serial, 3000.0)
-                if reply.len == 0
-                    reply = "no answer: the program takes messages in its frame loop, as lib/game and lib/engine do"
+                if reply.len == 0: reply = answer_after_frame(serial)
             else
                 reply = cat2("unknown request ", what)
             if reply.len == 0

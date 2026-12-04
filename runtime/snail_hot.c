@@ -743,7 +743,18 @@ static int sn_hot_read_list(int paused)
         r.number = number;
         snprintf(r.flags, sizeof r.flags, "%s", flags + 1);
         snprintf(r.path, sizeof r.path, "%s", path);
-        if (strchr(r.flags, 'm'))
+        if (strchr(r.flags, 'g'))
+        {
+            // Values read by name (runtime/snail_hot_get.c), between frames or while paused.
+            static sn_hot_get_out out;
+            static char line[SN_HOT_GET_ROOM + 8];
+            out.len = 0;
+            out.text[0] = 0;
+            sn_hot_get_paths(&out, r.path);
+            snprintf(line, sizeof line, "ok %s", out.text);
+            sn_hot_report(number, line);
+        }
+        else if (strchr(r.flags, 'm'))
         {
             // A message for the program's own code, which a paused program cannot take.
             if (paused) sn_hot_report(number, "error the program is paused after a crash; fix it or reset it first");
@@ -803,6 +814,19 @@ static void sn_hot_place_name(uintptr_t pc, char *out, size_t size)
     char *v = strstr(out, "__v");
     while (v && strstr(v + 1, "__v")) v = strstr(v + 1, "__v");
     if (v) *v = 0;
+    // A private name carries its file's hash, "__p" and eight hex digits, which says nothing here.
+    for (char *p = strstr(out, "__p"); p; p = strstr(p, "__p"))
+    {
+        int hex = 0;
+        while (hex < 8)
+        {
+            char d = p[3 + hex];
+            if (!((d >= '0' && d <= '9') || (d >= 'A' && d <= 'F') || (d >= 'a' && d <= 'f'))) break;
+            hex++;
+        }
+        if (hex == 8) memmove(p, p + 11, strlen(p + 11) + 1);
+        else p += 3;
+    }
 }
 
 // Returns true if a crash at `pc` on this thread goes back to the C main: on the main thread, while
@@ -818,6 +842,55 @@ static void sn_hot_crash_was(const char *what, const char *detail, uintptr_t pc)
     char place[256];
     sn_hot_place_name(pc, place, sizeof place);
     snprintf(sn_hot_crash_text, sizeof sn_hot_crash_text, "%s%s%s%s", what, detail, place[0] ? " in " : "", place);
+}
+
+// ---- A frame that takes long --------------------------------------------------------------------
+
+// While main has not come back to a hot point for a second or more, as a first frame that builds a
+// game's models in a debug build does, the watchdog writes the session's busy.txt: the hot points
+// reached, the milliseconds since the last, and where main is, the functions it is in from the
+// outermost, so the session can tell why a message waits. Once main comes back it writes 0 for the
+// milliseconds. A line without its end is being written.
+static char sn_hot_busy_file[SN_HOT_PATH_MAX];
+
+static void sn_hot_note_stall(long long points, int ms, const char *where)
+{
+    if (!sn_hot_busy_file[0]) return;
+    FILE *f = fopen(sn_hot_busy_file, "wb");
+    if (!f) return;
+    fprintf(f, "%lld %d %s\n", points, ms, where && where[0] ? where : "-");
+    fclose(f);
+}
+
+// Writes into `out` the names of the functions at `pcs`, innermost first, as one line from the
+// outermost below main: all of them when they are few, else the outermost three and the innermost.
+static void sn_hot_chain_text(const uintptr_t *pcs, int n, char *out, size_t size)
+{
+    char names[48][96];
+    int count = 0;
+    for (int i = n - 1; i >= 0 && count < 48; i--)
+    {
+        if (!sn_hot_in_code(pcs[i])) continue;
+        sn_hot_place_name(pcs[i], names[count], sizeof names[count]);
+        if (!names[count][0]) continue;
+        if (count > 0 && strcmp(names[count], names[count - 1]) == 0) continue;
+        // What main called is where the program's own work starts; a hot build's main body is
+        // sn_user_main.
+        if (strcmp(names[count], "main") == 0 || strcmp(names[count], "sn_user_main") == 0) count = 0;
+        else count++;
+    }
+    out[0] = 0;
+    for (int i = 0; i < count; i++)
+    {
+        if (count > 4 && i == 3)
+        {
+            strncat(out, " > ... > ", size - strlen(out) - 1);
+            strncat(out, names[count - 1], size - strlen(out) - 1);
+            break;
+        }
+        if (i > 0) strncat(out, " > ", size - strlen(out) - 1);
+        strncat(out, names[i], size - strlen(out) - 1);
+    }
 }
 
 #ifdef _WIN32
@@ -913,6 +986,50 @@ static void sn_hot_after_crash(void)
     if (sn_hot_stack_overflow) _resetstkoflw();
 }
 
+// Returns true if `size` bytes at `at` are memory the program may read.
+static int sn_hot_readable(uintptr_t at, size_t size)
+{
+    MEMORY_BASIC_INFORMATION m;
+    if (!VirtualQuery((const void *)at, &m, sizeof m) || m.State != MEM_COMMIT) return 0;
+    if (m.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return 0;
+    return at + size <= (uintptr_t)m.BaseAddress + m.RegionSize;
+}
+
+// Writes into `out` where the main thread is: the functions it is in, found by unwinding its stack
+// while it is held still, through the unwind data the program, its patches and the system's DLLs
+// register, as a debugger walks it.
+static void sn_hot_main_chain(HANDLE main, char *out, size_t size)
+{
+    out[0] = 0;
+    uintptr_t pcs[64];
+    int n = 0;
+    CONTEXT c;
+    memset(&c, 0, sizeof c);
+    c.ContextFlags = CONTEXT_FULL;
+    if (SuspendThread(main) == (DWORD)-1) return;
+    if (GetThreadContext(main, &c))
+    {
+        while (n < 64 && c.Rip && sn_hot_readable((uintptr_t)c.Rsp, 8))
+        {
+            pcs[n++] = (uintptr_t)c.Rip;
+            DWORD64 image = 0;
+            PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(c.Rip, &image, 0);
+            if (!function)
+            {
+                // A leaf function, which moves no registers: its return address is on top.
+                c.Rip = *(const DWORD64 *)c.Rsp;
+                c.Rsp += 8;
+                continue;
+            }
+            void *handler_data = 0;
+            DWORD64 frame = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c.Rip, function, &c, &handler_data, &frame, 0);
+        }
+    }
+    ResumeThread(main);
+    sn_hot_chain_text(pcs, n, out, size);
+}
+
 // Runs the watchdog. When new code keeps the main thread from every hot point for three seconds, as
 // a loop that never ends does, and the thread is in the program's own code, it is pointed back at
 // the C main as a crash would be, and the program pauses. Only the first few seconds after a patch
@@ -925,10 +1042,29 @@ static DWORD WINAPI sn_hot_watchdog(void *unused)
     if (!main) return 0;
     long long seen = -1;
     int still = 0;
+    long long beat = -1;
+    double beat_at = sn_hot_clock_ms();
+    int stalled = 0;
     for (;;)
     {
         Sleep(250);
         long long now = sn_hot_points;
+        // A frame that takes long, noted for the session.
+        double clock = sn_hot_clock_ms();
+        if (now != beat || !sn_hot_guarded || sn_hot_busy)
+        {
+            if (stalled) sn_hot_note_stall(now, 0, "");
+            stalled = 0;
+            beat = now;
+            beat_at = clock;
+        }
+        else if (clock - beat_at >= 1000.0)
+        {
+            char where[512];
+            sn_hot_main_chain(main, where, sizeof where);
+            sn_hot_note_stall(now, (int)(clock - beat_at), where);
+            stalled = 1;
+        }
         if (now != seen || !sn_hot_guarded || sn_hot_busy || now >= sn_hot_watch_until)
         {
             seen = now;
@@ -1032,10 +1168,28 @@ static void *sn_hot_watchdog(void *unused)
     (void)unused;
     long long seen = -1;
     int still = 0;
+    long long beat = -1;
+    double beat_at = sn_hot_clock_ms();
+    int stalled = 0;
     for (;;)
     {
         sn_hot_sleep_ms(250);
         long long now = sn_hot_points;
+        // A frame that takes long, noted for the session. Linux cannot hold the main thread still to
+        // read where it is.
+        double clock = sn_hot_clock_ms();
+        if (now != beat || !sn_hot_guarded || sn_hot_busy)
+        {
+            if (stalled) sn_hot_note_stall(now, 0, "");
+            stalled = 0;
+            beat = now;
+            beat_at = clock;
+        }
+        else if (clock - beat_at >= 1000.0)
+        {
+            sn_hot_note_stall(now, (int)(clock - beat_at), "");
+            stalled = 1;
+        }
         if (now != seen || !sn_hot_guarded || sn_hot_busy || now >= sn_hot_watch_until)
         {
             seen = now;
@@ -1119,6 +1273,7 @@ void sn_hot_begin(void (*reinit)(void))
     if (!dir || !*dir) return;
     snprintf(sn_hot_list, sizeof sn_hot_list, "%s/patches.txt", dir);
     snprintf(sn_hot_log, sizeof sn_hot_log, "%s/applied.txt", dir);
+    snprintf(sn_hot_busy_file, sizeof sn_hot_busy_file, "%s/busy.txt", dir);
     char error[512];
     if (!sn_hot_read_names(error, sizeof error))
     {
