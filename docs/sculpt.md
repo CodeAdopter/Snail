@@ -436,7 +436,9 @@ shows.
 - Copies far away still run their full steps; a coarse field of distances for them (a texture the
   GPU filters) would draw a meadow seen to the horizon several times faster.
 - An ellipsoid's distance is a lower bound, not exact, away from its surface: a long thin one
-  draws more slowly than a capsule of its shape.
+  draws more slowly than a capsule of its shape. The tight formula in common use (Quilez's
+  k0 (k0 - 1) / k1) stays under the true distance but its slope reaches 25, which pruning cannot
+  take; an exact distance needs a root found for each point.
 - Packing a model of a thousand solids for the workshop takes a quarter of a second in a release
   build, longer in a hot window's debug build, and the window waits for it.
 - A sharp corner that passes diagonally through a cell can pinch the mesh there.
