@@ -232,19 +232,48 @@ extend Solid
         return cast(from + out.normalized * reach, -out, source)
 
     # Returns a round line `width` across lying on the solid's surface from `from` to `to`, two
-    # anchors of it, in `pieces` straight runs that follow the surface between them: subtract it for
-    # a groove or a mouth, join it for a seam or a ridge.
+    # anchors of it, in `pieces` straight runs of even length that follow the surface between them:
+    # subtract it for a groove or a mouth, join it for a seam or a ridge. The line walks over the
+    # outside of the solid, so on a hollow one it stays on the outer wall.
     fn stroke(from: Anchor, to: Anchor, width: f32, pieces: int = 8, source: str = caller()) -> Solid
         var field = Field.of(Solid(sculpt, node))
         defer field.free_all()
-        let h = (from.position.distance(to.position) + width) * 0.001
+        let length = from.position.distance(to.position)
+        let h = (length + width) * 0.001
+        # Steps along the surface toward `to`, each turned to lie along it and settled back onto
+        # it, short beside the whole line, so no step crosses a wall onto a surface behind it.
+        let stride = max(length / (pieces * 16) as f32, h * 4.0)
+        var walk: [..]Vec3
+        defer walk.free()
+        var at = from.position
+        walk.push(at)
+        for k in 0..pieces * 64
+            let left = to.position - at
+            if left.length <= stride: break
+            let facing = field.slope(at, h)
+            var ahead = left - facing * left.dot(facing)
+            if ahead.length < stride * 0.001: ahead = left
+            var p = at + ahead.normalized * stride
+            for settle in 0..4: p = p - field.slope(p, h) * field.distance(p)
+            at = p
+            walk.push(at)
+        walk.push(to.position)
+        # The walk cut into `pieces` runs of even length.
+        var total: f32 = 0.0
+        for i in 1..walk.len: total += walk[i].distance(walk[i - 1])
         var points: [..]Vec3
         defer points.free()
-        for i in 0..pieces + 1
-            var p = from.position.lerp(to.position, i as f32 / pieces as f32)
-            # Down the field's slope onto the surface.
-            for k in 0..6: p = p - field.slope(p, h) * field.distance(p)
-            points.push(p)
+        points.push(walk[0])
+        var travelled: f32 = 0.0
+        var next = 1
+        for i in 1..pieces
+            let wanted = total * i as f32 / pieces as f32
+            while next < walk.len - 1 and travelled + walk[next].distance(walk[next - 1]) < wanted
+                travelled += walk[next].distance(walk[next - 1])
+                next += 1
+            let run = walk[next].distance(walk[next - 1])
+            points.push(walk[next - 1].lerp(walk[next], run > 0.0 ? (wanted - travelled) / run : 0.0))
+        points.push(to.position)
         return sculpt.tube(points, width * 0.5, -1.0, source)
 
     # Returns how far apart the surfaces of the parts `a` and `b` are, to a hundredth of the model's

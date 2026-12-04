@@ -147,7 +147,7 @@ there (`normal`). Models are placed by anchors, so a change to one solid carries
 | `b.at(anchor.position)` | `b` with its origin on the point, not turned |
 | `anchor.lift(by)`, `anchor.sink(by)` | The point `by` outside or inside the surface, along the way it faces: `s.capsule(hip.sink(0.05), foot, 0.1)` starts a leg inside the body. A point straight under an anchor is `anchor.position - Vec3(0.0, by, 0.0)` |
 | `a.drill(anchor, radius, depth)` | `a` with a round hole cut straight in at the anchor |
-| `a.stroke(from: Anchor, to: Anchor, width, pieces = 8)` | A round line `width` across lying on `a`'s surface between two of its anchors, following the surface: subtract it for a mouth or a groove, join it for a seam or a ridge |
+| `a.stroke(from: Anchor, to: Anchor, width, pieces = 8)` | A round line `width` across lying on `a`'s surface between two of its anchors, walked over the outside of it (so on a hollow solid it stays on the outer wall) in `pieces` runs of even length: subtract it for a mouth or a groove, join it for a seam, a keel or a ridge |
 | `a.recess(anchor, width, height, depth, round = 0.0)` | `a` with a box-shaped hollow cut straight in |
 | `a.end()`, `a.along(share)`, `a.axis()` | A capsule's, tube's or ribbon's far end, the point `share` of the way along it by its length, following its bends, and the way its y axis points, each a `Vec3` |
 | `a.grounded(height = 0.0)` | Moved straight up or down so its lowest point is at `height` |
