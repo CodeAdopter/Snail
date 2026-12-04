@@ -191,8 +191,9 @@ fn main()
   `show` takes the function that builds the model; it calls it only when the code changes.
 - A part's look goes with its name: `.part("shell", rgb(40, 120, 60), look: spots(rgb(20, 30,
   20), 0.08).shine(0.15))`; `metal()`, `glow(1.5)`, `stripes(color, width)`, `speckles(color,
-  size)` and the rest are in `docs/sculpt.md`. `snailc hot send "style clay"` (or `toon`,
-  `parts`, `lit`) changes how the window draws the whole model.
+  size)` and the rest are in `docs/sculpt.md`. Sheets show the patterns, so you can review them
+  without a window. `snailc hot send "style clay"` (or `toon`, `parts`, `lit`) changes how the
+  window draws the whole model.
 - Many copies (a meadow, a forest, a wall) are one `s.scatter([tuft, stone], Vec3(0.3, 1.0,
   0.3), [40, 1, 40], jitter: 0.1)`, not a loop of unions: a point runs only the copies near it, so
   1,600 tufts cost about what a few do. Each copy must stay inside its cell; the call says by how

@@ -1115,11 +1115,27 @@ Look surface_look(float3 p)
 
 // ---- Patterns -----------------------------------------------------------------------------------
 
+// The hash of the cell at whole coordinates `c`. lib/sculpt/pattern.snail computes the same, so a
+// sheet shows a pattern's spots and speckles where the workshop does.
+uint hash_bits(float3 c)
+{
+    int3 i = (int3)c;
+    uint h = mix_bits(0x9e3779b9u * (uint)i.x + 1u);
+    h = mix_bits(h + 0x85ebca6bu * (uint)i.y);
+    return mix_bits(h + 0xc2b2ae35u * (uint)i.z);
+}
+
+// Three numbers from 0 up to but not including 1 for the cell at `c`.
 float3 hash3(float3 c)
 {
-    float3 h = float3(dot(c, float3(127.1, 311.7, 74.7)), dot(c, float3(269.5, 183.3, 246.1)),
-        dot(c, float3(113.5, 271.9, 124.6)));
-    return frac(sin(h) * 43758.5453);
+    uint h = hash_bits(c);
+    return float3(unit_of(mix_bits(h + 1u)), unit_of(mix_bits(h + 2u)), unit_of(mix_bits(h + 3u)));
+}
+
+// The first of hash3's numbers alone.
+float hash1(float3 c)
+{
+    return unit_of(mix_bits(hash_bits(c) + 1u));
 }
 
 float value_noise(float3 x)
@@ -1127,14 +1143,14 @@ float value_noise(float3 x)
     float3 i = floor(x);
     float3 f = frac(x);
     float3 u = f * f * (3.0 - 2.0 * f);
-    float n000 = hash3(i).x;
-    float n100 = hash3(i + float3(1, 0, 0)).x;
-    float n010 = hash3(i + float3(0, 1, 0)).x;
-    float n110 = hash3(i + float3(1, 1, 0)).x;
-    float n001 = hash3(i + float3(0, 0, 1)).x;
-    float n101 = hash3(i + float3(1, 0, 1)).x;
-    float n011 = hash3(i + float3(0, 1, 1)).x;
-    float n111 = hash3(i + float3(1, 1, 1)).x;
+    float n000 = hash1(i);
+    float n100 = hash1(i + float3(1, 0, 0));
+    float n010 = hash1(i + float3(0, 1, 0));
+    float n110 = hash1(i + float3(1, 1, 0));
+    float n001 = hash1(i + float3(0, 0, 1));
+    float n101 = hash1(i + float3(1, 0, 1));
+    float n011 = hash1(i + float3(0, 1, 1));
+    float n111 = hash1(i + float3(1, 1, 1));
     return lerp(lerp(lerp(n000, n100, u.x), lerp(n010, n110, u.x), u.y),
         lerp(lerp(n001, n101, u.x), lerp(n011, n111, u.x), u.y), u.z);
 }

@@ -365,8 +365,9 @@ fn main()
 
 A part keeps the look it was first named with. A pattern is laid in the space the part was made
 in, so it stays on the part as it moves. Looks show where the model is drawn on the GPU, in the
-workshop; review sheets show the parts' colors alone, and a report's line for a part says its
-look in words: `'shell': ...; glossy, spots of rgb(20, 30, 20) 0.080 across`.
+workshop. Review sheets show a part's pattern too, the same spots in the same places, from the
+hash the shader uses, but not its shine, metal or glow; a report's line for a part says its look
+in words: `'shell': ...; glossy, spots of rgb(20, 30, 20) 0.080 across`.
 
 The workshop draws the whole model in one of four styles, which Tab steps through and `snailc hot
 send "style toon"` sets: `lit`, in light and shadow with each part's look; `parts`, each part in
@@ -427,10 +428,12 @@ shows.
   meshes showed one made once can follow a pose within 1.5% of the true surface.
 - Moving models in a game: `game/scene3d` draws meshes; drawing a field and its bodies among a
   game's meshes, with the depth they share, is next.
-- Looks on meshes and sheets: a mesh carries a color a vertex and a sheet the parts' colors, not
-  their looks.
-- Checks of what was meant: that two named parts touch, or stay apart; a sheet or a check of some
-  parts only.
+- Looks on meshes: a mesh carries a color a vertex, not its parts' looks. A sheet shows patterns,
+  not shine, metal or glow.
+- A check of some parts only, as `sheet(hide:)` draws some parts only. That two parts touch or
+  stay apart is measured by `gap`, not yet checked.
+- On a part inside a joint of a model that plays (`shop.play`), the workshop lays a pattern in
+  the joint's own space and a sheet in the model's, so their spots differ there.
 - Twists and bends.
 - A scatter inside a model with joints, and a joint inside a scattered solid.
 - Copies far away still run their full steps; a coarse field of distances for them (a texture the

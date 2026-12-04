@@ -1,0 +1,69 @@
+# The patterns a look lays on a part (sculpt/look's Pattern), as the shader
+# (lib/game/shaders/field_view.hlsl) draws them and from the same integer hash, so a sheet shows
+# the stripes, spots, checks and speckles the workshop does, in the same places.
+
+use math/scalar
+use math/vec3
+use math/color
+use sculpt/look
+use sculpt/scatter
+
+# Returns the bits of the whole number `x` as the shader casts them.
+private fn whole_bits(x: f32) -> u32
+    let whole = x as i32
+    return whole as u32
+
+# Returns the hash of the cell at whole coordinates `cell`, the shader's hash_bits.
+private fn cell_bits(cell: Vec3) -> u32
+    var h = mix_bits(0x9e3779b9 * whole_bits(cell.x) + 1)
+    h = mix_bits(h + 0x85ebca6b * whole_bits(cell.y))
+    return mix_bits(h + 0xc2b2ae35 * whole_bits(cell.z))
+
+# Returns three numbers from 0 up to but not including 1 for the cell at `cell`.
+fn pattern_hash(cell: Vec3) -> Vec3
+    let h = cell_bits(cell)
+    return Vec3(unit_of(mix_bits(h + 1)), unit_of(mix_bits(h + 2)), unit_of(mix_bits(h + 3)))
+
+# Returns noise that changes smoothly from 0 to 1 across cells one unit wide.
+private fn value_noise(x: Vec3) -> f32
+    let i = Vec3(floor(x.x), floor(x.y), floor(x.z))
+    let f = x - i
+    let u = f * f * (Vec3.splat(3.0) - f * 2.0)
+    var corners: [8]f32
+    for k in 0..8
+        let corner = i + Vec3((k & 1) as f32, ((k >> 1) & 1) as f32, ((k >> 2) & 1) as f32)
+        corners[k] = unit_of(mix_bits(cell_bits(corner) + 1))
+    let low = lerp(lerp(corners[0], corners[1], u.x), lerp(corners[2], corners[3], u.x), u.y)
+    let high = lerp(lerp(corners[4], corners[5], u.x), lerp(corners[6], corners[7], u.x), u.y)
+    return lerp(low, high, u.z)
+
+# Returns how much of a pattern's color shows at `at`, a point of the space its part was made in,
+# for features `size` across: from 0 to 1.
+fn pattern_amount(pattern: Pattern, at: Vec3, size: f32) -> f32
+    let x = at / size
+    match pattern
+        Stripes
+            let band = abs(fract(x.y * 0.5) - 0.5) * 2.0
+            return smoothstep(0.46, 0.54, band)
+        Spots
+            let cell = Vec3(floor(x.x), floor(x.y), floor(x.z))
+            var nearest: f32 = 10.0
+            for k in 0..27
+                let at_cell = cell + Vec3((k % 3 - 1) as f32, ((k / 3) % 3 - 1) as f32, (k / 9 - 1) as f32)
+                let middle = at_cell + Vec3.splat(0.15) + pattern_hash(at_cell) * 0.7
+                nearest = min(nearest, x.distance(middle))
+            return 1.0 - smoothstep(0.3, 0.36, nearest)
+        Checks
+            let sum = floor(x.x) + floor(x.y) + floor(x.z)
+            return fract(abs(sum) * 0.5) * 2.0
+        Speckles
+            let n = value_noise(x * 2.0) * 0.55 + value_noise(x * 4.1) * 0.3 + value_noise(x * 8.3) * 0.15
+            return clamp((n - 0.35) * 1.6, 0.0, 1.0)
+        else: return 0.0
+
+extend Look
+    # Returns `color` with the look's pattern laid over it at `at`, a point of the space the part
+    # was made in.
+    fn over(color: Color, at: Vec3) -> Color
+        if pattern == Plain: return color
+        return color.lerp(pattern_color, pattern_amount(pattern, at, size))
