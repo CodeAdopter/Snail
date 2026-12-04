@@ -1,0 +1,339 @@
+# The workshop: a window that shows a sculpted model (lib/sculpt) while the code that builds it
+# changes.
+#
+#     use game/workshop
+#
+#     fn mug(s: *Sculpt) -> Solid
+#         let cup = s.cylinder(0.4, 1.0, 0.05) - s.cylinder(0.34, 1.0).move(Vec3(0.0, 0.08, 0.0))
+#         let handle = s.torus(0.25, 0.08).turn(Vec3(1.0, 0.0, 0.0), 90.0)
+#         return cup + handle.move(Vec3(0.45, 0.0, 0.0))
+#
+#     fn main()
+#         var shop = workshop("mug")
+#         while shop.frame()
+#             shop.show(mug(&shop.sculpt))
+#
+# The model is built again every frame and meshed again when it differs, so under
+# `snailc run --hot` a saved change to `mug` shows at once, first coarse and then finer. The window
+# also checks the model (`Solid.check`) and lists what it finds. The frame loop is in `main`, where
+# a hot build can reset the program and move its values when a struct changes.
+#
+# The mouse turns the view with the left button, pans with the right and zooms with the wheel. A
+# click on the model names the part there and the line of the program that made it; text typed
+# after a click and ended with Enter is kept as a note on that point, for whoever reads the notes
+# to act on.
+#
+# `snailc hot send` asks the window for what an agent needs to see the model and hear its user. An
+# answer is one line, with ` | ` between its problems or its notes:
+#
+#     sheet model.png       saves the model's review sheet (lib/sculpt's six views)
+#     report                answers with the model's measures and problems
+#     notes                 answers with the notes left on the model; `notes clear` forgets them
+#     note make it longer   leaves a note on the point picked last, as typing it does
+#     view front            turns the view: front, back, left, right, top or corner
+#     wire on               draws the mesh's triangles as lines; `wire off` fills them again
+#     detail 256            sets the cells of the finest mesh
+
+use game
+use game/scene3d
+use engine/scene/camera
+use engine/render/material_desc
+use sculpt
+
+# The cells of the mesh shown as soon as the model changes, and of the finest mesh by default.
+private const QuickDetail = 40
+private const FineDetail = 160
+
+# A workshop window and the model it shows.
+struct Workshop
+    win: Window
+    scene: *Scene3D
+    title: str
+    sculpt: Sculpt          # the workspace to build the model in, emptied every frame
+    key: u64                # the key of the model shown, 0 before the first
+    detail: int             # the cells of the mesh shown
+    finest: int             # the cells to refine the mesh to
+    shown: *GpuMesh         # the model's mesh on the GPU
+    number: int             # the number the renderer draws the model by
+    ground: int
+    marker: int
+    clay: int               # the material the model and the ground are drawn with
+    orbit: OrbitControl
+    box: Aabb               # the box of the model shown
+    triangles: int
+    framed: bool            # true once the view has been set to the first model
+    report: ModelReport
+    picked: bool            # true while a point of the model is picked
+    picked_at: Vec3
+    picked_label: [..]u8    # the part and source line at the picked point
+    typing: [..]u8          # the note being typed
+    notes: [..][..]u8
+    pressed_at: Vec2        # where the left button went down
+
+# Returns `mesh` as lib/engine draws meshes, its colors packed.
+private fn engine_mesh(mesh: *SolidMesh) -> Mesh
+    var built: Mesh
+    built.init(mesh.positions.len as int, mesh.indices.len as int)
+    for i in 0..mesh.positions.len
+        built.color = pack_color(mesh.colors[i])
+        built.vertex(mesh.positions[i], mesh.normals[i], Vec2(0.0, 0.0))
+    built.reserve(0, mesh.indices.len as int)
+    for i in 0..mesh.indices.len: built.indices[i] = mesh.indices[i]
+    built.index_count = mesh.indices.len as int
+    return built
+
+extend Scene3D
+    # Meshes the sculpted solid `shape` with `detail` cells along its longest side, sends the
+    # mesh to the GPU and returns the number to draw it by, colored by its parts.
+    fn solid(shape: Solid, detail: int = 96) -> int
+        var sculpted = shape.mesh(detail)
+        var built = engine_mesh(&sculpted)
+        let number = mesh(&built)
+        built.free_all()
+        sculpted.free_all()
+        return number
+
+extend Workshop
+    # Meshes `solid` with `cells` cells and shows that mesh in place of the last one.
+    fn remesh(scene: *Scene3D, solid: Solid, cells: int)
+        var sculpted = solid.mesh(cells)
+        var built = engine_mesh(&sculpted)
+        scene.gpu.wait()
+        if shown == null
+            shown = alloc[GpuMesh](1)
+            shown[0] = scene.gpu.upload_mesh(&built)
+            number = scene.renderer.add_mesh(shown)
+            scene.renderer.casts[number] |= 1
+        else
+            scene.gpu.release_mesh(shown)
+            shown[0] = scene.gpu.upload_mesh(&built)
+        detail = cells
+        triangles = sculpted.triangle_count
+        built.free_all()
+        sculpted.free_all()
+
+    # Takes the model built this frame: a model that differs from the one shown is meshed coarsely
+    # at once and checked, and one that stayed the same is meshed finer while the mouse is still.
+    fn take(win: *Window, scene: *Scene3D, solid: Solid)
+        var field = Field.of(solid)
+        let now = field.key()
+        field.free_all()
+        if now != key
+            key = now
+            remesh(scene, solid, QuickDetail)
+            report.free_all()
+            report = solid.check()
+            box = report.box
+            picked = false
+            if not framed
+                framed = true
+                look(0.6, 0.35)
+            place_sun(scene)
+        elif detail < finest and not win.mouse_held(MouseLeft) and not win.mouse_held(MouseRight)
+            remesh(scene, solid, min(detail * 2, finest))
+
+    # Turns the view to `yaw` and `pitch` around the middle of the model, far enough to see all
+    # of it.
+    fn look(yaw: f32, pitch: f32)
+        orbit.target = box.center
+        orbit.distance = max((box.max - box.min).length * 1.15, 0.5)
+        orbit.yaw = yaw
+        orbit.pitch = pitch
+
+    # Aims the sun and its shadow map at the model.
+    fn place_sun(scene: *Scene3D)
+        let reach = max((box.max - box.min).length, 0.5)
+        let toward_sun = Vec3(0.45, 0.8, 0.4).normalized
+        let renderer = &scene.renderer
+        renderer.lighting.sun_direction = Vec4(-toward_sun.x, -toward_sun.y, -toward_sun.z, 0.0)
+        renderer.lighting.sun_color = Vec4(1.15, 1.1, 1.0, 1.0)
+        renderer.lighting.sky_color = Vec4(0.42, 0.46, 0.55, 1.0)
+        renderer.lighting.ground_color = Vec4(0.26, 0.24, 0.22, 1.0)
+        renderer.sky = Color(0.86, 0.88, 0.91, 1.0)
+        let shadow = &renderer.shadows[0]
+        shadow.on = true
+        shadow.every_frame = true
+        shadow.target = box.center
+        shadow.position = box.center + toward_sun * (reach * 2.0)
+        shadow.left = -reach
+        shadow.right = reach
+        shadow.bottom = -reach
+        shadow.top = reach
+        shadow.near = reach * 0.2
+        shadow.far = reach * 4.0
+        shadow.width = 2048
+        shadow.height = 2048
+        shadow.bias = -0.0015
+        shadow.normal_bias = reach * 0.004
+        shadow.radius = 1.5
+        shadow.fit(&scene.gpu)
+
+    # Picks the point of the model under the mouse and names it: its part, the basic solid nearest
+    # to it, and the line of the program that made that solid.
+    fn pick(win: *Window, scene: *Scene3D, solid: Solid)
+        let ray = scene.camera.ray_through(win.mouse().x, win.mouse().y, win.width, win.height)
+        var field = Field.of(solid)
+        defer field.free_all()
+        let along = field.trace(ray.origin, ray.direction, orbit.distance * 4.0)
+        picked = along >= 0.0
+        if not picked: return
+        picked_at = ray.at(along)
+        typing.clear()
+        picked_label.clear()
+        let (value, parts) = field.mix(picked_at)
+        if parts.heaviest >= 0: picked_label += "'{sculpt.parts[parts.heaviest].name}', "
+        # The basic solid that adds to the model and is nearest to the point.
+        var nearest = -1
+        var least: f32 = 1.0e30
+        for i, ref step in field.steps
+            if step.left >= 0 or step.cuts: continue
+            let distance = step.leaf_distance(picked_at)
+            if distance < least
+                least = distance
+                nearest = i as int
+        if nearest >= 0: picked_label += "made at {sculpt.nodes[field.steps[nearest].node].source}, "
+        picked_label += "at ({picked_at.x:.3}, {picked_at.y:.3}, {picked_at.z:.3})"
+
+    # Keeps the note being typed on the picked point.
+    fn keep_note()
+        if typing.len == 0: return
+        var note: [..]u8
+        note += "{str(picked_label)}: {str(typing)}"
+        notes.push(note)
+        typing.clear()
+
+    # Answers a message `snailc hot send` sent that the window did not take itself.
+    fn answer(win: *Window, scene: *Scene3D, solid: Solid, message: str)
+        var space = 0
+        while space < message.len and message[space] != ' ': space += 1
+        let word = message[0..space]
+        let rest = space < message.len ? message[space + 1..message.len] : ""
+        if word == "sheet"
+            var picture = solid.sheet()
+            let saved = picture.save(rest)
+            picture.free_all()
+            hot_reply(saved ? "sheet {rest}" : "error cannot save {rest}")
+        elif word == "report"
+            var text: [..]u8
+            let size = box.max - box.min
+            text += "{report.parts} parts, {report.solids} solids, {report.pieces} piece(s), {triangles} triangles; "
+            text += "size {size.x:.3} x {size.y:.3} x {size.z:.3}, lowest point y = {box.min.y + 0.0:.3}"
+            for ref finding in report.findings: text += " | problem: {finding.source}: {str(finding.text)}"
+            if report.findings.len == 0: text += " | no problems found"
+            hot_reply(str(text))
+            text.free()
+        elif word == "notes"
+            if rest == "clear"
+                for ref note in notes: note.free()
+                notes.clear()
+                hot_reply("notes cleared")
+                return
+            var text: [..]u8
+            for i, ref note in notes
+                if i > 0: text += " | "
+                text += str(note)
+            hot_reply(notes.len == 0 ? "no notes" : str(text))
+            text.free()
+        elif word == "note"
+            if not picked
+                hot_reply("error no point is picked: click the model first, as with \"click 640 400\"")
+                return
+            typing.clear()
+            typing += rest
+            keep_note()
+            hot_reply("noted on {str(picked_label)}")
+        elif word == "view"
+            match rest
+                "front": look(0.0, 0.0)
+                "back": look(Pi, 0.0)
+                "left": look(Pi * 0.5, 0.0)
+                "right": look(-Pi * 0.5, 0.0)
+                "top": look(0.0, 1.5)
+                "corner": look(0.6, 0.35)
+                else
+                    hot_reply("error views are front, back, left, right, top and corner, not \"{rest}\"")
+                    return
+            hot_reply("view {rest}")
+        elif word == "wire"
+            scene.renderer.wireframe = rest == "on"
+            hot_reply("wire {scene.renderer.wireframe ? "on" : "off"}")
+        elif word == "detail"
+            finest = clamp(parse_int(rest) as int, QuickDetail, 512)
+            if detail > finest: key = 0
+            hot_reply("detail {finest}")
+        else
+            hot_reply("error the workshop takes sheet, report, notes, note, view, wire and detail, " +
+                "and the window's shot, press, hold and click, not \"{message}\"")
+
+# Opens a workshop window named `title`.
+fn workshop(title: str) -> Workshop
+    var shop: Workshop
+    shop.title = title
+    shop.win = window(title, 1280, 800)
+    shop.win.background = rgb(230, 232, 236)
+    shop.win.takes_messages = true
+    shop.win.quit_on_escape = false
+    shop.scene = shop.win.scene3d()
+    shop.finest = FineDetail
+    shop.orbit.init(Vec3(0.0, 0.0, 0.0), 3.0)
+    shop.ground = shop.scene.plane(1.0, 1.0)
+    shop.marker = shop.scene.sphere(1.0)
+    # A matte material that takes the sun's shadow: roughness, metalness, smooth shading, shadowed.
+    var matte = MaterialDesc.three(shader("engine/shaders/three.hlsl", fragment: "standard_ps"))
+    shop.clay = shop.scene.renderer.add_material_desc(&matte)
+    shop.scene.renderer.materials[shop.clay].values[1] = Vec4(0.8, 0.0, 0.0, 1.0)
+    return shop
+
+extend Workshop
+    # Shows the last frame and empties the workspace for the next model. Returns false when the
+    # window has closed.
+    fn frame() -> bool
+        if not win.frame(): return false
+        sculpt.clear()
+        return true
+
+    # Shows `solid`, a model built in the workshop's `sculpt` this frame: meshes it when it has
+    # changed, answers the mouse and the messages of `snailc hot send`, and draws the frame.
+    fn show(solid: Solid)
+        take(&win, scene, solid)
+        if win.message.len > 0
+            answer(&win, scene, solid, str(win.message))
+            win.message.clear()
+
+        # A click that did not drag picks; text typed after it is a note, ended with Enter.
+        # A click played by `snailc hot send "click x y"` goes down without being held.
+        if win.clicked(MouseLeft): pressed_at = win.mouse()
+        let played = win.clicked(MouseLeft) and not win.mouse_held(MouseLeft)
+        if played or (win.input.mouse.released(MouseLeft) and win.mouse().distance(pressed_at) < 4.0)
+            pick(&win, scene, solid)
+        if picked
+            typing += win.input.typed_text()
+            if win.pressed(Backspace) and typing.len > 0: typing.pop()
+            if win.pressed(Enter): keep_note()
+            if win.pressed(Escape): picked = false
+        orbit.update(&scene.camera, &win.input)
+
+        let ink = rgb(30, 32, 40)
+        let alarm = rgb(190, 40, 30)
+        let reach = max((box.max - box.min).length, 0.5)
+        let floor = min(box.min.y, 0.0)
+        scene.renderer.draw_with(clay, ground, Mat4.trs(Vec3(box.center.x, floor, box.center.z), Quat.identity(),
+            Vec3(reach * 60.0, 1.0, reach * 60.0)), rgb(205, 205, 200))
+        scene.renderer.draw_with(clay, number, Mat4.identity(), rgb(255, 255, 255))
+        if picked
+            scene.draw(marker, Mat4.trs(picked_at, Quat.identity(), Vec3.splat(reach * 0.012)), rgb(255, 60, 40))
+        scene.show()
+
+        let size = box.max - box.min
+        win.text(16.0, 14.0, "{title}: {report.parts} parts, {report.solids} solids, " +
+            "{triangles} triangles at {detail} cells", ink)
+        win.text(16.0, 36.0, "size {size.x:.3} x {size.y:.3} x {size.z:.3}, lowest point y = {box.min.y + 0.0:.3}", ink)
+        var line: f32 = 62.0
+        for ref finding in report.findings
+            win.text(16.0, line, "problem: {finding.source}: {str(finding.text)}", alarm, 1.5)
+            line += 18.0
+        if picked
+            win.text(16.0, win.height - 56.0, str(picked_label), ink)
+            win.text(16.0, win.height - 32.0, "note: {str(typing)}_", ink)
+        elif notes.len > 0
+            win.text(16.0, win.height - 32.0, "{notes.len} note(s) kept", ink)

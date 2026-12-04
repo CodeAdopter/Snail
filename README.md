@@ -211,6 +211,7 @@ are embedded in `snailc`, so they always match the compiler you have.
 | [docs/gpu.md](docs/gpu.md) | Kernels in Snail for NVIDIA GPUs, and the GPU's math |
 | [docs/game.md](docs/game.md) | `lib/game`: a window, input, shapes, text, images and sound |
 | [docs/math.md](docs/math.md) | `lib/math`: vectors, matrices, colors, random numbers, noise, springs, collision, rays |
+| [docs/sculpt.md](docs/sculpt.md) | `lib/sculpt`: 3D models from code as distance fields, with checks, review pictures, meshes and a live workshop window |
 | [docs/web.md](docs/web.md) | `lib/web`, `lib/app` and `lib/net`: web apps, JSON APIs, services and TCP servers |
 | [docs/engine.md](docs/engine.md) | `lib/engine`: a GPU renderer, a UI canvas, a mixer and music (Windows for now) |
 | [docs/compiler.md](docs/compiler.md) | Compiler internals: stages, data structures and the generated C |

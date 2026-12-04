@@ -160,10 +160,11 @@ fn main()
   keep it in a `@keep` global.
 - `snailc hot send <message>` reaches a program with a loop of its own: `hot_message()` gives the
   message at its next `hot_point()` and `hot_reply(text)` answers it. lib/game's `win.frame()`
-  takes every message itself (`shot <file.png>`, `press`, `hold` and `click`), so a lib/game game
-  takes commands of its own through debug keys. lib/engine passes the messages it does not know to
-  its remote: `pause`, `step 1`, `get` and `set` of a knob, and any other for the game to take
-  from `app.remote.next`.
+  takes `shot <file.png>`, `press`, `hold` and `click` itself. A lib/game game takes commands of
+  its own through debug keys, or sets `win.takes_messages = true`: the window then keeps any other
+  message in `win.message` (a `[..]u8`) for the game to answer with `hot_reply` and clear.
+  lib/engine passes the messages it does not know to its remote: `pause`, `step 1`, `get` and
+  `set` of a knob, and any other for the game to take from `app.remote.next`.
 
 ```snail
 fn main()

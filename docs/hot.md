@@ -77,7 +77,9 @@ code changes, as [tooling.md](tooling.md) shows from the outside. The parts:
   Right 30` holds one for 30 frames, and `click 400 300` clicks there, so an agent can play what it
   built. lib/engine runs any other message as a command of its remote: `pause`, `step 1`, `speed
   0.5`, and `get` and `set` of a knob, a value the game named to tune while it runs. A lib/game
-  program can take messages of its own, such as a level to load.
+  program takes messages of its own, such as a level to load, by setting `win.takes_messages`:
+  the window then keeps a message it does not know in `win.message` for the game to answer, as
+  game/workshop does for a model's sheet, report and notes ([sculpt.md](sculpt.md)).
 - **Resources through a reset.** A function marked `@on_reset` runs first in a reset, to close what
   the old state opened, such as a file, a database or a thread, before the program starts over.
 - **Checkpoints** (`runtime/snail_hot_save.c`). `snailc hot save [name]` saves the program's whole
