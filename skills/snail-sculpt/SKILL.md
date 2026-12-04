@@ -66,7 +66,7 @@ fn main()
 - **A flat thing is a `ribbon`, not a squashed solid.** `stretch` with a small factor gives
   distances that fall short by that factor, so checks and the workshop's drawing go wrong and
   slow. `s.ribbon(points, width, end_width, thickness)` is a blade, a leaf or a strap with an
-  exact distance, however thin.
+  exact distance, however thin, and `s.ellipsoid(size)` an egg, a lens or a flattened ball.
 - **Sizes are from side to side, and origins are middles.** `box(size)`, `ellipsoid(size)`, a
   cylinder's and cone's `height` and a torus's `thickness` are full extents; only `radius` is a
   radius. A sphere, box, cylinder, cone and torus are made with their middle at the origin: a

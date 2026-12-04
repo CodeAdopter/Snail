@@ -83,7 +83,7 @@ along:
 |---|---|---|
 | `s.sphere(radius: f32)` | A ball | Its middle |
 | `s.box(size: Vec3, round: f32 = 0.0)` | A box `size` from side to side, its edges rounded by `round` | Its middle |
-| `s.ellipsoid(size: Vec3)` | A ball stretched to `size` from side to side | Its middle |
+| `s.ellipsoid(size: Vec3)` | An egg or a lens `size` from side to side, its distance exact however long or flat | Its middle |
 | `s.cylinder(radius, height, round = 0.0)` | A cylinder along y, `height` from end to end | Its middle |
 | `s.cone(radius, height, top_radius = 0.0)` | A cone along y, `radius` at the bottom | Its middle, half way up |
 | `s.torus(radius, thickness)` | A ring around the y axis: a tube `thickness` across on a circle of `radius` | Its middle |
@@ -179,7 +179,7 @@ robot: 4 parts, 4 solids, in 2 pieces
 - **A cut that cuts nothing** does not reach the model.
 - **A solid stretched four times more one way than another** has distances that fall that many
   times short, so checks see pieces that are not there and drawing slows: the finding names a
-  `ribbon` or a `slab` for a flat shape.
+  `ribbon` or a `slab` for a flat shape, and an `ellipsoid` for a squashed ball.
 
 A part's line gives the box around what shows of it on the model's surface, to the nearest cell,
 so a part made by an intersection or half buried in another is measured as it is seen; a part
@@ -435,12 +435,8 @@ shows.
 - A scatter inside a model with joints, and a joint inside a scattered solid.
 - Copies far away still run their full steps; a coarse field of distances for them (a texture the
   GPU filters) would draw a meadow seen to the horizon several times faster.
-- An ellipsoid's distance is a lower bound, not exact, away from its surface: a long thin one
-  draws more slowly than a capsule of its shape. The tight formula in common use (Quilez's
-  k0 (k0 - 1) / k1) stays under the true distance but its slope reaches 25, which pruning cannot
-  take; an exact distance needs a root found for each point.
 - Packing a model of a thousand solids for the workshop takes a quarter of a second in a release
-  build, longer in a hot window's debug build, and the window waits for it.
+  build, longer in a hot window's debug build; the window shows the model before it meanwhile.
 - A sharp corner that passes diagonally through a cell can pinch the mesh there.
 - The workshop draws through `lib/engine`, on Windows only for now. The library itself, with
   sheets and checks, runs on Linux too.

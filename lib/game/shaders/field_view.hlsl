@@ -92,6 +92,7 @@ static const uint Strip = 6;
 static const uint Slab = 7;
 static const uint Lathe = 8;
 static const uint ScatterKind = 9;
+static const uint Ellipsoid = 10;
 static const uint Union = 20;
 static const uint Subtract = 21;
 static const uint Intersect = 22;
@@ -120,6 +121,45 @@ FullscreenOut field_vs(uint id : SV_VertexID)
 }
 
 // ---- The basic solids, each in its own frame (lib/sculpt/distance.snail) ---------------------
+
+// The distance from `p` to the ellipsoid around the origin with `radii`: the root of the nearest
+// point's equation, as lib/sculpt/distance.snail ellipsoid_distance finds it, step for step.
+float ellipsoid_distance(float3 p, float3 radii)
+{
+    float unit = min(radii.x, min(radii.y, radii.z));
+    float3 e = radii / unit;
+    float3 y = max(abs(p) / unit, 1.0e-5);
+    float3 apart = e * e - 1.0;
+    float3 q = e * y;
+    float3 r = y / e;
+    bool outside = dot(r, r) > 1.0;
+    float widest = max(apart.x, max(apart.y, apart.z));
+    float low = max(max(q.x - apart.x, q.y - apart.y), max(q.z - apart.z, length(q) - widest));
+    float high = 1.0;
+    if (outside)
+    {
+        low = max(low, 1.0);
+        high = length(q);
+    }
+    high = max(high, low);
+    [loop] for (int halving = 0; halving < 6; halving++)
+    {
+        float middle = sqrt(low * high);
+        float3 u = q / (middle + apart);
+        if (dot(u, u) > 1.0) low = middle;
+        else high = middle;
+    }
+    float s = low;
+    [loop] for (int refine = 0; refine < 3; refine++)
+    {
+        float3 w = 1.0 / (s + apart);
+        float3 u = q * w;
+        float sum = dot(u, u);
+        s = min(s + sum * (sqrt(sum) - 1.0) / dot(u * u, w), high);
+    }
+    float away = abs(s - 1.0) * length(y / (s + apart)) * unit;
+    return outside ? away : -away;
+}
 
 float box_distance(float3 p, float3 half_size, float round)
 {
@@ -244,6 +284,7 @@ float base_leaf_distance(Step s, float3 p)
     float own = 0.0;
     uint kind = s.info.x;
     if (kind == Ball) own = length(q) - s.size.x;
+    else if (kind == Ellipsoid) own = ellipsoid_distance(q, s.size.xyz);
     else if (kind == Box) own = box_distance(q, s.size.xyz, s.size.w);
     else if (kind == Limb) own = limb_distance(q, s.size.x, s.size.y, s.size.z);
     else if (kind == Cylinder) own = cylinder_distance(q, s.size.x, s.size.y, s.size.w);
