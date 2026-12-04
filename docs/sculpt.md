@@ -300,6 +300,10 @@ fn main()
   next, rounded where the ribbon ends, in its part's color and pattern. A tuft of 16 blades is
   320 triangles at every level. Any other solid thinner than a cell breaks up: mesh it at a finer
   `detail`.
+- `scene.sculpted` is `make_sculpted(shape, levels, detail)`, which meshes on the CPU and can run
+  on a thread of its own on a workspace of its own (`Sculpt.copy`), then
+  `scene.send_sculpted(&model)`, which sends the meshes and makes the looks' materials: a game can
+  mesh its models behind a loading screen.
 - The meshes are kept between runs, under each body's key (`Field.key`), in SDL's folder for this
   user's Snail data, so a model meshed once loads in a moment after, and a hot reset that calls
   `sculpted` again finds them; any change to a model meshes it again.

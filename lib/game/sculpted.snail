@@ -84,6 +84,8 @@ struct SculptedBody
                         # of its own
     materials: [..]int  # the material each mesh draws with
     first: [..]int      # each level's first mesh, and one past the last level's last
+    waiting: [..]SolidMesh      # the meshes made and not yet sent (make_sculpted), in order
+    waiting_looks: [..][6]f32   # the look each of them draws with
     within: [..]f32     # each level's distance from the surface, in the body's own lengths
     triangles: [..]int  # each level's triangles
     middle: Vec3        # the middle of the body's box, in its own space
@@ -141,6 +143,9 @@ private fn free_levels(body: *SculptedBody)
     body.meshes.free()
     body.materials.free()
     body.first.free()
+    for ref mesh in body.waiting: mesh.free_all()
+    body.waiting.free()
+    body.waiting_looks.free()
     body.within.free()
     body.triangles.free()
 
@@ -233,10 +238,10 @@ private fn load_levels(path: [..]u8, meshes: *[..]SolidMesh) -> bool
         return false
     return true
 
-# Returns the body whose steps are `field` meshed at `levels` levels of detail from `detail` cells
-# and sent to `scene`, read from the meshes kept between runs when they hold it: none when it has
-# no solids that show.
-private fn sculpted_body(scene: *Scene3D, field: *Field, levels: int, detail: int) -> SculptedBody
+# Returns the body whose steps are `field` meshed at `levels` levels of detail from `detail` cells,
+# read from the meshes kept between runs when they hold it, its meshes waiting to be sent: none
+# when it has no solids that show.
+private fn sculpted_body(field: *Field, levels: int, detail: int) -> SculptedBody
     var body: SculptedBody
     var shows = false
     for ref step in field.steps
@@ -283,11 +288,12 @@ private fn sculpted_body(scene: *Scene3D, field: *Field, levels: int, detail: in
             looks_used += 1
             only = i as int
     for ref level in made
-        body.first.push(body.meshes.len as int)
+        body.first.push(body.waiting.len as int)
         body.within.push(level.within)
         body.triangles.push(level.triangle_count())
         if looks_used <= 1
-            add_piece(scene, &body, &level, look_material(scene, keys[only]))
+            body.waiting.push(level.copy())
+            body.waiting_looks.push(keys[only])
         else
             # Each triangle draws with the look of the part at its middle.
             var groups: [..]int
@@ -302,22 +308,29 @@ private fn sculpted_body(scene: *Scene3D, field: *Field, levels: int, detail: in
             for look in 0..keys.len
                 if not used[look]: continue
                 var piece = piece_of(&level, groups[0..groups.len], look as int)
-                if piece.indices.len > 0: add_piece(scene, &body, &piece, look_material(scene, keys[look]))
-                piece.free_all()
+                if piece.indices.len > 0
+                    body.waiting.push(piece)
+                    body.waiting_looks.push(keys[look])
+                else
+                    piece.free_all()
         level.free_all()
-    body.first.push(body.meshes.len as int)
+    body.first.push(body.waiting.len as int)
     made.free()
     return body
 
-# Sends `mesh` to `scene` as one of `body`'s meshes, drawn with `material` and casting into the
-# first sun shadow map.
-private fn add_piece(scene: *Scene3D, body: *SculptedBody, mesh: *SolidMesh, material: int)
-    var built = engine_mesh(mesh)
-    let number = scene.mesh(&built)
-    built.free_all()
-    scene.renderer.casts[number] |= 1
-    body.meshes.push(number)
-    body.materials.push(material)
+# Sends the meshes waiting in `body` to `scene`, each drawn with its look's material and casting
+# into the first sun shadow map.
+private fn send_body(scene: *Scene3D, body: *SculptedBody)
+    for i, ref mesh in body.waiting
+        var built = engine_mesh(&mesh)
+        let number = scene.mesh(&built)
+        built.free_all()
+        scene.renderer.casts[number] |= 1
+        body.meshes.push(number)
+        body.materials.push(look_material(scene, body.waiting_looks[i]))
+        mesh.free_all()
+    body.waiting.free()
+    body.waiting_looks.free()
 
 # Returns the triangles of `mesh` whose group in `groups` is `group`, with the vertices they use.
 private fn piece_of(mesh: *SolidMesh, groups: []int, group: int) -> SolidMesh
@@ -341,10 +354,10 @@ private fn piece_of(mesh: *SolidMesh, groups: []int, group: int) -> SolidMesh
     return piece
 
 # Returns the scatter of the field step `step`, which belongs to body `body`, with its solids
-# meshed and sent to `scene` and every copy placed as the field places it (sculpt/scatter).
-private fn sculpted_scatter(scene: *Scene3D, step: *FieldStep, body: int, levels: int, detail: int) -> SculptedScatter
+# meshed and every copy placed as the field places it (sculpt/scatter).
+private fn sculpted_scatter(step: *FieldStep, body: int, levels: int, detail: int) -> SculptedScatter
     var scatter = SculptedScatter(body: body, place: step.place)
-    for ref solid in step.scattered.solids: scatter.solids.push(sculpted_body(scene, &solid, levels, detail))
+    for ref solid in step.scattered.solids: scatter.solids.push(sculpted_body(&solid, levels, detail))
     let spec = &step.scattered.spec
     for z in 0..spec.counts[2]
         for y in 0..spec.counts[1]
@@ -357,6 +370,29 @@ private fn sculpted_scatter(scene: *Scene3D, step: *FieldStep, body: int, levels
                     * Mat4.scaling(Vec3.splat(cell.size)))
                 scatter.picks.push(cell.variant)
     return scatter
+
+# Returns the sculpted solid `shape` meshed at `levels` levels of detail from `detail` cells, as
+# `scene.sculpted` meshes it, with its meshes waiting to be sent by `scene.send_sculpted`. It
+# touches no GPU, so it can run on a thread of its own, on a workspace of its own (Sculpt.copy),
+# while the game goes on: a loading screen, or the workshop showing the model as meshes.
+fn make_sculpted(shape: Solid, levels: int = 4, detail: int = 128) -> SculptedModel
+    var model: SculptedModel
+    model.split = shape.body_fields()
+    for i, ref field in model.split.fields
+        # A scatter's copies draw as instances of its solids' meshes; the body's own mesh leaves
+        # them out.
+        for ref step in field.steps
+            if step.left >= 0 or step.kind != Scatter: continue
+            model.scatters.push(sculpted_scatter(&step, i as int, levels, detail))
+            step.hidden = true
+            step.kind = Ball
+            step.size = Vec3(-1.0e10, 0.0, 0.0)
+            step.scattered = null
+        model.bodies.push(sculpted_body(&field, levels, detail))
+        field.free_all()
+    model.split.fields.clear()
+    model.placed.resize(model.bodies.len)
+    return model
 
 # Returns `mesh` as lib/engine draws meshes, its colors packed and its sharp edges kept sharp
 # (SolidMesh.with_creases).
@@ -389,25 +425,19 @@ extend Scene3D
     # Meshes the sculpted solid `shape` at `levels` levels of detail, from `detail` cells along its
     # longest side (Solid.levels), sends them to the GPU, and returns them for `draw_sculpted`. A
     # model with joints is meshed a body at a time, each rigid, for a pose to move, and a scatter's
-    # solids once each, in a copy's own space, for its copies to draw as instances.
+    # solids once each, in a copy's own space, for its copies to draw as instances. It is
+    # `make_sculpted`, then `send_sculpted`.
     fn sculpted(shape: Solid, levels: int = 4, detail: int = 128) -> SculptedModel
-        var model: SculptedModel
-        model.split = shape.body_fields()
-        for i, ref field in model.split.fields
-            # A scatter's copies draw as instances of its solids' meshes; the body's own mesh
-            # leaves them out.
-            for ref step in field.steps
-                if step.left >= 0 or step.kind != Scatter: continue
-                model.scatters.push(sculpted_scatter(self, &step, i as int, levels, detail))
-                step.hidden = true
-                step.kind = Ball
-                step.size = Vec3(-1.0e10, 0.0, 0.0)
-                step.scattered = null
-            model.bodies.push(sculpted_body(self, &field, levels, detail))
-            field.free_all()
-        model.split.fields.clear()
-        model.placed.resize(model.bodies.len)
+        var model = make_sculpted(shape, levels, detail)
+        send_sculpted(&model)
         return model
+
+    # Sends the meshes `make_sculpted` made for `model` to the GPU, with their looks' materials,
+    # so `draw_sculpted` draws them. A model with nothing waiting is left as it is.
+    fn send_sculpted(model: *SculptedModel)
+        for ref body in model.bodies: send_body(self, &body)
+        for ref scatter in model.scatters
+            for ref solid in scatter.solids: send_body(self, &solid)
 
     # Draws `model` this frame placed by `place`, tinted `color`, and with its joints posed by
     # `pose` (Solid.joint, sculpt/pose), or as made with none: each body at the coarsest level of
