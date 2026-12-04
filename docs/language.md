@@ -28,6 +28,19 @@ files and build options, see [tooling.md](tooling.md). For calling C libraries, 
   `if count == 0: return`.
 - `#` starts a comment that runs to the end of the line.
 - Inside parentheses or brackets an expression may continue on the next line.
+- A statement also continues on the next line when its line ends in an operator that still needs
+  its right side (`+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`, `??`, a comparison, `and`,
+  `or`, `=` or a compound assignment), and when the next line starts with `.name`, a call chained
+  on the line before. The continuing lines may be indented by any amount, and blank lines and
+  comments may come between them:
+
+  ```snail
+  let total = price * count +
+      shipping
+  let arm = s.capsule(shoulder, hand, 0.03)
+      .part("arms", brown)
+      .mirror()
+  ```
 - Each file lists the files it depends on with `use`: `use geometry/vector`. Dependencies are
   loaded first. All files share one namespace, so public names must be unique across a program
   (`snailc names` reports clashes; see [tooling.md](tooling.md)).

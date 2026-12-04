@@ -189,6 +189,9 @@ Each of these is a compile error or a wrong value that costs a build cycle.
 - **A function value kept in a field, list, global or `var` captures nothing.** Store a
   function's name or a lambda that uses only its parameters. A `let` or a parameter may capture.
 - **Spaces only.** A tab in indentation is an error.
+- **A long statement continues** inside brackets, after a line that ends in an operator (`a +`,
+  `x and`, `total =`), and on a next line that starts with `.name` (a chain of calls). Anywhere
+  else a line break ends the statement.
 - **The command line comes in as `fn main(args: []str)`**, the arguments after the program's
   name, so `args.len == 0` means none was given; plain `fn main()` takes none. `exit(code)` or
   `-> int` on main gives the exit code.
