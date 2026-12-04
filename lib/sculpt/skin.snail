@@ -1,0 +1,148 @@
+# A model with joints bent smoothly as it is posed. Its bodies (Solid.body_fields) are rigid, so
+# where two of them blend into each other at a joint, as an upper arm into a forearm, their own
+# meshes would meet with a crease once posed. Instead the model is meshed whole as it was made,
+# blends and all, and each vertex follows the bodies near it, weighted by how near each is: a
+# vertex on the forearm moves with the forearm, and one in the blend at the elbow between the two.
+# A test held a posed arm's vertices to its posed field and found them within a few percent of its
+# size of the true surface.
+
+use math/scalar
+use math/mat4
+use sculpt/solid
+use sculpt/field
+use sculpt/mesh
+use sculpt/bodies
+use sculpt/pose
+
+# The most bodies a vertex follows.
+const SkinBodies = 4
+
+# How each vertex of a mesh follows a model's bodies: the bodies, heaviest first (-1 for none),
+# and their weights, which sum to one.
+struct SolidSkin
+    bodies: [..][4]int
+    weights: [..][4]f32
+
+    # Frees the skin's memory.
+    fn free_all()
+        bodies.free()
+        weights.free()
+
+# Returns how the vertices of `mesh`, a mesh of the model as it was made, follow the bodies of
+# `split`, the same model cut at its joints. A vertex follows the body whose surface is nearest
+# it, and shares its weight with any other whose surface is within `blend` of the nearest: all of
+# it beyond, half where the two are equally near.
+fn skin_of(mesh: *SolidMesh, split: *SolidBodies, blend: f32) -> SolidSkin
+    var skin: SolidSkin
+    var rests = split.worlds(null)
+    defer rests.free()
+    var into: [..]Mat4
+    defer into.free()
+    var scales: [..]f32
+    defer scales.free()
+    for rest in rests
+        into.push(rest.inverse)
+        scales.push(least_stretch(rest))
+    let reach = max(blend, 0.000001)
+    var near: [..]f32
+    defer near.free()
+    for p in mesh.positions
+        near.clear()
+        var nearest: f32 = 1.0e30
+        for i, ref field in split.fields
+            var d: f32 = 1.0e30
+            if field.steps.len > 0: d = field.distance(into[i].transform_point(p)) * scales[i]
+            near.push(d)
+            nearest = min(nearest, d)
+        var bodies: [4]int = [-1, -1, -1, -1]
+        var weights: [4]f32 = [0.0, 0.0, 0.0, 0.0]
+        for i, d in near
+            if d >= 1.0e29: continue
+            let close = max(reach - (d - nearest), 0.0) / reach
+            let weight = close * close
+            if weight <= 0.0: continue
+            # Kept heaviest first; a lighter one than all four kept gives way.
+            var slot = SkinBodies
+            for k in 0..SkinBodies
+                if slot == SkinBodies and (bodies[k] < 0 or weight > weights[k]): slot = k
+            if slot == SkinBodies: continue
+            var k = SkinBodies - 1
+            while k > slot
+                bodies[k] = bodies[k - 1]
+                weights[k] = weights[k - 1]
+                k -= 1
+            bodies[slot] = i as int
+            weights[slot] = weight
+        var total: f32 = 0.0
+        for w in weights: total += w
+        if total <= 0.0
+            bodies = [0, -1, -1, -1]
+            weights = [1.0, 0.0, 0.0, 0.0]
+            total = 1.0
+        for k in 0..SkinBodies: weights[k] /= total
+        skin.bodies.push(bodies)
+        skin.weights.push(weights)
+    return skin
+
+# Returns each body's map from the model's space as it was made into the world, posed by `pose`
+# (or as made with none) and placed by `place`: what `skinned` moves vertices by.
+fn skin_matrices(split: *SolidBodies, pose: *Pose, place: Mat4) -> [..]Mat4
+    var rests = split.worlds(null)
+    defer rests.free()
+    var posed = split.worlds(pose)
+    defer posed.free()
+    var moves: [..]Mat4
+    for i in 0..rests.len: moves.push(place * posed[i] * rests[i].inverse)
+    return moves
+
+# Writes the vertices of `mesh`, as it was made, moved as `skin` has them follow bodies placed by
+# `moves` (skin_matrices), into `positions` and `normals`, which have room for them.
+fn skinned(mesh: *SolidMesh, skin: *SolidSkin, moves: []Mat4, positions: *Vec3, normals: *Vec3)
+    for v in 0..mesh.positions.len
+        let p = mesh.positions[v]
+        let n = mesh.normals[v]
+        var at = Vec3(0.0, 0.0, 0.0)
+        var facing = Vec3(0.0, 0.0, 0.0)
+        let bodies = &skin.bodies[v]
+        let weights = &skin.weights[v]
+        for k in 0..SkinBodies
+            let body = bodies[k]
+            if body < 0: break
+            let m = &moves[body]
+            at = at + m.transform_point(p) * weights[k]
+            facing = facing + m.transform_direction(n) * weights[k]
+        positions[v] = at
+        normals[v] = facing.length > 0.0 ? facing.normalized : n
+
+# Settles the vertices of `mesh` that `skin` has follow more than one body, moved to `positions`
+# with `normals` by `skinned`, back onto the surface of the posed model: each is stepped twice
+# along its normal by the distance to the bodies it follows, joined by `blend`, as `moves` place
+# them. A vertex following one body moves with it rigidly and is on its surface already; one in a
+# blend is where linear skinning loses volume, as on the inside of a bent elbow.
+fn settle(mesh: *SolidMesh, skin: *SolidSkin, split: *SolidBodies, moves: []Mat4, blend: f32, positions: *Vec3,
+    normals: *Vec3)
+    var rests = split.worlds(null)
+    defer rests.free()
+    var into: [..]Mat4
+    defer into.free()
+    var scales: [..]f32
+    defer scales.free()
+    for i in 0..moves.len
+        let placed = moves[i] * rests[i]
+        into.push(placed.inverse)
+        scales.push(least_stretch(placed))
+    for v in 0..mesh.positions.len
+        let weights = &skin.weights[v]
+        if weights[0] >= 1.0: continue
+        let bodies = &skin.bodies[v]
+        var p = positions[v]
+        let n = normals[v]
+        for round in 0..2
+            var d: f32 = 1.0e30
+            for k in 0..SkinBodies
+                let body = bodies[k]
+                if body < 0: break
+                let own = split.fields[body].distance(into[body].transform_point(p)) * scales[body]
+                d = d >= 1.0e29 ? own : smooth_min(d, own, blend)
+            if d < 1.0e29: p = p - n * d
+        positions[v] = p
