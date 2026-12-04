@@ -1,0 +1,246 @@
+# The workspace that solids are built in, and the handle to one solid in it.
+#
+# A solid is a node in a tree: a basic solid, or solids joined, cut, moved or named. Nodes never
+# change once made, so a solid can be used in several places, and every operation returns a new
+# solid. A solid has a frame, its own origin and axes in the workspace: it turns and scales about
+# that origin, and a combined solid keeps the frame of its first solid. `Field` (sculpt/field)
+# evaluates a solid's tree.
+
+use math/scalar
+use math/mat4
+use math/color
+
+enum SolidKind: u8
+    Ball
+    Box
+    Limb
+    Cylinder
+    Cone
+    Torus
+    Union
+    Subtract
+    Intersect
+    Place
+    Grow
+    Shell
+    Negate
+    Part
+
+struct SolidNode
+    kind: SolidKind
+    left: int = -1      # the first solid this one is made from, or -1
+    right: int = -1     # the second, or -1
+    size: Vec3          # a basic solid's measures, in the order `Field` documents for its kind
+    round: f32
+    amount: f32         # the blend radius of a union, subtraction or intersection; the distance
+                        # a Grow adds; the thickness of a Shell
+    place: Mat4         # Place: where it puts the points of `left`
+    frame: Mat4         # the solid's origin and axes in the workspace
+    part: int = -1      # Part: its index in the workspace's parts
+    source: str         # where the program made it, as "file:line:col"
+
+# A named piece of a model. Parts nest: a solid named inside another part is that part's child.
+struct SolidPart
+    name: str
+    color: Color
+    node: int           # the Part node
+    source: str
+
+# The workspace: every node and part made in it.
+struct Sculpt
+    nodes: [..]SolidNode
+    parts: [..]SolidPart
+    names: [..][..]u8   # the storage of the parts' names
+
+    # Removes every solid and part, keeping the memory. Solids made before it are no longer valid.
+    fn clear()
+        nodes.clear()
+        parts.clear()
+        for ref name in names: name.free()
+        names.clear()
+
+    # Frees the workspace's memory.
+    fn free_all()
+        clear()
+        nodes.free()
+        parts.free()
+        names.free()
+
+    # Adds `node` and returns its solid.
+    fn add(node: SolidNode) -> Solid
+        nodes.push(node)
+        return Solid(self, (nodes.len - 1) as int)
+
+    # Returns a ball of `radius` around the origin.
+    fn sphere(radius: f32, source: str = caller()) -> Solid
+        return add(SolidNode(kind: Ball, size: Vec3(radius, 0.0, 0.0), frame: Mat4.identity(), source: source))
+
+    # Returns a box around the origin that is `size` along each axis, its edges rounded by `round`.
+    fn box(size: Vec3, round: f32 = 0.0, source: str = caller()) -> Solid
+        let half = size * 0.5
+        let most = min(half.x, min(half.y, half.z))
+        return add(SolidNode(kind: Box, size: half, round: clamp(round, 0.0, most), frame: Mat4.identity(),
+            source: source))
+
+    # Returns a round limb from `from` to `to`: `radius` thick at `from` and `end_radius` thick at
+    # `to`, or `radius` there too when `end_radius` is left out. Its origin is `from` and its y
+    # axis points to `to`, so it turns about `from` as a bone turns about its joint.
+    fn capsule(from: Vec3, to: Vec3, radius: f32, end_radius: f32 = -1.0, source: str = caller()) -> Solid
+        let far_radius = end_radius < 0.0 ? radius : end_radius
+        let along = to - from
+        let length = along.length
+        # A limb too short for its radii to differ is the larger ball.
+        if length <= abs(radius - far_radius) + 0.000001
+            let ball = sphere(max(radius, far_radius), source)
+            return ball.move(radius >= far_radius ? from : to)
+        let limb = add(SolidNode(kind: Limb, size: Vec3(radius, far_radius, length), frame: Mat4.identity(),
+            source: source))
+        let turn = Quat.between(Vec3.up(), along / length)
+        return limb.placed(Mat4.trs(from, turn, Vec3.splat(1.0)))
+
+    # Returns a cylinder around the origin along the y axis, `height` tall, its two rims rounded by
+    # `round`.
+    fn cylinder(radius: f32, height: f32, round: f32 = 0.0, source: str = caller()) -> Solid
+        let half = height * 0.5
+        return add(SolidNode(kind: Cylinder, size: Vec3(radius, half, 0.0),
+            round: clamp(round, 0.0, min(radius, half)), frame: Mat4.identity(), source: source))
+
+    # Returns a cone around the origin along the y axis, `height` tall, with `radius` at the bottom
+    # and `top_radius` at the top: a point unless `top_radius` is given.
+    fn cone(radius: f32, height: f32, top_radius: f32 = 0.0, source: str = caller()) -> Solid
+        return add(SolidNode(kind: Cone, size: Vec3(radius, top_radius, height * 0.5), frame: Mat4.identity(),
+            source: source))
+
+    # Returns a ring around the y axis: a tube `thickness` across whose center line is the circle
+    # of `radius` in the xz plane.
+    fn torus(radius: f32, thickness: f32, source: str = caller()) -> Solid
+        return add(SolidNode(kind: Torus, size: Vec3(radius, thickness * 0.5, 0.0), frame: Mat4.identity(),
+            source: source))
+
+    # Returns an ellipsoid around the origin that is `size` along each axis: a ball stretched.
+    fn ellipsoid(size: Vec3, source: str = caller()) -> Solid
+        let radius = min(size.x, min(size.y, size.z)) * 0.5
+        return sphere(radius, source).stretch(size * (0.5 / radius))
+
+# One solid of a workspace. Copying it copies the handle.
+struct Solid
+    sculpt: *Sculpt
+    node: int
+
+    # Returns the solid's origin in the workspace.
+    fn origin() -> Vec3
+        let frame = sculpt.nodes[node].frame
+        return Vec3(frame.c3.x, frame.c3.y, frame.c3.z)
+
+    # Returns the solid with every point sent through `place`, and its frame with them.
+    fn placed(place: Mat4) -> Solid
+        let source = sculpt.nodes[node].source
+        let frame = place * sculpt.nodes[node].frame
+        return sculpt.add(SolidNode(kind: Place, left: node, place: place, frame: frame, source: source))
+
+    # Returns the solid moved by `by`.
+    fn move(by: Vec3) -> Solid
+        return placed(Mat4.translation(by))
+
+    # Returns the solid moved so its origin is at `point`.
+    fn at(point: Vec3) -> Solid
+        return move(point - origin())
+
+    # Returns the solid turned by `degrees` around `axis`, a direction of the workspace, about the
+    # solid's own origin. Seen from the tip of `axis`, a positive angle turns counterclockwise.
+    fn turn(axis: Vec3, degrees: f32) -> Solid
+        let pivot = origin()
+        let turned = Mat4.rotation(Quat.axis_angle(axis.normalized, degrees * (Pi / 180.0)))
+        return placed(Mat4.translation(pivot) * turned * Mat4.translation(-pivot))
+
+    # Returns the solid `factor` times as large, scaled about its own origin.
+    fn scale(factor: f32) -> Solid
+        return stretch(Vec3.splat(factor))
+
+    # Returns the solid scaled by `factors` along the workspace's axes, about its own origin.
+    # Unequal factors keep the surface right but make distances away from it a lower bound.
+    fn stretch(factors: Vec3) -> Solid
+        let pivot = origin()
+        return placed(Mat4.translation(pivot) * Mat4.scaling(factors) * Mat4.translation(-pivot))
+
+    # Returns the solid's mirror image across the plane through the workspace's origin that faces
+    # `normal`: the plane x = 0 unless another is given.
+    fn flipped(normal: Vec3 = Vec3(1.0, 0.0, 0.0)) -> Solid
+        let n = normal.normalized
+        # The Householder reflection I - 2 n n^T.
+        let reflect = Mat4(Vec4(1.0 - 2.0 * n.x * n.x, -2.0 * n.x * n.y, -2.0 * n.x * n.z, 0.0),
+            Vec4(-2.0 * n.y * n.x, 1.0 - 2.0 * n.y * n.y, -2.0 * n.y * n.z, 0.0),
+            Vec4(-2.0 * n.z * n.x, -2.0 * n.z * n.y, 1.0 - 2.0 * n.z * n.z, 0.0), Vec4(0.0, 0.0, 0.0, 1.0))
+        return placed(reflect)
+
+    # Returns the solid together with its mirror image across the plane through the workspace's
+    # origin that faces `normal`, so one side of a symmetric model is built once.
+    fn mirror(normal: Vec3 = Vec3(1.0, 0.0, 0.0)) -> Solid
+        return union(flipped(normal))
+
+    # Returns `count` copies of the solid, turned evenly around `axis` through the workspace's
+    # origin, the first one where the solid is.
+    fn ring(count: int, axis: Vec3 = Vec3(0.0, 1.0, 0.0)) -> Solid
+        var all = Solid(sculpt, node)
+        for i in 1..count
+            let turned = Mat4.rotation(Quat.axis_angle(axis.normalized, Tau * i as f32 / count as f32))
+            all = all.union(placed(turned))
+        return all
+
+    # Returns this solid and `other` as one. With `blend`, the two melt into each other over that
+    # distance in place of meeting at a crease.
+    fn union(other: Solid, blend: f32 = 0.0) -> Solid
+        return combined(Union, other, blend)
+
+    # Returns this solid with `other` cut out of it. With `blend`, the cut's rim is rounded over
+    # that distance.
+    fn subtract(other: Solid, blend: f32 = 0.0) -> Solid
+        return combined(Subtract, other, blend)
+
+    # Returns what this solid and `other` share. With `blend`, the edge where their surfaces meet is
+    # rounded over that distance.
+    fn intersect(other: Solid, blend: f32 = 0.0) -> Solid
+        return combined(Intersect, other, blend)
+
+    # Returns the node of `kind` over this solid and `other`, in this solid's frame.
+    fn combined(kind: SolidKind, other: Solid, blend: f32) -> Solid
+        let mine = sculpt.nodes[node]
+        return sculpt.add(SolidNode(kind: kind, left: node, right: other.node, amount: max(blend, 0.0),
+            frame: mine.frame, source: mine.source))
+
+    # Returns the solid with its surface moved outward by `by`, which rounds its edges, or inward
+    # when `by` is negative.
+    fn grow(by: f32) -> Solid
+        let mine = sculpt.nodes[node]
+        return sculpt.add(SolidNode(kind: Grow, left: node, amount: by, frame: mine.frame, source: mine.source))
+
+    # Returns the solid hollowed to a wall `thickness` thick, centered on its surface.
+    fn shell(thickness: f32) -> Solid
+        let mine = sculpt.nodes[node]
+        return sculpt.add(SolidNode(kind: Shell, left: node, amount: thickness * 0.5, frame: mine.frame,
+            source: mine.source))
+
+    # Returns the solid as the part `name`, drawn in `color`. Checks and pictures name a model's
+    # pieces by their parts. The name is copied.
+    fn part(name: str, color: Color = Color(0.8, 0.8, 0.8, 1.0), source: str = caller()) -> Solid
+        var kept: [..]u8
+        kept += name
+        sculpt.names.push(kept)
+        let index = sculpt.parts.len as int
+        let made = sculpt.add(SolidNode(kind: Part, left: node, part: index, frame: sculpt.nodes[node].frame,
+            source: source))
+        sculpt.parts.push(SolidPart(name: str(sculpt.names[sculpt.names.len - 1]), color: color, node: made.node,
+            source: source))
+        return made
+
+# Returns `a` and `b` as one solid.
+fn +(a: Solid, b: Solid) -> Solid
+    return a.union(b)
+
+# Returns `a` with `b` cut out of it.
+fn -(a: Solid, b: Solid) -> Solid
+    return a.subtract(b)
+
+# Returns what `a` and `b` share.
+fn &(a: Solid, b: Solid) -> Solid
+    return a.intersect(b)

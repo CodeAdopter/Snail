@@ -15,6 +15,7 @@ to build and test it, and the conventions every change follows.
 | `lib/engine/` | A GPU renderer, a UI canvas with text and layout, a mixer and streamed music for 3D games, over `sdl3` and `math`; Windows only for now (see `docs/engine.md`). |
 | `lib/sdl3/` | SDL 3 bindings, headers and the SDL library for Windows and Linux (see `lib/sdl3/README.md`). |
 | `lib/math/` | Vectors, matrices, colors, random numbers, noise, springs, collision, rays and the view frustum for games (see `docs/math.md`). |
+| `lib/sculpt/` | Solid models built from distance fields, over `math`: basic solids joined, cut and blended, and the field that evaluates them. |
 | `tools/` | Snail programs for developing Snail: `test`, `install`, `profile`. |
 | `tests/` | Regression tests (see `tests/README.md`). |
 | `examples/` | Example applications to start from (see `examples/README.md`). The programs that teach the language are in `tests/examples/`. |

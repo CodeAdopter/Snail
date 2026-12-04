@@ -28,7 +28,7 @@ alter the generated code.
 | `crashes/` | Crash reports: a null pointer and a division by zero placed at their Snail lines, callers included, under `snailc run` and by `snailc crash`. |
 | `panic_hook/` | `@on_panic` runs once after a panic, a failed assert and a crash, in debug and release builds, and a panic inside it ends the program at once. |
 | `checks/` | `--check`: a use after free, a read past an `alloc` block, a signed overflow and (on Linux) a data race, each stopped at its Snail line in debug and release builds. |
-| `testing/` | `snailc test`: the report of tests that pass, fail an assert, panic and crash, the title filter and a release build. The runner also runs `snailc test lib/base` and `snailc test lib/web`, the tests in `lib/base/tests/` and `lib/web/tests/`. |
+| `testing/` | `snailc test`: the report of tests that pass, fail an assert, panic and crash, the title filter and a release build. The runner also runs `snailc test` on `lib/base`, `lib/web` and `lib/sculpt`, the tests in each library's `tests/` folder. |
 | `windows_header/` | A program that includes `windows.h` before the runtime (Windows only). |
 | `shaders/`, `shader_lib/`, `shader_space/`, `shared/` | `shader()` with DXC, includes from libraries, register-space errors. |
 | `hlsl_headers/` | HLSL headers written from `@hlsl`, shared by several Snail files. |

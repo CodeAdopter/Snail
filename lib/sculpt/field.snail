@@ -1,0 +1,219 @@
+# A solid's field: the solid's tree flattened into steps that give a distance at any point.
+#
+# The value of a field at a point is a distance bound. It is negative inside the solid, zero on
+# its surface and positive outside, and it never changes faster than the point moves, so its size
+# is at most the distance to the surface. Every step keeps that rule, which is what makes the
+# rest safe: a ball of radius `r` around a point where the field is above `r` holds no surface, and
+# two solids whose fields differ by more than their blend across a ball cannot both shape the
+# surface in it (`pruned`).
+#
+# The steps are in the order a stack machine runs them: a basic solid pushes its distance, and a
+# step over one or two solids replaces their values with its own. Moves, turns and scales are
+# folded into the basic solids, each of which maps the point into its own frame.
+
+use math/scalar
+use math/mat4
+use sculpt/distance
+use sculpt/solid
+
+# The most values a field's steps may hold at once. Chains of unions need two.
+const FieldStackRoom = 64
+
+# One step of a field.
+struct FieldStep
+    kind: SolidKind
+    left: int = -1      # the step whose value is this step's first input, or -1 for a basic solid
+    right: int = -1     # the step of its second input, or -1
+    # A basic solid's own frame: the point there is (row0.dot(p), row1.dot(p), row2.dot(p)) + offset.
+    row0: Vec3
+    row1: Vec3
+    row2: Vec3
+    offset: Vec3
+    scale: f32          # the workspace distance one unit of the solid's own distance is worth
+    # A basic solid's measures. Ball: x radius. Box: half its size, and `round`. Limb: x and y the
+    # radii at its two ends, z its length. Cylinder: x radius, y half its height, and `round`.
+    # Cone: x and y the radii at the bottom and top, z half its height. Torus: x the radius of the
+    # center line, y the radius of the tube.
+    size: Vec3
+    round: f32
+    amount: f32         # a blend radius, a Grow's distance or half a Shell's thickness
+    part: int = -1      # the innermost part the step belongs to, or -1
+    node: int           # the workspace node the step came from
+
+    # Returns the distance from `p` to this basic solid.
+    fn leaf_distance(p: Vec3) -> f32
+        let q = Vec3(row0.dot(p) + offset.x, row1.dot(p) + offset.y, row2.dot(p) + offset.z)
+        let own = match kind
+            Ball: ball_distance(q, size.x)
+            Box: box_distance(q, size, round)
+            Limb: limb_distance(q, size.x, size.y, size.z)
+            Cylinder: cylinder_distance(q, size.x, size.y, round)
+            Cone: cone_distance(q, size.x, size.y, size.z)
+            Torus: torus_distance(q, size.x, size.y)
+            else: 0.0
+        return own * scale
+
+    # Returns this step's value from the values of its inputs.
+    fn combine(a: f32, b: f32) -> f32
+        return match kind
+            Union: smooth_min(a, b, amount)
+            Subtract: smooth_max(a, -b, amount)
+            Intersect: smooth_max(a, b, amount)
+            Grow: a - amount
+            Shell: abs(a) - amount
+            Negate: -a
+            else: a
+
+# Returns the least factor by which `m` stretches a length: the smallest singular value of its
+# upper 3x3 part, the square root of the smallest eigenvalue of its Gram matrix. A turn with one
+# scale for all axes gives that scale exactly; other matrices give a value a hair low, so a
+# distance scaled by it stays a lower bound.
+fn least_stretch(m: Mat4) -> f32
+    let x = Vec3(m.c0.x, m.c0.y, m.c0.z)
+    let y = Vec3(m.c1.x, m.c1.y, m.c1.z)
+    let z = Vec3(m.c2.x, m.c2.y, m.c2.z)
+    let xx = x.dot(x)
+    let yy = y.dot(y)
+    let zz = z.dot(z)
+    let xy = x.dot(y)
+    let xz = x.dot(z)
+    let yz = y.dot(z)
+    let trace = xx + yy + zz
+    let off = xy * xy + xz * xz + yz * yz
+    if off <= trace * trace * 1.0e-10: return sqrt(min(xx, min(yy, zz)))
+    # The eigenvalues of a symmetric 3x3 matrix in closed form (Smith, 1961).
+    let mean = trace / 3.0
+    let spread = sqrt(((xx - mean) * (xx - mean) + (yy - mean) * (yy - mean) + (zz - mean) * (zz - mean)
+        + 2.0 * off) / 6.0)
+    let a = (xx - mean) / spread
+    let b = (yy - mean) / spread
+    let c = (zz - mean) / spread
+    let d = xy / spread
+    let e = xz / spread
+    let f = yz / spread
+    let half_det = (a * (b * c - f * f) - d * (d * c - f * e) + e * (d * f - b * e)) * 0.5
+    let angle = acos(clamp(half_det, -1.0, 1.0)) / 3.0
+    let smallest = mean + 2.0 * spread * cos(angle + Tau / 3.0)
+    return sqrt(max(smallest, 0.0)) * 0.9999
+
+# The steps of one solid.
+struct Field
+    steps: [..]FieldStep
+    values: [..]f32     # one value a step, for `pruned`
+
+    # Returns the field of `solid`.
+    static fn of(solid: Solid) -> Field
+        var field: Field
+        let depth = field.flatten(solid.sculpt, solid.node, Mat4.identity(), -1)
+        if depth > FieldStackRoom
+            panic("a solid nests {depth} deep, past the {FieldStackRoom} a field holds: build long chains as (a + b) + c, not a + (b + c)")
+        return field
+
+    # Frees the field's memory.
+    fn free_all()
+        steps.free()
+        values.free()
+
+    # Appends the steps of the workspace node `index`, placed by `to_world` inside the part `part`.
+    # Returns how many values the steps hold at once.
+    fn flatten(sculpt: *Sculpt, index: int, to_world: Mat4, part: int) -> int
+        let node = sculpt.nodes[index]
+        match node.kind
+            Place: return flatten(sculpt, node.left, to_world * node.place, part)
+            Part: return flatten(sculpt, node.left, to_world, node.part)
+            Union, Subtract, Intersect
+                let left_depth = flatten(sculpt, node.left, to_world, part)
+                let left = (steps.len - 1) as int
+                let right_depth = flatten(sculpt, node.right, to_world, part)
+                let right = (steps.len - 1) as int
+                steps.push(FieldStep(kind: node.kind, left: left, right: right,
+                    amount: node.amount * least_stretch(to_world), part: part, node: index))
+                return max(left_depth, right_depth + 1)
+            Grow, Shell, Negate
+                let depth = flatten(sculpt, node.left, to_world, part)
+                steps.push(FieldStep(kind: node.kind, left: (steps.len - 1) as int,
+                    amount: node.amount * least_stretch(to_world), part: part, node: index))
+                return depth
+            else
+                let to_own = to_world.inverse
+                steps.push(FieldStep(kind: node.kind,
+                    row0: Vec3(to_own.c0.x, to_own.c1.x, to_own.c2.x),
+                    row1: Vec3(to_own.c0.y, to_own.c1.y, to_own.c2.y),
+                    row2: Vec3(to_own.c0.z, to_own.c1.z, to_own.c2.z),
+                    offset: Vec3(to_own.c3.x, to_own.c3.y, to_own.c3.z),
+                    scale: least_stretch(to_world), size: node.size, round: node.round, part: part, node: index))
+                return 1
+
+    # Returns the field's value at `p`: a bound on the distance from `p` to the surface, negative
+    # inside the solid.
+    fn distance(p: Vec3) -> f32
+        var stack: [FieldStackRoom]f32 = undefined
+        var top = 0
+        for ref step in steps
+            if step.left < 0
+                stack[top] = step.leaf_distance(p)
+                top += 1
+            elif step.right < 0
+                stack[top - 1] = step.combine(stack[top - 1], 0.0)
+            else
+                top -= 1
+                stack[top - 1] = step.combine(stack[top - 1], stack[top])
+        return stack[0]
+
+    # Writes every step's value at `p` into `out`, which has room for one value a step, and returns
+    # the field's value there.
+    fn sample(p: Vec3, out: *f32) -> f32
+        for i, ref step in steps
+            if step.left < 0
+                out[i] = step.leaf_distance(p)
+            elif step.right < 0
+                out[i] = step.combine(out[step.left], 0.0)
+            else
+                out[i] = step.combine(out[step.left], out[step.right])
+        return out[steps.len - 1]
+
+    # Fills `out` with the steps that can shape the field inside the ball of `radius` around
+    # `center`, and returns the field's value at `center`. Inside the ball `out` gives exactly the
+    # values this field gives, with the solids left out that cannot matter there. No step changes
+    # faster than its point moves, so a step's value anywhere in the ball is within `radius` of its
+    # value at `center`; when two inputs of a step stay further apart than its blend, the step's
+    # value is one of them alone.
+    fn pruned(center: Vec3, radius: f32, out: *Field) -> f32
+        values.resize(steps.len)
+        let value = sample(center, values.ptr)
+        out.steps.clear()
+        keep((steps.len - 1) as int, radius * 2.0, out)
+        return value
+
+    # Appends to `out` the steps under step `index` that matter where every value may be `slack`
+    # closer to another than at the sampled point. Returns the index in `out` of the step that
+    # stands for `index`.
+    fn keep(index: int, slack: f32, out: *Field) -> int
+        var step = steps[index]
+        if step.left < 0
+            out.steps.push(step)
+            return (out.steps.len - 1) as int
+        if step.right < 0
+            step.left = keep(step.left, slack, out)
+            out.steps.push(step)
+            return (out.steps.len - 1) as int
+        let a = values[step.left]
+        let b = values[step.right]
+        let margin = step.amount + slack
+        match step.kind
+            Union
+                if a - b >= margin: return keep(step.right, slack, out)
+                if b - a >= margin: return keep(step.left, slack, out)
+            Intersect
+                if a - b >= margin: return keep(step.left, slack, out)
+                if b - a >= margin: return keep(step.right, slack, out)
+            Subtract
+                if a + b >= margin: return keep(step.left, slack, out)
+                if -b - a >= margin
+                    let cut = keep(step.right, slack, out)
+                    out.steps.push(FieldStep(kind: Negate, left: cut, part: step.part, node: step.node))
+                    return (out.steps.len - 1) as int
+        step.left = keep(step.left, slack, out)
+        step.right = keep(step.right, slack, out)
+        out.steps.push(step)
+        return (out.steps.len - 1) as int
