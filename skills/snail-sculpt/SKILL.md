@@ -194,8 +194,9 @@ fn main()
   20), 0.08).shine(0.15))`; `metal()`, `glow(1.5)`, `stripes(color, width)`, `speckles(color,
   size)` and the rest are in `docs/sculpt.md`. Sheets show the patterns, so you can review them
   without a window. A pattern goes with what is done to the solid after `.part(...)`: stripes run
-  across the part's y, so name a plank standing on its edge, then turn it flat, for grain. `snailc hot send "style clay"` (or `toon`, `parts`, `lit`) changes how the
-  window draws the whole model.
+  across the part's y, so name a plank standing on its edge, then turn it flat, for grain.
+  `snailc hot send "style clay"` (or `toon`, `parts`, `lit`) changes how the window draws the
+  whole model; `style mesh` shows it as a game will draw it, as meshes, with their triangles.
 - Many copies (a meadow, a forest, a wall) are one `s.scatter([tuft, stone], Vec3(0.3, 1.0,
   0.3), [40, 1, 40], jitter: 0.1)`, not a loop of unions: a point runs only the copies near it, so
   1,600 tufts cost about what a few do. Each copy must stay inside its cell; the call says by how

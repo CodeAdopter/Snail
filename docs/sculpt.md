@@ -361,6 +361,7 @@ agent the same window:
 | `note make it longer` | Leaves a note on the point picked last |
 | `view front` | Turns the view: `front`, `back`, `left`, `right`, `top` or `corner` |
 | `style parts`, `style lit` | Draws each part in its own flat color, or lit again |
+| `style mesh` | Draws the model as a game draws it (`game/sculpted`): meshes made on a thread, at the level of detail the view needs, posed as it plays, with the level and its triangles on screen |
 | `detail 64` | The blocks a side of the grid the model is drawn from: 16, 32, 64 or 128, the default |
 | `hold Left 30` | Turns the view for 30 frames, as holding the arrow key does (lib/game's own message) |
 
@@ -455,10 +456,11 @@ workshop. Review sheets show a part's pattern too, the same spots in the same pl
 hash the shader uses, but not its shine, metal or glow; a report's line for a part says its look
 in words: `'shell': ...; glossy, spots of rgb(20, 30, 20) 0.080 across`.
 
-The workshop draws the whole model in one of four styles, which Tab steps through and `snailc hot
+The workshop draws the whole model in one of five styles, which Tab steps through and `snailc hot
 send "style toon"` sets: `lit`, in light and shadow with each part's look; `parts`, each part in
-its flat color, to see where one ends; `toon`, in flat bands of light with ink outlines; and
-`clay`, all of it in one clay, to judge its form alone.
+its flat color, to see where one ends; `toon`, in flat bands of light with ink outlines; `clay`,
+all of it in one clay, to judge its form alone; and `mesh`, as a game draws it, from the meshes
+`game/sculpted` makes, with the level of detail drawn and its triangles on screen.
 
 ## How it works
 

@@ -37,7 +37,9 @@
 #     note make it longer   leaves a note on the point picked last, as typing it does
 #     view front            turns the view: front, back, left, right, top or corner
 #     style toon            draws the model lit with its parts' looks (lit), in flat colors (parts),
-#                           in bands with ink outlines (toon) or in one clay (clay)
+#                           in bands with ink outlines (toon) or in one clay (clay); `style mesh`
+#                           draws it as a game draws it (game/sculpted): meshes at the level of
+#                           detail the view needs, with the triangles that takes
 #     detail 64             draws from a grid of 16, 32, 64 or 128 blocks a side (128 at first)
 #     play, pause           plays or pauses a moving model (`shop.play`)
 #     time 1.5              shows the moment 1.5 seconds in, paused; `speed 0.5` plays at half speed
@@ -76,6 +78,21 @@ private struct PackJob
     thread: u64
     running: bool
 
+# Meshing a model as a game draws it (game/sculpted), on a thread of its own on a copy of the
+# model's workspace.
+private struct MeshJob
+    sculpt: Sculpt
+    node: int
+    model: SculptedModel
+    done: int               # 1 once the meshes are made
+    thread: u64
+    running: bool
+
+# A mesh job's thread: meshes the job's model.
+private fn run_mesh(job: *MeshJob)
+    job.model = make_sculpted(Solid(&job.sculpt, job.node))
+    atomic_store(&job.done, 1)
+
 # A pack's thread: packs the job's model.
 private fn run_pack(job: *PackJob)
     job.pack = Solid(&job.sculpt, job.node).packed(job.detail)
@@ -109,6 +126,14 @@ struct Workshop
     packer: *PackJob
     repack: bool            # a newer model waits for the running pack to end
     packed_key: u64         # the key of the model drawn, once packed
+    meshed: bool            # true while the model is shown as a game draws it (style mesh)
+    mesher: *MeshJob
+    meshing_key: u64        # the key of the model being meshed
+    meshes: SculptedModel   # the model as meshes, once sent
+    mesh_key: u64           # the key of the model in `meshes`
+    mesh_level: int         # the level of detail drawn last
+    ground: int             # the floor's mesh, once made, plus one
+    lit_box: Aabb           # the box the sun's shadow was last fitted to
     orbit: OrbitControl
     seen_position: Vec3     # where the view was when the picture was last drawn
     seen_rotation: Quat
@@ -193,6 +218,8 @@ extend Workshop
     fn interact()
         take_pack()
         take_check()
+        take_mesh()
+        if meshed and made and mesh_key != key and (mesher == null or not mesher.running): start_mesh()
         note_activity()
         if win.message.len > 0
             answer(str(win.message))
@@ -213,7 +240,13 @@ extend Workshop
                 place_markers()
         elif win.pressed(F): look(orbit.yaw, orbit.pitch)
         if win.pressed(Tab)
-            view.style = view.style == Lit ? Parts : view.style == Parts ? Toon : view.style == Toon ? Clay : Lit
+            if meshed
+                meshed = false
+                view.style = Lit
+            elif view.style == Clay
+                meshed = true
+            else
+                view.style = view.style == Lit ? Parts : view.style == Parts ? Toon : Clay
             redraw = true
         steer()
         draw()
@@ -270,6 +303,65 @@ extend Workshop
         pack_started = now_ms()
         packing_key = key
         packer.thread = spawn(run_pack, packer)
+
+    # Meshes the model shown as a game draws it on a thread of its own, for the mesh style. A model
+    # changed meanwhile is meshed when this one ends.
+    fn start_mesh()
+        if mesher == null: mesher = alloc[MeshJob](1)
+        mesher.sculpt.free_all()
+        mesher.sculpt = sculpt.copy()
+        mesher.node = model.node
+        mesher.done = 0
+        mesher.running = true
+        meshing_key = key
+        mesher.thread = spawn(run_mesh, mesher)
+
+    # Sends meshes that have been made to the GPU, in place of the ones shown.
+    fn take_mesh()
+        if mesher == null or not mesher.running or atomic_load(&mesher.done) == 0: return
+        join(mesher.thread)
+        mesher.running = false
+        meshes.free_all()
+        meshes = mesher.model
+        var emptied: SculptedModel
+        mesher.model = emptied
+        scene.send_sculpted(&meshes)
+        mesh_key = meshing_key
+        redraw = true
+
+    # Draws the model as meshes into `frame`, standing on a floor in the sun with its shadow, posed
+    # when it moves, and finishes the frame.
+    fn draw_meshes(frame: *Frame)
+        let renderer = &scene.renderer
+        let reach = max((box.max - box.min).length, 0.000001)
+        let toward_sun = view.sun.length > 0.0 ? view.sun.normalized : Vec3(0.45, 0.8, 0.4).normalized
+        if lit_box.min != box.min or lit_box.max != box.max
+            lit_box = box
+            renderer.lighting.sun_direction = Vec4(-toward_sun.x, -toward_sun.y, -toward_sun.z, 0.0)
+            let shadow = &renderer.shadows[0]
+            shadow.on = true
+            shadow.every_frame = true
+            shadow.target = box.center
+            shadow.position = box.center + toward_sun * (reach * 2.0)
+            shadow.left = -reach
+            shadow.right = reach
+            shadow.bottom = -reach
+            shadow.top = reach
+            shadow.near = reach * 0.2
+            shadow.far = reach * 4.0
+            shadow.width = 2048
+            shadow.height = 2048
+            shadow.bias = -0.0015
+            shadow.normal_bias = reach * 0.004
+            shadow.radius = 1.5
+            shadow.fit(&scene.gpu)
+        if ground == 0: ground = scene.plane(1.0, 1.0) + 1
+        let floor = scene.material_for(matte(), rgb(205, 205, 200))
+        renderer.materials[floor].values[1].w = 1.0
+        renderer.draw_with(floor, ground - 1, Mat4.trs(Vec3(box.center.x, box.min.y, box.center.z), Quat.identity(),
+            Vec3(reach * 40.0, 1.0, reach * 40.0)), rgb(205, 205, 200))
+        mesh_level = scene.draw_sculpted(&meshes, Mat4.identity(), Color(1.0, 1.0, 1.0, 1.0), pose: animated ? &pose : null)
+        renderer.finish(frame, &scene.camera)
 
     # Sends a pack that has ended to the GPU, in place of the model shown.
     fn take_pack()
@@ -389,10 +481,13 @@ extend Workshop
             busy_at = now_ms()
             drawn_at.push(now_ms())
             var frame = scene.gpu.begin_frame()
-            if frame.ok: view.draw(&frame, camera, scene.picture_width, scene.picture_height, quick)
-            frame.submit()
-            quick_shown = quick
-            redraw = false
+            if meshed and meshes.bodies.len > 0
+                draw_meshes(&frame)
+                quick_shown = false
+            else
+                if frame.ok: view.draw(&frame, camera, scene.picture_width, scene.picture_height, quick)
+                frame.submit()
+                redraw = false
             seen_position = camera.position
             seen_rotation = camera.rotation
             seen_width = scene.picture_width
@@ -413,10 +508,20 @@ extend Workshop
         let rate = spanned > 0.0 ? ", {(drawn_at.len - 1) as f64 * 1000.0 / spanned:.0} fps" : ""
         win.text(16.0, 14.0, "{title}: {state}", ink)
         win.text(16.0, 36.0, "size {size.x:.3} x {size.y:.3} x {size.z:.3}, lowest point y = {box.min.y + 0.0:.3}", ink)
-        if animated
+        if animated and not meshed
             let state_of_play = playing ? "playing" : "paused"
             win.text(16.0, 56.0, "{state_of_play} at {time:.2} s, {bodies.bodies.len} bodies of {steps} steps{rate}",
                 ink, 1.5)
+        elif meshed
+            if meshes.bodies.len > 0 and mesh_key == key
+                var triangles = 0
+                for ref body in meshes.bodies
+                    if mesh_level >= 0 and mesh_level < body.triangles.len as int: triangles += body.triangles[mesh_level]
+                let levels = meshes.bodies[0].within.len
+                win.text(16.0, 56.0, "drawn as a game draws it: level {mesh_level} of {levels}, {triangles} triangles{rate}",
+                    ink, 1.5)
+            else
+                win.text(16.0, 56.0, "meshing as a game draws it{rate}", ink, 1.5)
         else
             win.text(16.0, 56.0, "drawn from {steps} steps, {detail} blocks a side{rate}", ink, 1.5)
         var line: f32 = 78.0
@@ -537,13 +642,15 @@ extend Workshop
                     return
             hot_reply("view {rest}")
         elif word == "style"
+            meshed = rest == "mesh"
             match rest
                 "lit": view.style = Lit
                 "parts": view.style = Parts
                 "toon": view.style = Toon
                 "clay": view.style = Clay
+                "mesh": view.style = Lit
                 else
-                    hot_reply("error styles are lit, parts, toon and clay, not \"{rest}\"")
+                    hot_reply("error styles are lit, parts, toon, clay and mesh, not \"{rest}\"")
                     return
             redraw = true
             hot_reply("style {rest}")
