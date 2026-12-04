@@ -1379,6 +1379,9 @@ extern jmp_buf sn_hot_crash_point;
 extern volatile int sn_hot_guarded;
 void sn_hot_begin(void (*reinit)(void));
 void sn_hot_crashed(void);
+// `hot_changes()`: how many changes the program has taken, which goes up with each patch put in,
+// reset and checkpoint brought back.
+int sn_hot_changes(void);
 // `hot_message()` and `hot_reply(text)`: a message `snailc hot` sent the program, such as "shot
 // file.png", and the program's answer to the message it took last.
 str sn_hot_message(void);

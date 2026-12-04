@@ -158,6 +158,9 @@ fn main()
 - What a program opens, such as a file or a database, stays open through a reset, held by the old
   state: close it in a function marked `@on_reset`, which a reset calls first, or open it once and
   keep it in a `@keep` global.
+- `hot_changes()` counts the changes the program has taken (patches, resets, checkpoints brought
+  back), and is 0 in any other build: work that only a code change can change, such as building a
+  model, can wait until the count moves.
 - `snailc hot send <message>` reaches a program with a loop of its own: `hot_message()` gives the
   message at its next `hot_point()` and `hot_reply(text)` answers it. lib/game's `win.frame()`
   takes `shot <file.png>`, `press`, `hold` and `click` itself. A lib/game game takes commands of

@@ -509,6 +509,12 @@ static sn_hot_request *sn_hot_queue;
 static int sn_hot_queue_count;
 static int sn_hot_queue_cap;
 
+// How many changes the program has taken: patches put in, resets and checkpoints brought back,
+// for `hot_changes()`.
+static int sn_hot_change_count;
+
+int sn_hot_changes(void) { return sn_hot_change_count; }
+
 static void sn_hot_report(int number, const char *text)
 {
     FILE *f = fopen(sn_hot_log, "ab");
@@ -535,6 +541,7 @@ static int sn_hot_take(int number, const char *path, int force)
     sn_hot_report(number, text);
     // New code that never comes back to a hot point is looked for over the next few seconds.
     if (ok) sn_hot_watch_until = sn_hot_points + SN_HOT_WATCH_POINTS;
+    if (ok) sn_hot_change_count++;
     return ok;
 }
 
@@ -544,6 +551,7 @@ static int sn_hot_take(int number, const char *path, int force)
 // values reached is left as it is, never freed.
 static void sn_hot_reset(void)
 {
+    sn_hot_change_count++;
     // A crash in one of them comes back to the C main as one in main does.
     sn_hot_guarded = 1;
     for (int i = 0; sn_hot_resetters && sn_hot_resetters[i]; i++)
@@ -618,6 +626,7 @@ static int sn_hot_do(const sn_hot_request *r)
         int ok = sn_hot_restore(r->path, text, sizeof text);
         if (ok && strncmp(text, "ok", 2) == 0)
         {
+            sn_hot_change_count++;
             char told[SN_HOT_PATH_MAX + 32];
             snprintf(told, sizeof told, "checkpoint %s %s", strchr(r->flags, 'p') ? "replay" : "restored", r->path);
             sn_hot_add_message(0, told);
@@ -1130,6 +1139,7 @@ jmp_buf sn_hot_crash_point;
 volatile int sn_hot_guarded;
 int sn_hot_main_now;
 void sn_hot_point(void) {}
+int sn_hot_changes(void) { return 0; }
 void sn_hot_settle(void) {}
 void sn_hot_begin(void (*reinit)(void)) { (void)reinit; }
 void sn_hot_crashed(void) {}

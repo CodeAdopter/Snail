@@ -17,7 +17,9 @@ code changes, as [tooling.md](tooling.md) shows from the outside. The parts:
   runs. `snailc build --hot` makes one without running it.
 - **`hot_point()`**, a built-in, is where replacements come in. lib/game's `Window.frame` and
   lib/engine's `App.frame` call it once a frame, so a game written with either takes them between
-  frames. In any other build it does nothing.
+  frames. In any other build it does nothing. **`hot_changes()`** counts the changes taken so far
+  (patches, resets, checkpoints brought back), so work only a code change can change waits until
+  the count moves.
 - **The session** (`driver/hot_session.snail`) watches every file the build read. On a save it
   has the change compiled and compares each function's C with what the program runs
   (`driver/hot_patch.snail`, `driver/hot_index.snail`). The functions that changed become one
