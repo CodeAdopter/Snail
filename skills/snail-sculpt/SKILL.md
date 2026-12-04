@@ -182,6 +182,10 @@ fn main()
 
 - Keep the three lines of `main` as they are: the frame loop must be in `main` for hot changes.
   `show` takes the function that builds the model; it calls it only when the code changes.
+- A model moves by joints: `limb.joint("elbow", elbow_point)` makes a rigid piece, and
+  `shop.play(model, move)` with `fn move(pose: *Pose, t: f32)` calling `pose.turn("elbow",
+  axis, degrees)` animates it; `snailc hot send "time 0.5"` shows a moment, paused. Join joints
+  with `+`, not by cutting. `docs/sculpt.md` has the rest.
 - `snailc hot send "report"` answers with the model's measures and problems, `"sheet pawn.png"`
   saves its review sheet and `"sheet head.png head"` a close-up of a part, `"view front"` (or
   `back`, `left`, `right`, `top`, `corner`) turns the view for `snailc hot shot`.

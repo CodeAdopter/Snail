@@ -1,0 +1,210 @@
+# A model with joints (`Solid.joint`) packed for a GPU to pose and draw every frame. Each joint's
+# solids are a body of their own: steps in the joint's own space, and a ball around them. A new pose
+# only moves bodies, so a frame of an animation sends a few matrices, not a new grid. The shader
+# (lib/game/shaders/field_view.hlsl) joins the bodies point by point, skipping each body whose ball
+# is too far away to change the union. `BodyPack.distance` does here what the shader does, so tests
+# hold it to `Field.of(solid, pose)`.
+
+use math/scalar
+use math/mat4
+use math/geometry
+use sculpt/solid
+use sculpt/field
+use sculpt/pack
+use sculpt/pose
+
+# One body as the shader reads it: 96 bytes.
+struct PackedBody
+    rows: [12]f32       # the matrix from world space into the body's space as posed, by rows,
+                        # each followed by its offset
+    sphere: [4]f32      # a ball around the body's solids in its own space: middle and radius
+    world: [4]f32       # that ball in world space as posed
+    extra: [4]f32       # how much a unit of the body's distance is worth in world space, and the
+                        # blend that joins it to the bodies before it
+    info: [4]u32        # its first step and how many
+
+# A model's bodies, packed.
+struct BodyPack
+    steps: [..]PackedStep
+    bodies: [..]PackedBody
+    parts: [..]PackedPart
+    points: [..]Vec2
+    places: [..]Mat4    # each body's space at rest in its parent's space
+    pivots: [..]Vec3    # each body's joint's pivot in its own space
+    joints: [..]str     # each body's joint's name, "" for the model's own body
+    parents: [..]int    # each body's parent, -1 for the model's own body
+    worlds: [..]Mat4    # each body's space in world space, as posed last
+    room: int           # the most values any body's steps hold at once
+
+    # Frees the pack's memory.
+    fn free_all()
+        steps.free()
+        bodies.free()
+        parts.free()
+        points.free()
+        places.free()
+        pivots.free()
+        joints.free()
+        parents.free()
+        worlds.free()
+
+    # Places every body as `pose` turns and moves its joint and the joints above it; with no pose,
+    # as the model was made.
+    fn pose(pose: *Pose)
+        for i in 0..bodies.len
+            var world = parents[i] >= 0 ? worlds[parents[i]] : Mat4.identity()
+            world = world * places[i]
+            if pose != null and joints[i].len > 0: world = world * pose.matrix(joints[i], pivots[i])
+            worlds[i] = world
+            let to_body = world.inverse
+            let body = &bodies[i]
+            body.rows = [to_body.c0.x, to_body.c1.x, to_body.c2.x, to_body.c3.x, to_body.c0.y, to_body.c1.y,
+                to_body.c2.y, to_body.c3.y, to_body.c0.z, to_body.c1.z, to_body.c2.z, to_body.c3.z]
+            let scale = least_stretch(world)
+            body.extra[0] = scale
+            let middle = world.transform_point(Vec3(body.sphere[0], body.sphere[1], body.sphere[2]))
+            body.world = [middle.x, middle.y, middle.z, body.sphere[3] * most_stretch(world)]
+
+    # Returns the model's value at `p` as posed last, joining the bodies as the shader does.
+    fn distance(p: Vec3) -> f32
+        var joined: f32 = 1.0e10
+        for ref body in bodies
+            if body.info[1] == 0: continue
+            let r = &body.rows
+            let q = Vec3(r[0] * p.x + r[1] * p.y + r[2] * p.z + r[3], r[4] * p.x + r[5] * p.y + r[6] * p.z + r[7],
+                r[8] * p.x + r[9] * p.y + r[10] * p.z + r[11])
+            let scale = body.extra[0]
+            let blend = body.extra[1]
+            let bound = (q.distance(Vec3(body.sphere[0], body.sphere[1], body.sphere[2])) - body.sphere[3]) * scale
+            if bound >= joined + blend: continue
+            let first = body.info[0] as i64
+            joined = smooth_min(joined, run_steps(steps[first..first + body.info[1] as i64], points, q) * scale, blend)
+        return joined
+
+# Returns the value of `steps` at `p`, as a stack machine runs them.
+fn run_steps(steps: []PackedStep, points: []Vec2, p: Vec3) -> f32
+    var stack: [PackedStackRoom]f32 = undefined
+    var top = 0
+    for ref step in steps
+        let arity = step.info[2]
+        if arity == 0
+            stack[top] = packed_leaf(&step, p, points)
+            top += 1
+        elif arity == 1
+            stack[top - 1] = packed_combine(&step, stack[top - 1], 0.0)
+        else
+            top -= 1
+            stack[top - 1] = packed_combine(&step, stack[top - 1], stack[top])
+    return stack[0]
+
+# The work of cutting a model into bodies.
+private struct BodySplit
+    sculpt: *Sculpt
+    fields: [..]Field       # each body's steps, in its own space
+    rests: [..]Mat4         # each body's space at rest in world space
+    blends: [..]f32         # the blend that joins each body to the rest, in world space
+    joined: [..]bool        # for each node, true if a joint is in it
+    places: [..]Mat4        # each body's space at rest in its parent's space
+    pivots: [..]Vec3
+    names: [..]str
+    parents: [..]int
+
+    # Adds the steps of node `index` to `body`'s, placed in the body's space by `to_body`. Returns
+    # true if it added any: a joint adds a body of its own instead. `blend` is the blend of the
+    # union the node is a side of, for a joint there.
+    fn add(index: int, to_body: Mat4, body: int, part: int, bare: bool, blend: f32) -> bool
+        let node = sculpt.nodes[index]
+        if not joined[index]
+            fields[body].flatten(sculpt, index, to_body, part, false, bare)
+            return true
+        match node.kind
+            Place: return add(node.left, to_body * node.place, body, part, bare, blend)
+            Part: return add(node.left, to_body, body, bare ? part : node.part, bare, blend)
+            Bare: return add(node.left, to_body, body, part, true, blend)
+            Joint
+                let child = fields.len as int
+                var field: Field
+                field.sculpt = sculpt
+                fields.push(field)
+                let rest = rests[body] * to_body
+                rests.push(rest)
+                blends.push(blend * least_stretch(rest))
+                places.push(to_body)
+                pivots.push(node.size)
+                names.push(sculpt.joints[node.joint])
+                parents.push(body)
+                add(node.left, Mat4.identity(), child, part, bare, 0.0)
+                return false
+            Union
+                let first = add(node.left, to_body, body, part, bare, node.amount)
+                let left = (fields[body].steps.len - 1) as int
+                let second = add(node.right, to_body, body, part, bare, node.amount)
+                let right = (fields[body].steps.len - 1) as int
+                if first and second
+                    fields[body].steps.push(FieldStep(kind: Union, left: left, right: right,
+                        amount: node.amount * least_stretch(to_body), part: part, node: index))
+                return first or second
+            else
+                panic("a joint can only be joined to the rest of the model with + or union, " +
+                    "not cut, intersected, grown or shelled, at {node.source}")
+        return false
+
+extend Solid
+    # Returns the solid's bodies packed for a GPU to pose and draw: one for the model and one for
+    # each joint in it.
+    fn bodies() -> BodyPack
+        var pack: BodyPack
+        var split = BodySplit(sculpt: sculpt)
+        split.joined.resize(sculpt.nodes.len)
+        # A node's inputs are made before it, so one pass in order finds every joint above.
+        for i, ref made in sculpt.nodes
+            var found = made.kind == Joint
+            if made.left >= 0 and split.joined[made.left]: found = true
+            if made.right >= 0 and split.joined[made.right]: found = true
+            split.joined[i] = found
+        var own: Field
+        own.sculpt = sculpt
+        split.fields.push(own)
+        split.rests.push(Mat4.identity())
+        split.blends.push(0.0)
+        split.places.push(Mat4.identity())
+        split.pivots.push(Vec3(0.0, 0.0, 0.0))
+        split.names.push("")
+        split.parents.push(-1)
+        split.add(node, Mat4.identity(), 0, -1, false, 0.0)
+        for i, ref field in split.fields
+            var body: PackedBody
+            body.info[0] = pack.steps.len as u32
+            body.info[1] = field.steps.len as u32
+            body.extra[1] = split.blends[i]
+            if field.steps.len > 0
+                let box = field.bounds()
+                let middle = box.center
+                body.sphere = [middle.x, middle.y, middle.z, (box.max - box.min).length * 0.5 + split.blends[i] * 0.25]
+                var top = 0
+                for ref step in field.steps
+                    if step.left < 0
+                        top += 1
+                        pack.room = max(pack.room, top)
+                    elif step.right >= 0
+                        top -= 1
+                    pack.steps.push(packed_step(&step))
+            pack.bodies.push(body)
+            pack.places.push(split.places[i])
+            pack.pivots.push(split.pivots[i])
+            pack.joints.push(split.names[i])
+            pack.parents.push(split.parents[i])
+            pack.worlds.push(Mat4.identity())
+            field.free_all()
+        for point in sculpt.points: pack.points.push(point)
+        for ref part in sculpt.parts: pack.parts.push(packed_part(part.color))
+        split.fields.free()
+        split.rests.free()
+        split.blends.free()
+        split.joined.free()
+        split.places.free()
+        split.pivots.free()
+        split.names.free()
+        split.parents.free()
+        pack.pose(null)
+        return pack

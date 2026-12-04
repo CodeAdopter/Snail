@@ -26,6 +26,20 @@ StructuredBuffer<uint2> blocks : register(t1, space2);
 StructuredBuffer<Part> parts : register(t2, space2);
 StructuredBuffer<float2> points : register(t3, space2);
 
+// A body of a model with joints (lib/sculpt/bodies.snail), drawn when mode_info.x is 1.
+struct Body
+{
+    float4 r0;      // the matrix from world space into the body's space as posed, by rows
+    float4 r1;
+    float4 r2;
+    float4 sphere;  // a ball around its solids in its own space
+    float4 world;   // that ball in world space
+    float4 extra;   // how much a unit of its distance is worth in world space; the blend that joins it
+    uint4 info;     // its first step and how many
+};
+
+StructuredBuffer<Body> bodies : register(t4, space2);
+
 cbuffer FieldViewUniforms : register(b0, space3)
 {
     float4 eye;         // xyz the eye; w tan of half the vertical field of view
@@ -37,6 +51,7 @@ cbuffer FieldViewUniforms : register(b0, space3)
                         // w 1 for a quick picture, without shadows, while the view moves
     float4 sun;         // xyz toward the sun; w how soft its shadow is
     float4 floor_at;    // x the floor's height; y the rulers' spacing; z how far the floor reaches; w 1 to draw it
+    uint4 mode_info;    // x 0 for a grid of blocks, 1 for bodies; y how many bodies
     float4 markers[8];  // xyz a marker's middle, w its radius (0 for none)
     float4 marker_colors[8];
 };
@@ -283,7 +298,7 @@ bool in_grid(float3 p)
 // The field's value at `p` in a block that holds surface; far away in a block that holds none and
 // outside the grid, and inside in a block that is all solid. For normals and for how open a point
 // is, which look only close around the surface.
-float field_at(float3 p)
+float grid_field_at(float3 p)
 {
     if (!in_grid(p)) return 1e10;
     float3 low;
@@ -320,7 +335,7 @@ Walk enter_grid(float3 origin, float3 direction, float reach)
 // How far along the ray it meets the surface, or -1: block by block, marching each block that
 // holds surface by its own steps. A hit is where the field is under `spread` times how far along
 // it is, half a pixel.
-float march(float3 origin, float3 direction, float reach, float spread)
+float grid_march(float3 origin, float3 direction, float reach, float spread)
 {
     Walk w = enter_grid(origin, direction, reach);
     if (w.near >= w.far) return -1.0;
@@ -357,7 +372,7 @@ float march(float3 origin, float3 direction, float reach, float spread)
 
 // How much of the sun reaches `origin`: 0 in full shadow, 1 in the open, soft where its ray
 // passes close to the surface.
-float sunlight(float3 origin, float3 direction, float reach)
+float grid_sunlight(float3 origin, float3 direction, float reach)
 {
     Walk w = enter_grid(origin, direction, reach);
     if (w.near >= w.far) return 1.0;
@@ -394,6 +409,98 @@ float sunlight(float3 origin, float3 direction, float reach)
             along = leave + nudge;
     }
     return saturate(lit);
+}
+
+// ---- Bodies -------------------------------------------------------------------------------------
+
+// The value of a model with joints at `p`: its bodies joined in order, each blended with those
+// before it by its own blend. A body whose ball is further than the union so far plus its blend
+// cannot change it and is skipped.
+float bodies_at(float3 p)
+{
+    float joined = 1e10;
+    [loop] for (uint i = 0; i < mode_info.y; i++)
+    {
+        Body b = bodies[i];
+        if (b.info.y == 0) continue;
+        float3 q = float3(dot(b.r0.xyz, p) + b.r0.w, dot(b.r1.xyz, p) + b.r1.w, dot(b.r2.xyz, p) + b.r2.w);
+        float bound = (length(q - b.sphere.xyz) - b.sphere.w) * b.extra.x;
+        if (bound >= joined + b.extra.y) continue;
+        joined = smooth_min(joined, run_steps(b.info.x, b.info.y, q) * b.extra.x, b.extra.y);
+    }
+    return joined;
+}
+
+// Where the ray first and last meets the bodies' balls, in `near` and `far`; far under 0 when it
+// meets none.
+void bodies_span(float3 origin, float3 direction, out float near, out float far)
+{
+    near = 1e30;
+    far = -1.0;
+    [loop] for (uint i = 0; i < mode_info.y; i++)
+    {
+        float4 ball = bodies[i].world;
+        if (bodies[i].info.y == 0) continue;
+        float3 to = origin - ball.xyz;
+        float b = dot(to, direction);
+        float h = b * b - (dot(to, to) - ball.w * ball.w);
+        if (h < 0.0) continue;
+        h = sqrt(h);
+        near = min(near, -b - h);
+        far = max(far, -b + h);
+    }
+}
+
+// How far along the ray it meets a model with joints, or -1, by sphere tracing.
+float bodies_march(float3 origin, float3 direction, float spread)
+{
+    float near;
+    float far;
+    bodies_span(origin, direction, near, far);
+    if (far < 0.0) return -1.0;
+    float along = max(near, 0.0);
+    [loop] for (int i = 0; i < 300 && along <= far; i++)
+    {
+        float d = bodies_at(origin + direction * along);
+        if (d < spread * along + grid.w * 0.0005) return along;
+        along += d;
+    }
+    return -1.0;
+}
+
+// How much of the sun reaches `origin` past a model with joints.
+float bodies_sunlight(float3 origin, float3 direction, float reach)
+{
+    float lit = 1.0;
+    float along = grid.w * 0.01;
+    float close = grid.w * 0.002;
+    [loop] for (int i = 0; i < 96 && along < reach; i++)
+    {
+        float d = bodies_at(origin + direction * along);
+        if (d < close) return 0.0;
+        lit = min(lit, d / (sun.w * along));
+        along += max(d, close);
+    }
+    return saturate(lit);
+}
+
+// ---- Either kind of model -----------------------------------------------------------------------
+
+bool with_bodies() { return mode_info.x == 1; }
+
+float field_at(float3 p)
+{
+    return with_bodies() ? bodies_at(p) : grid_field_at(p);
+}
+
+float march(float3 origin, float3 direction, float reach, float spread)
+{
+    return with_bodies() ? bodies_march(origin, direction, spread) : grid_march(origin, direction, reach, spread);
+}
+
+float sunlight(float3 origin, float3 direction, float reach)
+{
+    return with_bodies() ? bodies_sunlight(origin, direction, reach) : grid_sunlight(origin, direction, reach);
 }
 
 // The unit direction the surface faces at `p`, from four samples at the corners of a
@@ -469,19 +576,14 @@ Look mixed(Look a, Look b, float share)
     return m;
 }
 
-// The look of the surface at `p`, as lib/sculpt's Field.mix weighs the parts.
-Look surface_look(float3 p)
+// The look the steps `first` to `first + count` give the surface at `p`, as lib/sculpt's Field.mix
+// weighs the parts.
+Look steps_look(uint first, uint count, float3 p)
 {
-    Look none = look_of(0);
-    if (!in_grid(p)) return none;
-    float3 low;
-    float size;
-    uint2 b = cell_of(p - grid.xyz, low, size);
-    if (b.y == Inside || b.y == 0) return none;
     float values[StackRoom];
     Look looks[StackRoom];
     int top = 0;
-    [loop] for (uint i = b.x; i < b.x + b.y; i++)
+    [loop] for (uint i = first; i < first + count; i++)
     {
         Step s = steps[i];
         if (s.info.z == 0)
@@ -518,6 +620,43 @@ Look surface_look(float3 p)
         }
     }
     return looks[0];
+}
+
+// The look of the surface at `p`.
+Look surface_look(float3 p)
+{
+    Look none = look_of(0);
+    if (with_bodies())
+    {
+        float joined = 1e10;
+        Look look = none;
+        bool any = false;
+        [loop] for (uint i = 0; i < mode_info.y; i++)
+        {
+            Body b = bodies[i];
+            if (b.info.y == 0) continue;
+            float3 q = float3(dot(b.r0.xyz, p) + b.r0.w, dot(b.r1.xyz, p) + b.r1.w, dot(b.r2.xyz, p) + b.r2.w);
+            float bound = (length(q - b.sphere.xyz) - b.sphere.w) * b.extra.x;
+            if (any && bound >= joined + b.extra.y) continue;
+            float v = run_steps(b.info.x, b.info.y, q) * b.extra.x;
+            Look l = steps_look(b.info.x, b.info.y, q);
+            if (!any) look = l;
+            else
+            {
+                float share = blend_share(joined, v, b.extra.y);
+                look = mixed(look, l, joined < v ? share : 1.0 - share);
+            }
+            joined = any ? smooth_min(joined, v, b.extra.y) : v;
+            any = true;
+        }
+        return look;
+    }
+    if (!in_grid(p)) return none;
+    float3 low;
+    float size;
+    uint2 b = cell_of(p - grid.xyz, low, size);
+    if (b.y == Inside || b.y == 0) return none;
+    return steps_look(b.x, b.y, p);
 }
 
 // ---- Light --------------------------------------------------------------------------------------

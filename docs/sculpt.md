@@ -280,6 +280,45 @@ agent the same window:
 
 `snailc hot shot` takes a picture of the window, as of any lib/game window.
 
+## Moving models
+
+A model moves by its joints. `solid.joint(name, pivot)` makes a solid a rigid piece that a `Pose`
+turns about `pivot` and moves, with everything in it: a joint inside a joint moves with it, as a
+hand with its arm, and a mirrored copy of a joint is the same joint, posed as a mirror image.
+
+```snail
+use game/workshop
+
+fn arm(s: *Sculpt) -> Solid
+    let shoulder = Vec3(0.0, 1.0, 0.0)
+    let elbow = Vec3(0.4, 1.0, 0.0)
+    let forearm = s.capsule(elbow, Vec3(0.8, 1.0, 0.0), 0.05).part("forearm").joint("elbow", elbow)
+    let upper = (s.capsule(shoulder, elbow, 0.06).part("upper arm") + forearm).joint("shoulder", shoulder)
+    return s.box(Vec3(0.2, 1.0, 0.2)).move(Vec3(0.0, 0.5, 0.0)).part("post") + upper
+
+fn wave(pose: *Pose, t: f32)
+    pose.turn("shoulder", Vec3(0.0, 0.0, 1.0), 40.0 + swing(t, 2.0) * 20.0)
+    pose.turn("elbow", Vec3(0.0, 0.0, 1.0), 30.0 + swing(t, 1.0) * 30.0)
+
+fn main()
+    var shop = workshop("arm")
+    while shop.frame()
+        shop.play(arm, wave)
+```
+
+- `pose.turn(name, axis, degrees)` turns a joint about its pivot along the axes of the space it
+  was made in, after any turn it has; `pose.move(name, by)` moves it. A joint the pose does not
+  name stays as made. `swing(t, period)` goes from -1 to 1 and back every `period` seconds.
+- `shop.play(model, move)` builds the model when the code changes, as `show` does, and calls
+  `move` at every frame with the time in seconds. Space plays and pauses; `snailc hot send` takes
+  `play`, `pause`, `time 1.5` (that moment, paused) and `speed 0.5`.
+- `Field.of(solid, &pose)` is the posed model's field, for a check, a sheet or a pick of a pose.
+- `solid.bodies()` packs the model for a GPU as bodies, one for the model and one for each joint,
+  each with its own steps and a ball around them, so a new pose sends only the joints' places. The
+  shader joins the bodies point by point and skips a body whose ball is too far away to matter. A
+  joint is joined to the rest by `+` or `union`, blended or not; one cut, intersected, grown or
+  shelled poses in a field but cannot be drawn as bodies.
+
 ## How it works
 
 - **One rule.** A model is flattened into a `Field`: a list of steps for a stack machine, with
@@ -329,11 +368,11 @@ shows.
 - Levels of detail are made (`solid.levels`) but not yet chosen: the workshop and `game/scene3d`
   draw one mesh. Simplifying checks each collapse against the whole field, on one thread: 0.1 s
   for the fox, more for models of many solids.
-- Posing and animation: parts that move. An experiment shows the way. An arm of two blended limbs
-  was meshed straight and bent by giving each vertex the weights `Field.mix` has for it; at 90
-  degrees its elbow was off the true surface by 60% of the arm's radius. Stepping the fifth of the
-  vertices near the joint onto the field of the bent arm brought them within 1.5%, with the
-  volume restored and no triangle turned over. So one mesh, made once, can follow a pose exactly.
+- Bending: a joint is rigid, so an elbow made of two blended limbs creases where they meet as it
+  turns. A bend that follows the blend's weights (`Field.mix`) is the next step; an experiment with
+  meshes showed one made once can follow a pose within 1.5% of the true surface.
+- Moving models in a game: `game/scene3d` draws meshes; drawing a field and its bodies among a
+  game's meshes, with the depth they share, is next.
 - Materials: colors are one a vertex, so the edge between two parts of a hard union is as jagged as
   the mesh, and a part cannot glow or shine. Surface coordinates for each part, and shading that
   reads the field, are planned.

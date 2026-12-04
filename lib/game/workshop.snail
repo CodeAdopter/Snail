@@ -37,6 +37,8 @@
 #     view front            turns the view: front, back, left, right, top or corner
 #     style parts           draws each part in its own flat color; `style lit` lights them again
 #     detail 64             draws from a grid of 16, 32, 64 or 128 blocks a side (128 at first)
+#     play, pause           plays or pauses a moving model (`shop.play`)
+#     time 1.5              shows the moment 1.5 seconds in, paused; `speed 0.5` plays at half speed
 
 use game
 use game/scene3d
@@ -92,6 +94,13 @@ struct Workshop
     seen_width: int
     seen_height: int
     redraw: bool            # true when the picture must be drawn again
+    animated: bool          # true once `play` shows a moving model
+    playing: bool
+    time: f32               # the moment of the animation shown, in seconds
+    speed: f32
+    posed_at: f32           # the moment the joints were last posed for
+    pose: Pose
+    bodies: BodyPack        # a moving model's bodies
     quick_shown: bool       # true while the picture is the quick one drawn as the view moved
     moved_at: f64           # when the view last moved
     drawn_at: [..]f64       # when the picture was drawn in the last half second
@@ -146,13 +155,43 @@ extend Workshop
     # Shows the model `make` builds: builds it the first time and again whenever the program's
     # code has changed, answers the mouse and the messages of `snailc hot send`, and draws the frame.
     fn show(make: fn(*Sculpt) -> Solid)
+        build(make, false)
+        interact()
+
+    # Shows the model `make` builds moving: `move` poses its joints (`Solid.joint`) at each moment,
+    # from 0 seconds on. Space plays and pauses; `snailc hot send` takes "play", "pause", "time 1.5"
+    # and "speed 0.5". Only the joints' places go to the GPU each frame, so a pose function runs
+    # every frame and the model is built only when the code changes, as `show` builds it.
+    fn play(make: fn(*Sculpt) -> Solid, move: fn(*Pose, f32))
+        if not animated
+            animated = true
+            playing = true
+            speed = 1.0
+        build(make, true)
+        if win.pressed(Space): playing = not playing
+        if playing: time += min(win.dt, 0.1) * speed
+        if playing or time != posed_at
+            posed_at = time
+            pose.clear()
+            move(&pose, time)
+            bodies.pose(&pose)
+            view.pose_bodies(&scene.gpu, &bodies)
+            redraw = true
+        interact()
+
+    # Builds the model the first time and whenever the code has changed or `rebuild` asked, and
+    # takes it if it differs from the one shown.
+    fn build(make: fn(*Sculpt) -> Solid, moving: bool)
         let now = hot_changes()
-        if not made or now != changes
-            changes = now
-            sculpt.clear()
-            model = make(&sculpt)
-            made = true
-            take(model)
+        if made and now == changes: return
+        changes = now
+        sculpt.clear()
+        model = make(&sculpt)
+        made = true
+        take(model, moving)
+
+    # Answers the messages and the mouse, and draws the frame.
+    fn interact()
         take_check()
         note_activity()
         if win.message.len > 0
@@ -185,14 +224,23 @@ extend Workshop
         made = false
 
     # Takes `solid`, the model built just now: one that differs from the model shown is packed and
-    # sent to the GPU, and checked on a thread of its own.
-    fn take(solid: Solid)
+    # sent to the GPU, as bodies when it is `moving`, and checked on a thread of its own.
+    fn take(solid: Solid, moving: bool)
         var field = Field.of(solid)
         let now = field.key()
         field.free_all()
         if now == key: return
         key = now
-        pack(solid)
+        if moving
+            bodies.free_all()
+            bodies = solid.bodies()
+            box = solid.bounds()
+            steps = bodies.steps.len
+            view.show_bodies(&scene.gpu, &bodies, box)
+            posed_at = -1.0
+            redraw = true
+        else
+            pack(solid)
         start_check()
         picked = false
         if not framed
@@ -323,10 +371,14 @@ extend Workshop
         let state = checked ? "{report.parts} parts, {report.solids} solids, {report.pieces} piece(s)" : "checking"
         # How fast the picture is drawn while it changes, over the last half second.
         while drawn_at.len > 0 and now_ms() - drawn_at[0] > 500.0: drawn_at.remove(0)
-        let speed = drawn_at.len > 2 ? ", {(drawn_at.len - 1) as f64 * 1000.0 / (drawn_at[drawn_at.len - 1] - drawn_at[0]):.0} fps" : ""
+        let rate = drawn_at.len > 2 ? ", {(drawn_at.len - 1) as f64 * 1000.0 / (drawn_at[drawn_at.len - 1] - drawn_at[0]):.0} fps" : ""
         win.text(16.0, 14.0, "{title}: {state}", ink)
         win.text(16.0, 36.0, "size {size.x:.3} x {size.y:.3} x {size.z:.3}, lowest point y = {box.min.y + 0.0:.3}", ink)
-        win.text(16.0, 56.0, "drawn from {steps} steps, {detail} blocks a side{speed}", ink, 1.5)
+        if animated
+            let state_of_play = playing ? "playing" : "paused"
+            win.text(16.0, 56.0, "{state_of_play} at {time:.2} s, {bodies.bodies.len} bodies of {steps} steps{rate}", ink, 1.5)
+        else
+            win.text(16.0, 56.0, "drawn from {steps} steps, {detail} blocks a side{rate}", ink, 1.5)
         var line: f32 = 78.0
         if checked
             for i, ref finding in report.findings
@@ -346,7 +398,7 @@ extend Workshop
     # to it, and the line of the program that made that solid.
     fn pick()
         let ray = scene.camera.ray_through(win.mouse().x, win.mouse().y, win.width, win.height)
-        var field = Field.of(model)
+        var field = Field.of(model, animated ? &pose : null)
         defer field.free_all()
         let along = field.trace(ray.origin, ray.direction, orbit.distance * 4.0)
         picked = along >= 0.0
@@ -453,14 +505,24 @@ extend Workshop
                     return
             redraw = true
             hot_reply("style {rest}")
+        elif word == "play" or word == "pause"
+            playing = word == "play"
+            hot_reply(animated ? word : "error the model does not move: show it with shop.play(model, move)")
+        elif word == "time"
+            time = parse_float(rest) as f32
+            playing = false
+            hot_reply("time {time:.3}")
+        elif word == "speed"
+            speed = parse_float(rest) as f32
+            hot_reply("speed {speed:.3}")
         elif word == "detail"
             let asked = clamp(parse_int(rest) as int, 16, 128)
             detail = 16
             while detail < asked: detail *= 2
-            if made: pack(model)
+            if made and not animated: pack(model)
             hot_reply("detail {detail}")
         else
-            hot_reply("error the workshop takes sheet, report, notes, note, view, style and detail, " +
+            hot_reply("error the workshop takes sheet, report, notes, note, view, style, detail, play, pause, time and speed, " +
                 "and the window's shot, press, hold and click, not \"{message}\"")
 
 # Opens a workshop window named `title`.

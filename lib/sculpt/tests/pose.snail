@@ -1,0 +1,88 @@
+# Tests of joints and poses: a pose turns a joint about its pivot, a joint in a joint moves with it,
+# and the bodies packed for a GPU give the posed field's values.
+
+use math/random
+use base/text
+use sculpt
+
+# A figure: a body, an arm at the shoulder, and a hand at the end of the arm that turns at the
+# wrist.
+fn figure(s: *Sculpt) -> Solid
+    let body = s.box(Vec3(0.4, 1.0, 0.3)).move(Vec3(0.0, 0.5, 0.0)).part("body")
+    let shoulder = Vec3(0.2, 0.9, 0.0)
+    let wrist = Vec3(0.8, 0.9, 0.0)
+    let hand = s.sphere(0.08).at(wrist + Vec3(0.06, 0.0, 0.0)).part("hand").joint("wrist", wrist)
+    let arm = (s.capsule(shoulder, wrist, 0.06).part("arm") + hand).joint("shoulder", shoulder)
+    return body + arm.mirror()
+
+test "a pose turns a joint about its pivot, and a joint inside it with it"
+    var s: Sculpt
+    let model = figure(&s)
+    var pose: Pose
+    pose.turn("shoulder", Vec3(0.0, 0.0, 1.0), 90.0)
+    var field = Field.of(model, &pose)
+    # The arm points straight up from the shoulder, and the hand is above it.
+    assert(abs(field.distance(Vec3(0.2, 1.5, 0.0)) + 0.06) < 0.001)
+    assert(field.distance(Vec3(0.2, 1.56, 0.0)) < 0.0)
+    assert(field.distance(Vec3(0.8, 0.9, 0.0)) > 0.1)
+    # Its mirror image turns as a mirror image: up as well.
+    assert(abs(field.distance(Vec3(-0.2, 1.5, 0.0)) + 0.06) < 0.001)
+    field.free_all()
+    # Turned at the wrist as well, the hand leaves the arm's line.
+    pose.turn("wrist", Vec3(0.0, 0.0, 1.0), 90.0)
+    var bent = Field.of(model, &pose)
+    assert(bent.distance(Vec3(0.2, 1.56, 0.0)) > 0.0)
+    assert(bent.distance(Vec3(0.14, 1.5, 0.0)) < 0.0)
+    bent.free_all()
+    pose.free_all()
+
+test "a model without a pose is as it was made"
+    var s: Sculpt
+    let model = figure(&s)
+    var posed = Field.of(model)
+    assert(posed.distance(Vec3(0.5, 0.9, 0.0)) < 0.0)
+    var report = model.check()
+    assert(report.ok() and report.pieces == 1)
+    report.free_all()
+    posed.free_all()
+
+test "the bodies packed for a GPU give the posed field's values"
+    var s: Sculpt
+    let model = figure(&s)
+    var pack = model.bodies()
+    # The model's own body, two shoulders and two wrists.
+    assert(pack.bodies.len == 5)
+    var pose: Pose
+    var rng = Rng.seeded(7)
+    for round in 0..4
+        pose.clear()
+        pose.turn("shoulder", Vec3(0.0, 0.0, 1.0), round as f32 * 30.0)
+        pose.turn("wrist", Vec3(0.0, 1.0, 0.0), round as f32 * 20.0)
+        pack.pose(&pose)
+        var field = Field.of(model, &pose)
+        for i in 0..3000
+            let p = Vec3(rng.range(-1.2, 1.2), rng.range(-0.2, 1.8), rng.range(-0.5, 0.5))
+            let want = field.distance(p)
+            let got = pack.distance(p)
+            # Bodies far away are bounded by their balls, which can only be nearer than the truth.
+            if want < 0.3: assert(abs(got - want) < 1.0e-4)
+            assert(got <= want + 1.0e-4)
+        field.free_all()
+    pose.free_all()
+    pack.free_all()
+
+test "a joint cut out of a model poses on the CPU"
+    # Bodies for the GPU join only by union, but a field of the posed model can be cut by a joint.
+    var s: Sculpt
+    let block = s.box(Vec3(1.0, 1.0, 1.0))
+    let door = s.box(Vec3(0.4, 0.8, 2.0)).joint("door", Vec3(0.2, 0.0, 0.0))
+    let model = block - door
+    var pose: Pose
+    var shut = Field.of(model, &pose)
+    assert(shut.distance(Vec3(0.0, 0.0, 0.0)) > 0.0)
+    pose.move("door", Vec3(0.0, 1.0, 0.0))
+    var open = Field.of(model, &pose)
+    assert(open.distance(Vec3(0.0, 0.0, 0.0)) < 0.0)
+    shut.free_all()
+    open.free_all()
+    pose.free_all()
