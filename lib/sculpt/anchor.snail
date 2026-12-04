@@ -1,0 +1,135 @@
+# Placing solids by where other solids are, in place of coordinates worked out by hand.
+#
+# An anchor is a point on a solid's surface with the direction the surface faces there. A solid
+# put `on` an anchor sits at that point and stands along that direction, so an ear placed on a
+# head stays on the head when the head changes. The questions a model asks of its own solids are
+# here too: a solid's box, size and middle.
+
+use math/scalar
+use math/mat4
+use math/geometry
+use sculpt/solid
+use sculpt/field
+use sculpt/probe
+
+# A point of a solid's surface and the unit direction the surface faces there.
+struct Anchor
+    position: Vec3
+    normal: Vec3
+
+    # Returns the point `by` out from the surface at the anchor.
+    fn lift(by: f32) -> Vec3
+        return position + normal * by
+
+    # Returns the point `by` under the surface at the anchor: where to start a limb that should
+    # grow out of the solid.
+    fn sink(by: f32) -> Vec3
+        return position - normal * by
+
+extend Solid
+    # Returns the smallest box around the solid. It is searched for once and kept.
+    fn bounds() -> Aabb
+        if not sculpt.nodes[node].boxed
+            var field = Field.of(Solid(sculpt, node))
+            sculpt.nodes[node].box = field.tight_bounds()
+            sculpt.nodes[node].boxed = true
+            field.free_all()
+        return sculpt.nodes[node].box
+
+    # Returns the solid's width, height and depth.
+    fn size() -> Vec3
+        let box = bounds()
+        return box.max - box.min
+
+    # Returns the middle of the solid's box.
+    fn center() -> Vec3
+        return bounds().center
+
+    # Returns the anchor where the line from the solid's middle along `direction` leaves the solid
+    # for the last time. A solid that line misses, such as a ring seen along its axis, gives its
+    # furthest point along `direction`.
+    fn surface(direction: Vec3) -> Anchor
+        let box = bounds()
+        let way = direction.normalized
+        var field = Field.of(Solid(sculpt, node))
+        defer field.free_all()
+        let reach = (box.max - box.min).length + 0.001
+        let outside = box.center + way * reach
+        let back = field.trace(outside, -way, reach)
+        let position = back < 0.0 ? field.furthest(way) : outside - way * back
+        # The slope of the field is the direction the surface faces.
+        let h = reach * 0.0005
+        let slope = Vec3(field.distance(position + Vec3(h, 0.0, 0.0)) - field.distance(position - Vec3(h, 0.0, 0.0)),
+            field.distance(position + Vec3(0.0, h, 0.0)) - field.distance(position - Vec3(0.0, h, 0.0)),
+            field.distance(position + Vec3(0.0, 0.0, h)) - field.distance(position - Vec3(0.0, 0.0, h)))
+        return Anchor(position, slope.length > 0.0 ? slope.normalized : way)
+
+    # Return the anchors straight above, below and to each side of the solid's middle. Left is +x,
+    # the model's own left when it faces +z.
+    fn top() -> Anchor
+        return surface(Vec3(0.0, 1.0, 0.0))
+
+    fn bottom() -> Anchor
+        return surface(Vec3(0.0, -1.0, 0.0))
+
+    fn left() -> Anchor
+        return surface(Vec3(1.0, 0.0, 0.0))
+
+    fn right() -> Anchor
+        return surface(Vec3(-1.0, 0.0, 0.0))
+
+    fn front() -> Anchor
+        return surface(Vec3(0.0, 0.0, 1.0))
+
+    fn back() -> Anchor
+        return surface(Vec3(0.0, 0.0, -1.0))
+
+    # Returns the unit direction of the solid's own y axis in the workspace: the way a capsule
+    # runs, and the way a cylinder or cone stands.
+    fn axis() -> Vec3
+        let frame = sculpt.nodes[node].frame
+        return Vec3(frame.c1.x, frame.c1.y, frame.c1.z).normalized
+
+    # Returns the far end of a capsule: the middle of its second ball. For any other solid it is
+    # the point where the solid's own y axis leaves it.
+    fn end() -> Vec3
+        var place = Mat4.identity()
+        var index = node
+        loop
+            let found = sculpt.nodes[index]
+            if found.kind == Place
+                place = place * found.place
+                index = found.left
+            elif found.kind == Part
+                index = found.left
+            elif found.kind == Limb
+                return place.transform_point(Vec3(0.0, found.size.z, 0.0))
+            else
+                break
+        var field = Field.of(Solid(sculpt, node))
+        defer field.free_all()
+        let from = origin()
+        let reach = size().length + 0.001
+        let back = field.trace(from + axis() * reach, -axis(), reach)
+        return back < 0.0 ? from : from + axis() * (reach - back)
+
+    # Returns the point `share` of the way from the solid's origin to its `end`: along a capsule,
+    # 0 is its first ball and 1 its second.
+    fn along(share: f32) -> Vec3
+        return origin().lerp(end(), share)
+
+    # Returns the solid turned about its origin so its own y axis points along `direction`.
+    fn aim(direction: Vec3) -> Solid
+        let pivot = origin()
+        let turned = Mat4.rotation(Quat.between(axis(), direction.normalized))
+        return placed(Mat4.translation(pivot) * turned * Mat4.translation(-pivot))
+
+    # Returns the solid with its origin on `anchor` and its own y axis along the anchor's
+    # direction, so it stands out of the surface there. `lift` moves it that far out of the
+    # surface, or into it when negative.
+    fn on(anchor: Anchor, lift: f32 = 0.0) -> Solid
+        return aim(anchor.normal).at(anchor.position + anchor.normal * lift)
+
+    # Returns the solid moved straight up or down so its lowest point is at `height`.
+    fn grounded(height: f32 = 0.0) -> Solid
+        return move(Vec3(0.0, height - bounds().min.y, 0.0))

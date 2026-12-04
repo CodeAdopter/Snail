@@ -1,0 +1,92 @@
+# Questions asked of a field: how far a solid reaches in a direction, the smallest box around it,
+# and where a ray meets it. The answers are searched for cube by cube with the field's own bound:
+# a cube whose field at the center exceeds its reach holds no solid and is never opened.
+
+use math/scalar
+use math/geometry
+use sculpt/field
+
+# The depth at which a search stops opening cubes: the cube around the solid halved this often.
+private const ProbeDepth = 9
+
+# A search for how far a solid reaches along a direction.
+private struct ReachSearch
+    direction: Vec3
+    spread: f32         # how much further along `direction` a cube's corner is than its center,
+                        # for each unit of half its edge
+    best: f32           # the furthest reach of a point known to be in the solid
+    found: Vec3         # that point
+    slack: f32          # a cube is not opened when it can beat `best` by less than this
+    levels: [..]Field
+
+    # Searches the cube around `center` with half its edge `half`, where `parent` is right.
+    fn open(parent: *Field, center: Vec3, half: f32, level: int)
+        let radius = half * 1.7320508
+        let small = &levels[level]
+        let value = parent.pruned(center, radius, small)
+        if value > radius: return
+        let along = center.dot(direction)
+        if along + spread * half <= best + slack: return
+        if value <= 0.0
+            # The center is in the solid, and so is the ball of radius -value around it.
+            if along - value > best
+                best = along - value
+                found = center - direction * value
+        if level + 1 >= levels.len: return
+        # The parts that reach furthest first, so the rest can be skipped sooner.
+        let part = half * 0.5
+        let high = Vec3(direction.x >= 0.0 ? part : -part, direction.y >= 0.0 ? part : -part,
+            direction.z >= 0.0 ? part : -part)
+        for index in 0..8
+            let offset = Vec3((index & 1) == 0 ? high.x : -high.x, (index & 2) == 0 ? high.y : -high.y,
+                (index & 4) == 0 ? high.z : -high.z)
+            open(small, center + offset, part, level + 1)
+
+extend Field
+    # Returns where the ray from `origin` along the unit `direction` first meets the surface, as
+    # the distance along the ray, or -1 if it meets nothing within `reach`. It marches the whole
+    # field, which suits a few rays; a `FieldGrid` suits many.
+    fn trace(origin: Vec3, direction: Vec3, reach: f32) -> f32
+        var along: f32 = 0.0
+        let close = reach * 0.000002
+        for step in 0..4096
+            if along > reach: return -1.0
+            let value = distance(origin + direction * along)
+            if value < close: return along
+            along += value
+        return -1.0
+
+    # Returns the point of the solid that reaches furthest along the unit `direction`. Where a
+    # flat face is furthest, the point is one of that face. The search runs three times, each
+    # time in a smaller cube around the point the last one found, so the point's reach is right
+    # to about a millionth of the solid's size.
+    fn furthest(direction: Vec3) -> Vec3
+        let box = bounds()
+        let size = box.max - box.min
+        var half = max(size.x, max(size.y, size.z)) * 0.51 + 0.000001
+        var search = ReachSearch(direction: direction, best: -1.0e30, found: box.center)
+        search.spread = abs(direction.x) + abs(direction.y) + abs(direction.z)
+        search.levels.resize(ProbeDepth)
+        var middle = box.center
+        for round in 0..3
+            search.slack = half / 256.0
+            search.open(self, middle, half, 0)
+            if search.best < -1.0e29: break
+            middle = search.found
+            half = search.slack * 4.0
+        for ref level in search.levels: level.free_all()
+        search.levels.free()
+        if search.best < -1.0e29: return box.center
+        # A ray back from beyond the found point lands on the surface itself: no solid lies more
+        # than `slack` further out.
+        let outside = search.found + direction * (search.slack * 2.0)
+        let back = trace(outside, -direction, search.slack * 4.0)
+        return back < 0.0 ? search.found : outside - direction * back
+
+    # Returns the smallest box around the solid, each side found by `furthest`.
+    fn tight_bounds() -> Aabb
+        let x = Vec3(1.0, 0.0, 0.0)
+        let y = Vec3(0.0, 1.0, 0.0)
+        let z = Vec3(0.0, 0.0, 1.0)
+        return Aabb(Vec3(furthest(-x).x, furthest(-y).y, furthest(-z).z),
+            Vec3(furthest(x).x, furthest(y).y, furthest(z).z))

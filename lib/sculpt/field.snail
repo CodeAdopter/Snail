@@ -41,6 +41,8 @@ struct FieldStep
     round: f32
     amount: f32         # a blend radius, a Grow's distance or half a Shell's thickness
     part: int = -1      # the innermost part the step belongs to, or -1
+    cuts: bool          # a basic solid that takes away: under the cut side of a subtraction
+    leaf: int           # a basic solid's index among the whole field's steps, kept when pruned
     node: int           # the workspace node the step came from
 
     # Returns the distance from `p` to this basic solid.
@@ -129,7 +131,7 @@ struct Field
     static fn of(solid: Solid) -> Field
         var field: Field
         field.sculpt = solid.sculpt
-        let depth = field.flatten(solid.sculpt, solid.node, Mat4.identity(), -1)
+        let depth = field.flatten(solid.sculpt, solid.node, Mat4.identity(), -1, false)
         if depth > FieldStackRoom
             panic("a solid nests {depth} deep, past the {FieldStackRoom} a field holds: " +
                 "build long chains as (a + b) + c, not a + (b + c)")
@@ -141,22 +143,24 @@ struct Field
         values.free()
 
     # Appends the steps of the workspace node `index`, placed by `to_world` inside the part `part`.
+    # `cuts` is true for what a subtraction takes away.
     # Returns how many values the steps hold at once.
-    fn flatten(sculpt: *Sculpt, index: int, to_world: Mat4, part: int) -> int
+    fn flatten(sculpt: *Sculpt, index: int, to_world: Mat4, part: int, cuts: bool) -> int
         let node = sculpt.nodes[index]
         match node.kind
-            Place: return flatten(sculpt, node.left, to_world * node.place, part)
-            Part: return flatten(sculpt, node.left, to_world, node.part)
+            Place: return flatten(sculpt, node.left, to_world * node.place, part, cuts)
+            Part: return flatten(sculpt, node.left, to_world, node.part, cuts)
             Union, Subtract, Intersect
-                let left_depth = flatten(sculpt, node.left, to_world, part)
+                let left_depth = flatten(sculpt, node.left, to_world, part, cuts)
                 let left = (steps.len - 1) as int
-                let right_depth = flatten(sculpt, node.right, to_world, part)
+                let right_cuts = node.kind == Subtract ? not cuts : cuts
+                let right_depth = flatten(sculpt, node.right, to_world, part, right_cuts)
                 let right = (steps.len - 1) as int
                 steps.push(FieldStep(kind: node.kind, left: left, right: right,
                     amount: node.amount * least_stretch(to_world), part: part, node: index))
                 return max(left_depth, right_depth + 1)
             Grow, Shell, Negate
-                let depth = flatten(sculpt, node.left, to_world, part)
+                let depth = flatten(sculpt, node.left, to_world, part, node.kind == Negate ? not cuts : cuts)
                 steps.push(FieldStep(kind: node.kind, left: (steps.len - 1) as int,
                     amount: node.amount * least_stretch(to_world), part: part, node: index))
                 return depth
@@ -168,7 +172,7 @@ struct Field
                     row2: Vec3(to_own.c0.z, to_own.c1.z, to_own.c2.z),
                     offset: Vec3(to_own.c3.x, to_own.c3.y, to_own.c3.z),
                     scale: least_stretch(to_world), place: to_world, size: node.size, round: node.round, part: part,
-                    node: index))
+                    cuts: cuts, leaf: steps.len as int, node: index))
                 return 1
 
     # Returns the field's value at `p`: a bound on the distance from `p` to the surface, negative
