@@ -2,16 +2,81 @@
 // sun through shadow map 0 and by the hemisphere, plus what a glossy or metal surface mirrors,
 // which three gets from an environment map and a sculpted look has none of: the sky and the ground
 // along the reflection, stronger where the surface turns away. Without it metal is black away from
-// its highlight. lib/game/shaders/field_view.hlsl lights a field the same way.
+// its highlight. A part's pattern is laid pixel by pixel in the space the part was named in, as the
+// field view lays it (lib/game/shaders/field_view.hlsl), so it is as sharp as the screen, however
+// few triangles the mesh has.
 
 #include "engine/shaders/three.hlsli"
 #include "engine/shaders/three_standard.hlsli"
+#include "patterns.hlsli"
+
+// The pattern of the part a mesh draws: its kind (sculpt/look's Pattern, 0 for none) and the size of
+// its features, its color in linear light, and the three rows that take a point of the mesh's own
+// space into the space the part was named in, each followed by its offset.
+cbuffer SculptedPattern : register(b2, space3)
+{
+    float4 pattern_kind;
+    float4 pattern_color;
+    float4 to_part0;
+    float4 to_part1;
+    float4 to_part2;
+};
+
+// What a sculpted mesh's pixel works from: three's, and the point in the mesh's own space.
+struct SculptedOut
+{
+    float4 position : SV_Position;
+    float3 world : TEXCOORD0;
+    float3 normal : TEXCOORD1;
+    float4 color : TEXCOORD2;
+    float2 uv : TEXCOORD3;
+    float depth : TEXCOORD4;
+    float4 shadow0 : TEXCOORD5;
+    float4 shadow1 : TEXCOORD6;
+    float4 shadow2 : TEXCOORD7;
+    float3 local : TEXCOORD8;
+};
+
+// Places a vertex as three's vertex shader does, and passes on where it is in the mesh's own space.
+SculptedOut sculpted_vs(ThreeIn i)
+{
+    ThreeOut t = three_vs(i);
+    SculptedOut o;
+    o.position = t.position;
+    o.world = t.world;
+    o.normal = t.normal;
+    o.color = t.color;
+    o.uv = t.uv;
+    o.depth = t.depth;
+    o.shadow0 = t.shadow0;
+    o.shadow1 = t.shadow1;
+    o.shadow2 = t.shadow2;
+    o.local = i.position;
+    return o;
+}
 
 // Returns the color of a sculpted look: `material[1]` holds its roughness, its metalness and, in
 // `w`, 1 to take the sun's shadow; `material[0].rgb` is the light it gives off.
-float4 sculpted_ps(ThreeOut i) : SV_Target0
+float4 sculpted_ps(SculptedOut s) : SV_Target0
 {
+    ThreeOut i;
+    i.position = s.position;
+    i.world = s.world;
+    i.normal = s.normal;
+    i.color = s.color;
+    i.uv = s.uv;
+    i.depth = s.depth;
+    i.shadow0 = s.shadow0;
+    i.shadow1 = s.shadow1;
+    i.shadow2 = s.shadow2;
     float4 diffuse = i.color;
+    uint kind = (uint)pattern_kind.x;
+    if (kind != 0)
+    {
+        float3 at = float3(dot(to_part0.xyz, s.local) + to_part0.w, dot(to_part1.xyz, s.local) + to_part1.w,
+            dot(to_part2.xyz, s.local) + to_part2.w);
+        diffuse.rgb = lerp(diffuse.rgb, pattern_color.rgb, pattern_amount(kind, at, pattern_kind.y));
+    }
     float3 n = normalize(i.normal);
     float roughness = material[1].x;
     float metalness = material[1].y;

@@ -282,11 +282,15 @@ fn main()
   far away costs a few hundred triangles, with no distances tuned by hand. `model.bodies[0]`'s
   `triangles` and `within` give each level's triangles and distance. `scene.solid(shape, detail)`
   is one mesh, as fine as it was made.
-- A part's look shows: its pattern is laid into the mesh's colors, which simplifying keeps to
-  the surface's colors, and its shine, metal and glow go to a material of the engine's own for
-  each look, so a level is one mesh for each look among its parts. Sharp edges stay sharp in the
-  light (`SolidMesh.with_creases`). The meshes cast into the renderer's first sun shadow map and
-  take its shadow when the game turns it on (`scene.renderer.shadows[0]`).
+- A part's look shows: its shine, metal and glow go to a material of the engine's own for each
+  look, and its pattern is laid pixel by pixel by that material's shader (shaders/sculpted.hlsl,
+  the field view's patterns), in the space the part was named in, so a checked slab of twelve
+  triangles shows every check. A level is one mesh for each look and part space among its parts.
+  Glossy and metal surfaces mirror the sky and the ground. Sharp edges stay sharp in the light
+  (`SolidMesh.with_creases`). The meshes cast into the renderer's first sun shadow map and take
+  its shadow when the game turns it on (`scene.renderer.shadows[0]`). `solid.mesh` and
+  `solid.levels` still lay patterns into the vertex colors, for pictures drawn on the CPU;
+  `field_levels(..., plain: true)` leaves them to a shader.
 - A model with joints is meshed a body at a time (`solid.body_fields()`), each rigid, and
   `scene.draw_sculpted(&model, place, pose: &pose)` places each body by the same `Pose` the
   workshop plays it with. Where two bodies blend into each other at a joint, their meshes meet
@@ -518,10 +522,8 @@ shows.
   meshes showed one made once can follow a pose within 1.5% of the true surface.
 - A field drawn among a game's meshes, with the depth they share; and the field's soft shadows on
   the meshes.
-- A sheet shows patterns, not shine, metal or glow. A pattern on a mesh is as fine as its
-  vertices, which keep its edges but blur them across a cell, and a fine pattern on a large flat
-  face (speckles on a ground) turns into blotchy facets; laying patterns per pixel in the mesh
-  shader, from each part's space, would draw them as the field view does.
+- A sheet shows patterns, not shine, metal or glow. A mesh drawn on the CPU (`mesh.picture()`)
+  has its patterns only at its vertices.
 - That two parts touch or stay apart is measured by `gap`, not yet checked.
 - Twists and bends.
 - A scatter inside a model with joints, and a joint inside a scattered solid.

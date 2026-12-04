@@ -31,19 +31,28 @@ use sculpt
 
 # The version of the meshes kept between runs: raised whenever meshing or simplifying changes what
 # they make, so meshes made the old way are made again.
-const SculptedCacheVersion: u32 = 4
+const SculptedCacheVersion: u32 = 5
 
 # The folder meshes are kept in between runs, ending in a slash: "" for SDL's folder for this
 # user's Snail data, or "-" to keep none. `keep_sculpted_meshes_in` sets it.
 var sculpted_cache: [..]u8
 
+# How a sculpted mesh draws, as a material takes it, is a look of 26 numbers: 0 and 1 are the
+# look's roughness and metalness, 3 to 5 the light it gives off in linear light; 6 to 25 are its
+# shader's pattern block (shaders/sculpted.hlsl): the pattern's kind and the size of its features,
+# its color in linear light, and the three rows that take a point of the mesh's space into the
+# space the part was named in.
+const SculptedLookSize = 26
+
 # A material a scene draws sculpted meshes of one look with (sculpt/look): the engine's standard
-# material with what a glossy or metal surface mirrors (shaders/sculpted.hlsl), as rough and
-# metallic as the look, giving off its glow in its part's color.
+# material with what a glossy or metal surface mirrors and the part's pattern laid pixel by pixel
+# (shaders/sculpted.hlsl), as rough and metallic as the look, giving off its glow in its part's
+# color.
 struct SculptedMaterial
     scene: *Scene3D
-    look: [6]f32        # roughness, metalness, and the light given off, in linear light
+    look: [SculptedLookSize]f32
     material: int
+    block: *f32         # the pattern's block the material sends, 20 numbers
 
 # The materials made so far, each look once in each scene.
 var sculpted_materials: [..]SculptedMaterial
@@ -52,29 +61,51 @@ var sculpted_materials: [..]SculptedMaterial
 private fn linear_light(c: f32) -> f32
     return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
 
-# Returns what a part of `look` and `color` draws with: roughness, metalness, and the light it gives
-# off.
-private fn look_key(look: Look, color: Color) -> [6]f32
+# Returns how a part of `look` and `color` draws, its pattern laid by `to_part`, the map from the
+# mesh's space into the space the part was named in. A look without a pattern draws the same
+# wherever its part was named.
+private fn look_key(look: Look, color: Color, to_part: Mat4 = Mat4.identity()) -> [SculptedLookSize]f32
     let glow = max(look.glow, 0.0)
-    return [clamp(look.rough, 0.04, 1.0), clamp(look.metal, 0.0, 1.0), 0.0, linear_light(color.r) * glow,
-        linear_light(color.g) * glow, linear_light(color.b) * glow]
+    var key: [SculptedLookSize]f32
+    key[0] = clamp(look.rough, 0.04, 1.0)
+    key[1] = clamp(look.metal, 0.0, 1.0)
+    key[3] = linear_light(color.r) * glow
+    key[4] = linear_light(color.g) * glow
+    key[5] = linear_light(color.b) * glow
+    if look.pattern == Plain: return key
+    key[6] = look.pattern as f32
+    key[7] = max(look.size, 0.000001)
+    key[10] = linear_light(look.pattern_color.r)
+    key[11] = linear_light(look.pattern_color.g)
+    key[12] = linear_light(look.pattern_color.b)
+    key[13] = 1.0
+    let m = to_part
+    let rows = [m.c0.x, m.c1.x, m.c2.x, m.c3.x, m.c0.y, m.c1.y, m.c2.y, m.c3.y, m.c0.z, m.c1.z, m.c2.z, m.c3.z]
+    for i in 0..12: key[14 + i] = rows[i]
+    return key
 
 # Returns true if two looks draw the same.
-private fn same_look(a: *[6]f32, b: *[6]f32) -> bool
-    for i in 0..6
+private fn same_look(a: *[SculptedLookSize]f32, b: *[SculptedLookSize]f32) -> bool
+    for i in 0..26
         if a[i] != b[i]: return false
     return true
 
 # Returns the scene's material for the look `key`, made the first time it is asked for.
-private fn look_material(scene: *Scene3D, key: [6]f32) -> int
+private fn look_material(scene: *Scene3D, key: [SculptedLookSize]f32) -> int
     var wanted = key
     for ref made in sculpted_materials
         if made.scene == scene and same_look(&made.look, &wanted): return made.material
     var desc = MaterialDesc.three(shader("shaders/sculpted.hlsl", fragment: "sculpted_ps"))
+    desc.vertex = shader("shaders/sculpted.hlsl", vertex: "sculpted_vs")
     let material = scene.renderer.add_material_desc(&desc)
-    scene.renderer.materials[material].values[0] = Vec4(key[3], key[4], key[5], 0.0)
-    scene.renderer.materials[material].values[1] = Vec4(key[0], key[1], 0.0, 0.0)
-    sculpted_materials.push(SculptedMaterial(scene: scene, look: key, material: material))
+    let block = alloc[f32](20)
+    for i in 0..20: block[i] = key[6 + i]
+    let made = &scene.renderer.materials[material]
+    made.values[0] = Vec4(key[3], key[4], key[5], 0.0)
+    made.values[1] = Vec4(key[0], key[1], 0.0, 0.0)
+    made.block = block as *void
+    made.block_bytes = 80
+    sculpted_materials.push(SculptedMaterial(scene: scene, look: key, material: material, block: block))
     return material
 
 # One rigid piece of a sculpted model sent to a scene, the whole model when it has no joints: its
@@ -86,7 +117,7 @@ struct SculptedBody
     materials: [..]int  # the material each mesh draws with
     first: [..]int      # each level's first mesh, and one past the last level's last
     waiting: [..]SolidMesh      # the meshes made and not yet sent (make_sculpted), in order
-    waiting_looks: [..][6]f32   # the look each of them draws with
+    waiting_looks: [..][SculptedLookSize]f32 # the look each of them draws with
     within: [..]f32     # each level's distance from the surface, in the body's own lengths
     triangles: [..]int  # each level's triangles
     middle: Vec3        # the middle of the body's box, in its own space
@@ -252,7 +283,7 @@ private fn sculpted_body(field: *Field, levels: int, detail: int) -> SculptedBod
     defer path.free()
     var made: [..]SolidMesh
     if path.len == 0 or not load_levels(path, &made)
-        made = field_levels(field, levels, detail: detail)
+        made = field_levels(field, levels, detail: detail, plain: true)
         if path.len > 0: save_levels(path, &made)
     var low = Vec3.splat(1.0e30)
     var high = Vec3.splat(-1.0e30)
@@ -261,42 +292,34 @@ private fn sculpted_body(field: *Field, levels: int, detail: int) -> SculptedBod
         high = high.max(p)
     body.middle = (low + high) * 0.5
     body.radius = (high - low).length * 0.5
-    # Each part's look, as an index into the looks the body's parts draw with.
+    # How each basic solid draws: its part's look, and the space its pattern is laid in.
     let sculpt = field.sculpt
-    var keys: [..][6]f32
+    var keys: [..][SculptedLookSize]f32
     defer keys.free()
-    keys.push(look_key(Look(), Color(0.8, 0.8, 0.8, 1.0)))
-    var look_of: [..]int
-    defer look_of.free()
-    for ref part in sculpt.parts
-        let key = look_key(part.look, part.color)
+    var key_of: [..]int
+    defer key_of.free()
+    key_of.resize(field.steps.len)
+    for i, ref step in field.steps
+        key_of[i] = -1
+        if step.left >= 0 or step.hidden: continue
+        var key = look_key(Look(), Color(0.8, 0.8, 0.8, 1.0))
+        if step.part >= 0: key = look_key(sculpt.parts[step.part].look, sculpt.parts[step.part].color, step.to_part)
         var found = -1
-        for i, ref seen in keys
-            if found < 0 and same_look(&seen, &key): found = i as int
+        for k, ref seen in keys
+            if found < 0 and same_look(&seen, &key): found = k as int
         if found < 0
             found = keys.len as int
             keys.push(key)
-        look_of.push(found)
-    var used: [..]bool
-    defer used.free()
-    used.resize(keys.len)
-    for ref step in field.steps
-        if step.left < 0 and not step.hidden: used[step.part >= 0 ? look_of[step.part] : 0] = true
-    var looks_used = 0
-    var only = 0
-    for i, yes in used
-        if yes
-            looks_used += 1
-            only = i as int
+        key_of[i] = found
     for ref level in made
         body.first.push(body.waiting.len as int)
         body.within.push(level.within)
         body.triangles.push(level.triangle_count())
-        if looks_used <= 1
+        if keys.len <= 1
             body.waiting.push(level.copy())
-            body.waiting_looks.push(keys[only])
+            body.waiting_looks.push(keys.len == 1 ? keys[0] : look_key(Look(), Color(0.8, 0.8, 0.8, 1.0)))
         else
-            # Each triangle draws with the look of the part at its middle.
+            # Each triangle draws as the basic solid of the part at its middle nearest to it.
             var groups: [..]int
             defer groups.free()
             var t = 0
@@ -304,10 +327,17 @@ private fn sculpted_body(field: *Field, levels: int, detail: int) -> SculptedBod
                 let middle = (level.positions[level.indices[t]] + level.positions[level.indices[t + 1]] +
                     level.positions[level.indices[t + 2]]) / 3.0
                 let (value, parts) = field.mix(middle)
-                groups.push(parts.heaviest >= 0 ? look_of[parts.heaviest] : 0)
+                var group = 0
+                var nearest: f32 = 1.0e30
+                for i, ref step in field.steps
+                    if key_of[i] < 0 or step.part != parts.heaviest: continue
+                    let away = abs(step.leaf_distance(middle))
+                    if away < nearest
+                        nearest = away
+                        group = key_of[i]
+                groups.push(group)
                 t += 3
             for look in 0..keys.len
-                if not used[look]: continue
                 var piece = piece_of(&level, groups[0..groups.len], look as int)
                 if piece.indices.len > 0
                     body.waiting.push(piece)

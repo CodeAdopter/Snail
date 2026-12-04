@@ -5,6 +5,8 @@
 // sky. A floor with rulers lies under the model, and up to eight markers (picked points, problems)
 // are drawn as balls. lib/sculpt's PackedField.trace is this march on the CPU.
 
+#include "patterns.hlsli"
+
 struct Step
 {
     float4 r0;      // a row of the matrix to the solid's own frame, and its offset
@@ -313,21 +315,6 @@ float combine(Step s, float a, float b)
 // ---- Scatters (lib/sculpt/scatter.snail) ------------------------------------------------------
 
 static const int StackRoom = 16;
-
-uint mix_bits(uint x)
-{
-    x ^= x >> 16;
-    x *= 0x7feb352d;
-    x ^= x >> 15;
-    x *= 0x846ca68b;
-    x ^= x >> 16;
-    return x;
-}
-
-float unit_of(uint h)
-{
-    return (float)(h >> 8) * (1.0 / 16777216.0);
-}
 
 // Where a point of a scatter's own space falls: the point in its cell's copy's own space, how far
 // it is from a face with a cell beyond it, the copy's scale and which solid it is.
@@ -1120,83 +1107,6 @@ Look surface_look(float3 p)
     uint2 b = cell_of(p - grid.xyz, low, size);
     if (b.y == Inside || b.y == 0) return none;
     return steps_look(b.x, b.y, p);
-}
-
-// ---- Patterns -----------------------------------------------------------------------------------
-
-// The hash of the cell at whole coordinates `c`. lib/sculpt/pattern.snail computes the same, so a
-// sheet shows a pattern's spots and speckles where the workshop does.
-uint hash_bits(float3 c)
-{
-    int3 i = (int3)c;
-    uint h = mix_bits(0x9e3779b9u * (uint)i.x + 1u);
-    h = mix_bits(h + 0x85ebca6bu * (uint)i.y);
-    return mix_bits(h + 0xc2b2ae35u * (uint)i.z);
-}
-
-// Three numbers from 0 up to but not including 1 for the cell at `c`.
-float3 hash3(float3 c)
-{
-    uint h = hash_bits(c);
-    return float3(unit_of(mix_bits(h + 1u)), unit_of(mix_bits(h + 2u)), unit_of(mix_bits(h + 3u)));
-}
-
-// The first of hash3's numbers alone.
-float hash1(float3 c)
-{
-    return unit_of(mix_bits(hash_bits(c) + 1u));
-}
-
-float value_noise(float3 x)
-{
-    float3 i = floor(x);
-    float3 f = frac(x);
-    float3 u = f * f * (3.0 - 2.0 * f);
-    float n000 = hash1(i);
-    float n100 = hash1(i + float3(1, 0, 0));
-    float n010 = hash1(i + float3(0, 1, 0));
-    float n110 = hash1(i + float3(1, 1, 0));
-    float n001 = hash1(i + float3(0, 0, 1));
-    float n101 = hash1(i + float3(1, 0, 1));
-    float n011 = hash1(i + float3(0, 1, 1));
-    float n111 = hash1(i + float3(1, 1, 1));
-    return lerp(lerp(lerp(n000, n100, u.x), lerp(n010, n110, u.x), u.y),
-        lerp(lerp(n001, n101, u.x), lerp(n011, n111, u.x), u.y), u.z);
-}
-
-// How much of a part's pattern color shows at `at`: 0 to 1. Kinds: 1 stripes, 2 spots, 3 checks,
-// 4 speckles (sculpt/look's Pattern).
-float pattern_amount(uint kind, float3 at, float size)
-{
-    float3 x = at / size;
-    if (kind == 1)
-    {
-        float band = abs(frac(x.y * 0.5) - 0.5) * 2.0;
-        return smoothstep(0.46, 0.54, band);
-    }
-    if (kind == 2)
-    {
-        float3 cell = floor(x);
-        float nearest = 10.0;
-        [loop] for (int k = 0; k < 27; k++)
-        {
-            float3 at_cell = cell + float3(k % 3 - 1, (k / 3) % 3 - 1, k / 9 - 1);
-            float3 middle = at_cell + 0.15 + hash3(at_cell) * 0.7;
-            nearest = min(nearest, length(x - middle));
-        }
-        return 1.0 - smoothstep(0.3, 0.36, nearest);
-    }
-    if (kind == 3)
-    {
-        float3 cell = floor(x);
-        return fmod(abs(cell.x + cell.y + cell.z), 2.0);
-    }
-    if (kind == 4)
-    {
-        float n = value_noise(x * 2.0) * 0.55 + value_noise(x * 4.1) * 0.3 + value_noise(x * 8.3) * 0.15;
-        return saturate((n - 0.35) * 1.6);
-    }
-    return 0.0;
 }
 
 // The color of the surface: its parts' colors mixed, with the heaviest part's pattern over them.
