@@ -65,6 +65,21 @@ private struct CheckJob
     thread: u64
     running: bool
 
+# Packing a model for the GPU, on a thread of its own on a copy of the model's workspace.
+private struct PackJob
+    sculpt: Sculpt
+    node: int
+    detail: int
+    pack: PackedField
+    done: int               # 1 once the pack is ready
+    thread: u64
+    running: bool
+
+# A pack's thread: packs the job's model.
+private fn run_pack(job: *PackJob)
+    job.pack = Solid(&job.sculpt, job.node).packed(job.detail)
+    atomic_store(&job.done, 1)
+
 # A check's thread: checks the job's model.
 private fn run_check(job: *CheckJob)
     job.report = Solid(&job.sculpt, job.node).check()
@@ -90,12 +105,17 @@ struct Workshop
     checked: bool           # true once `report` is of the model shown
     job: *CheckJob
     recheck: bool           # a newer model waits for the running check to end
+    packer: *PackJob
+    repack: bool            # a newer model waits for the running pack to end
+    packed_key: u64         # the key of the model drawn, once packed
     orbit: OrbitControl
     seen_position: Vec3     # where the view was when the picture was last drawn
     seen_rotation: Quat
     seen_width: int
     seen_height: int
     redraw: bool            # true when the picture must be drawn again
+    pack_started: f64
+    packing_key: u64        # the key of the model being packed
     animated: bool          # true once `play` shows a moving model
     playing: bool
     time: f32               # the moment of the animation shown, in seconds
@@ -151,7 +171,7 @@ extend Workshop
         let busy = mouse.dx != 0.0 or mouse.dy != 0.0 or mouse.wheel != 0.0 or mouse.down(MouseLeft) or
             mouse.down(MouseRight) or win.input.typed_text().len > 0 or win.message.len > 0 or
             win.down(Left) or win.down(Right) or win.down(Up) or win.down(Down) or
-            (job != null and job.running)
+            (job != null and job.running) or (packer != null and packer.running)
         if busy: busy_at = now_ms()
 
     # Shows the model `make` builds: builds it the first time and again whenever the program's
@@ -194,6 +214,7 @@ extend Workshop
 
     # Answers the messages and the mouse, and draws the frame.
     fn interact()
+        take_pack()
         take_check()
         note_activity()
         if win.message.len > 0
@@ -240,26 +261,63 @@ extend Workshop
             steps = bodies.steps.len
             view.show_bodies(&scene.gpu, &bodies, box)
             posed_at = -1.0
+            packed_key = key
             redraw = true
+            first_framing()
         else
             pack(solid)
         start_check()
         picked = false
-        if not framed
-            framed = true
-            look(0.6, 0.35)
         place_markers()
 
-    # Packs the model on a grid `detail` blocks a side and sends it to the GPU.
+    # Turns the view to the first model shown, once it has a box.
+    fn first_framing()
+        if framed: return
+        framed = true
+        look(0.6, 0.35)
+
+    # Packs the model on a grid `detail` blocks a side on a thread of its own, or, while an older
+    # model is being packed, notes that the newest needs packing when that ends. The model shown
+    # stays until the new one is ready, so a save never stalls the window.
     fn pack(solid: Solid)
-        let started = now_ms()
-        var packed = solid.packed(detail)
-        pack_ms = (now_ms() - started) as f32
-        steps = packed.steps.len
-        box = packed.box
-        view.show(&scene.gpu, &packed)
-        packed.free_all()
+        if packer != null and packer.running
+            repack = true
+            return
+        if packer == null: packer = alloc[PackJob](1)
+        packer.sculpt.free_all()
+        packer.sculpt = sculpt.copy()
+        packer.node = solid.node
+        packer.detail = detail
+        packer.done = 0
+        packer.running = true
+        pack_started = now_ms()
+        packing_key = key
+        packer.thread = spawn(run_pack, packer)
+
+    # Sends a pack that has ended to the GPU, in place of the model shown.
+    fn take_pack()
+        if packer == null or not packer.running or atomic_load(&packer.done) == 0: return
+        join(packer.thread)
+        packer.running = false
+        pack_ms = (now_ms() - pack_started) as f32
+        if repack
+            # A newer model came while this one was packed: pack the newest instead.
+            repack = false
+            packer.pack.free_all()
+            if made and not animated: pack(model)
+            return
+        steps = packer.pack.steps.len
+        box = packer.pack.box
+        view.show(&scene.gpu, &packer.pack)
+        packer.pack.free_all()
+        packed_key = packing_key
         redraw = true
+        first_framing()
+        place_markers()
+
+    # Returns true once the model last built is drawn and checked: what a test waits for.
+    fn ready() -> bool
+        return made and packed_key == key and checked
 
     # Starts checking the model on a thread of its own, or, while a check of an older model runs,
     # notes that the newest needs one when it ends.
@@ -370,7 +428,8 @@ extend Workshop
         let ink = rgb(30, 32, 40)
         let alarm = rgb(190, 40, 30)
         let size = box.max - box.min
-        let state = checked ? "{report.parts} parts, {report.solids} solids, {report.pieces} piece(s)" : "checking"
+        let measures = checked ? "{report.parts} parts, {report.solids} solids, {report.pieces} piece(s)" : "checking"
+        let state = packed_key == key ? measures : checked ? "{measures}; packing the change" : "packing and checking"
         # How fast the picture is drawn while it changes, over the last half second.
         while drawn_at.len > 0 and now_ms() - drawn_at[0] > 500.0: drawn_at.remove(0)
         let spanned = drawn_at.len > 2 ? drawn_at[drawn_at.len - 1] - drawn_at[0] : 0.0
