@@ -527,8 +527,9 @@ shows.
 
 ## Not yet
 
-- Making levels of detail checks each collapse against the whole field, on one thread: 0.1 s a
-  level for the fox, more for models of many solids, the first time a model is meshed.
+- Making levels of detail checks each collapse against the whole field, a thread for each body
+  and each scatter's solid: 0.1 s a level for the fox, more for models of many solids, the first
+  time a model is meshed.
 - A solid other than a ribbon a cell or two thick, such as a thin slab or a tube of a strand,
   stops simplifying early: meshed as a tube a few vertices around, no edge of it can collapse
   without joining its faces. A strip is drawn without a blend into what it is joined to.
@@ -544,7 +545,9 @@ shows.
   place as posed, which the engine's vertices have no room for.
 - That two parts touch or stay apart is measured by `gap`, not yet checked.
 - Twists and bends.
-- A scatter inside a model with joints, and a joint inside a scattered solid.
+- A scatter inside a model with joints draws as a game's meshes, its copies moving with their
+  body, but not in the field view (`solid.bodies()`), and a model with a scatter does not bend
+  smoothly at its joints; a joint inside a scattered solid is not posed.
 - Copies far away still run their full steps; a coarse field of distances for them (a texture the
   GPU filters) would draw a meadow seen to the horizon several times faster.
 - Packing a model of a thousand solids for the workshop takes a quarter of a second in a release
