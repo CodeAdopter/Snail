@@ -538,7 +538,10 @@ shows.
 - A field drawn among a game's meshes, with the depth they share; and the field's soft shadows on
   the meshes.
 - A sheet shows patterns, not shine, metal or glow. A mesh drawn on the CPU (`mesh.picture()`)
-  has its patterns only at its vertices.
+  has its patterns only at its vertices, and so does a model that bends at its joints in a game:
+  close up, its pattern's edges are ragged and a blend between parts of different colors can
+  streak. Laying its patterns pixel by pixel would need each vertex's place as made beside its
+  place as posed, which the engine's vertices have no room for.
 - That two parts touch or stay apart is measured by `gap`, not yet checked.
 - Twists and bends.
 - A scatter inside a model with joints, and a joint inside a scattered solid.
