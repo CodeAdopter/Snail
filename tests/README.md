@@ -46,7 +46,7 @@ alter the generated code.
 
 `tools/test` also runs every application in `examples/` (see `examples/README.md`), against its
 saved output where it has one, and `snailc init` in a temporary folder, whose new project must
-run.
+run. It also asks every command for its usage with `--help` and `-h`.
 
 Some suites run in temporary folders: universal builds with embedded files, and profile-guided
 builds whose training run reads standard input.
