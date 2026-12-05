@@ -333,7 +333,7 @@ the: 3, words: 5
 `libs = ["web"]` mounts `lib/web` with `lib/app` and `lib/net` (`snailc init --web` writes it all).
 A `WebApp[S]` routes requests to handlers given a `*Ctx[S]`; `S` holds the app's services, which
 `setup` fills in once, after the settings are read from flags, `NAME_KEY` environment variables
-and `app.toml`. `snailc api web app` lists the rest; `docs/web.md` explains it.
+and `app.toml`. `snailc api web app` lists the rest; `snailc docs web` explains it.
 
 ```snail
 use web

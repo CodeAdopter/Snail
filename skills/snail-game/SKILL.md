@@ -222,9 +222,9 @@ fn main()
 | `scene.draw_look(mesh, place, color, look)` | A plain mesh in a sculpt look: `glossy()`, `metal()`, `glow(2.0)`, patterns |
 | `scene.sun(Aabb over, toward)` | A sun from `toward` with its shadow over the box `over`; a game following a player calls it each frame with a box around the player |
 | `scene.camera` | `position`, `look_at(target)`, `fov_y`, `rotation` (a `Quat`) |
-| `scene.renderer` | lib/engine's renderer: materials, fog (docs/engine.md); `bloom_levels = 5` makes light above `bloom_threshold` (1) glow, as a `glow(2.0)` look |
+| `scene.renderer` | lib/engine's renderer: materials, fog (`snailc docs engine`); `bloom_levels = 5` makes light above `bloom_threshold` (1) glow, as a `glow(2.0)` look |
 
 The first `scene3d()` moves the window's drawing onto a Direct3D 12 device, about a quarter second,
 taking loaded images along; a 2D game that never asks for 3D keeps SDL's faster-starting renderer.
 The whole of `lib/engine` (UI canvas, mixer, fixed-step clock, recording and replay) runs on the
-same `Window` through its `App`: docs/engine.md in the Snail repository.
+same `Window` through its `App`: `snailc docs engine`.
