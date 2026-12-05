@@ -1,0 +1,307 @@
+# What is done to a solid's surface as a whole: moved out or in (grow), hollowed (shell), smoothed
+# by subdivision, lit flat in facets, and roughened by noise. Each works on the triangles a solid
+# was made into, with the vertices that share a place joined, so a sharp edge's two sides move as
+# one and the surface stays closed.
+
+use math/scalar
+use math/noise
+use base/maps
+use sculpt/mesh
+
+# A mesh's vertices joined where they share a place: one point per place and the triangles over
+# them, each with its part space and basic solid.
+private struct Welded
+    points: [..]Vec3
+    triangles: [..]u32
+    faces: [..]i32
+    leaves: [..]i32
+
+    fn free_all()
+        points.free()
+        triangles.free()
+        faces.free()
+        leaves.free()
+
+    fn triangle_count() -> int
+        return (triangles.len / 3) as int
+
+    # Returns each point's normal: the triangles around it, a larger one weighing more.
+    fn normals() -> [..]Vec3
+        var sums: [..]Vec3
+        sums.resize(points.len)
+        for t in 0..triangle_count()
+            let a = triangles[t * 3]
+            let b = triangles[t * 3 + 1]
+            let c = triangles[t * 3 + 2]
+            let n = (points[b] - points[a]).cross(points[c] - points[a])
+            sums[a] = sums[a] + n
+            sums[b] = sums[b] + n
+            sums[c] = sums[c] + n
+        for ref n in sums: n = n.length > 0.0 ? n.normalized : Vec3(0.0, 1.0, 0.0)
+        return sums
+
+# Returns the vertices of `m` joined where they share a place.
+private fn welded_of(m: *SolidMesh) -> Welded
+    var w: Welded
+    var map = m.weld_map()
+    defer map.free()
+    var compact: [..]i64
+    defer compact.free()
+    compact.resize(m.positions.len)
+    for ref slot in compact: slot = -1
+    for i in 0..m.positions.len
+        let first = map[i] as int
+        if compact[first] < 0
+            compact[first] = w.points.len
+            w.points.push(m.positions[first])
+    for t in 0..m.triangle_count()
+        let a = compact[map[m.indices[t * 3]]] as u32
+        let b = compact[map[m.indices[t * 3 + 1]]] as u32
+        let c = compact[map[m.indices[t * 3 + 2]]] as u32
+        if a == b or b == c or a == c: continue
+        w.triangles.push(a)
+        w.triangles.push(b)
+        w.triangles.push(c)
+        w.faces.push(m.faces[t])
+        w.leaves.push(m.leaves[t])
+    return w
+
+# Puts the joined mesh `w` back into `m`, smooth all over, keeping `m`'s part spaces.
+private fn unweld_into(m: *SolidMesh, w: *Welded)
+    var normals = w.normals()
+    defer normals.free()
+    m.positions.clear()
+    m.normals.clear()
+    m.colors.clear()
+    m.indices.clear()
+    m.faces.clear()
+    m.leaves.clear()
+    for i in 0..w.points.len
+        m.add_vertex(w.points[i], normals[i])
+    for t in 0..w.triangle_count()
+        m.triangle(w.triangles[t * 3], w.triangles[t * 3 + 1], w.triangles[t * 3 + 2])
+        m.faces[t] = w.faces[t]
+        m.leaves[t] = w.leaves[t]
+
+# Returns the key of the edge between points `a` and `b`, the same both ways.
+private fn edge_key(a: u32, b: u32) -> u64
+    return a < b ? ((a as u64) << 32) | b as u64 : ((b as u64) << 32) | a as u64
+
+# Moves every point of `m` out by `by` along the way the surface faces there, inward when `by` is
+# below 0. Where faces meet at an edge or a corner, the point moves so each face moves by `by`, as a
+# box grown stays a box.
+fn grow_mesh(m: *SolidMesh, by: f32)
+    var map = m.weld_map()
+    defer map.free()
+    # The different ways the faces round each place face.
+    var ways: [..][..]Vec3
+    ways.resize(m.positions.len)
+    for t in 0..m.triangle_count()
+        let a = m.positions[m.indices[t * 3]]
+        let n = (m.positions[m.indices[t * 3 + 1]] - a).cross(m.positions[m.indices[t * 3 + 2]] - a)
+        if n.length <= 0.0: continue
+        let unit = n.normalized
+        for k in 0..3
+            let first = map[m.indices[t * 3 + k]]
+            var known = false
+            for way in ways[first]
+                if way.dot(unit) > 0.999: known = true
+            if not known: ways[first].push(unit)
+    var moves: [..]Vec3
+    defer moves.free()
+    moves.resize(m.positions.len)
+    for i in 0..m.positions.len
+        if map[i] != i as u32: continue
+        let list = &ways[i]
+        var move = Vec3(0.0, 0.0, 0.0)
+        if list.len == 1: move = list[0] * by
+        elif list.len == 2
+            let n1 = list[0]
+            let n2 = list[1]
+            move = (n1 + n2) * (by / max(1.0 + n1.dot(n2), 0.1))
+        elif list.len >= 3
+            # Least squares: the move whose reach along each face's normal is `by`.
+            var a00: f32 = 0.0
+            var a01: f32 = 0.0
+            var a02: f32 = 0.0
+            var a11: f32 = 0.0
+            var a12: f32 = 0.0
+            var a22: f32 = 0.0
+            var sum = Vec3(0.0, 0.0, 0.0)
+            for n in list
+                a00 += n.x * n.x
+                a01 += n.x * n.y
+                a02 += n.x * n.z
+                a11 += n.y * n.y
+                a12 += n.y * n.z
+                a22 += n.z * n.z
+                sum = sum + n
+            let rhs = sum * by
+            let det = a00 * (a11 * a22 - a12 * a12) - a01 * (a01 * a22 - a12 * a02) + a02 * (a01 * a12 - a11 * a02)
+            if abs(det) > 1.0e-6
+                let x = (rhs.x * (a11 * a22 - a12 * a12) - a01 * (rhs.y * a22 - a12 * rhs.z) + a02 * (rhs.y * a12 - a11 * rhs.z)) / det
+                let y = (a00 * (rhs.y * a22 - a12 * rhs.z) - rhs.x * (a01 * a22 - a12 * a02) + a02 * (a01 * rhs.z - rhs.y * a02)) / det
+                let z = (a00 * (a11 * rhs.z - rhs.y * a12) - a01 * (a01 * rhs.z - rhs.y * a02) + rhs.x * (a01 * a12 - a11 * a02)) / det
+                move = Vec3(x, y, z)
+            else
+                move = sum.normalized * by
+        if move.length > abs(by) * 3.0: move = move.normalized * (abs(by) * 3.0)
+        moves[i] = move
+    for i in 0..m.positions.len: m.positions[i] = m.positions[i] + moves[map[i]]
+    for ref list in ways: list.free()
+    ways.free()
+
+# Hollows `m` to a wall `thickness` thick inside its surface: an inner surface, facing in, is added.
+fn shell_mesh(m: *SolidMesh, thickness: f32)
+    var inner = m.copy()
+    defer inner.free_all()
+    grow_mesh(&inner, -abs(thickness))
+    for t in 0..inner.triangle_count()
+        let b = inner.indices[t * 3 + 1]
+        inner.indices[t * 3 + 1] = inner.indices[t * 3 + 2]
+        inner.indices[t * 3 + 2] = b
+    for ref n in inner.normals: n = -n
+    # `append` would add the part spaces again; the inner faces already count `m`'s.
+    let base = m.positions.len as u32
+    for i in 0..inner.positions.len
+        m.add_vertex(inner.positions[i], inner.normals[i])
+    for t in 0..inner.triangle_count()
+        m.triangle(inner.indices[t * 3] + base, inner.indices[t * 3 + 1] + base, inner.indices[t * 3 + 2] + base)
+        m.faces[m.faces.len - 1] = inner.faces[t]
+        m.leaves[m.leaves.len - 1] = inner.leaves[t]
+
+# Lights every triangle of `m` flat: each gets vertices of its own with its face's normal.
+fn facet_mesh(m: *SolidMesh)
+    var flat = SolidMesh(within: m.within, plain: m.plain)
+    for t in 0..m.triangle_count()
+        let a = m.positions[m.indices[t * 3]]
+        let b = m.positions[m.indices[t * 3 + 1]]
+        let c = m.positions[m.indices[t * 3 + 2]]
+        let n = (b - a).cross(c - a)
+        if n.length <= 0.0: continue
+        let unit = n.normalized
+        let ia = flat.vertex(a, unit)
+        let ib = flat.vertex(b, unit)
+        let ic = flat.vertex(c, unit)
+        flat.triangle(ia, ib, ic)
+        flat.faces[flat.faces.len - 1] = m.faces[t]
+        flat.leaves[flat.leaves.len - 1] = m.leaves[t]
+    for ref space in m.spaces: flat.spaces.push(space)
+    m.free_all()
+    *m = flat
+
+# Cuts every triangle of `w` into four at its edges' middles, moving nothing: `smooth` moves the
+# points after.
+private fn split_all(w: *Welded, smooth: bool)
+    var middles: Map[u64, u32]
+    defer middles.free()
+    # Each edge's far corners, to weigh its new point by (Loop's 3/8 and 1/8).
+    var far_sums: Map[u64, Vec3]
+    defer far_sums.free()
+    var far_counts: Map[u64, int]
+    defer far_counts.free()
+    let old_count = w.points.len as int
+    let triangle_total = w.triangle_count()
+    for t in 0..triangle_total
+        for k in 0..3
+            let a = w.triangles[t * 3 + k]
+            let b = w.triangles[t * 3 + (k + 1) % 3]
+            let c = w.triangles[t * 3 + (k + 2) % 3]
+            let key = edge_key(a, b)
+            let (sum, added_sum) = far_sums.put(key)
+            *sum = *sum + w.points[c]
+            let (count, added_count) = far_counts.put(key)
+            *count += 1
+    # Each old point's neighbors, for moving it.
+    var neighbor_sums: [..]Vec3
+    defer neighbor_sums.free()
+    neighbor_sums.resize(old_count)
+    var valences: [..]int
+    defer valences.free()
+    valences.resize(old_count)
+    var on_rim: [..]bool
+    defer on_rim.free()
+    on_rim.resize(old_count)
+    for (key, count) in far_counts.items()
+        let a = (key >> 32) as int
+        let b = (key & 0xFFFFFFFF) as int
+        neighbor_sums[a] = neighbor_sums[a] + w.points[b]
+        neighbor_sums[b] = neighbor_sums[b] + w.points[a]
+        valences[a] += 1
+        valences[b] += 1
+        if count != 2
+            on_rim[a] = true
+            on_rim[b] = true
+    var new_triangles: [..]u32
+    var new_faces: [..]i32
+    var new_leaves: [..]i32
+    for t in 0..triangle_total
+        var mids: [3]u32 = undefined
+        for k in 0..3
+            let a = w.triangles[t * 3 + k]
+            let b = w.triangles[t * 3 + (k + 1) % 3]
+            let key = edge_key(a, b)
+            let (slot, added) = middles.put(key)
+            if added
+                var p = (w.points[a] + w.points[b]) * 0.5
+                let count = far_counts.get(key)
+                if smooth and count == 2: p = (w.points[a] + w.points[b]) * 0.375 + far_sums.get(key) * 0.125
+                *slot = w.points.len as u32
+                w.points.push(p)
+            mids[k] = *slot
+        let a = w.triangles[t * 3]
+        let b = w.triangles[t * 3 + 1]
+        let c = w.triangles[t * 3 + 2]
+        let corners: [12]u32 = [a, mids[0], mids[2], mids[0], b, mids[1], mids[2], mids[1], c, mids[0], mids[1], mids[2]]
+        for corner in corners: new_triangles.push(corner)
+        for k in 0..4
+            new_faces.push(w.faces[t])
+            new_leaves.push(w.leaves[t])
+    if smooth
+        for i in 0..old_count
+            let n = valences[i]
+            if n == 0 or on_rim[i]: continue
+            let beta: f32 = n == 3 ? 3.0 / 16.0 : 3.0 / (8.0 * n as f32)
+            w.points[i] = w.points[i] * (1.0 - n as f32 * beta) + neighbor_sums[i] * beta
+    w.triangles.free()
+    w.faces.free()
+    w.leaves.free()
+    w.triangles = new_triangles
+    w.faces = new_faces
+    w.leaves = new_leaves
+
+# Smooths `m` by `rounds` rounds of Loop subdivision: each cuts every triangle into four and draws
+# the points toward their neighbors, so corners round off and the surface turns smooth.
+fn smooth_mesh(m: *SolidMesh, rounds: int)
+    if rounds <= 0: return
+    var w = welded_of(m)
+    defer w.free_all()
+    for round in 0..rounds
+        if w.triangle_count() > 400000: break
+        split_all(&w, true)
+    unweld_into(m, &w)
+
+# Pushes the surface of `m` in and out along its normals by noise up to `height`, in lumps about
+# `size` across, picked by `seed`; its triangles are first cut until they are small beside the
+# lumps.
+fn roughen_mesh(m: *SolidMesh, height: f32, size: f32, seed: u32)
+    var w = welded_of(m)
+    defer w.free_all()
+    let target = max(size * 0.3, 0.000001)
+    for round in 0..6
+        var longest: f32 = 0.0
+        for t in 0..w.triangle_count()
+            for k in 0..3
+                let a = w.points[w.triangles[t * 3 + k]]
+                let b = w.points[w.triangles[t * 3 + (k + 1) % 3]]
+                longest = max(longest, a.distance(b))
+        if longest <= target or w.triangle_count() > 200000: break
+        split_all(&w, false)
+    var normals = w.normals()
+    defer normals.free()
+    let scale = 1.0 / max(size, 0.000001)
+    for i in 0..w.points.len
+        let p = w.points[i] * scale
+        let n = fbm3(p.x, p.y, p.z, 3, seed)
+        w.points[i] = w.points[i] + normals[i] * ((n - 0.5) * 2.0 * height)
+    unweld_into(m, &w)

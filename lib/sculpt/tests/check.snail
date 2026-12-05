@@ -5,11 +5,13 @@ use sculpt
 
 test "a ball is one piece with a ball's measures"
     var s: Sculpt
-    var report = s.sphere(0.5).move(Vec3(0.0, 0.5, 0.0)).check()
+    let ball = s.sphere(0.5).move(Vec3(0.0, 0.5, 0.0))
+    var report = ball.check()
     assert(report.ok())
     assert(report.pieces == 1)
     assert(report.solids == 1 and report.parts == 0)
-    # 4/3 pi r^3 is 0.5236.
+    assert(report.triangles == ball.made_mesh().triangle_count())
+    # 4/3 pi r^3 is 0.5236, sampled on a grid.
     assert(abs(report.volume - 0.5236) < 0.015)
     assert(report.box.min.distance(Vec3(-0.5, 0.0, -0.5)) < 0.0005)
     assert(report.box.max.distance(Vec3(0.5, 1.0, 0.5)) < 0.0005)
@@ -28,15 +30,27 @@ test "a piece that touches nothing is found, with the move that joins it"
     let text = str(finding.text)
     assert(contains_text(text, "'moon' floats: it is 0.200 from 'planet'"))
     assert(contains_text(text, "moving it by (0.000, -0.200, 0.000) closes the gap"))
+    assert(finding.at.distance(Vec3(0.0, 0.7, 0.0)) < 0.001)
     report.free_all()
     # Moved by a little more than the gap, the two are one piece.
     var joined = (planet + moon.move(Vec3(0.0, -0.21, 0.0))).check()
     assert(joined.ok() and joined.pieces == 1)
     joined.free_all()
 
-test "a blade thinner than a cell is one piece"
-    # Flat blades that lean out of a mound and narrow to a tip a thirtieth of a check cell thick:
-    # they pass through cells far from the cells' middles, and must still join.
+test "the move that joins a floating piece is the shortest, off its corners too"
+    var s: Sculpt
+    # A lamp shade lifted 0.1 above the tip of a stem, off to one side: the nearest point of the
+    # shade to the stem lies inside one of its triangles, at none of its corners.
+    let stem = s.capsule(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0), 0.03).part("stem")
+    let shade = s.cone(0.2, 0.15).move(Vec3(0.1, 1.03 + 0.075 + 0.1, 0.0)).part("shade")
+    var report = (stem + shade).check()
+    assert(report.findings.len == 1)
+    let text = str(report.findings[0].text)
+    assert(contains_text(text, "'shade' floats: it is 0.100 from 'stem'"))
+    assert(contains_text(text, "moving it by (0.000, -0.100, 0.000) closes the gap"))
+    report.free_all()
+
+test "thin blades leaning out of a mound are one piece with it"
     var s: Sculpt
     let mound = s.ellipsoid(Vec3(0.6, 0.2, 0.6)).cut_below(0.0).part("soil")
     var blades: Solid
@@ -47,56 +61,54 @@ test "a blade thinner than a cell is one piece"
             .turn(Vec3.up(), i as f32 * 30.0)
         blades = blades + blade.move(Vec3(0.0, 0.05, 0.0))
     var report = (mound + blades.part("blades")).check()
-    assert(report.cell > 0.002)
+    assert(report.cell >= s.tolerance * 2.0)
     assert(report.pieces == 1)
+    assert(report.solids == 13)
     assert(report.ok())
     report.free_all()
 
-test "many floating pieces are reported as the largest few and a count"
+test "many floating pieces are reported as the nearest few and a count"
     var s: Sculpt
     var model = s.box(Vec3(1.0, 0.2, 1.0)).part("table")
     for i in 0..40
         let size = 0.02 + i as f32 * 0.001
         model = model + s.sphere(size).move(Vec3(-0.56 + (i % 8) as f32 * 0.16, 0.5, -0.4 + (i / 8) as f32 * 0.2))
-    var report = model.check(32)
+    var report = model.check()
     assert(report.pieces == 41)
     assert(report.findings.len == 13)
-    # The largest piece first.
+    # The nearest first: the largest ball over the table, a row from the back. The largest of all
+    # is past the table's edge, further off.
     assert(report.findings[0].at.z > 0.3)
+    assert(contains_text(str(report.findings[0].text), "this sphere floats: it is 0.342 from 'table'"))
     assert(contains_text(str(report.findings[12].text), "28 more pieces float"))
     report.free_all()
 
-test "a solid squashed flat is found, and an exact flat one is not"
+test "thin and flat solids standing on a box are no problem"
     var s: Sculpt
-    let ground = s.box(Vec3(1.0, 0.2, 1.0))
-    let squashed = s.capsule(Vec3(0.0, 0.1, 0.0), Vec3(0.0, 0.6, 0.0), 0.05).stretch(Vec3(1.0, 1.0, 0.1))
-    var report = (ground + squashed).check()
-    assert(report.findings.len == 1)
-    assert(contains_text(str(report.findings[0].text), "this capsule is stretched 10 times more one way than another"))
-    report.free_all()
-    var s2: Sculpt
-    let ribbon = s2.ribbon([Vec3(0.0, 0.05, 0.0), Vec3(0.0, 0.6, 0.0)], 0.1, 0.1, 0.01)
-    var fine = (s2.box(Vec3(1.0, 0.2, 1.0)) + ribbon).check()
-    assert(fine.ok())
+    let ribbon = s.ribbon([Vec3(0.0, 0.05, 0.0), Vec3(0.0, 0.6, 0.0)], 0.1, 0.1, 0.01)
+    var fine = (s.box(Vec3(1.0, 0.2, 1.0)) + ribbon).check()
+    assert(fine.ok() and fine.pieces == 1)
     fine.free_all()
-    var s3: Sculpt
-    let lens = s3.ellipsoid(Vec3(0.5, 0.05, 0.5)).move(Vec3(0.0, 0.11, 0.0))
-    var flat = (s3.box(Vec3(1.0, 0.2, 1.0)) + lens).check()
-    assert(flat.ok())
+    var s2: Sculpt
+    let lens = s2.ellipsoid(Vec3(0.5, 0.05, 0.5)).move(Vec3(0.0, 0.11, 0.0))
+    var flat = (s2.box(Vec3(1.0, 0.2, 1.0)) + lens).check()
+    assert(flat.ok() and flat.pieces == 1)
     flat.free_all()
 
 test "a problem made again and again by one line is told once, with a count"
     var s: Sculpt
     var model = s.box(Vec3(2.0, 0.1, 2.0)).part("ground")
     for i in 0..6
-        model = model + s.capsule(Vec3(i as f32 * 0.2 - 0.5, 0.0, 0.0), Vec3(i as f32 * 0.2 - 0.5, 0.3, 0.0), 0.04)
-            .stretch(Vec3(1.0, 1.0, 0.1))
+        model = model + s.sphere(0.04).move(Vec3(i as f32 * 0.2 - 0.5, 0.2, 0.0))
     var report = model.check()
+    assert(report.pieces == 7)
     assert(report.findings.len == 1)
-    assert(contains_text(str(report.findings[0].text), "(6 times, from this line)"))
+    let text = str(report.findings[0].text)
+    assert(contains_text(text, "this sphere floats: it is 0.110 from 'ground'"))
+    assert(contains_text(text, "(6 times, from this line)"))
     report.free_all()
 
-test "a blend joins solids that are near enough to melt together"
+test "two balls apart are two pieces, the second floating from the first"
     var s: Sculpt
     let low = s.sphere(0.3)
     let high = s.sphere(0.3).move(Vec3(0.0, 0.66, 0.0))
@@ -104,29 +116,38 @@ test "a blend joins solids that are near enough to melt together"
     assert(apart.pieces == 2)
     assert(contains_text(str(apart.findings[0].text), "this sphere floats: it is 0.060 from the sphere at"))
     apart.free_all()
-    var melted = low.union(high, blend: 0.2).check()
-    assert(melted.pieces == 1 and melted.ok())
-    melted.free_all()
+    var together = (low + high.move(Vec3(0.0, -0.1, 0.0))).check()
+    assert(together.pieces == 1 and together.ok())
+    together.free_all()
 
 test "a cut through a model leaves two pieces"
     var s: Sculpt
     let rod = s.capsule(Vec3(-1.0, 0.0, 0.0), Vec3(1.0, 0.0, 0.0), 0.2)
     var report = (rod - s.box(Vec3(0.1, 1.0, 1.0))).check()
     assert(report.pieces == 2)
+    assert(report.solids == 2)
     assert(report.findings.len == 1)
-    assert(contains_text(str(report.findings[0].text), "this capsule floats"))
+    assert(contains_text(str(report.findings[0].text), "this capsule floats: it is 0.100 from "))
     report.free_all()
 
 test "a solid buried in the model is found"
     var s: Sculpt
     let body = s.sphere(0.5)
-    let heart = s.sphere(0.1, source: "chest:7:9").part("heart")
+    let heart = s.sphere(0.1).part("heart", source: "chest:7:9")
     var report = (body + heart).check()
     assert(report.pieces == 1)
     assert(report.findings.len == 1)
     assert(report.findings[0].source == "chest:7:9")
-    assert(contains_text(str(report.findings[0].text), "this sphere of 'heart' never shows"))
+    assert(contains_text(str(report.findings[0].text), "'heart' never shows: it is buried in the sphere at"))
     report.free_all()
+    # A solid with no part is named by its kind, where the program made it.
+    var s2: Sculpt
+    let shell = s2.box(Vec3(1.0, 1.0, 1.0)).part("shell")
+    let lost = s2.sphere(0.1, source: "core:1:1")
+    var unnamed = (shell + lost).check()
+    assert(unnamed.findings.len == 1 and unnamed.findings[0].source == "core:1:1")
+    assert(str(unnamed.findings[0].text) == "this sphere never shows: it is buried in 'shell'")
+    unnamed.free_all()
 
 test "a cut that does not reach the model is found"
     var s: Sculpt
@@ -135,12 +156,41 @@ test "a cut that does not reach the model is found"
     var report = (body - drill).check()
     assert(report.findings.len == 1)
     assert(report.findings[0].source == "shop:2:4")
-    assert(contains_text(str(report.findings[0].text), "this cylinder cuts nothing"))
+    assert(str(report.findings[0].text) == "this cut cuts nothing: it does not reach what it cuts")
     report.free_all()
     # The same drill through the body is no problem.
     var drilled = (body - s.cylinder(0.1, 2.0)).check()
     assert(drilled.ok())
     drilled.free_all()
+
+test "a solid cut away entirely is found, and so is its part"
+    var s: Sculpt
+    let table = s.box(Vec3(1.0, 0.2, 1.0)).part("table")
+    let pebble = s.sphere(0.1, source: "beach:4:2").move(Vec3(2.0, 0.0, 0.0)).part("pebble", source: "beach:5:2")
+    let cutter = s.sphere(0.15).move(Vec3(2.0, 0.0, 0.0))
+    var report = ((table + pebble) - cutter).check()
+    assert(report.pieces == 1)
+    assert(report.findings.len == 2)
+    assert(report.findings[0].source == "beach:4:2")
+    assert(str(report.findings[0].text) == "this sphere never shows: it is cut away")
+    assert(report.findings[1].source == "beach:5:2")
+    assert(str(report.findings[1].text) == "'pebble' never shows: it is cut away or hidden")
+    assert(not report.measures[1].shows)
+    report.print_all("cut away")
+    report.free_all()
+
+test "an intersection of solids that do not meet is found"
+    var s: Sculpt
+    let table = s.box(Vec3(1.0, 0.2, 1.0))
+    let lens = s.sphere(0.3) & s.box(Vec3(0.2, 0.2, 0.2), source: "lens:3:8").move(Vec3(2.0, 0.0, 0.0))
+    var report = (table + lens).check()
+    var found = false
+    for ref finding in report.findings
+        if str(finding.text) == "this intersection leaves nothing: the two solids do not meet"
+            assert(finding.source == "lens:3:8")
+            found = true
+    assert(found)
+    report.free_all()
 
 test "a thin limb between two solids keeps them one piece"
     var s: Sculpt
@@ -161,7 +211,12 @@ test "a piece that floats inside a cut is measured to the cut's wall"
     assert(report.pieces == 2)
     assert(report.findings.len == 1)
     assert(report.findings[0].source == "face:4:9")
-    assert(contains_text(str(report.findings[0].text), "'eyes' floats: it is 0.070 from 'sockets'"))
+    # The wall's facets lie a little inside the true ball, so a little nearer than 0.07.
+    let text = str(report.findings[0].text)
+    let lead = "'eyes' floats: it is "
+    assert(starts_with(text, lead) and contains_text(text, " from 'sockets'; moving it by ("))
+    let gap = parse_float(text[lead.len..lead.len + 5])
+    assert(gap >= 0.068 and gap <= 0.070)
     report.free_all()
     # The same eye large enough to touch the wall is no problem.
     var s2: Sculpt
@@ -176,11 +231,11 @@ test "a solid buried beside the surface is found, and one that shows is not"
     var s: Sculpt
     let torso = s.box(Vec3(1.0, 1.0, 1.0)).part("torso")
     # Just under the front face: near the surface, but wholly inside.
-    let hidden = s.sphere(0.05, source: "chest:2:3").move(Vec3(0.2, -0.2, 0.4)).part("button")
+    let hidden = s.sphere(0.05).move(Vec3(0.2, -0.2, 0.4)).part("button", source: "chest:2:3")
     var report = (torso + hidden).check()
     assert(report.findings.len == 1)
     assert(report.findings[0].source == "chest:2:3")
-    assert(contains_text(str(report.findings[0].text), "this sphere of 'button' never shows"))
+    assert(str(report.findings[0].text) == "'button' never shows: it is buried in 'torso'")
     report.free_all()
     var s2: Sculpt
     let torso2 = s2.box(Vec3(1.0, 1.0, 1.0)).part("torso")
@@ -188,6 +243,17 @@ test "a solid buried beside the surface is found, and one that shows is not"
     var fine = (torso2 + showing).check()
     assert(fine.ok())
     fine.free_all()
+
+test "a hollow solid is one solid, its inner wall not buried in its outer"
+    var s: Sculpt
+    let bowl = s.sphere(0.5).shell(0.05).cut_below(0.2)
+    var report = bowl.check()
+    assert(report.ok() and report.pieces == 1)
+    report.free_all()
+    var closed = s.sphere(0.5).shell(0.05).check()
+    assert(closed.ok())
+    assert(closed.solids == 2)
+    closed.free_all()
 
 test "a report measures each part and names the part that is lowest"
     var s: Sculpt
@@ -198,32 +264,31 @@ test "a report measures each part and names the part that is lowest"
     assert(report.measures.len == 2)
     assert(report.measures[0].name == "body" and report.measures[0].solids == 1)
     assert(report.measures[1].name == "legs" and report.measures[1].solids == 4)
-    # A part's box is around what shows of it, to the nearest cell: the legs up to the body's
-    # underside, not up to their own tops inside the body.
+    # A part's box is around its triangles, those inside other parts too: the legs up to their
+    # own tops inside the body.
     assert(report.measures[1].shows)
-    assert(report.measures[1].box.min.distance(Vec3(-0.4, 0.0, -0.9)) < report.cell * 2.5)
-    assert(abs(report.measures[1].box.max.y - 0.75) < report.cell * 2.5)
+    assert(report.measures[1].box.min.distance(Vec3(-0.4, 0.0, -0.9)) < 0.0001)
+    assert(abs(report.measures[1].box.max.y - 0.8) < 0.0001)
     assert(report.lowest == "legs")
     assert(report.solids == 5 and report.parts == 2)
     report.print_all("table")
     report.free_all()
 
-test "a part is measured by what shows of it"
+test "a part buried in the model has a box and is a finding"
     var s: Sculpt
     let body = s.sphere(1.0).part("body")
     # A band around the ball, made of what a slab shares with the ball grown a little: the slab
-    # is far wider than the band that shows.
+    # is far wider than the band.
     let band = (s.sphere(1.0).grow(0.02) & s.box(Vec3(4.0, 0.2, 4.0))).part("band")
     # A core wholly inside the ball.
     let core = s.box(Vec3(0.2, 0.2, 0.2)).part("core")
     var report = (body + band + core).check()
     assert(report.measures[1].name == "band" and report.measures[1].shows)
-    assert(abs(report.measures[1].box.max.x - 1.02) < report.cell * 1.5)
-    assert(abs(report.measures[1].box.max.y - 0.1) < report.cell * 1.5)
-    assert(report.measures[2].name == "core" and not report.measures[2].shows)
-    # What does not show keeps the box of its solids, and is a finding.
+    assert(abs(report.measures[1].box.max.x - 1.02) < 0.001)
+    assert(abs(report.measures[1].box.max.y - 0.1) < 0.0001)
+    assert(report.measures[2].name == "core" and report.measures[2].shows)
     assert(report.measures[2].box.max.distance(Vec3(0.1, 0.1, 0.1)) < 0.0001)
     assert(report.findings.len == 1)
-    assert(contains_text(str(report.findings[0].text), "this box of 'core' never shows"))
+    assert(str(report.findings[0].text) == "'core' never shows: it is buried in 'body'")
     report.print_all("banded ball")
     report.free_all()

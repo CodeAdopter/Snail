@@ -1,5 +1,5 @@
-# Review sheets: one picture that shows a model from six sides, drawn on the CPU straight from its
-# field. A sheet is how a model is looked at without a window: three views in depth with light,
+# Review sheets: one picture that shows a model from six sides, drawn on the CPU by tracing rays
+# through its triangles. A sheet is how a model is looked at without a window: three views in depth with light,
 # shadow and outlines, and the front, side and top drawn flat over a grid with rulers, all at one
 # scale, so sizes and positions can be read off the picture. One of the views in depth gives every
 # part a color of its own and lists the parts' names in those colors.
@@ -10,12 +10,12 @@ use math/scalar
 use math/color
 use math/geometry
 use sculpt/solid
-use sculpt/field
-use sculpt/mix
+use sculpt/look
+use sculpt/mesh
+use sculpt/query
+use sculpt/make
 use sculpt/pattern
-use sculpt/grid
 use sculpt/picture
-use sculpt/check
 use sculpt/pose
 
 # The pixels along the edge of one view of a sheet. A sheet is three views wide and two high.
@@ -32,7 +32,8 @@ private struct SheetView
 
 # What the threads drawing a sheet share.
 private struct SheetWork
-    grid: *FieldGrid
+    mesh: *SolidMesh
+    asked: *MeshQuery
     sculpt: *Sculpt
     picture: *Picture
     views: [6]SheetView
@@ -81,10 +82,19 @@ fn ruler_tick(span: f32) -> f32
 private fn lit(color: Color, amount: f32) -> Color
     return Color(color.r * amount, color.g * amount, color.b * amount, 1.0)
 
-# Returns 1 if the ray from `from` along the unit `way` leaves the model's grid without meeting
-# the surface, and 0 if the surface is in its way: whether a point sees the sun.
-private fn sees(grid: *FieldGrid, from: Vec3, way: Vec3, reach: f32) -> f32
-    return grid.trace(from, way, reach).missed ? 1.0 : 0.0
+# Returns 1 if the ray from `from` along the unit `way` meets no triangle within `reach`, and 0 if
+# one is in its way: whether a point sees the sun.
+private fn sees(asked: *MeshQuery, from: Vec3, way: Vec3, reach: f32) -> f32
+    return asked.ray(from, way, reach).hit ? 0.0 : 1.0
+
+# Returns the color of part space `face` of `mesh` at `p`: its part's color with its pattern laid
+# over it, or each part in a color of its own when `by_part`.
+private fn surface_color(work: *SheetWork, face: i32, p: Vec3, by_part: bool) -> Color
+    if face < 0: return by_part ? part_tint(-1) : PlainPart
+    let space = work.mesh.spaces[face]
+    if by_part: return part_tint(space.part)
+    let part = &work.sculpt.parts[space.part]
+    return part.look.over(part.color, space.to_part.transform_point(p))
 
 # Returns true if `value` is within `width` of a multiple of `tick`.
 private fn on_line(value: f32, tick: f32, width: f32) -> bool
@@ -99,7 +109,7 @@ private fn view_axes(view: SheetView) -> (Vec3, Vec3)
 # Draws the pixel (`column`, `row`) of view `index`.
 private fn draw_pixel(work: *SheetWork, index: int, column: int, row: int)
     let view = work.views[index]
-    let grid = work.grid
+    let asked = work.asked
     let (right, up) = view_axes(view)
     let u = ((column as f32 + 0.5) / SheetPanel as f32 - 0.5) * view.span
     let v = (0.5 - (row as f32 + 0.5) / SheetPanel as f32) * view.span
@@ -111,8 +121,8 @@ private fn draw_pixel(work: *SheetWork, index: int, column: int, row: int)
     let at = y * work.picture.width + x
     let sun = (view.eye * 0.55 + up * 0.75 - right * 0.4).normalized
 
-    let hit = grid.trace(origin, direction, work.reach * 2.0)
-    if hit.missed
+    let hit = asked.ray(origin, direction, work.reach * 2.0)
+    if not hit.hit
         work.depths[at] = -1.0
         work.owners[at] = -2
         var color = Paper
@@ -132,7 +142,7 @@ private fn draw_pixel(work: *SheetWork, index: int, column: int, row: int)
                 var floor_color = Color(0.90, 0.90, 0.89, 1.0)
                 if on_line(p.x, work.tick, pixel * 0.6) or on_line(p.z, work.tick, pixel * 0.6)
                     floor_color = Color(0.80, 0.80, 0.80, 1.0)
-                let shade = 0.55 + 0.45 * sees(grid, p + Vec3(0.0, pixel, 0.0), sun, work.reach * 2.0)
+                let shade = 0.55 + 0.45 * sees(asked, p + Vec3(0.0, pixel, 0.0), sun, work.reach * 2.0)
                 let fade = smoothstep(0.75, 1.0, away)
                 color = lit(floor_color, shade).lerp(Paper, fade)
         work.picture.set(x, y, color)
@@ -140,16 +150,12 @@ private fn draw_pixel(work: *SheetWork, index: int, column: int, row: int)
 
     let p = origin + direction * hit.distance
     work.depths[at] = hit.distance
-    if hit.field == BlockInside
-        # The view began inside the solid: a cut face, drawn dark.
-        work.owners[at] = -1
-        work.picture.set(x, y, Color(0.3, 0.1, 0.1, 1.0))
-        return
-    let field = &grid.fields[hit.field]
-    let normal = grid.normal(p, hit.field)
-    let (value, parts) = field.mix(p)
-    work.owners[at] = parts.heaviest
-    let base = view.by_part ? part_tint(parts.heaviest) : parts.patterned(work.sculpt, PlainPart)
+    var normal = asked.normal_at(hit.triangle, hit.u, hit.v)
+    # A sheet seen from behind, as a ribbon's far side, is lit as the side the view sees.
+    if asked.face_normal(hit.triangle).dot(direction) > 0.0: normal = -normal
+    let face = work.mesh.faces[hit.triangle]
+    work.owners[at] = face >= 0 ? work.mesh.spaces[face].part : -1
+    let base = surface_color(work, face, p, view.by_part)
     if view.flat
         # A flat view keeps the part's color, darkened a little where the surface turns away, so
         # the form reads without hiding the rulers' meaning.
@@ -157,11 +163,14 @@ private fn draw_pixel(work: *SheetWork, index: int, column: int, row: int)
         work.picture.set(x, y, lit(base, 0.62 + 0.38 * facing))
         return
     let above = p + normal * (pixel * 1.5)
-    let direct = max(normal.dot(sun), 0.0) * sees(grid, above, sun, work.reach * 2.0)
-    # How open the surface is: light from straight ahead of it, taken wide.
-    let open = grid.light(above, normal, work.reach * 0.38, 0.7)
+    let direct = max(normal.dot(sun), 0.0) * sees(asked, above, sun, work.reach * 2.0)
+    # How open the surface is: two short rays out from it, one up its slope and one across.
+    let side = abs(normal.y) < 0.9 ? normal.cross(Vec3.up()).normalized : Vec3(1.0, 0.0, 0.0)
+    let lift = (normal + Vec3.up() * 0.5).normalized
+    let open = 0.5 * sees(asked, above, lift, work.reach * 0.2) + 0.5 * sees(asked, above, (normal + side * 0.7).normalized,
+        work.reach * 0.2)
     let sky = 0.5 + 0.5 * normal.y
-    let amount = (0.30 + 0.25 * sky) * (0.35 + 0.65 * open) + 0.62 * direct
+    let amount = (0.30 + 0.25 * sky) * (0.45 + 0.55 * open) + 0.62 * direct
     work.picture.set(x, y, lit(base, amount))
 
 # Draws rows of pixels until none is left. Each thread takes the next row not yet drawn.
@@ -186,15 +195,23 @@ private fn draw_outlines(work: *SheetWork, index: int)
     let left = (index % 3) * SheetPanel
     let top = (index / 3) * SheetPanel
     let jump = work.views[index].span * 0.012
-    for row in 0..SheetPanel - 1
-        for column in 0..SheetPanel - 1
+    for row in 1..SheetPanel - 1
+        for column in 1..SheetPanel - 1
             let at = (top + row) * work.picture.width + left + column
             let beside = at + 1
             let below = at + work.picture.width
+            # A depth that jumps, beyond what the surface's own slope carries on: a steep surface
+            # changes depth fast from pixel to pixel, but evenly.
+            let across = work.depths[beside] - work.depths[at]
+            let down = work.depths[below] - work.depths[at]
+            let bend_across = across - (work.depths[at] - work.depths[at - 1])
+            let bend_down = down - (work.depths[at] - work.depths[at - work.picture.width])
+            let missed = work.depths[at] < 0.0 or work.depths[beside] < 0.0 or work.depths[below] < 0.0
             let edge = (differ(work, index, work.owners[at], work.owners[beside])
                 or differ(work, index, work.owners[at], work.owners[below])
-                or abs(work.depths[at] - work.depths[beside]) > jump
-                or abs(work.depths[at] - work.depths[below]) > jump)
+                or (missed and (abs(across) > jump or abs(down) > jump))
+                or (abs(across) > jump and abs(bend_across) > jump)
+                or (abs(down) > jump and abs(bend_down) > jump))
             if edge: work.picture.set(left + column, top + row, Ink)
 
 # Draws the rulers of the flat view `index`: a label at every other grid line along the left and
@@ -247,13 +264,11 @@ fn ruler_label(value: f32, step: f32) -> [..]u8
         else: label += "{shown:.6}"
     return label
 
-# Returns the sheet of `solid`. `detail` is the number of blocks along each axis of the grid the
-# rays run through. With `focus`, the name of a part, every view closes in on that part.
-private fn sheet_of(solid: Solid, detail: int, focus: str, pose: *Pose, hide: []str, copy: int) -> Picture
-    var field = Field.of(solid, pose)
-    if hide.len > 0: field.hide_parts(hide)
-    var grid = FieldGrid.around(&field, detail)
-    var region = grid.surface
+# Returns the sheet of `solid`. With `focus`, the name of a part, every view closes in on that part.
+private fn sheet_of(solid: Solid, focus: str, pose: *Pose, hide: []str, copy: int) -> Picture
+    var mesh = solid.mesh(0.0, pose, hide)
+    var asked = query_of(&mesh)
+    var region = mesh.bounds()
     if region.min.x > region.max.x: region = Aabb.around(Vec3(0.0, 0.0, 0.0), Vec3.splat(0.5))
     let whole = region
     if focus.len > 0
@@ -272,7 +287,8 @@ private fn sheet_of(solid: Solid, detail: int, focus: str, pose: *Pose, hide: []
 
     var picture = Picture.blank(3 * SheetPanel, 2 * SheetPanel, Paper)
     var work: SheetWork
-    work.grid = &grid
+    work.mesh = &mesh
+    work.asked = &asked
     work.sculpt = solid.sculpt
     work.picture = &picture
     work.center = region.center
@@ -327,67 +343,82 @@ private fn sheet_of(solid: Solid, detail: int, focus: str, pose: *Pose, hide: []
 
     free(work.depths)
     free(work.owners)
-    grid.free_all()
-    field.free_all()
+    asked.free_all()
+    mesh.free_all()
     return picture
 
+# Returns the separate surfaces of the part `name` in `mesh`, each a list of its triangles, in the
+# order their first triangles were made: the copies of a part placed more than once.
+private fn part_surfaces(mesh: *SolidMesh, sculpt: *Sculpt, name: str) -> [..][..]int
+    var copies: [..][..]int
+    var index = -1
+    for i, ref part in sculpt.parts
+        if part.name == name: index = i as int
+    if index < 0: return copies
+    var welded = mesh.weld_map()
+    defer welded.free()
+    var parents: [..]int
+    defer parents.free()
+    for i in 0..mesh.positions.len: parents.push(i as int)
+    for t in 0..mesh.triangle_count()
+        let f = mesh.faces[t]
+        if f < 0 or mesh.spaces[f].part != index: continue
+        var a = welded[mesh.indices[t * 3]] as int
+        while parents[a] != a: a = parents[a]
+        for k in 1..3
+            var b = welded[mesh.indices[t * 3 + k]] as int
+            while parents[b] != b: b = parents[b]
+            if a != b: parents[b] = a
+    var copy_of_root: [..]int
+    defer copy_of_root.free()
+    copy_of_root.resize(mesh.positions.len)
+    for ref slot in copy_of_root: slot = -1
+    for t in 0..mesh.triangle_count()
+        let f = mesh.faces[t]
+        if f < 0 or mesh.spaces[f].part != index: continue
+        var r = welded[mesh.indices[t * 3]] as int
+        while parents[r] != r: r = parents[r]
+        if copy_of_root[r] < 0
+            copy_of_root[r] = copies.len as int
+            var fresh: [..]int
+            copies.push(fresh)
+        copies[copy_of_root[r]].push(t as int)
+    return copies
+
 extend Solid
-    # Returns the box a close-up of the part `name` frames: around what shows of the part, as a
-    # check measures it, or around its basic solids when none of it shows. Empty when the model
-    # has no such part. (The basic solids' boxes alone would take in the part's cuts and what it is
-    # intersected with, which can be the size of the world.)
-    # With `copy`, the box is of that copy alone of a part placed more than once, as by `mirror`,
-    # `row` or `ring`, numbered from 0 in the order the copies are made; empty when there is none.
+    # Returns the box a close-up of the part `name` frames: around the part's triangles. Empty when
+    # the model has no such part or none of it is left. With `copy`, the box is of that copy alone
+    # of a part placed more than once, as by `mirror`, `row` or `ring`, numbered from 0 in the order
+    # the copies are made; empty when there is none.
     fn focus_box(name: str, pose: *Pose = null, copy: int = -1) -> Aabb
         var found = Aabb.empty()
-        var known = false
-        for ref part in sculpt.parts
-            if part.name == name: known = true
-        if not known: return found
-        var report = Solid(sculpt, node).check(64, pose)
-        for ref measure in report.measures
-            if measure.name == name: found = measure.box
-        report.free_all()
-        if copy < 0 or found.min.x > found.max.x: return found
-        # The k-th time each of the part's basic solids is placed belongs to its k-th copy.
-        var field = Field.of(Solid(sculpt, node), pose)
-        defer field.free_all()
-        var placed: [..]int
-        defer placed.free()
-        placed.resize(sculpt.nodes.len)
-        var own = Aabb.empty()
-        for ref step in field.steps
-            if step.left >= 0 or step.cuts or step.part < 0 or sculpt.parts[step.part].name != name: continue
-            if placed[step.node] == copy: own = own.union(step.leaf_box())
-            placed[step.node] += 1
-        if own.min.x > own.max.x: return own
-        # What shows of the part, within that copy's solids, which may be cut or intersected.
-        let low = own.min.max(found.min)
-        let high = own.max.min(found.max)
-        return low.x <= high.x and low.y <= high.y and low.z <= high.z ? Aabb(low, high) : own
+        var mesh = Solid(sculpt, node).mesh(0.0, pose)
+        defer mesh.free_all()
+        var copies = part_surfaces(&mesh, sculpt, name)
+        for i, ref list in copies
+            if copy >= 0 and i != copy: continue
+            for t in list
+                for k in 0..3: found = found.grow(mesh.positions[mesh.indices[t * 3 + k]])
+        for ref list in copies: list.free()
+        copies.free()
+        return found
 
-    # Returns how many copies of the part `name` the model places, as by `mirror`, `row` or `ring`:
-    # the most times any of its basic solids is placed; 0 for no such part.
+    # Returns how many copies of the part `name` the model holds, as `mirror`, `row` or `ring` make
+    # them: its separate surfaces; 0 for no such part.
     fn part_copies(name: str, pose: *Pose = null) -> int
-        var field = Field.of(Solid(sculpt, node), pose)
-        defer field.free_all()
-        var placed: [..]int
-        defer placed.free()
-        placed.resize(sculpt.nodes.len)
-        var most = 0
-        for ref step in field.steps
-            if step.left >= 0 or step.cuts or step.part < 0 or sculpt.parts[step.part].name != name: continue
-            placed[step.node] += 1
-            most = max(most, placed[step.node])
-        return most
+        var mesh = Solid(sculpt, node).mesh(0.0, pose)
+        defer mesh.free_all()
+        var copies = part_surfaces(&mesh, sculpt, name)
+        let count = copies.len as int
+        for ref list in copies: list.free()
+        copies.free()
+        return count
 
     # Returns the review sheet of the solid: a picture 1536 by 1024 with six views of it, to save
-    # with `save(path)`. `detail` is the number of blocks along each axis of the grid the rays run
-    # through; more is quicker for a model of many solids. With `focus`, the name of a part,
-    # every view closes in on that part, still drawn with the whole model around it. Panics,
-    # listing the model's parts, if it has no part of that name. With `pose`, the model's joints
-    # are posed (`Field.of(solid, pose)`). The parts named in `hide` are left out of the picture, to
-    # see what they cover: `sheet(hide: ["hat"])`. With `copy`, a close-up frames one copy of a part
-    # placed more than once: `sheet(focus: "oarlock", copy: 1)`.
-    fn sheet(detail: int = 64, focus: str = "", pose: *Pose = null, hide: []str = [], copy: int = -1) -> Picture
-        return sheet_of(Solid(sculpt, node), detail, focus, pose, hide, copy)
+    # with `save(path)`. With `focus`, the name of a part, every view closes in on that part, still
+    # drawn with the whole model around it. Panics, listing the model's parts, if it has no part of
+    # that name. With `pose`, the model's joints are posed. The parts named in `hide` are left out
+    # of the picture, to see what they cover: `sheet(hide: ["hat"])`. With `copy`, a close-up frames
+    # one copy of a part placed more than once: `sheet(focus: "oarlock", copy: 1)`.
+    fn sheet(focus: str = "", pose: *Pose = null, hide: []str = [], copy: int = -1) -> Picture
+        return sheet_of(Solid(sculpt, node), focus, pose, hide, copy)

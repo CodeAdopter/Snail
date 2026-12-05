@@ -1,0 +1,336 @@
+# Making a solid's triangles: its tree walked from the top, each basic solid made as finely as the
+# tolerance asks and placed by the moves and turns above it, cuts made by sculpt/csg, and each
+# triangle given the part named nearest above it. Making a model of a few hundred solids takes
+# milliseconds, so a model is made again whenever it changes.
+#
+# A model with joints can be made a body at a time (`Solid.bodies`): each joint's solids in the
+# joint's own space, for a pose to move as a whole.
+
+use math/scalar
+use math/mat4
+use math/color
+use sculpt/solid
+use sculpt/mesh
+use sculpt/shapes
+use sculpt/csg
+use sculpt/query
+use sculpt/surface
+use sculpt/scatter
+use sculpt/pose
+use sculpt/look
+use sculpt/pattern
+
+# A cut met while making, for checks: whether the cutter came near what it cuts.
+struct CutNote
+    node: int
+    touched: bool
+
+# A scatter met while making a model for a game, which draws its copies as instances.
+struct FoundScatter
+    node: int
+    place: Mat4         # the scatter's space in its body's space
+    body: int
+
+# A joint's body waiting to be made, as its own mesh.
+private struct WaitingBody
+    node: int           # the joint's solid
+    body: int
+    part: int
+    part_from: Mat4
+    bare: bool
+
+# A model cut at its joints into rigid bodies, each made in its own space.
+struct SolidBodies
+    meshes: [..]SolidMesh   # each body's triangles in its own space; the model's own body first,
+                            # which may have none
+    places: [..]Mat4    # each body's space at rest in its parent's space
+    pivots: [..]Vec3    # each body's joint's pivot in its own space
+    joints: [..]str     # each body's joint's name, "" for the model's own body
+    parents: [..]int    # each body's parent, -1 for the model's own body
+    bends: [..]f32      # how far from its joint each body's skin bends, in the model's lengths
+    scatters: [..]FoundScatter  # the scatters left for a game to draw as instances
+
+    # Frees the bodies' memory.
+    fn free_all()
+        for ref mesh in meshes: mesh.free_all()
+        meshes.free()
+        places.free()
+        pivots.free()
+        joints.free()
+        parents.free()
+        bends.free()
+        scatters.free()
+
+    # Returns each body's space in the model's space, posed by `pose`, or as made with none.
+    fn worlds(pose: *Pose = null) -> [..]Mat4
+        var placed: [..]Mat4
+        for i in 0..places.len
+            var world = parents[i] >= 0 ? placed[parents[i]] : Mat4.identity()
+            world = world * places[i]
+            if pose != null and joints[i].len > 0: world = world * pose.matrix(joints[i], pivots[i])
+            placed.push(world)
+        return placed
+
+    # Returns the most any body's skin bends, 0 for a model whose joints are all rigid.
+    fn most_bend() -> f32
+        var most: f32 = 0.0
+        for bend in bends: most = max(most, bend)
+        return most
+
+# How a solid is being made.
+struct Making
+    sculpt: *Sculpt
+    tolerance: f32
+    fewest: int = 6
+    pieces: int         # the pieces round every circle, set by `Solid.lowpoly`; 0 by the tolerance
+    pose: *Pose
+    hidden: [..]bool    # for each part, whether it is left out
+    splitting: bool     # making bodies: a joint's solids wait to be made as a body of their own
+    bodies: *SolidBodies
+    rests: [..]Mat4     # each body's space at rest in the model's
+    waiting: [..]WaitingBody
+    body: int           # the body being made
+    keep_scatters: bool # scatters are noted in the bodies, not made
+    cuts: *[..]CutNote  # where cuts are noted, when set
+    made_leaves: [..]bool   # for each node, whether it was made as a solid that adds to the model
+    cutting: bool       # making what a cut takes away
+
+    fn free_all()
+        hidden.free()
+        rests.free()
+        waiting.free()
+        made_leaves.free()
+
+    # Returns the index in `out`'s part spaces of the part `part` named in the space that
+    # `part_from` places in `out`'s, added if it is new.
+    fn space_of(out: *SolidMesh, part: int, part_from: Mat4) -> i32
+        let to_part = part_from.inverse
+        if out.spaces.len > 0
+            let last = out.spaces[out.spaces.len - 1]
+            if last.part == part and last.to_part == to_part: return (out.spaces.len - 1) as i32
+        out.spaces.push(PartSpace(part, to_part))
+        return (out.spaces.len - 1) as i32
+
+    # Adds the triangles of node `index` to `out`, placed by `place`. `part` is the part named
+    # nearest above, -1 for none, named in the space `part_from` places; `bare` once a solid's own
+    # names no longer count. `in_cut` is set inside a cut, where a joint cannot be.
+    fn make(index: int, place: Mat4, part: int, part_from: Mat4, bare: bool, in_cut: bool, out: *SolidMesh)
+        let node = sculpt.nodes[index]
+        match node.kind
+            Place: make(node.left, place * node.place, part, part_from, bare, in_cut, out)
+            Union
+                make(node.left, place, part, part_from, bare, in_cut, out)
+                make(node.right, place, part, part_from, bare, in_cut, out)
+            Part
+                if bare: make(node.left, place, part, part_from, bare, in_cut, out)
+                else: make(node.left, place, node.part, place, bare, in_cut, out)
+            Bare: make(node.left, place, part, part_from, true, in_cut, out)
+            Joint
+                if in_cut: panic("a joint can only be joined to the rest of the model with + or union, not cut or " +
+                    "intersected, grown, shelled, smoothed or roughened, at {node.source}")
+                if not splitting
+                    var turned = place
+                    if pose != null: turned = place * pose.matrix(sculpt.joints[node.joint], node.size)
+                    # A part named above the joint has its pattern carried by the pose too.
+                    make(node.left, turned, part, turned * place.inverse * part_from, bare, in_cut, out)
+                    return
+                let child = bodies.places.len as int
+                let rest = rests[body] * place
+                rests.push(rest)
+                bodies.places.push(place)
+                bodies.pivots.push(node.size)
+                bodies.joints.push(sculpt.joints[node.joint])
+                bodies.parents.push(body)
+                bodies.bends.push(node.amount * most_stretch(rest))
+                waiting.push(WaitingBody(node.left, child, part, place.inverse * part_from, bare))
+            Subtract, Intersect
+                var a = SolidMesh(within: tolerance)
+                defer a.free_all()
+                var b = SolidMesh(within: tolerance)
+                defer b.free_all()
+                make(node.left, place, part, part_from, bare, true, &a)
+                let was_cutting = cutting
+                if node.kind == Subtract: cutting = true
+                make(node.right, place, part, part_from, bare, true, &b)
+                cutting = was_cutting
+                var touched = false
+                var cut = cut_mesh(&a, &b, node.kind == Subtract ? Outside : Shared, &touched)
+                defer cut.free_all()
+                if cuts != null: cuts.push(CutNote(index, touched))
+                # The walls of a cut without a part of their own take the part of what they cut.
+                if node.kind == Subtract and touched
+                    var asked = query_of(&a)
+                    for t in 0..cut.triangle_count()
+                        if cut.faces[t] >= 0: continue
+                        let middle = (cut.positions[cut.indices[t * 3]] + cut.positions[cut.indices[t * 3 + 1]] +
+                            cut.positions[cut.indices[t * 3 + 2]]) / 3.0
+                        let near = asked.nearest(middle)
+                        if near.triangle >= 0: cut.faces[t] = a.faces[near.triangle]
+                    asked.free_all()
+                out.append(&cut, Mat4.identity())
+            Grow, Shell, Smooth, Facet, Rough
+                var inner = SolidMesh(within: tolerance)
+                defer inner.free_all()
+                make(node.left, place, part, part_from, bare, true, &inner)
+                let scale = most_stretch(place)
+                match node.kind
+                    Grow: grow_mesh(&inner, node.amount * scale)
+                    Shell: shell_mesh(&inner, node.amount * scale)
+                    Smooth: smooth_mesh(&inner, node.count)
+                    Facet: facet_mesh(&inner)
+                    else: roughen_mesh(&inner, node.amount * scale, node.size.x * scale, node.size.y as u32)
+                out.append(&inner, Mat4.identity())
+            Pieces
+                let held = pieces
+                pieces = node.count
+                make(node.left, place, part, part_from, bare, in_cut, out)
+                pieces = held
+            Scatter
+                if keep_scatters
+                    bodies.scatters.push(FoundScatter(index, place, body))
+                    return
+                let spec = &sculpt.scatters[node.scatter]
+                var copies = scatter_copies(spec)
+                defer copies.free()
+                for v in 0..spec.variants
+                    var made = SolidMesh(within: tolerance)
+                    defer made.free_all()
+                    make(sculpt.scattered[spec.first + v], Mat4.identity(), part, place.inverse * part_from, bare, in_cut,
+                        &made)
+                    for copy in copies
+                        if copy.variant == v: out.append(&made, place * copy.place)
+            else: make_leaf(index, node, place, part, part_from, out)
+
+    # Adds the basic solid of node `index`, `node`, placed by `place`, as the part `part` named in
+    # the space `part_from` places.
+    fn make_leaf(index: int, node: SolidNode, place: Mat4, part: int, part_from: Mat4, out: *SolidMesh)
+        if part >= 0 and part < hidden.len and hidden[part]: return
+        if not cutting
+            if made_leaves.len < sculpt.nodes.len: made_leaves.resize(sculpt.nodes.len)
+            made_leaves[index] = true
+        let first_vertex = out.positions.len as int
+        let first_triangle = out.triangle_count()
+        # A curve made larger by `place` is made more finely.
+        let local = tolerance / max(most_stretch(place), 1.0e-9)
+        let fewest_here = pieces > 0 ? pieces : fewest
+        let tol = pieces > 0 ? 1.0e30 : local
+        match node.kind
+            Ball: make_ball(out, node.size.x, circle_segments(node.size.x, tol, fewest_here))
+            Ellipsoid
+                let most = max(node.size.x, max(node.size.y, node.size.z))
+                make_ellipsoid(out, node.size, circle_segments(most, tol, fewest_here))
+            Box: make_box(out, node.size, node.round, tol, fewest_here)
+            Limb: make_limb(out, node.size.x, node.size.y, node.size.z, tol, fewest_here)
+            Cylinder: make_cylinder(out, node.size.x, node.size.y, node.round, tol, fewest_here)
+            Cone: make_cone(out, node.size.x, node.size.y, node.size.z, tol, fewest_here)
+            Torus: make_torus(out, node.size.x, node.size.y, tol, fewest_here)
+            Tube: make_tube(out, sculpt.paths[node.path..node.path + node.path_len], node.size.x, node.size.y, tol,
+                fewest_here)
+            Ribbon: make_ribbon(out, sculpt.paths[node.path..node.path + node.path_len], node.size.x, node.size.y,
+                node.size.z, node.across)
+            Slab: make_slab(out, sculpt.points[node.outline..node.outline + node.outline_len], node.size.x, node.round,
+                tol, fewest_here)
+            Loft: make_loft(out, sculpt.paths[node.path..node.path + node.path_len],
+                sculpt.points[node.outline..node.outline + node.outline_len], node.across, tol, fewest_here)
+            Lathe
+                let outline = sculpt.points[node.outline..node.outline + node.outline_len]
+                var widest: f32 = 0.0
+                for p in outline: widest = max(widest, p.x)
+                make_lathe(out, outline, circle_segments(widest, tol, fewest_here))
+            else: return
+        out.transform_from(first_vertex, first_triangle, place)
+        let face = part >= 0 ? space_of(out, part, part_from) : -1
+        for t in first_triangle..out.triangle_count()
+            out.leaves[t] = index
+            out.faces[t] = face
+
+# Returns a making of `sculpt` at `tolerance` (the workspace's when 0), posed by `pose`, leaving out
+# the parts named in `hide`.
+fn making_of(sculpt: *Sculpt, tolerance: f32, pose: *Pose, hide: []str) -> Making
+    var making = Making(sculpt: sculpt, tolerance: tolerance > 0.0 ? tolerance : sculpt.tolerance, pose: pose)
+    making.hidden.resize(sculpt.parts.len)
+    for name in hide
+        for i, ref part in sculpt.parts
+            if part.name == name: making.hidden[i] = true
+    return making
+
+# Colors each vertex of `mesh` by the part of its triangles: the part's color, with its pattern laid
+# over it unless the mesh is plain. Vertices of no part are a light gray.
+fn paint(mesh: *SolidMesh, sculpt: *Sculpt)
+    for t in 0..mesh.triangle_count()
+        let f = mesh.faces[t]
+        for k in 0..3
+            let v = mesh.indices[t * 3 + k]
+            if f < 0
+                mesh.colors[v] = Color(0.8, 0.8, 0.8, 1.0)
+                continue
+            let space = mesh.spaces[f]
+            let part = &sculpt.parts[space.part]
+            if mesh.plain or part.look.pattern == Plain
+                mesh.colors[v] = part.color
+            else
+                mesh.colors[v] = part.look.over(part.color, space.to_part.transform_point(mesh.positions[v]))
+
+extend Solid
+    # Returns the solid as triangles, each curve within `tolerance` of the true one (the workspace's
+    # tolerance when 0), its joints posed by `pose`, without the parts named in `hide`. Its colors
+    # carry its parts' patterns, or with `plain` only the parts' colors.
+    # `fewest` is the fewest pieces round any circle.
+    fn mesh(tolerance: f32 = 0.0, pose: *Pose = null, hide: []str = [], plain: bool = false, fewest: int = 6) -> SolidMesh
+        var made = SolidMesh(plain: plain)
+        if sculpt == null: return made
+        var making = making_of(sculpt, tolerance, pose, hide)
+        defer making.free_all()
+        making.fewest = fewest
+        made.within = making.tolerance
+        making.make(node, Mat4.identity(), -1, Mat4.identity(), false, false, &made)
+        paint(&made, sculpt)
+        return made
+
+    # Returns the solid's triangles as made at the workspace's tolerance, kept in the workspace for
+    # the anchors and checks that ask about it.
+    fn made_mesh() -> *SolidMesh
+        if sculpt.made.len < sculpt.nodes.len: sculpt.made.resize(sculpt.nodes.len)
+        if sculpt.made[node] == null
+            let kept = new SolidMesh
+            *kept = mesh()
+            sculpt.made[node] = kept
+        return sculpt.made[node]
+
+    # Returns the tree of boxes around the solid's triangles (`made_mesh`), kept in the workspace.
+    fn query() -> *MeshQuery
+        if sculpt.asked.len < sculpt.nodes.len: sculpt.asked.resize(sculpt.nodes.len)
+        if sculpt.asked[node] == null
+            let kept = new MeshQuery
+            *kept = query_of(made_mesh())
+            sculpt.asked[node] = kept
+        return sculpt.asked[node]
+
+    # Returns the solid cut at its joints into bodies, one for the model and one for each joint in
+    # it, each made in its own space at `tolerance` (the workspace's when 0). With `keep_scatters`,
+    # scatters are left out of the meshes and noted in the bodies, for a game to draw as instances.
+    fn bodies(tolerance: f32 = 0.0, plain: bool = false, keep_scatters: bool = false, fewest: int = 6) -> SolidBodies
+        var bodies: SolidBodies
+        var making = making_of(sculpt, tolerance, null, [])
+        defer making.free_all()
+        making.fewest = fewest
+        making.splitting = true
+        making.bodies = &bodies
+        making.keep_scatters = keep_scatters
+        bodies.places.push(Mat4.identity())
+        bodies.pivots.push(Vec3(0.0, 0.0, 0.0))
+        bodies.joints.push("")
+        bodies.parents.push(-1)
+        bodies.bends.push(0.0)
+        making.rests.push(Mat4.identity())
+        making.waiting.push(WaitingBody(node, 0, -1, Mat4.identity(), false))
+        var next = 0
+        while next < making.waiting.len
+            let job = making.waiting[next]
+            next += 1
+            making.body = job.body
+            var made = SolidMesh(within: making.tolerance, plain: plain)
+            making.make(job.node, Mat4.identity(), job.part, job.part_from, job.bare, false, &made)
+            paint(&made, sculpt)
+            bodies.meshes.push(made)
+        return bodies

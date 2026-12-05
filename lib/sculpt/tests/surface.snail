@@ -1,0 +1,125 @@
+# Tests of what is done to a solid's surface as a whole (sculpt/surface): grown, hollowed, smoothed,
+# lit in facets, roughened, and cut into a set number of pieces.
+
+use sculpt
+use sculpt/tests/models
+
+test "a grown box stays a box, and a grown ball a ball"
+    var s: Sculpt
+    let crate = s.box(Vec3(1.0, 1.0, 1.0)).grow(0.1)
+    assert(crate.bounds().min.distance(Vec3(-0.6, -0.6, -0.6)) < 0.00001)
+    assert(crate.bounds().max.distance(Vec3(0.6, 0.6, 0.6)) < 0.00001)
+    assert(abs(crate.made_mesh().volume() - 1.728) < 0.0001)
+    let shrunk = s.box(Vec3(1.0, 1.0, 1.0)).grow(-0.1)
+    assert(shrunk.bounds().max.distance(Vec3(0.4, 0.4, 0.4)) < 0.00001)
+    let ball = s.sphere(0.5).grow(0.1)
+    for p in ball.made_mesh().positions: assert(abs(p.length - 0.6) < 0.001)
+    assert(ball.made_mesh().loose_edges() == 0)
+
+test "a shelled ball is hollow, its wall as thick as asked"
+    var s: Sculpt
+    let hollow = s.sphere(0.5).shell(0.05)
+    let asked = hollow.query()
+    assert(not asked.inside(Vec3(0.0, 0.0, 0.0)))
+    assert(not asked.inside(Vec3(0.3, 0.1, 0.0)))
+    assert(asked.inside(Vec3(0.475, 0.0, 0.0)))
+    assert(asked.inside(Vec3(0.0, -0.475, 0.0)))
+    assert(not asked.inside(Vec3(0.0, 0.52, 0.0)))
+    # Its size is the ball's, and it holds the ball less the ball inside it.
+    assert(abs(hollow.size().x - 1.0) < 0.0001)
+    let want = 4.0 / 3.0 * Pi * (0.125 - 0.45 * 0.45 * 0.45)
+    assert(abs(hollow.made_mesh().volume() - want) < want * 0.02)
+
+test "smoothing cuts every triangle into four each round"
+    var s: Sculpt
+    let block = s.box(Vec3(1.0, 1.0, 1.0))
+    assert(block.smooth(1).made_mesh().triangle_count() == 12 * 4)
+    assert(block.smooth(2).made_mesh().triangle_count() == 12 * 16)
+    assert(block.smooth(3).made_mesh().triangle_count() == 12 * 64)
+    assert(block.smooth(0).made_mesh().triangle_count() == 12)
+    # A smoothed solid is still closed, with smooth normals.
+    let pebble = block.smooth()
+    assert(pebble.made_mesh().loose_edges() == 0)
+    assert(welded_count(pebble.made_mesh()) == pebble.made_mesh().positions.len as int)
+
+test "a smoothed box's corners are pulled in, rounding it toward a pebble"
+    var s: Sculpt
+    let pebble = s.box(Vec3(1.0, 1.0, 1.0)).smooth(3)
+    let mesh = pebble.made_mesh()
+    var farthest: f32 = 0.0
+    for p in mesh.positions: farthest = max(farthest, p.length)
+    # A corner of the box is 0.866 from its middle; the pebble reaches nowhere near that.
+    assert(farthest < 0.75)
+    let corner = mesh.furthest(Vec3(1.0, 1.0, 1.0).normalized)
+    assert(corner.dot(Vec3(1.0, 1.0, 1.0).normalized) < 0.75)
+    # It stays inside the box, shrunk the most at its corners.
+    let box = pebble.bounds()
+    assert(box.max.x <= 0.5 and box.max.x > 0.3)
+    assert(mesh.volume() < 1.0 and mesh.volume() > 0.3)
+    # Its normals face the way its triangles do, smoothly.
+    assert(most_unlike_face(mesh) < 0.2)
+
+test "a faceted solid's every vertex faces as its triangle does"
+    var s: Sculpt
+    let ball = s.sphere(0.5)
+    let gem = ball.faceted()
+    let mesh = gem.made_mesh()
+    assert(mesh.triangle_count() == ball.made_mesh().triangle_count())
+    assert(mesh.positions.len == mesh.triangle_count() * 3)
+    assert(most_unlike_face(mesh) < 0.00001)
+    # The same shape, lit flat: the same volume, and still closed.
+    assert(abs(mesh.volume() - ball.made_mesh().volume()) < 0.00001)
+    assert(mesh.loose_edges() == 0)
+    # A smooth ball is not so.
+    assert(most_unlike_face(ball.made_mesh()) > 0.01)
+
+test "a roughened ball moves within the height asked, and stays closed"
+    var s: Sculpt
+    let boulder = s.sphere(0.5).roughen(0.05, 0.2)
+    let mesh = boulder.made_mesh()
+    assert(mesh.loose_edges() == 0)
+    assert(mesh.triangle_count() >= s.sphere(0.5).made_mesh().triangle_count())
+    var nearest: f32 = 1.0
+    var farthest: f32 = 0.0
+    for p in mesh.positions
+        nearest = min(nearest, p.length)
+        farthest = max(farthest, p.length)
+    assert(nearest >= 0.5 - 0.05 - s.tolerance * 2.0)
+    assert(farthest <= 0.5 + 0.05 + 0.00001)
+    # The surface does move: lumps out and hollows in.
+    assert(farthest > 0.51 and nearest < 0.49)
+    # The same seed gives the same lumps; another seed, others.
+    let again = s.sphere(0.5).roughen(0.05, 0.2).made_mesh()
+    let other = s.sphere(0.5).roughen(0.05, 0.2, 2).made_mesh()
+    assert(again.positions.len == mesh.positions.len and other.positions.len == mesh.positions.len)
+    var same = true
+    var differ = false
+    for i in 0..mesh.positions.len
+        if again.positions[i] != mesh.positions[i]: same = false
+        if other.positions[i].distance(mesh.positions[i]) > 0.001: differ = true
+    assert(same and differ)
+
+test "roughening cuts the triangles small beside the lumps first"
+    var s: Sculpt
+    let wall = s.box(Vec3(2.0, 2.0, 0.2))
+    let coarse = wall.roughen(0.02, 4.0).made_mesh()
+    let fine = wall.roughen(0.02, 0.4).made_mesh()
+    assert(fine.triangle_count() > coarse.triangle_count() * 10)
+    assert(fine.loose_edges() == 0)
+
+test "lowpoly cuts every circle into the pieces asked, whatever its size"
+    var s: Sculpt
+    for pieces in [5, 6, 8, 12]
+        for radius in [0.05, 1.0, 20.0]
+            let post = s.cylinder(radius, 1.0).lowpoly(pieces)
+            let mesh = post.made_mesh()
+            # Two caps and a side, each `pieces` round.
+            assert(mesh.triangle_count() == pieces * 4)
+            assert(welded_count(mesh) == pieces * 2 + 2)
+    # A ball of 8 pieces round has 4 from pole to pole.
+    let rock = s.sphere(3.0).lowpoly(8).faceted()
+    assert(rock.made_mesh().triangle_count() == 8 * 2 * 3)
+    assert(most_unlike_face(rock.made_mesh()) < 0.00001)
+    # Only what is under it: the rest is made by the tolerance.
+    let pair = s.sphere(1.0).lowpoly(8) + s.sphere(1.0).move(Vec3(3.0, 0.0, 0.0))
+    assert(pair.made_mesh().triangle_count() == 48 + s.sphere(1.0).made_mesh().triangle_count())

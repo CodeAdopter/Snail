@@ -1,5 +1,5 @@
 # Tests of what a model means that a check cannot know: how far apart two parts are (gap), parts
-# left out of a sheet or a check (hide), and a line along a surface (stroke).
+# left out of a mesh, a sheet or a check (hide), and a line along a surface (stroke).
 
 use sculpt
 
@@ -19,10 +19,11 @@ test "gap says how far apart two parts are"
     # Sunk 0.02 and lifted 0.14: 0.12 between the hat's base and the top of the head.
     assert(abs(apart - 0.12) < 0.004)
     assert(lifted.gap("head", "hat") > 0.11)
+    assert(lifted.gap("hat", "tail") > 1.0e29)
 
 test "gap says how deep two parts overlap, however small the overlap"
-    # A small ball sunk 0.01 into a big slab's top, where the slab's surface is looked at only every
-    # few centimeters: the overlap is a disc 6 cm across.
+    # A small ball sunk 0.01 into a big slab's top, which is two triangles with no corner near the
+    # ball: the overlap is a disc 6 cm across.
     var s: Sculpt
     let slab = s.box(Vec3(4.0, 0.2, 4.0)).move(Vec3(0.0, -0.1, 0.0)).part("slab")
     let ball = s.sphere(0.05).move(Vec3(0.613, 0.04, -0.377)).part("ball")
@@ -30,16 +31,19 @@ test "gap says how deep two parts overlap, however small the overlap"
     assert(abs(model.gap("slab", "ball") + 0.01) < 0.001)
     assert(abs(model.gap("ball", "slab") + 0.01) < 0.001)
 
-test "a part left out is nowhere in the field, and a sheet can leave it out"
+test "a part left out is nowhere in the mesh, and a sheet can leave it out"
     var s: Sculpt
     let model = snowman(&s, 0.0)
-    var field = Field.of(model)
     let hat_middle = model.top().position - Vec3(0.0, 0.1, 0.0)
-    assert(field.distance(hat_middle) < 0.0)
-    field.hide_parts(["hat"])
-    assert(field.distance(hat_middle) > 0.0)
-    field.free_all()
-    var picture = model.sheet(32, "", null, ["hat"])
+    assert(model.query().inside(hat_middle))
+    var without = model.mesh(hide: ["hat"])
+    var asked = query_of(&without)
+    assert(not asked.inside(hat_middle))
+    for f in without.faces: assert(f >= 0 and s.parts[without.spaces[f].part].name != "hat")
+    assert(without.triangle_count() < model.made_mesh().triangle_count())
+    asked.free_all()
+    without.free_all()
+    var picture = model.sheet(hide: ["hat"])
     assert(picture.width == 1536)
     picture.free_all()
 
@@ -49,51 +53,45 @@ test "a stroke lies along the surface between two anchors, and cuts a groove"
     let left = ball.surface(Vec3(0.6, -0.2, 1.0))
     let right = ball.surface(Vec3(-0.6, -0.2, 1.0))
     let mouth = ball.stroke(left, right, 0.04)
-    var mouth_field = Field.of(mouth)
-    var ball_field = Field.of(ball)
     # The stroke's middle lies on the ball, not on the straight line under it.
     let middle = ball.surface(Vec3(0.0, -0.2, 1.0)).position
-    assert(mouth_field.distance(middle) < 0.0)
-    var cut = Field.of(ball - mouth)
+    assert(mouth.query().inside(middle))
+    assert(not mouth.query().inside((left.position + right.position) * 0.5))
+    let cut = (ball - mouth).query()
+    assert(not cut.inside(middle))
     assert(cut.distance(middle) > 0.01)
-    assert(abs(ball_field.distance(ball.surface(Vec3(0.0, 1.0, 0.0)).position)) < 0.001)
-    cut.free_all()
-    ball_field.free_all()
-    mouth_field.free_all()
+    assert(abs(ball.query().distance(ball.surface(Vec3(0.0, 1.0, 0.0)).position)) < 0.001)
 
 test "a stroke over a hollow solid stays on its outer wall, in even runs"
     var s: Sculpt
     let hull = s.ellipsoid(Vec3(3.0, 1.0, 1.2)).shell(0.04)
     let keel = hull.stroke(hull.bottom_at(-1.2, 0.0), hull.bottom_at(1.2, 0.0), 0.03, 16)
-    var keel_field = Field.of(keel)
-    let low = keel_field.tight_bounds()
+    let low = keel.bounds()
     # The outer wall's bottom is at y -0.5; the inner one, 0.04 above it.
     assert(low.min.y < -0.51 and low.min.y > -0.52)
-    var hull_field = Field.of(s.ellipsoid(Vec3(3.0, 1.0, 1.2)))
+    let outer = s.ellipsoid(Vec3(3.0, 1.0, 1.2))
+    let asked = keel.query()
     for i in 0..41
         let x = -1.2 + i as f32 * 0.06
         # Under the middle of the line, the keel is outside the hull's outer surface, never in its
         # wall: half the tube shows below the hull everywhere along it.
-        let under = hull_field.trace(Vec3(x, -2.0, 0.0), Vec3(0.0, 1.0, 0.0), 4.0)
-        let bottom = -2.0 + under
-        assert(keel_field.distance(Vec3(x, bottom - 0.012, 0.0)) < 0.0)
-    keel_field.free_all()
-    hull_field.free_all()
+        let bottom = outer.cast(Vec3(x, -2.0, 0.0), Vec3(0.0, 1.0, 0.0)).position.y
+        assert(asked.inside(Vec3(x, bottom - 0.012, 0.0)))
 
 test "a check can leave parts out and check the rest alone"
     var s: Sculpt
     let lifted = snowman(&s, 0.14)
-    var whole = lifted.check(32)
+    var whole = lifted.check()
     assert(whole.findings.len == 1 and whole.pieces == 2)
     whole.free_all()
-    var without_hat = lifted.check(32, hide: ["hat"])
+    var without_hat = lifted.check(hide: ["hat"])
     assert(without_hat.ok() and without_hat.pieces == 1)
     assert(without_hat.measures[2].left_out and not without_hat.measures[2].shows)
     assert(without_hat.measures[1].shows and not without_hat.measures[1].left_out)
     without_hat.free_all()
-    # With the body left out, the head is the model's body, and the solids left out are not
+    # With the body left out, the head is the model's body, and the parts left out are not
     # reported as never showing.
     var s2: Sculpt
-    var without_body = snowman(&s2, 0.0).check(32, hide: ["body"])
+    var without_body = snowman(&s2, 0.0).check(hide: ["body"])
     assert(without_body.ok() and without_body.pieces == 1 and without_body.measures[0].left_out)
     without_body.free_all()

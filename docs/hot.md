@@ -81,7 +81,7 @@ code changes, as [tooling.md](tooling.md) shows from the outside. The parts:
   at the program's next hot point or while it is paused. A pointer that dangles prints as one
   rather than ending the program.
 - **A frame that takes long.** While `main` has not come back to a hot point for a second, as a
-  first frame that meshes a game's sculpted models in a debug build does, the watchdog writes the
+  first frame that loads a game's big models in a debug build may, the watchdog writes the
   frame, how long it has run and where `main` is to the session's `busy.txt`; on Windows it holds
   the thread still and unwinds its stack for the functions it is in. A message sent meanwhile,
   `shot` and `get` included, waits for the frame to end, up to a minute, and the session prints

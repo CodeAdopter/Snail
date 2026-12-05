@@ -1,6 +1,5 @@
-# Sculpted models (lib/sculpt) in a game's 3D scene, drawn as triangles: a model is made as a field
-# in the workshop, and a game draws meshes made from it, which cost a fraction of what drawing the
-# field does.
+# Sculpted models (lib/sculpt) in a game's 3D scene: the triangles a model is made of, sent to the
+# GPU once at a few levels of detail and drawn lit, shadowed and patterned by their parts' looks.
 #
 #     use game/sculpted
 #
@@ -13,31 +12,22 @@
 #             for i in 0..50: scene.draw_sculpted(&rock, Mat4.translation(Vec3(i as f32 * 3.0, 0.0, 0.0)))
 #             scene.show()
 #
-# `sculpted` meshes the model at levels of detail, finest first, each simplified as far as it can
-# go while staying within a distance of the true surface that it measures. `draw_sculpted` draws
-# the coarsest level whose distance covers at most half a pixel where the model is on screen, so a
+# `sculpted` makes the model at levels of detail, finest first, each from coarser facets: level k's
+# curves stray up to 4^k times the workspace's tolerance from the true ones. `draw_sculpted` draws
+# the coarsest level whose facets stray at most half a pixel where the model is on screen, so a
 # model far away costs a few hundred triangles and one close up as many as it needs, with no
-# distances tuned by hand. A model with joints is meshed a body at a time and drawn posed by the
-# same `Pose` the workshop plays it with. For collisions, `solid.collider()` (sculpt/collider)
-# answers from the field itself.
+# distances tuned by hand. A model with joints is made a body at a time and drawn posed by the same
+# `Pose` the workshop plays it with. For collisions, `solid.collider()` (sculpt/collider) answers
+# from the same triangles.
 
 use game
 use game/scene3d
 use engine/mesh/mesh
 use engine/mesh/dynamic_mesh
 use engine/scene/camera
-use engine/platform/files
 use engine/render/material_desc
 use sculpt
 use game/sculpted_live
-
-# The version of the meshes kept between runs: raised whenever meshing or simplifying changes what
-# they make, so meshes made the old way are made again.
-const SculptedCacheVersion: u32 = 6
-
-# The folder meshes are kept in between runs, ending in a slash: "" for SDL's folder for this
-# user's Snail data, or "-" to keep none. `keep_sculpted_meshes_in` sets it.
-var sculpted_cache: [..]u8
 
 # How a sculpted mesh draws, as a material takes it, is a look of 26 numbers: 0 and 1 are the
 # look's roughness and metalness, 2 is 1 for a see-through material (`draw_look` with a color whose
@@ -126,7 +116,8 @@ struct SculptedBody
     first: [..]int      # each level's first mesh, and one past the last level's last
     waiting: [..]SolidMesh      # the meshes made and not yet sent (make_sculpted), in order
     waiting_looks: [..][SculptedLookSize]f32 # the look each of them draws with
-    within: [..]f32     # each level's distance from the surface, in the body's own lengths
+    within: [..]f32     # how far each level's facets stray from the true curves, in the body's own
+                        # lengths
     triangles: [..]int  # each level's triangles
     middle: Vec3        # the middle of the body's box, in its own space
     radius: f32         # half its box's diagonal
@@ -162,11 +153,11 @@ struct SculptedScatter
     copies: [..]Mat4    # each copy's own space in the scatter's
     picks: [..]int      # each copy's solid
 
-# One look's part of a level of a model whose joints bend smoothly (sculpt/skin): the model meshed
-# as made, its vertices moved each frame it is drawn as they follow the model's bodies, into a mesh
-# the GPU takes again whenever it changes.
+# One look's part of a level of a model whose joints bend smoothly (sculpt/skin): the model made
+# whole as it was made, its vertices moved each frame it is drawn as they follow the model's bodies,
+# into a mesh the GPU takes again whenever it changes.
 struct SculptedSkinPiece
-    rest: SolidMesh     # the piece as made, its sharp edges split (SolidMesh.with_creases)
+    rest: SolidMesh     # the piece as made
     skin: SolidSkin     # how each of its vertices follows the bodies
     look: [SculptedLookSize]f32
     source: *Mesh       # the vertices the GPU draws, written each frame the piece is drawn
@@ -174,8 +165,8 @@ struct SculptedSkinPiece
     number: int         # the scene's mesh number, once sent
     material: int
 
-# A model whose joints bend smoothly, meshed whole as it was made: its levels of detail, each one
-# piece or more, how far each level is from the surface, and the blend at its joints.
+# A model whose joints bend smoothly, made whole as it was made: its levels of detail, each one
+# piece or more, and how far each level's facets stray from the true curves.
 struct SculptedSkinned
     pieces: [..]SculptedSkinPiece
     first: [..]int      # each level's first piece, and one past the last level's last
@@ -183,19 +174,18 @@ struct SculptedSkinned
     triangles: [..]int
     middle: Vec3        # the middle of the model's box as made
     radius: f32
-    blend: f32          # the widest blend that joins a joint's body to the rest
+    blend: f32          # the farthest any joint's skin bends
     positions: [..]Vec3 # room to move a piece's vertices into
     normals: [..]Vec3
 
 # A sculpted model sent to a scene: its bodies, one for the model and one for each joint in it
-# (Solid.joint), each meshed in its own space, its scatters' copies, and how the bodies hang
-# together, for a pose to place. A model whose joints blend into each other is instead meshed
-# whole and bent smoothly at them (`bends`).
+# (Solid.joint), each made in its own space, its scatters' copies, and how the bodies hang
+# together, for a pose to place. A model whose joints bend (`joint(bend:)`) is instead made whole
+# and bent smoothly at them (`bends`).
 struct SculptedModel
     bodies: [..]SculptedBody
     scatters: [..]SculptedScatter
-    split: SolidBodies  # each body's place, pivot, joint and parent; its steps are let go unless
-                        # the model bends
+    split: SolidBodies  # each body's place, pivot, joint and parent, and its finest triangles
     placed: [..]Mat4    # each body's space in the world, as last drawn
     bends: bool
     skinned: SculptedSkinned
@@ -233,173 +223,84 @@ private fn free_levels(body: *SculptedBody)
     body.within.free()
     body.triangles.free()
 
-# Keeps the meshes `scene.sculpted` makes in `folder` between runs, so a model meshed once loads
-# in a moment after; "" keeps them in SDL's folder for this user's Snail data, as at the start,
-# and "-" keeps none. A mesh is kept under its model's key (Field.key): any change to the model
-# makes it again.
-fn keep_sculpted_meshes_in(folder: str)
-    sculpted_cache.clear()
-    sculpted_cache += folder
-    if folder.len > 0 and folder != "-" and folder[folder.len - 1] != '/' and folder[folder.len - 1] != '\\'
-        sculpted_cache += "/"
+# Returns the tolerance level `level` of a model made at `base` is made at: each level's facets
+# stray four times as far as the one before.
+fn level_tolerance(base: f32, level: int) -> f32
+    var t = base
+    for i in 0..level: t *= 4.0
+    return t
 
-# Returns the path, ended by a zero byte, that the levels of the field with key `key` are kept at,
-# or an empty list when none are kept.
-private fn cache_path(key: u64, levels: int, detail: int) -> [..]u8
-    var path: [..]u8
-    if str(sculpted_cache) == "-": return path
-    if sculpted_cache.len > 0
-        SDL_CreateDirectory("{str(sculpted_cache)}")
-        path += str(sculpted_cache)
-    else
-        let folder = SDL_GetPrefPath("Snail", "sculpted")
-        if folder == null: return path
-        path += str(folder as cstr)
-        SDL_free(folder)
-    path += "{key:x}-{levels}-{detail}-v{SculptedCacheVersion}.mesh"
-    path.push(0)
-    return path
+# Returns the fewest pieces round a circle at level `level`: 8 at the two finest levels and 4 at
+# the coarser ones, so small curves turn square far away. (Circles are cut into a multiple of 4.)
+private fn level_fewest(level: int) -> int
+    return level < 2 ? 8 : 4
 
-# Appends `bytes` bytes at `data` to `out`.
-private fn put(out: *[..]u8, data: *void, bytes: i64)
-    if bytes <= 0: return
-    let at = out.len
-    out.resize(at + bytes)
-    SDL_memcpy(&out[at] as *void, data, bytes as u64)
-
-# Copies `bytes` bytes of `data` from `at` to `into`, and returns where the next start, or -1 when
-# `data` ends first.
-private fn take_bytes(data: []u8, at: i64, into: *void, bytes: i64) -> i64
-    if at < 0 or at + bytes > data.len: return -1
-    if bytes > 0: SDL_memcpy(into, &data[at] as *void, bytes as u64)
-    return at + bytes
-
-# Writes `meshes` to the file at `path`.
-private fn save_levels(path: [..]u8, meshes: *[..]SolidMesh)
-    var out: [..]u8
-    let head = [0x534C4353 as u32, SculptedCacheVersion, meshes.len as u32, sizeof(Vec3) as u32, sizeof(Color) as u32]
-    put(&out, &head as *void, sizeof([5]u32) as i64)
-    for ref mesh in meshes
-        let sizes = [mesh.within.bits, mesh.cell.bits, mesh.positions.len as u32, mesh.indices.len as u32]
-        put(&out, &sizes as *void, sizeof([4]u32) as i64)
-        put(&out, mesh.positions.ptr as *void, mesh.positions.len * sizeof(Vec3))
-        put(&out, mesh.normals.ptr as *void, mesh.normals.len * sizeof(Vec3))
-        put(&out, mesh.colors.ptr as *void, mesh.colors.len * sizeof(Color))
-        put(&out, mesh.indices.ptr as *void, mesh.indices.len * sizeof(u32))
-    save_file(path.ptr as cstr, out[0..out.len])
-    out.free()
-
-# Reads the meshes `save_levels` wrote at `path` into `meshes`. Returns false, with `meshes` left
-# empty, if there are none or they are not whole.
-private fn load_levels(path: [..]u8, meshes: *[..]SolidMesh) -> bool
-    let data = load_file(path.ptr as cstr)
-    defer free_file(data)
-    var head: [5]u32
-    var at = take_bytes(data, 0, &head as *void, sizeof([5]u32) as i64)
-    let matches = head[0] == 0x534C4353 and head[1] == SculptedCacheVersion and head[3] == sizeof(Vec3) as u32 and
-        head[4] == sizeof(Color) as u32
-    if at < 0 or not matches: return false
-    for level in 0..head[2]
-        var sizes: [4]u32
-        at = take_bytes(data, at, &sizes as *void, sizeof([4]u32) as i64)
-        if at < 0: break
-        var mesh: SolidMesh
-        mesh.within = f32.from_bits(sizes[0])
-        mesh.cell = f32.from_bits(sizes[1])
-        mesh.positions.resize(sizes[2] as i64)
-        mesh.normals.resize(sizes[2] as i64)
-        mesh.colors.resize(sizes[2] as i64)
-        mesh.indices.resize(sizes[3] as i64)
-        at = take_bytes(data, at, mesh.positions.ptr as *void, mesh.positions.len * sizeof(Vec3))
-        at = take_bytes(data, at, mesh.normals.ptr as *void, mesh.normals.len * sizeof(Vec3))
-        at = take_bytes(data, at, mesh.colors.ptr as *void, mesh.colors.len * sizeof(Color))
-        at = take_bytes(data, at, mesh.indices.ptr as *void, mesh.indices.len * sizeof(u32))
-        meshes.push(mesh)
-        if at < 0: break
-    if at < 0 or meshes.len != head[2] as i64
-        for ref mesh in meshes: mesh.free_all()
-        meshes.clear()
-        return false
-    return true
-
-# Returns the body whose steps are `field` meshed at `levels` levels of detail from `detail` cells,
-# read from the meshes kept between runs when they hold it, its meshes waiting to be sent: none
-# when it has no solids that show.
-private fn sculpted_body(field: *Field, levels: int, detail: int) -> SculptedBody
-    var body: SculptedBody
-    var shows = false
-    for ref step in field.steps
-        if step.left < 0 and not step.hidden: shows = true
-    if not shows: return body
-    var path = cache_path(field.key(), levels, detail)
-    defer path.free()
-    var made: [..]SolidMesh
-    if path.len == 0 or not load_levels(path, &made)
-        made = field_levels(field, levels, detail: detail, plain: true)
-        if path.len > 0: save_levels(path, &made)
-    var low = Vec3.splat(1.0e30)
-    var high = Vec3.splat(-1.0e30)
-    for p in made[0].positions
-        low = low.min(p)
-        high = high.max(p)
-    body.middle = (low + high) * 0.5
-    body.radius = (high - low).length * 0.5
-    # How each basic solid draws: its part's look, and the space its pattern is laid in.
-    let sculpt = field.sculpt
-    var keys: [..][SculptedLookSize]f32
-    defer keys.free()
-    var key_of: [..]int
-    defer key_of.free()
-    key_of.resize(field.steps.len)
-    for i, ref step in field.steps
-        key_of[i] = -1
-        if step.left >= 0 or step.hidden: continue
-        var key = look_key(Look(), Color(0.8, 0.8, 0.8, 1.0))
-        if step.part >= 0: key = look_key(sculpt.parts[step.part].look, sculpt.parts[step.part].color, step.to_part)
+# Returns the look of each triangle of `mesh`, as indices into `keys`, which gains each look new to
+# it; `plain_patterns` drops the patterns, which the mesh's colors then carry.
+private fn triangle_looks(mesh: *SolidMesh, sculpt: *Sculpt, keys: *[..][SculptedLookSize]f32, plain_patterns: bool) -> [..]int
+    var looks: [..]int
+    var key_of_space: [..]int
+    defer key_of_space.free()
+    for ref space in mesh.spaces
+        let part = &sculpt.parts[space.part]
+        var look = part.look
+        if plain_patterns: look.pattern = Plain
+        var key = look_key(look, part.color, space.to_part)
         var found = -1
         for k, ref seen in keys
             if found < 0 and same_look(&seen, &key): found = k as int
         if found < 0
             found = keys.len as int
             keys.push(key)
-        key_of[i] = found
-    for ref level in made
-        body.first.push(body.waiting.len as int)
-        body.within.push(level.within)
-        body.triangles.push(level.triangle_count())
-        if keys.len <= 1
-            body.waiting.push(level.copy())
-            body.waiting_looks.push(keys.len == 1 ? keys[0] : look_key(Look(), Color(0.8, 0.8, 0.8, 1.0)))
-        else
-            # Each triangle draws as the basic solid of the part at its middle nearest to it.
-            var groups: [..]int
-            defer groups.free()
-            var t = 0
-            while t < level.indices.len
-                let middle = (level.positions[level.indices[t]] + level.positions[level.indices[t + 1]] +
-                    level.positions[level.indices[t + 2]]) / 3.0
-                let (value, parts) = field.mix(middle)
-                var group = 0
-                var nearest: f32 = 1.0e30
-                for i, ref step in field.steps
-                    if key_of[i] < 0 or step.part != parts.heaviest: continue
-                    let away = abs(step.leaf_distance(middle))
-                    if away < nearest
-                        nearest = away
-                        group = key_of[i]
-                groups.push(group)
-                t += 3
-            for look in 0..keys.len
-                var piece = piece_of(&level, groups[0..groups.len], look as int)
-                if piece.indices.len > 0
-                    body.waiting.push(piece)
-                    body.waiting_looks.push(keys[look])
-                else
-                    piece.free_all()
-        level.free_all()
+        key_of_space.push(found)
+    var plain = -1
+    for t in 0..mesh.triangle_count()
+        let f = mesh.faces[t]
+        if f >= 0
+            looks.push(key_of_space[f])
+            continue
+        if plain < 0
+            var key = look_key(Look(), Color(0.8, 0.8, 0.8, 1.0))
+            for k, ref seen in keys
+                if plain < 0 and same_look(&seen, &key): plain = k as int
+            if plain < 0
+                plain = keys.len as int
+                keys.push(key)
+        looks.push(plain)
+    return looks
+
+# Adds `mesh` to `body` as its next level of detail, cut into a piece for each look among its
+# parts, waiting to be sent.
+private fn add_level(body: *SculptedBody, mesh: *SolidMesh, sculpt: *Sculpt)
     body.first.push(body.waiting.len as int)
-    made.free()
-    return body
+    body.within.push(mesh.within)
+    body.triangles.push(mesh.triangle_count())
+    if body.within.len == 1
+        let box = mesh.bounds()
+        body.middle = box.center
+        body.radius = (box.max - box.min).length * 0.5
+    var keys: [..][SculptedLookSize]f32
+    defer keys.free()
+    var looks = triangle_looks(mesh, sculpt, &keys, false)
+    defer looks.free()
+    for look in 0..keys.len
+        var keep: [..]bool
+        for l in looks: keep.push(l == look as int)
+        var loose = mesh.picked(keep[0..keep.len])
+        keep.free()
+        # Vertices that share a place, a normal and a color are joined, as the GPU draws them
+        # cheapest.
+        var piece = loose.compacted()
+        loose.free_all()
+        if piece.indices.len > 0
+            body.waiting.push(piece)
+            body.waiting_looks.push(keys[look])
+        else
+            piece.free_all()
+
+# Ends `body`'s levels.
+private fn end_levels(body: *SculptedBody)
+    body.first.push(body.waiting.len as int)
 
 # Sends the meshes waiting in `body` to `scene`, each drawn with its look's material and casting
 # into the first sun shadow map.
@@ -415,184 +316,95 @@ private fn send_body(scene: *Scene3D, body: *SculptedBody)
     body.waiting.free()
     body.waiting_looks.free()
 
-# Returns the triangles of `mesh` whose group in `groups` is `group`, with the vertices they use.
-private fn piece_of(mesh: *SolidMesh, groups: []int, group: int) -> SolidMesh
-    var piece: SolidMesh
-    piece.cell = mesh.cell
-    piece.within = mesh.within
-    var moved: [..]int
-    defer moved.free()
-    moved.resize(mesh.positions.len)
-    for ref slot in moved: slot = -1
-    for t, g in groups
-        if g != group: continue
-        for k in 0..3
-            let v = mesh.indices[t * 3 + k] as int
-            if moved[v] < 0
-                moved[v] = piece.positions.len as int
-                piece.positions.push(mesh.positions[v])
-                piece.normals.push(mesh.normals[v])
-                piece.colors.push(mesh.colors[v])
-            piece.indices.push(moved[v] as u32)
-    return piece
-
-# A field to mesh at levels of detail, and where its body goes: one of the meshing a model shares
-# out among threads.
-private struct MeshingJob
-    field: *Field
-    out: *SculptedBody
-
-# The fields of a model to mesh, taken by threads one at a time.
-private struct MeshingWork
-    jobs: [..]MeshingJob
-    next: int
-    levels: int
-    detail: int
-
-# A thread's start: meshes the jobs of `work` not yet taken until none is left.
-private fn take_meshing(work: *MeshingWork)
-    loop
-        let i = atomic_add(&work.next, 1)
-        if i >= work.jobs.len as int: return
-        let job = work.jobs[i]
-        job.out[0] = sculpted_body(job.field, work.levels, work.detail)
-
-# Returns the scatter of the field step `step`, which belongs to body `body`, with every copy placed
-# as the field places it (sculpt/scatter), and its solids added to `work`'s jobs to mesh.
-private fn sculpted_scatter(step: *FieldStep, body: int, work: *MeshingWork) -> SculptedScatter
-    var scatter = SculptedScatter(body: body, place: step.place)
-    scatter.solids.resize(step.scattered.solids.len)
-    for v, ref solid in step.scattered.solids: work.jobs.push(MeshingJob(field: &solid, out: &scatter.solids[v]))
-    let spec = &step.scattered.spec
-    for z in 0..spec.counts[2]
-        for y in 0..spec.counts[1]
-            for x in 0..spec.counts[0]
-                let cell = scatter_cell(spec, x, y, z)
-                let middle = Vec3((x as f32 - (spec.counts[0] - 1) as f32 * 0.5) * spec.spacing.x,
-                    (y as f32 - (spec.counts[1] - 1) as f32 * 0.5) * spec.spacing.y,
-                    (z as f32 - (spec.counts[2] - 1) as f32 * 0.5) * spec.spacing.z)
-                scatter.copies.push(Mat4.translation(middle + cell.shift) * Mat4.rotation(Quat.axis_angle(Vec3.up(), cell.turn))
-                    * Mat4.scaling(Vec3.splat(cell.size)))
-                scatter.picks.push(cell.variant)
-    return scatter
-
-# Returns `shape`, whose bodies are `split` and blend into each other by up to `blend` at their
-# joints, meshed whole as it was made at `levels` levels of detail from `detail` cells, each level
-# cut into a piece for each look among its parts, with how each piece's vertices follow the bodies.
-# Patterns stay in the vertices' colors, which move with them.
-private fn sculpted_skinned(shape: Solid, split: *SolidBodies, levels: int, detail: int, blend: f32) -> SculptedSkinned
+# Returns `shape`, whose joints bend, made whole as it was made at `levels` levels of detail, each
+# level cut into a piece for each look among its parts, with how each piece's vertices follow the
+# bodies of `split`. Patterns stay in the vertices' colors, which move with them.
+private fn sculpted_skinned(shape: Solid, split: *SolidBodies, levels: int) -> SculptedSkinned
     var skinned: SculptedSkinned
-    skinned.blend = blend
-    var rest = Field.of(shape)
-    defer rest.free_all()
-    var path = cache_path(rest.key() ^ 0x5B1E5D0B5B1E5D0B, levels, detail)
-    defer path.free()
-    var made: [..]SolidMesh
-    if path.len == 0 or not load_levels(path, &made)
-        made = field_levels(&rest, levels, detail: detail)
-        if path.len > 0: save_levels(path, &made)
-    var low = Vec3.splat(1.0e30)
-    var high = Vec3.splat(-1.0e30)
-    for p in made[0].positions
-        low = low.min(p)
-        high = high.max(p)
-    skinned.middle = (low + high) * 0.5
-    skinned.radius = (high - low).length * 0.5
-    # Each part's look, its pattern left to the vertices' colors.
-    let sculpt = rest.sculpt
-    var keys: [..][SculptedLookSize]f32
-    defer keys.free()
-    keys.push(look_key(Look(), Color(0.8, 0.8, 0.8, 1.0)))
-    var look_of: [..]int
-    defer look_of.free()
-    for ref part in sculpt.parts
-        var without = part.look
-        without.pattern = Plain
-        var key = look_key(without, part.color)
-        var found = -1
-        for k, ref seen in keys
-            if found < 0 and same_look(&seen, &key): found = k as int
-        if found < 0
-            found = keys.len as int
-            keys.push(key)
-        look_of.push(found)
-    for ref level in made
+    skinned.blend = split.most_bend()
+    let sculpt = shape.sculpt
+    for level in 0..levels
+        var making = making_of(sculpt, level_tolerance(sculpt.tolerance, level), null, [])
+        making.fewest = level_fewest(level)
+        var made = SolidMesh(within: making.tolerance)
+        making.make(shape.node, Mat4.identity(), -1, Mat4.identity(), false, false, &made)
+        making.free_all()
+        paint(&made, sculpt)
+        if level == 0
+            let box = made.bounds()
+            skinned.middle = box.center
+            skinned.radius = (box.max - box.min).length * 0.5
         skinned.first.push(skinned.pieces.len as int)
-        skinned.within.push(level.within)
-        skinned.triangles.push(level.triangle_count())
-        var creased = level.with_creases()
-        var groups: [..]int
-        defer groups.free()
-        var t = 0
-        while t < creased.indices.len
-            let middle = (creased.positions[creased.indices[t]] + creased.positions[creased.indices[t + 1]] +
-                creased.positions[creased.indices[t + 2]]) / 3.0
-            let (value, parts) = rest.mix(middle)
-            groups.push(parts.heaviest >= 0 ? look_of[parts.heaviest] : 0)
-            t += 3
+        skinned.within.push(made.within)
+        skinned.triangles.push(made.triangle_count())
+        var keys: [..][SculptedLookSize]f32
+        var looks = triangle_looks(&made, sculpt, &keys, true)
         for look in 0..keys.len
-            var piece = piece_of(&creased, groups[0..groups.len], look as int)
+            var keep: [..]bool
+            for l in looks: keep.push(l == look as int)
+            var loose = made.picked(keep[0..keep.len])
+            keep.free()
+            var piece = loose.compacted()
+            loose.free_all()
             if piece.indices.len == 0
                 piece.free_all()
                 continue
-            let skin = skin_of(&piece, split, blend)
+            let skin = skin_of(&piece, split, skinned.blend)
             skinned.pieces.push(SculptedSkinPiece(rest: piece, skin: skin, look: keys[look]))
-        creased.free_all()
-        level.free_all()
+        keys.free()
+        looks.free()
+        made.free_all()
     skinned.first.push(skinned.pieces.len as int)
-    made.free()
     return skinned
 
-# Returns the sculpted solid `shape` meshed at `levels` levels of detail from `detail` cells, as
-# `scene.sculpted` meshes it, with its meshes waiting to be sent by `scene.send_sculpted`. It
-# touches no GPU, so it can run on a thread of its own, on a workspace of its own (Sculpt.copy),
-# while the game goes on: a loading screen, or the workshop showing the model as meshes.
-fn make_sculpted(shape: Solid, levels: int = 4, detail: int = 128) -> SculptedModel
+# Returns the sculpted solid `shape` made at `levels` levels of detail, as `scene.sculpted` makes
+# it, with its meshes waiting to be sent by `scene.send_sculpted`. It touches no GPU, so it can run
+# on a thread of its own, on a workspace of its own (Sculpt.copy), while the game goes on.
+fn make_sculpted(shape: Solid, levels: int = 4) -> SculptedModel
     var model: SculptedModel
-    model.split = shape.body_fields()
-    # Joints whose bodies blend into the rest bend smoothly, the model meshed whole (sculpt/skin).
-    var blend: f32 = 0.0
-    for i in 1..model.split.blends.len: blend = max(blend, model.split.blends[i])
-    var scattered = false
-    for ref field in model.split.fields
-        for ref step in field.steps
-            if step.left < 0 and step.kind == Scatter: scattered = true
-    if model.split.fields.len > 1 and blend > 0.0 and not scattered
+    let sculpt = shape.sculpt
+    let count = max(levels, 1)
+    model.split = shape.bodies(0.0, true, true)
+    if model.split.meshes.len > 1 and model.split.most_bend() > 0.0 and model.split.scatters.len == 0
         model.bends = true
-        model.skinned = sculpted_skinned(shape, &model.split, levels, detail, blend)
-        model.placed.resize(model.split.fields.len)
+        model.skinned = sculpted_skinned(shape, &model.split, count)
+        model.placed.resize(model.split.meshes.len)
         return model
-    var work = MeshingWork(levels: levels, detail: detail)
-    model.bodies.resize(model.split.fields.len)
-    for i, ref field in model.split.fields
-        # A scatter's copies draw as instances of its solids' meshes; the body's own mesh leaves
-        # them out.
-        for ref step in field.steps
-            if step.left >= 0 or step.kind != Scatter: continue
-            model.scatters.push(sculpted_scatter(&step, i as int, &work))
-            step.hidden = true
-            step.kind = Ball
-            step.size = Vec3(-1.0e10, 0.0, 0.0)
-            step.scattered = null
-        work.jobs.push(MeshingJob(field: &field, out: &model.bodies[i]))
-    # The bodies and the scatters' solids are meshed side by side, a thread each at most.
-    var threads: [..]u64
-    for t in 0..min(cpu_count(), work.jobs.len as int) - 1: threads.push(spawn(take_meshing, &work))
-    take_meshing(&work)
-    for thread in threads: join(thread)
-    threads.free()
-    work.jobs.free()
-    for ref field in model.split.fields: field.free_all()
-    model.split.fields.clear()
+    model.bodies.resize(model.split.meshes.len)
+    for level in 0..count
+        var split = level == 0 ? model.split : shape.bodies(level_tolerance(sculpt.tolerance, level), true, true, level_fewest(level))
+        for i in 0..split.meshes.len
+            if split.meshes[i].triangle_count() > 0 or model.bodies[i].within.len > 0
+                add_level(&model.bodies[i], &split.meshes[i], sculpt)
+        if level > 0: split.free_all()
+    for ref body in model.bodies
+        if body.within.len > 0: end_levels(&body)
+    # A scatter's solids are made once each, in a copy's own space, for their copies to draw as
+    # instances.
+    for found in model.split.scatters
+        let node = sculpt.nodes[found.node]
+        let spec = &sculpt.scatters[node.scatter]
+        var scatter = SculptedScatter(body: found.body, place: found.place)
+        scatter.solids.resize(spec.variants)
+        for v in 0..spec.variants
+            let variant = Solid(sculpt, sculpt.scattered[spec.first + v])
+            for level in 0..count
+                var made = variant.mesh(level_tolerance(sculpt.tolerance, level), plain: true, fewest: level_fewest(level))
+                add_level(&scatter.solids[v], &made, sculpt)
+                made.free_all()
+            end_levels(&scatter.solids[v])
+        var copies = scatter_copies(spec)
+        for copy in copies
+            scatter.copies.push(copy.place)
+            scatter.picks.push(copy.variant)
+        copies.free()
+        model.scatters.push(scatter)
     model.placed.resize(model.bodies.len)
     return model
 
-# Returns `mesh` as lib/engine draws meshes, its colors packed and its sharp edges kept sharp
-# (SolidMesh.with_creases).
-fn engine_mesh(sharp_or_smooth: *SolidMesh) -> Mesh
-    var creased = sharp_or_smooth.with_creases()
-    defer creased.free_all()
-    return engine_mesh_of(&creased)
+# Returns `mesh` as lib/engine draws meshes, vertex for vertex, its colors packed.
+fn engine_mesh(mesh: *SolidMesh) -> Mesh
+    return engine_mesh_of(mesh)
 
 # Returns `mesh` as lib/engine draws meshes, vertex for vertex, its colors packed.
 fn engine_mesh_of(mesh: *SolidMesh) -> Mesh
@@ -607,24 +419,27 @@ fn engine_mesh_of(mesh: *SolidMesh) -> Mesh
     return built
 
 extend Scene3D
-    # Meshes the sculpted solid `shape` with `detail` cells along its longest side, sends the
-    # mesh to the GPU and returns the number to draw it by, colored by its parts: one mesh, as
-    # fine as it was made. `sculpted` makes levels of detail that `draw_sculpted` chooses among.
-    fn solid(shape: Solid, detail: int = 96) -> int
-        var sculpted = shape.mesh(detail)
+    # Makes the sculpted solid `shape` into triangles, each curve within `tolerance` of the true one
+    # (the workspace's when 0), sends them to the GPU and returns the number to draw them by,
+    # colored by its parts: one mesh, as fine as it was made. `sculpted` makes levels of detail
+    # that `draw_sculpted` chooses among.
+    fn solid(shape: Solid, tolerance: f32 = 0.0) -> int
+        var loose = shape.mesh(tolerance)
+        var sculpted = loose.compacted()
+        loose.free_all()
         var built = engine_mesh(&sculpted)
         let number = mesh(&built)
         built.free_all()
         sculpted.free_all()
         return number
 
-    # Meshes the sculpted solid `shape` at `levels` levels of detail, from `detail` cells along its
-    # longest side (Solid.levels), sends them to the GPU, and returns them for `draw_sculpted`. A
-    # model with joints is meshed a body at a time, each rigid, for a pose to move, and a scatter's
-    # solids once each, in a copy's own space, for its copies to draw as instances. It is
-    # `make_sculpted`, then `send_sculpted`.
-    fn sculpted(shape: Solid, levels: int = 4, detail: int = 128) -> SculptedModel
-        var model = make_sculpted(shape, levels, detail)
+    # Makes the sculpted solid `shape` at `levels` levels of detail, each from facets four times as
+    # coarse as the one before, sends them to the GPU, and returns them for `draw_sculpted`. A model
+    # with joints is made a body at a time, each rigid, for a pose to move, and a scatter's solids
+    # once each, in a copy's own space, for its copies to draw as instances. It is `make_sculpted`,
+    # then `send_sculpted`.
+    fn sculpted(shape: Solid, levels: int = 4) -> SculptedModel
+        var model = make_sculpted(shape, levels)
         send_sculpted(&model)
         return model
 
@@ -660,8 +475,7 @@ extend Scene3D
 
     # Draws `model` this frame placed by `place`, tinted `color`, and with its joints posed by
     # `pose` (Solid.joint, sculpt/pose), or as made with none: each body at the coarsest level of
-    # detail that shows no difference from the finest, its distance from the surface covering at
-    # most half a pixel. Returns the level drawn of the first body, 0 the finest.
+    # detail that shows no difference from the finest, its facets straying at most half a pixel. Returns the level drawn of the first body, 0 the finest.
     fn draw_sculpted(model: *SculptedModel, place: Mat4, color: Color = Color(1.0, 1.0, 1.0, 1.0),
         pose: *Pose = null) -> int
         let high = picture_height > 0 ? picture_height as f32 : win.height
@@ -695,23 +509,22 @@ extend Scene3D
         for place in places: draw_sculpted(model, place, color, pose)
 
     # Draws `model`, which bends at its joints, placed by `place` and posed by `pose`: the level its
-    # size on screen needs, each piece's vertices moved to follow the bodies and settled onto the
-    # posed surface where they follow more than one (sculpt/skin). Returns the level drawn.
-    fn draw_bent(model: *SculptedModel, place: Mat4, color: Color, pose: *Pose, high: f32) -> int
+    # size on screen needs, or `wanted` (its coarsest when it has fewer), each piece's vertices moved
+    # to follow the bodies (sculpt/skin). Returns the level drawn.
+    fn draw_bent(model: *SculptedModel, place: Mat4, color: Color, pose: *Pose, high: f32, wanted: int = -1) -> int
         let bent = &model.skinned
         if bent.pieces.len == 0 or bent.pieces[0].source == null: return -1
         var moves = skin_matrices(&model.split, pose, place)
         defer moves.free()
-        let level = level_needed(bent.within[0..bent.within.len], bent.middle, bent.radius, place, &camera, high,
-            0.5)
+        var level = min(wanted, bent.within.len as int - 1)
+        if wanted < 0
+            level = level_needed(bent.within[0..bent.within.len], bent.middle, bent.radius, place, &camera, high, 0.5)
         for k in bent.first[level]..bent.first[level + 1]
             let piece = &bent.pieces[k]
             let count = piece.rest.positions.len
             bent.positions.resize(count)
             bent.normals.resize(count)
             skinned(&piece.rest, &piece.skin, moves[0..moves.len], bent.positions.ptr, bent.normals.ptr)
-            settle(&piece.rest, &piece.skin, &model.split, moves[0..moves.len], bent.blend, bent.positions.ptr,
-                bent.normals.ptr)
             for v in 0..count
                 piece.source.vertices[v].position = bent.positions[v]
                 piece.source.vertices[v].normal = bent.normals[v]

@@ -212,10 +212,10 @@ fn main()
 - `scene.show()` draws the scene through `scene.camera` and puts the picture among the 2D drawing
   at that point, filling the drawing area: 2D drawn after it is on top, as a score wants, and 2D
   drawn before it is covered. A frame that does not call it is plain 2D.
-- `use game/sculpted` draws models made with lib/sculpt: `scene.sculpted(solid)` meshes one at
+- `use game/sculpted` draws models made with lib/sculpt: `scene.sculpted(solid)` sends one at
   levels of detail and `scene.draw_sculpted(&model, place)` draws the coarsest that shows no
   difference on screen, `draw_sculpted_all(&model, places)` many copies; `solid.collider()`
-  answers collisions from its field, and a `ColliderSet` answers for many props at once.
+  answers collisions from the same triangles, and a `ColliderSet` answers for many props at once.
   `scene.live_sculpted(model_fn)` keeps a model live under `snailc run --hot`, made again with
   its collider whenever the code changes, and `scene.draw_look(mesh, place, color, glossy())`
   draws a plain mesh in any of sculpt's looks ([sculpt.md](sculpt.md), "In a game").

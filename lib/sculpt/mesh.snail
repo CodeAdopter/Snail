@@ -1,39 +1,32 @@
-# Triangles from a solid's field, by dual contouring (Ju, Losasso, Schaefer and Warren, 2002).
+# Triangle meshes, what every solid is made of: positions, normals and colors at the vertices, and
+# for each triangle the part it belongs to, the space that part's pattern is laid in, and the basic
+# solid that made it.
 #
-# Space is cut into cells. Every cell the surface passes through gets one vertex, and every cell
-# edge the surface crosses gets a quad between the vertices of the four cells around it. A cell's
-# vertex is placed where the planes through its edge crossings meet, each plane facing the way
-# the field slopes at its crossing, so a vertex lands on an edge or a corner of the solid where
-# there is one, and the mesh keeps sharp edges that marching cubes would round off.
-#
-# The cells are the blocks of a `FieldGrid` cut again, so each sample runs only the steps that
-# matter in its block. Threads take runs of blocks in turn, each run with lists of its own, and the
-# runs are joined in order, so the mesh is the same however the work was shared.
+# Triangles wind counterclockwise seen from outside. A vertex belongs to the triangles of one basic
+# solid only, so its color is its part's, and a sharp edge has a vertex on each side with a normal
+# of its own.
 
 use math/scalar
 use math/geometry
 use math/color
 use base/maps
-use sculpt/solid
-use sculpt/field
-use sculpt/mix
-use sculpt/pattern
-use sculpt/grid
 
-# The cells along each edge of a block, and the corners.
-private const MeshCells = 4
-private const MeshCorners = 5
+# A part and the space it was named in: where its pattern is laid. `to_part` takes a point of the
+# mesh into that space.
+struct PartSpace
+    part: int
+    to_part: Mat4
 
-# A mesh of triangles with a normal and a color at each vertex. Triangles wind counterclockwise
-# seen from outside the solid.
+# A mesh of triangles with a normal and a color at each vertex.
 struct SolidMesh
     positions: [..]Vec3
     normals: [..]Vec3
     colors: [..]Color
     indices: [..]u32    # three a triangle
-    cell: f32           # the width of the cells the mesh was made on
-    within: f32         # the distance from the solid's surface that `simplify` kept the mesh to,
-                        # or 0 for a mesh as it was made
+    faces: [..]i32      # each triangle's part space in `spaces`, -1 for none
+    leaves: [..]i32     # each triangle's basic solid, a node of the workspace, -1 for none
+    spaces: [..]PartSpace
+    within: f32         # how far its flat facets may stray from the true curves it was made for
     plain: bool         # true when its colors are its parts' alone, without their patterns, for a
                         # shader that lays the patterns itself (game/sculpted)
 
@@ -42,18 +35,8 @@ struct SolidMesh
 
     # Returns a copy of the mesh with memory of its own.
     fn copy() -> SolidMesh
-        var twin: SolidMesh
-        twin.cell = cell
-        twin.within = within
-        twin.plain = plain
-        twin.positions.reserve(positions.len)
-        twin.normals.reserve(normals.len)
-        twin.colors.reserve(colors.len)
-        twin.indices.reserve(indices.len)
-        for position in positions: twin.positions.push(position)
-        for normal in normals: twin.normals.push(normal)
-        for color in colors: twin.colors.push(color)
-        for index in indices: twin.indices.push(index)
+        var twin = SolidMesh(within: within, plain: plain)
+        twin.append(self, Mat4.identity())
         return twin
 
     # Frees the mesh's memory.
@@ -62,8 +45,117 @@ struct SolidMesh
         normals.free()
         colors.free()
         indices.free()
+        faces.free()
+        leaves.free()
+        spaces.free()
 
-    # Returns the volume the mesh encloses, which is right when the mesh is closed.
+    # Removes every vertex, triangle and part space, keeping the memory.
+    fn clear()
+        positions.clear()
+        normals.clear()
+        colors.clear()
+        indices.clear()
+        faces.clear()
+        leaves.clear()
+        spaces.clear()
+
+    # Adds a vertex and returns its index.
+    fn vertex(position: Vec3, normal: Vec3) -> u32
+        positions.push(position)
+        normals.push(normal)
+        colors.push(Color(0.8, 0.8, 0.8, 1.0))
+        return (positions.len - 1) as u32
+
+    # Adds a vertex whose index is the vertex count before it.
+    fn add_vertex(position: Vec3, normal: Vec3)
+        positions.push(position)
+        normals.push(normal)
+        colors.push(Color(0.8, 0.8, 0.8, 1.0))
+
+    # Adds the triangle of the vertices `a`, `b` and `c`, in that order.
+    fn triangle(a: u32, b: u32, c: u32)
+        indices.push(a)
+        indices.push(b)
+        indices.push(c)
+        faces.push(-1)
+        leaves.push(-1)
+
+    # Adds the triangle of `a`, `b` and `c` wound to face the way their normals do, and nothing
+    # when the three are in a line.
+    fn facing_triangle(a: u32, b: u32, c: u32)
+        let pa = positions[a]
+        let across = (positions[b] - pa).cross(positions[c] - pa)
+        if across.length_squared <= 1.0e-30: return
+        let wanted = normals[a] + normals[b] + normals[c]
+        if across.dot(wanted) >= 0.0: triangle(a, b, c)
+        else: triangle(a, c, b)
+
+    # Adds the quad of `a`, `b`, `c` and `d`, corners in order around it, as two triangles wound
+    # to face the way their normals do.
+    fn facing_quad(a: u32, b: u32, c: u32, d: u32)
+        facing_triangle(a, b, c)
+        facing_triangle(a, c, d)
+
+    # Adds the triangles of `other`, every vertex sent through `place`, with their part spaces
+    # carried along.
+    fn append(other: *SolidMesh, place: Mat4)
+        let base = positions.len as u32
+        let space_base = spaces.len as i32
+        let turn = place.inverse.transposed
+        let mirrored = place.determinant() < 0.0
+        let back = place.inverse
+        for ref space in other.spaces: spaces.push(PartSpace(space.part, space.to_part * back))
+        positions.reserve(other.positions.len)
+        for i in 0..other.positions.len
+            positions.push(place.transform_point(other.positions[i]))
+            let n = turn.transform_direction(other.normals[i])
+            normals.push(n.length > 0.0 ? n.normalized : other.normals[i])
+            colors.push(other.colors[i])
+        let triangles = other.triangle_count()
+        for t in 0..triangles
+            let a = other.indices[t * 3] + base
+            let b = other.indices[t * 3 + 1] + base
+            let c = other.indices[t * 3 + 2] + base
+            indices.push(a)
+            # A mirror turns the winding inside out; swapping two corners turns it back.
+            indices.push(mirrored ? c : b)
+            indices.push(mirrored ? b : c)
+            faces.push(other.faces[t] < 0 ? -1 : other.faces[t] + space_base)
+            leaves.push(other.leaves[t])
+
+    # Sends the vertices from `first` on through `place`, and their normals with them, and keeps
+    # the triangles from `first_triangle` on facing out when `place` mirrors.
+    fn transform_from(first: int, first_triangle: int, place: Mat4)
+        let turn = place.inverse.transposed
+        for i in first..positions.len as int
+            positions[i] = place.transform_point(positions[i])
+            let n = turn.transform_direction(normals[i])
+            if n.length > 0.0: normals[i] = n.normalized
+        if place.determinant() < 0.0
+            for t in first_triangle..triangle_count()
+                let b = indices[t * 3 + 1]
+                indices[t * 3 + 1] = indices[t * 3 + 2]
+                indices[t * 3 + 2] = b
+
+    # Returns the box around the mesh's vertices.
+    fn bounds() -> Aabb
+        var box = Aabb.empty()
+        for p in positions: box = box.grow(p)
+        return box
+
+    # Returns the vertex that reaches furthest along `way`.
+    fn furthest(way: Vec3) -> Vec3
+        var best = Vec3(0.0, 0.0, 0.0)
+        var most: f32 = -1.0e30
+        for p in positions
+            let along = p.dot(way)
+            if along > most
+                most = along
+                best = p
+        return best
+
+    # Returns the volume the mesh encloses, which is right when it is closed and its solids do not
+    # overlap.
     fn volume() -> f32
         var six_times: f64 = 0.0
         var corner: i64 = 0
@@ -75,15 +167,19 @@ struct SolidMesh
             corner += 3
         return (six_times / 6.0) as f32
 
-    # Returns the number of edges that do not lie between exactly two triangles. A closed surface
-    # without pinches has none.
+    # Returns the number of edges that do not lie between exactly two triangles, counting vertices
+    # at the same place as one. A closed surface without pinches has none.
     fn loose_edges() -> int
+        var welded = weld_map()
+        defer welded.free()
         var uses: Map[u64, int]
+        defer uses.free()
         var corner: i64 = 0
         while corner < indices.len
             for side in 0..3
-                let from = indices[corner + side] as u64
-                let to = indices[corner + (side + 1) % 3] as u64
+                let from = welded[indices[corner + side]] as u64
+                let to = welded[indices[corner + (side + 1) % 3]] as u64
+                if from == to: continue
                 let key = from < to ? (from << 32) | to : (to << 32) | from
                 let (count, added) = uses.put(key)
                 *count += 1
@@ -91,7 +187,6 @@ struct SolidMesh
         var loose = 0
         for (key, count) in uses.items()
             if count != 2: loose += 1
-        uses.free()
         return loose
 
     # Returns the area of the mesh's surface.
@@ -104,299 +199,130 @@ struct SolidMesh
             corner += 3
         return (twice / 2.0) as f32
 
-# The samples of one block: the field at its corners, and where the surface crosses its edges.
-private struct BlockSamples
-    values: [MeshCorners * MeshCorners * MeshCorners]f32
-    # For each corner and axis, the crossing of the edge that leaves the corner along the axis.
-    crossed: [MeshCorners * MeshCorners * MeshCorners * 3]bool
-    points: [MeshCorners * MeshCorners * MeshCorners * 3]Vec3
-    slopes: [MeshCorners * MeshCorners * MeshCorners * 3]Vec3
+    # Returns, for each vertex, the first vertex at the same place: vertices that a seam or a sharp
+    # edge split share one number.
+    fn weld_map() -> [..]u32
+        var first: Map[u64, u32]
+        defer first.free()
+        var map: [..]u32
+        map.reserve(positions.len)
+        let box = bounds()
+        let span = max((box.max - box.min).length, 0.000001)
+        let step = span * 0.000001
+        for i, p in positions
+            let key = quantized_key(p, box.min, step)
+            let (slot, added) = first.put(key)
+            if added: *slot = i as u32
+            map.push(*slot)
+        return map
 
-# Returns the index of corner (`x`, `y`, `z`) of a block.
-private fn corner_index(x: int, y: int, z: int) -> int
-    return (z * MeshCorners + y) * MeshCorners + x
+    # Returns the triangles whose part spaces belong to part `part`, with the vertices they use.
+    fn only_part(part: int) -> SolidMesh
+        var keep: [..]bool
+        defer keep.free()
+        for f in faces: keep.push(f >= 0 and spaces[f].part == part)
+        return picked(keep[0..keep.len])
 
-# Returns the unit direction in which `field` grows fastest at `p`, measured over `h`.
-private fn field_slope(field: *Field, p: Vec3, h: f32) -> Vec3
-    let a = field.distance(p + Vec3(h, -h, -h))
-    let b = field.distance(p + Vec3(-h, -h, h))
-    let c = field.distance(p + Vec3(-h, h, -h))
-    let d = field.distance(p + Vec3(h, h, h))
-    let slope = Vec3(a - b - c + d, -a - b + c + d, -a + b - c + d)
-    let length = slope.length
-    return length > 0.0 ? slope / length : Vec3(0.0, 1.0, 0.0)
-
-# Returns the point that best lies on every plane through `points[i]` facing `slopes[i]`, held
-# inside the box from `low` to `high`. The point is pulled a little toward the middle of the
-# points, which decides it where the planes leave it free: along an edge, or over a flat face.
-private fn planes_meet(points: []Vec3, slopes: []Vec3, low: Vec3, high: Vec3) -> Vec3
-    var middle = Vec3(0.0, 0.0, 0.0)
-    for point in points: middle = middle + point
-    middle = middle / points.len as f32
-    # The normal equations of the planes, about the middle.
-    let pull: f32 = 0.02
-    var xx = pull
-    var yy = pull
-    var zz = pull
-    var xy: f32 = 0.0
-    var xz: f32 = 0.0
-    var yz: f32 = 0.0
-    var right = Vec3(0.0, 0.0, 0.0)
-    for i, n in slopes
-        xx += n.x * n.x
-        yy += n.y * n.y
-        zz += n.z * n.z
-        xy += n.x * n.y
-        xz += n.x * n.z
-        yz += n.y * n.z
-        right = right + n * n.dot(points[i] - middle)
-    # Solved by the inverse of the symmetric 3x3 matrix, which the pull keeps well away from
-    # singular.
-    let c00 = yy * zz - yz * yz
-    let c01 = xz * yz - xy * zz
-    let c02 = xy * yz - xz * yy
-    let c11 = xx * zz - xz * xz
-    let c12 = xy * xz - xx * yz
-    let c22 = xx * yy - xy * xy
-    let det = xx * c00 + xy * c01 + xz * c02
-    let offset = Vec3(c00 * right.x + c01 * right.y + c02 * right.z, c01 * right.x + c11 * right.y + c12 * right.z,
-        c02 * right.x + c12 * right.y + c22 * right.z) / det
-    return (middle + offset).max(low).min(high)
-
-# A run of crossed blocks, meshed by one thread at a time, with what it adds to the mesh.
-private struct MeshRun
-    first: int                      # its first block
-    after: int                      # the block after its last
-    positions: [..]Vec3
-    normals: [..]Vec3
-    colors: [..]Color
-    indices: [..]u32
-    offset: int                     # the mesh's vertices that come before the run's own
-
-# The work of meshing one grid.
-private struct MeshWork
-    grid: *FieldGrid
-    sculpt: *Sculpt
-    mesh: *SolidMesh
-    cell: f32
-    inside: [..]u64                 # for each crossed block, a bit for each corner inside the
-                                    # solid: two values a block
-    vertices: [..]int               # for each cell of each crossed block, its vertex or -1: first
-                                    # counted in its run, then in the whole mesh
-    runs: [..]MeshRun
-    next_run: int                   # the next run for a thread to take
-    joining: bool                   # false while vertices are made, true while quads are
-
-    # Returns true if corner `corner` of the crossed block `index` is inside the solid.
-    fn corner_inside(index: int, corner: int) -> bool
-        return (inside[index * 2 + corner / 64] >> (corner % 64)) & 1 != 0
-
-    # Samples the corners of the crossed block `index`, finds where the surface crosses its
-    # edges, and makes the vertices of its cells in `run`.
-    fn sample_block(index: int, run: *MeshRun)
-        let field = &grid.fields[index]
-        let home = grid.homes[index]
-        let count = grid.count
-        let corner = grid.block_corner(home % count, (home / count) % count, home / (count * count))
-        # Corners are placed from the grid's own corner by their cells across the whole grid, so a
-        # corner two blocks share is the same point in both, to the last bit: a surface through
-        # it, as a ramp's slope through every fourth row of corners, is on the same side for both,
-        # and no quad between them is lost.
-        let first_cell = Vec3(((home % count) * MeshCells) as f32, (((home / count) % count) * MeshCells) as f32,
-            ((home / (count * count)) * MeshCells) as f32)
-        var kept: BlockSamples = undefined
-        let samples = &kept
-        inside[index * 2] = 0
-        inside[index * 2 + 1] = 0
-        for z in 0..MeshCorners
-            for y in 0..MeshCorners
-                for x in 0..MeshCorners
-                    let p = grid.corner + (first_cell + Vec3(x as f32, y as f32, z as f32)) * cell
-                    let at = corner_index(x, y, z)
-                    samples.values[at] = field.distance(p)
-                    if samples.values[at] < 0.0: inside[index * 2 + at / 64] |= (1 as u64) << (at % 64)
-        let h = cell * 0.01
-        for z in 0..MeshCorners
-            for y in 0..MeshCorners
-                for x in 0..MeshCorners
-                    let from = corner_index(x, y, z)
-                    for axis in 0..3
-                        let ends = axis == 0 ? x : axis == 1 ? y : z
-                        samples.crossed[from * 3 + axis] = false
-                        if ends + 1 >= MeshCorners: continue
-                        let to = from + (axis == 0 ? 1 : axis == 1 ? MeshCorners : MeshCorners * MeshCorners)
-                        var near = samples.values[from]
-                        var far = samples.values[to]
-                        if (near < 0.0) == (far < 0.0): continue
-                        # The crossing, by the secant through the two ends, then twice more through
-                        # the pair of samples that still has the surface between it.
-                        let start = grid.corner + (first_cell + Vec3(x as f32, y as f32, z as f32)) * cell
-                        let along = Vec3(axis == 0 ? cell : 0.0, axis == 1 ? cell : 0.0, axis == 2 ? cell : 0.0)
-                        var low: f32 = 0.0
-                        var high: f32 = 1.0
-                        var share = near / (near - far)
-                        for round in 0..2
-                            let value = field.distance(start + along * share)
-                            if (value < 0.0) == (near < 0.0)
-                                low = share
-                                near = value
-                            else
-                                high = share
-                                far = value
-                            share = low + (high - low) * near / (near - far)
-                        let point = start + along * share
-                        samples.crossed[from * 3 + axis] = true
-                        samples.points[from * 3 + axis] = point
-                        samples.slopes[from * 3 + axis] = field_slope(field, point, h)
-
-        var points: [12]Vec3 = undefined
-        var slopes: [12]Vec3 = undefined
-        for z in 0..MeshCells
-            for y in 0..MeshCells
-                for x in 0..MeshCells
-                    # The twelve edges of the cell: four along each axis.
-                    var found = 0
-                    for axis in 0..3
-                        for side in 0..4
-                            let u = side & 1
-                            let v = side >> 1
-                            let from = (axis == 0 ? corner_index(x, y + u, z + v)
-                                : axis == 1 ? corner_index(x + u, y, z + v) : corner_index(x + u, y + v, z))
-                            if not samples.crossed[from * 3 + axis]: continue
-                            points[found] = samples.points[from * 3 + axis]
-                            slopes[found] = samples.slopes[from * 3 + axis]
-                            found += 1
-                    let slot = (index * MeshCells * MeshCells + z * MeshCells + y) * MeshCells + x
-                    if found == 0
-                        vertices[slot] = -1
-                        continue
-                    let low = corner + Vec3(x as f32, y as f32, z as f32) * cell
-                    let high = low + Vec3.splat(cell)
-                    var position = planes_meet(points[0..found], slopes[0..found], low, high)
-                    # Where the surface curves, the planes meet a little off it. One step down the
-                    # field's slope puts the vertex on the surface; on an edge or a corner, where
-                    # the planes meet exactly, the field is zero and the step moves nothing.
-                    let facing = field_slope(field, position, h)
-                    position = (position - facing * field.distance(position)).max(low).min(high)
-                    let (value, parts) = field.mix(position)
-                    vertices[slot] = run.positions.len as int
-                    run.positions.push(position)
-                    run.normals.push(field_slope(field, position, h))
-                    let plain = Color(0.8, 0.8, 0.8, 1.0)
-                    run.colors.push(mesh.plain ? parts.color(sculpt, plain) : parts.patterned(sculpt, plain))
-
-    # Returns the vertex of the cell (`x`, `y`, `z`), counted in cells across the whole grid, or
-    # -1 when the cell has none.
-    fn vertex_at(x: int, y: int, z: int) -> int
-        let most = grid.count * MeshCells
-        if x < 0 or y < 0 or z < 0 or x >= most or y >= most or z >= most: return -1
-        let state = grid.blocks[((z / MeshCells) * grid.count + y / MeshCells) * grid.count + x / MeshCells]
-        if state < 0: return -1
-        return vertices[(state * MeshCells * MeshCells + (z % MeshCells) * MeshCells + y % MeshCells) * MeshCells
-            + x % MeshCells]
-
-    # Adds the quads of the edges of the crossed block `index` that the surface crosses to `run`.
-    # An edge belongs to the block that holds the cell at its lower end.
-    fn add_quads(index: int, run: *MeshRun)
-        let home = grid.homes[index]
-        let count = grid.count
-        let base_x = (home % count) * MeshCells
-        let base_y = ((home / count) % count) * MeshCells
-        let base_z = (home / (count * count)) * MeshCells
-        for z in 0..MeshCells
-            for y in 0..MeshCells
-                for x in 0..MeshCells
-                    let from = corner_index(x, y, z)
-                    let leaves = corner_inside(index, from)
-                    for axis in 0..3
-                        let to = from + (axis == 0 ? 1 : axis == 1 ? MeshCorners : MeshCorners * MeshCorners)
-                        if corner_inside(index, to) == leaves: continue
-                        # The four cells around the edge, counterclockwise seen from the end the
-                        # axis points to.
-                        let gx = base_x + x
-                        let gy = base_y + y
-                        let gz = base_z + z
-                        var a = -1
-                        var b = -1
-                        var c = -1
-                        var d = -1
-                        if axis == 0
-                            a = vertex_at(gx, gy, gz)
-                            b = vertex_at(gx, gy - 1, gz)
-                            c = vertex_at(gx, gy - 1, gz - 1)
-                            d = vertex_at(gx, gy, gz - 1)
-                        elif axis == 1
-                            a = vertex_at(gx, gy, gz)
-                            b = vertex_at(gx, gy, gz - 1)
-                            c = vertex_at(gx - 1, gy, gz - 1)
-                            d = vertex_at(gx - 1, gy, gz)
-                        else
-                            a = vertex_at(gx, gy, gz)
-                            b = vertex_at(gx - 1, gy, gz)
-                            c = vertex_at(gx - 1, gy - 1, gz)
-                            d = vertex_at(gx, gy - 1, gz)
-                        if a < 0 or b < 0 or c < 0 or d < 0: continue
-                        # The surface faces along the axis when the edge leaves the solid.
-                        if leaves
-                            add_quad(run, a as u32, b as u32, c as u32, d as u32)
-                        else
-                            add_quad(run, d as u32, c as u32, b as u32, a as u32)
-
-    # Adds the quad `a`, `b`, `c`, `d` to `run` as two triangles, split along its shorter diagonal.
-    fn add_quad(run: *MeshRun, a: u32, b: u32, c: u32, d: u32)
-        let first = mesh.positions[a].distance_squared(mesh.positions[c])
-        let second = mesh.positions[b].distance_squared(mesh.positions[d])
-        if first <= second
-            for corner in [a, b, c, a, c, d]: run.indices.push(corner)
-        else
-            for corner in [a, b, d, b, c, d]: run.indices.push(corner)
-
-    # Takes runs until none is left, making their vertices, or once `joining`, their quads.
-    fn take_runs()
-        loop
-            let at = atomic_add(&next_run, 1)
-            if at >= runs.len: break
-            let run = &runs[at]
-            for index in run.first..run.after
-                if joining
-                    add_quads(index, run)
-                else
-                    sample_block(index, run)
-
-    # Runs `take_runs` on every core, this thread among them, until every run is done.
-    fn share_runs()
-        next_run = 0
-        var threads: [..]u64
-        for i in 0..min(cpu_count() - 1, runs.len as int - 1): threads.push(spawn(take_runs_of, self))
-        take_runs()
-        for thread in threads: join(thread)
-        threads.free()
-
-# A thread's start: takes `work`'s runs.
-private fn take_runs_of(work: *MeshWork)
-    work.take_runs()
+    # Returns the triangles for which `keep` holds true, with the vertices they use and their part
+    # spaces.
+    fn picked(keep: []bool) -> SolidMesh
+        var piece = SolidMesh(within: within, plain: plain)
+        for ref space in spaces: piece.spaces.push(space)
+        var moved: [..]i64
+        defer moved.free()
+        moved.resize(positions.len)
+        for ref slot in moved: slot = -1
+        for t in 0..triangle_count()
+            if not keep[t]: continue
+            for k in 0..3
+                let v = indices[t * 3 + k] as int
+                if moved[v] < 0
+                    moved[v] = piece.positions.len
+                    piece.positions.push(positions[v])
+                    piece.normals.push(normals[v])
+                    piece.colors.push(colors[v])
+                piece.indices.push(moved[v] as u32)
+            piece.faces.push(faces[t])
+            piece.leaves.push(leaves[t])
+        return piece
 
 extend SolidMesh
-    # Returns the mesh with its sharp edges kept sharp when it is lit. A vertex keeps its own
-    # normal, the field's slope, at each triangle that faces within `degrees` of it: the surface
-    # is smooth there, however long and thin the simplified triangles across it are, as on a
-    # blend between a head and a body. Where the vertex's normal and a triangle's face part by
-    # more, the vertex sits on a sharp edge, whose slope points between the faces, and that corner
-    # takes the average normal of the triangles around the vertex that face within `degrees` of
-    # its own, on a vertex of its own: a box's faces are flat up to its edges.
+    # Returns the mesh with vertices that share a place, a normal and a color joined into one, as a
+    # GPU draws them cheapest: a cut leaves each of its polygons with vertices of its own, and this
+    # joins them again. The triangles stay as they were.
+    fn compacted() -> SolidMesh
+        var out = SolidMesh(within: within, plain: plain)
+        for ref space in spaces: out.spaces.push(space)
+        var first: Map[u64, u32]
+        defer first.free()
+        let box = bounds()
+        let step = max((box.max - box.min).length, 0.000001) * 0.000001
+        var moved: [..]u32
+        defer moved.free()
+        for i in 0..positions.len
+            let n = normals[i]
+            let c = colors[i]
+            var key = quantized_key(positions[i], box.min, step)
+            key = key * 0x9E3779B97F4A7C15 + ((n.x * 1000.0 + 2000.0) as u64) * 0x100000001B3
+            key = key * 0x9E3779B97F4A7C15 + ((n.y * 1000.0 + 2000.0) as u64) * 0x100000001B3
+            key = key * 0x9E3779B97F4A7C15 + ((n.z * 1000.0 + 2000.0) as u64) * 0x100000001B3
+            key = key * 0x9E3779B97F4A7C15 + ((c.r * 255.0) as u64 | ((c.g * 255.0) as u64 << 8) | ((c.b * 255.0) as u64 << 16))
+            let (slot, added) = first.put(key)
+            if added
+                *slot = out.positions.len as u32
+                out.positions.push(positions[i])
+                out.normals.push(n)
+                out.colors.push(c)
+            moved.push(*slot)
+        for t in 0..triangle_count()
+            let a = moved[indices[t * 3]]
+            let b = moved[indices[t * 3 + 1]]
+            let c = moved[indices[t * 3 + 2]]
+            if a == b or b == c or a == c: continue
+            out.triangle(a, b, c)
+            out.faces[out.faces.len - 1] = faces[t]
+            out.leaves[out.leaves.len - 1] = leaves[t]
+        return out
+
+# Returns a key for `p` on a grid of cells `step` wide from `low`: points closer than a cell share
+# one, most of the time.
+fn quantized_key(p: Vec3, low: Vec3, step: f32) -> u64
+    let x = ((p.x - low.x) / step + 0.5) as u64 & 0x1FFFFF
+    let y = ((p.y - low.y) / step + 0.5) as u64 & 0x1FFFFF
+    let z = ((p.z - low.z) / step + 0.5) as u64 & 0x1FFFFF
+    return x | (y << 21) | (z << 42)
+
+# Returns the largest factor by which `m` stretches one of its axes: how much larger a curve it
+# places is, for choosing how finely to make it.
+fn most_stretch(m: Mat4) -> f32
+    let x = Vec3(m.c0.x, m.c0.y, m.c0.z).length
+    let y = Vec3(m.c1.x, m.c1.y, m.c1.z).length
+    let z = Vec3(m.c2.x, m.c2.y, m.c2.z).length
+    return max(x, max(y, z))
+
+# Returns the smallest factor by which `m` stretches one of its axes.
+fn least_stretch(m: Mat4) -> f32
+    let x = Vec3(m.c0.x, m.c0.y, m.c0.z).length
+    let y = Vec3(m.c1.x, m.c1.y, m.c1.z).length
+    let z = Vec3(m.c2.x, m.c2.y, m.c2.z).length
+    return min(x, min(y, z))
+
+extend SolidMesh
+    # Returns the mesh with its vertices split where triangles around them meet at a sharp edge,
+    # sharper than `degrees`, each side with its own normal made from its triangles, so a light
+    # shows the edge. Vertices whose triangles all agree keep their normal.
     fn with_creases(degrees: f32 = 40.0) -> SolidMesh
         let vertex_count = positions.len as int
-        let triangle_count = (indices.len / 3) as int
+        let triangle_total = (indices.len / 3) as int
         let near = cos(degrees * (Pi / 180.0))
-        var faces: [..]Vec3
-        defer faces.free()
-        for t in 0..triangle_count
+        var face_normals: [..]Vec3
+        defer face_normals.free()
+        for t in 0..triangle_total
             let a = positions[indices[t * 3]]
             let b = positions[indices[t * 3 + 1]]
             let c = positions[indices[t * 3 + 2]]
             # Not made unit: a larger triangle weighs more in the average.
-            faces.push((b - a).cross(c - a))
-        # Each vertex's triangles, as a list of starts and the triangles in order.
+            face_normals.push((b - a).cross(c - a))
         var starts: [..]int
         defer starts.free()
         starts.resize(vertex_count + 1)
@@ -412,14 +338,14 @@ extend SolidMesh
             let v = indices[i] as int
             around[starts[v] + filled[v]] = (i / 3) as int
             filled[v] += 1
-        var out: SolidMesh
-        out.cell = cell
-        out.within = within
+        var out = SolidMesh(within: within, plain: plain)
+        for ref space in spaces: out.spaces.push(space)
+        for f in faces: out.faces.push(f)
+        for l in leaves: out.leaves.push(l)
         for v in 0..vertex_count
             out.positions.push(positions[v])
             out.normals.push(normals[v])
             out.colors.push(colors[v])
-        # The vertices added for each vertex, chained from its first, each with its normal.
         var first_added: [..]int
         defer first_added.free()
         first_added.resize(vertex_count)
@@ -428,13 +354,13 @@ extend SolidMesh
         defer next_added.free()
         for i in 0..indices.len
             let v = indices[i] as int
-            let own = faces[i / 3].normalized
+            let own = face_normals[i / 3].normalized
             if normals[v].dot(own) >= near
                 out.indices.push(v as u32)
                 continue
             var sum = Vec3(0.0, 0.0, 0.0)
             for k in starts[v]..starts[v + 1]
-                let face = faces[around[k]]
+                let face = face_normals[around[k]]
                 if face.normalized.dot(own) >= near: sum = sum + face
             let normal = sum.length > 0.0 ? sum.normalized : own
             var found = first_added[v]
@@ -448,66 +374,3 @@ extend SolidMesh
                 first_added[v] = found
             out.indices.push(found as u32)
         return out
-
-extend Solid
-    # Returns the solid as a mesh of triangles. `detail` is the number of cells along the longest
-    # side of the solid's box; features smaller than a cell are lost.
-    fn mesh(detail: int = 128) -> SolidMesh
-        var field = Field.of(Solid(sculpt, node))
-        let mesh = mesh_field(&field, detail)
-        field.free_all()
-        return mesh
-
-# Returns the solid whose steps are `field` as a mesh of triangles, `detail` cells along the
-# longest side of its box: a joint's body (Solid.body_fields) as well as a whole solid. Its colors
-# carry its parts' patterns, or with `plain` only the parts' colors.
-fn mesh_field(field: *Field, detail: int = 128, plain: bool = false) -> SolidMesh
-    var mesh: SolidMesh
-    mesh.plain = plain
-    let sculpt = field.sculpt
-    var grid = FieldGrid.around(field, max(detail / MeshCells, 1))
-    var work = MeshWork(grid: &grid, sculpt: sculpt, mesh: &mesh)
-    work.cell = grid.block / MeshCells as f32
-    mesh.cell = work.cell
-    work.inside.resize(grid.fields.len * 2)
-    let per_block = MeshCells * MeshCells * MeshCells
-    work.vertices.resize(grid.fields.len * per_block)
-    # Runs small enough for every core to have several, so none waits long for the last.
-    let blocks = grid.fields.len as int
-    let length = max(blocks / (cpu_count() * 8), 8)
-    var first = 0
-    while first < blocks
-        work.runs.push(MeshRun(first: first, after: min(first + length, blocks)))
-        first += length
-    work.share_runs()
-    # The runs' vertices joined in order, each block's counted in the whole mesh.
-    var total = 0
-    for ref run in work.runs
-        run.offset = total
-        total += run.positions.len as int
-    mesh.positions.reserve(total)
-    mesh.normals.reserve(total)
-    mesh.colors.reserve(total)
-    for ref run in work.runs
-        for slot in run.first * per_block..run.after * per_block
-            if work.vertices[slot] >= 0: work.vertices[slot] += run.offset
-        for i in 0..run.positions.len
-            mesh.positions.push(run.positions[i])
-            mesh.normals.push(run.normals[i])
-            mesh.colors.push(run.colors[i])
-    work.joining = true
-    work.share_runs()
-    var corners: i64 = 0
-    for ref run in work.runs: corners += run.indices.len
-    mesh.indices.reserve(corners)
-    for ref run in work.runs
-        for corner in run.indices: mesh.indices.push(corner)
-        run.positions.free()
-        run.normals.free()
-        run.colors.free()
-        run.indices.free()
-    work.runs.free()
-    work.inside.free()
-    work.vertices.free()
-    grid.free_all()
-    return mesh

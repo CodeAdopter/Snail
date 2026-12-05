@@ -1,0 +1,652 @@
+# The basic solids as triangles, each made around its own origin as sculpt/solid describes it, as
+# finely as a tolerance asks: a curve is cut into as many straight pieces as keep every piece
+# within the tolerance of the true curve, so a big ball is round and a thin post costs a few
+# triangles. Most solids are an outline turned around the y axis (`make_lathe`): a ball, a
+# cylinder, a cone, a capsule, a torus.
+
+use math/scalar
+use math/geometry
+use sculpt/mesh
+
+# Corners of an outline gentler than this many degrees are smooth; sharper ones keep an edge.
+const CreaseDegrees: f32 = 40.0
+
+# Returns how many straight pieces a circle of `radius` is cut into so that none strays more than
+# `tolerance` from it: at least `fewest` and at most 256, a multiple of 4 so quarters line up.
+fn circle_segments(radius: f32, tolerance: f32, fewest: int) -> int
+    # A tolerance of 1e29 or more asks for exactly `fewest` pieces, as `Solid.lowpoly` does.
+    if tolerance >= 1.0e29: return clamp(fewest, 3, 256)
+    let n = ceil(Pi * sqrt(max(radius, 0.0) / (2.0 * max(tolerance, 1.0e-9)))) as int
+    return clamp((max(n, fewest) + 3) / 4 * 4, 4, 256)
+
+# Returns how many straight pieces an arc of `degrees` on a circle of `radius` is cut into, as
+# finely as a whole circle of it would be.
+fn arc_steps(radius: f32, degrees: f32, tolerance: f32, fewest: int) -> int
+    let whole = circle_segments(radius, tolerance, fewest)
+    return max(ceil(whole as f32 * degrees / 360.0) as int, 1)
+
+# Returns twice the signed area of `outline`: above 0 when it runs counterclockwise.
+fn outline_area2(outline: []Vec2) -> f32
+    var sum: f32 = 0.0
+    for i in 0..outline.len
+        let a = outline[i]
+        let b = outline[(i + 1) % outline.len]
+        sum += a.x * b.y - b.x * a.y
+    return sum
+
+# Adds the solid the outline `profile` sweeps turning around the y axis, `around` pieces round:
+# each point is (distance from the axis, height). Edges along the axis are no surface; corners
+# sharper than CreaseDegrees keep an edge.
+fn make_lathe(m: *SolidMesh, profile: []Vec2, around: int)
+    var points: [..]Vec2
+    defer points.free()
+    for p in profile: points.push(Vec2(max(p.x, 0.0), p.y))
+    if outline_area2(points[0..points.len]) < 0.0
+        var reversed: [..]Vec2
+        for i in 0..points.len: reversed.push(points[points.len - 1 - i])
+        points.free()
+        points = reversed
+    let count = points.len as int
+    let smooth = cos(CreaseDegrees * (Pi / 180.0))
+    # Each edge's outward normal in the outline's plane: (dy, -dx) for a counterclockwise one.
+    var edge_normals: [..]Vec2
+    defer edge_normals.free()
+    for i in 0..count
+        let d = points[(i + 1) % count] - points[i]
+        let n = Vec2(d.y, -d.x)
+        edge_normals.push(n.length > 0.0 ? n.normalized : Vec2(1.0, 0.0))
+    var sines: [..]f32
+    defer sines.free()
+    var cosines: [..]f32
+    defer cosines.free()
+    for k in 0..around
+        let phi = Tau * k as f32 / around as f32
+        sines.push(sin(phi))
+        cosines.push(cos(phi))
+    for i in 0..count
+        let a = points[i]
+        let b = points[(i + 1) % count]
+        if a.distance(b) <= 0.0: continue
+        if a.x <= 1.0e-7 and b.x <= 1.0e-7: continue
+        let own = edge_normals[i]
+        let before = edge_normals[(i + count - 1) % count]
+        let after = edge_normals[(i + 1) % count]
+        let from_axis_before = points[(i + count - 1) % count].x <= 1.0e-7 and a.x <= 1.0e-7
+        let from_axis_after = b.x <= 1.0e-7 and points[(i + 2) % count].x <= 1.0e-7
+        var na = own
+        if not from_axis_before and own.dot(before) >= smooth: na = (own + before).normalized
+        var nb = own
+        if not from_axis_after and own.dot(after) >= smooth: nb = (own + after).normalized
+        # Where the outline meets the axis gently, as at a ball's pole or a flat cap, the surface
+        # faces straight along the axis there; a steep point, as a cone's, keeps its side's way.
+        if a.x <= 1.0e-7 and abs(own.y) >= smooth: na = Vec2(0.0, own.y > 0.0 ? 1.0 : -1.0)
+        if b.x <= 1.0e-7 and abs(own.y) >= smooth: nb = Vec2(0.0, own.y > 0.0 ? 1.0 : -1.0)
+        let first = m.positions.len as u32
+        for k in 0..around
+            let s = sines[k]
+            let c = cosines[k]
+            m.add_vertex(Vec3(a.x * s, a.y, a.x * c), Vec3(na.x * s, na.y, na.x * c))
+            m.add_vertex(Vec3(b.x * s, b.y, b.x * c), Vec3(nb.x * s, nb.y, nb.x * c))
+        for k in 0..around
+            let next = (k + 1) % around
+            let a0 = first + (k * 2) as u32
+            let b0 = a0 + 1
+            let a1 = first + (next * 2) as u32
+            let b1 = a1 + 1
+            m.facing_quad(a0, b0, b1, a1)
+
+# Adds a ball of `radius`, `around` pieces round.
+fn make_ball(m: *SolidMesh, radius: f32, around: int)
+    var profile: [..]Vec2
+    defer profile.free()
+    let steps = max(around / 2, 2)
+    for i in 0..=steps
+        let theta = Pi * i as f32 / steps as f32
+        profile.push(Vec2(radius * sin(theta), radius * cos(theta)))
+    make_lathe(m, profile[0..profile.len], around)
+
+# Adds an ellipsoid reaching `half` along each axis, `around` pieces round.
+fn make_ellipsoid(m: *SolidMesh, half: Vec3, around: int)
+    let first = m.positions.len as int
+    make_ball(m, 1.0, around)
+    for i in first..m.positions.len as int
+        let d = m.positions[i]
+        m.positions[i] = d * half
+        m.normals[i] = (d / half).normalized
+
+# Adds a cylinder of `radius` from y = -half to half, its rims rounded by `round`.
+fn make_cylinder(m: *SolidMesh, radius: f32, half: f32, round: f32, tolerance: f32, fewest: int)
+    let around = circle_segments(radius, tolerance, fewest)
+    var profile: [..]Vec2
+    defer profile.free()
+    profile.push(Vec2(0.0, -half))
+    if round <= 0.0
+        profile.push(Vec2(radius, -half))
+        profile.push(Vec2(radius, half))
+    else
+        let steps = arc_steps(round, 90.0, tolerance, 4)
+        for i in 0..=steps
+            let a = -Pi * 0.5 + Pi * 0.5 * i as f32 / steps as f32
+            profile.push(Vec2(radius - round + round * cos(a), -half + round + round * sin(a)))
+        for i in 0..=steps
+            let a = Pi * 0.5 * i as f32 / steps as f32
+            profile.push(Vec2(radius - round + round * cos(a), half - round + round * sin(a)))
+    profile.push(Vec2(0.0, half))
+    make_lathe(m, profile[0..profile.len], around)
+
+# Adds a cone from `bottom` radius at y = -half to `top` radius at y = half.
+fn make_cone(m: *SolidMesh, bottom: f32, top: f32, half: f32, tolerance: f32, fewest: int)
+    let around = circle_segments(max(bottom, top), tolerance, fewest)
+    var profile: [..]Vec2
+    defer profile.free()
+    profile.push(Vec2(0.0, -half))
+    if bottom > 0.0: profile.push(Vec2(bottom, -half))
+    if top > 0.0: profile.push(Vec2(top, half))
+    profile.push(Vec2(0.0, half))
+    make_lathe(m, profile[0..profile.len], around)
+
+# Adds a torus around the y axis: a tube of `minor` radius on the circle of `major` radius.
+fn make_torus(m: *SolidMesh, major: f32, minor: f32, tolerance: f32, fewest: int)
+    let around = circle_segments(major + minor, tolerance, fewest)
+    let steps = circle_segments(minor, tolerance, max(fewest, 6))
+    var profile: [..]Vec2
+    defer profile.free()
+    for i in 0..steps
+        let a = Tau * i as f32 / steps as f32
+        profile.push(Vec2(major + minor * cos(a), minor * sin(a)))
+    make_lathe(m, profile[0..profile.len], around)
+
+# Adds a limb from a ball of `r0` at the origin to a ball of `r1` at (0, `length`, 0), the two
+# joined by the cone that touches both.
+fn make_limb(m: *SolidMesh, r0: f32, r1: f32, length: f32, tolerance: f32, fewest: int)
+    let around = circle_segments(max(r0, r1), tolerance, fewest)
+    # Where the touching cone meets each ball, as an angle above its equator.
+    let touch = asin(clamp((r0 - r1) / length, -1.0, 1.0))
+    var profile: [..]Vec2
+    defer profile.free()
+    let low_steps = arc_steps(r0, (touch + Pi * 0.5) * (180.0 / Pi), tolerance, fewest)
+    for i in 0..=low_steps
+        let a = -Pi * 0.5 + (touch + Pi * 0.5) * i as f32 / low_steps as f32
+        profile.push(Vec2(r0 * cos(a), r0 * sin(a)))
+    let high_steps = arc_steps(r1, (Pi * 0.5 - touch) * (180.0 / Pi), tolerance, fewest)
+    for i in 0..=high_steps
+        let a = touch + (Pi * 0.5 - touch) * i as f32 / high_steps as f32
+        profile.push(Vec2(r1 * cos(a), length + r1 * sin(a)))
+    make_lathe(m, profile[0..profile.len], around)
+
+# Adds a box reaching `half` along each axis, its edges rounded by `round`. A round box is six
+# grids, each flat in its middle and turning through half of each rounded edge, so the faces meet
+# where the round is at 45 degrees with the same points and normals.
+fn make_box(m: *SolidMesh, half: Vec3, round: f32, tolerance: f32, fewest: int)
+    let inner = half - Vec3.splat(round)
+    let steps = round > 0.0 ? max(circle_segments(round, tolerance, fewest) / 8, 1) : 0
+    for axis in 0..3
+        for side in [-1.0, 1.0]
+            # The face's own axes: `u` and `v` across it, `w` out of it.
+            let w = axis == 0 ? Vec3(side, 0.0, 0.0) : axis == 1 ? Vec3(0.0, side, 0.0) : Vec3(0.0, 0.0, side)
+            let u = axis == 0 ? Vec3(0.0, 1.0, 0.0) : axis == 1 ? Vec3(0.0, 0.0, 1.0) : Vec3(1.0, 0.0, 0.0)
+            let v = w.cross(u)
+            let hu = abs(u.dot(inner))
+            let hv = abs(v.dot(inner))
+            let hw = abs(w.dot(half))
+            var across_u: [..]f32
+            defer across_u.free()
+            var across_v: [..]f32
+            defer across_v.free()
+            for k in 0..=steps
+                across_u.push(-hu - (steps == 0 ? 0.0 : round * tan(Pi * 0.25 * (steps - k) as f32 / steps as f32)))
+                across_v.push(-hv - (steps == 0 ? 0.0 : round * tan(Pi * 0.25 * (steps - k) as f32 / steps as f32)))
+            for k in 0..=steps
+                across_u.push(hu + (steps == 0 ? 0.0 : round * tan(Pi * 0.25 * k as f32 / steps as f32)))
+                across_v.push(hv + (steps == 0 ? 0.0 : round * tan(Pi * 0.25 * k as f32 / steps as f32)))
+            let first = m.positions.len as u32
+            let columns = across_u.len as int
+            for j in 0..across_v.len
+                for i in 0..columns
+                    let q = u * across_u[i] + v * across_v[j] + w * hw
+                    let held = q.max(-inner).min(inner)
+                    let out = q - held
+                    let n = out.length > 0.0 ? out.normalized : w
+                    m.add_vertex(round > 0.0 ? held + n * round : q, round > 0.0 ? n : w)
+            for j in 0..across_v.len - 1
+                for i in 0..columns - 1
+                    let a = first + (j * columns + i) as u32
+                    m.facing_quad(a, a + 1, a + 1 + columns as u32, a + columns as u32)
+
+# Returns the tangent of a smooth curve through `here`, between `before` and `after`, for a loft's
+# spine.
+fn bend_tangent(before: Vec3, here: Vec3, after: Vec3) -> Vec3
+    let way = after - before
+    if way.length <= 0.0: return Vec3(0.0, 0.0, 0.0)
+    let shorter = min(here.distance(before), after.distance(here))
+    # Catmull-Rom's own tangent, half the way from `before` to `after`, held to the shorter run so
+    # a short run beside a long one does not loop. At an end, where one run is empty, it is the
+    # plain one.
+    let reach = shorter > 0.0 ? min(way.length * 0.5, shorter) : way.length * 0.5
+    return way.normalized * reach
+
+# Returns the points of the line through `path` with its bends rounded: each run stays straight,
+# and each corner is rounded over `round` (at most a third of the shorter run beside it) by a curve
+# cut into enough pieces that none turns more than a few degrees, passing close by the corner's
+# point. A path of two points stays a line.
+fn smooth_path(path: []Vec3, round: f32) -> [..]Vec3
+    var out: [..]Vec3
+    out.push(path[0])
+    let count = path.len as int
+    for i in 1..count - 1
+        let before = path[i - 1]
+        let here = path[i]
+        let after = path[i + 1]
+        let in_length = here.distance(before)
+        let out_length = after.distance(here)
+        if in_length <= 0.0 or out_length <= 0.0
+            out.push(here)
+            continue
+        let way_in = (here - before) / in_length
+        let way_out = (after - here) / out_length
+        let turn = acos(clamp(way_in.dot(way_out), -1.0, 1.0))
+        if turn < 0.01
+            out.push(here)
+            continue
+        let cut = min(min(in_length, out_length) / 3.0, round)
+        let start = here - way_in * cut
+        let finish = here + way_out * cut
+        out.push(start)
+        let pieces = clamp(ceil(turn * (180.0 / Pi) / 6.0) as int, 2, 24)
+        for k in 1..pieces
+            let s = k as f32 / pieces as f32
+            out.push(start * ((1.0 - s) * (1.0 - s)) + here * (2.0 * (1.0 - s) * s) + finish * (s * s))
+        out.push(finish)
+    out.push(path[count - 1])
+    return out
+
+# Returns a unit direction square to `t`.
+private fn square_to(t: Vec3) -> Vec3
+    let helper = abs(t.y) < 0.9 ? Vec3(0.0, 1.0, 0.0) : Vec3(1.0, 0.0, 0.0)
+    return helper.cross(t).normalized
+
+# Adds a tube along the curve through `path` with its bends rounded, `r0` thick at the start and
+# `r1` at the end, with round ends.
+fn make_tube(m: *SolidMesh, path: []Vec3, r0: f32, r1: f32, tolerance: f32, fewest: int)
+    # Each bend is rounded over half the tube's thickness.
+    var points = smooth_path(path, max(r0, r1) * 0.5)
+    defer points.free()
+    var kept: [..]Vec3
+    defer kept.free()
+    for p in points
+        if kept.len == 0 or kept[kept.len - 1].distance(p) > 1.0e-6: kept.push(p)
+    if kept.len < 2: return
+    let count = kept.len as int
+    var lengths: [..]f32
+    defer lengths.free()
+    lengths.push(0.0)
+    for i in 1..count: lengths.push(lengths[i - 1] + kept[i].distance(kept[i - 1]))
+    let whole = lengths[count - 1]
+    let around = circle_segments(max(r0, r1), tolerance, fewest)
+    # How fast the radius shrinks along the tube, which tips the normals back.
+    let slope = (r0 - r1) / whole
+    # Each point's direction along the curve and a frame carried along it without twisting.
+    var ways: [..]Vec3
+    defer ways.free()
+    for i in 0..count
+        let ahead = kept[min(i + 1, count - 1)] - kept[max(i - 1, 0)]
+        ways.push(ahead.normalized)
+    var sides: [..]Vec3
+    defer sides.free()
+    sides.push(square_to(ways[0]))
+    for i in 1..count
+        let turn = Quat.between(ways[i - 1], ways[i])
+        let carried = turn.rotate(sides[i - 1])
+        let flat = carried - ways[i] * carried.dot(ways[i])
+        sides.push(flat.length > 1.0e-6 ? flat.normalized : square_to(ways[i]))
+    let first = m.positions.len as u32
+    for i in 0..count
+        let r = lerp(r0, r1, lengths[i] / whole)
+        let side = sides[i]
+        let up = ways[i].cross(side)
+        for k in 0..around
+            let phi = Tau * k as f32 / around as f32
+            let out = side * cos(phi) + up * sin(phi)
+            m.add_vertex(kept[i] + out * r, (out + ways[i] * slope).normalized)
+    for i in 0..count - 1
+        for k in 0..around
+            let next = (k + 1) % around
+            let a = first + (i * around + k) as u32
+            let b = first + (i * around + next) as u32
+            let c = first + ((i + 1) * around + next) as u32
+            let d = first + ((i + 1) * around + k) as u32
+            m.facing_quad(a, b, c, d)
+    # The round ends: a half ball on each, turned to the way the tube runs there.
+    for end in 0..2
+        let at = end == 0 ? kept[0] : kept[count - 1]
+        let way = end == 0 ? -ways[0] : ways[count - 1]
+        let side = end == 0 ? sides[0] : sides[count - 1]
+        let up = (end == 0 ? ways[0] : ways[count - 1]).cross(side)
+        let r = end == 0 ? r0 : r1
+        let rings = max(around / 4, 2)
+        let base = m.positions.len as u32
+        for j in 0..=rings
+            let a = Pi * 0.5 * j as f32 / rings as f32
+            for k in 0..around
+                let phi = Tau * k as f32 / around as f32
+                let out = (side * cos(phi) + up * sin(phi)) * cos(a) + way * sin(a)
+                m.add_vertex(at + out * r, out)
+        for j in 0..rings
+            for k in 0..around
+                let next = (k + 1) % around
+                let a = base + (j * around + k) as u32
+                let b = base + (j * around + next) as u32
+                let c = base + ((j + 1) * around + next) as u32
+                let d = base + ((j + 1) * around + k) as u32
+                m.facing_quad(a, b, c, d)
+
+# Adds a flat strip along the curve through `path` with its bends rounded, `w0` wide at the start
+# and `w1` at the end, `thickness` from face to face, its width along `across` turned square to
+# the strip at each point. A strip with no thickness is one sheet, seen from both sides.
+fn make_ribbon(m: *SolidMesh, path: []Vec3, w0: f32, w1: f32, thickness: f32, across: Vec3)
+    # Each bend is rounded over half the strip's width.
+    var points = smooth_path(path, max(w0, w1) * 0.5)
+    defer points.free()
+    var kept: [..]Vec3
+    defer kept.free()
+    for p in points
+        if kept.len == 0 or kept[kept.len - 1].distance(p) > 1.0e-6: kept.push(p)
+    if kept.len < 2: return
+    let count = kept.len as int
+    var lengths: [..]f32
+    defer lengths.free()
+    lengths.push(0.0)
+    for i in 1..count: lengths.push(lengths[i - 1] + kept[i].distance(kept[i - 1]))
+    let whole = lengths[count - 1]
+    # Each point's half width, the way the width lies there, and the way its face looks.
+    var halves: [..]Vec3
+    defer halves.free()
+    var faces: [..]Vec3
+    defer faces.free()
+    for i in 0..count
+        let way = (kept[min(i + 1, count - 1)] - kept[max(i - 1, 0)]).normalized
+        var side = across - way * across.dot(way)
+        side = side.length > 1.0e-6 ? side.normalized : square_to(way)
+        let w = lerp(w0, w1, lengths[i] / whole) * 0.5
+        halves.push(side * w)
+        faces.push(side.cross(way).normalized)
+    let t = thickness * 0.5
+    for sign in [1.0, -1.0]
+        let base = m.positions.len as u32
+        for i in 0..count
+            let lift = faces[i] * (t * sign)
+            m.add_vertex(kept[i] - halves[i] + lift, faces[i] * sign)
+            m.add_vertex(kept[i] + halves[i] + lift, faces[i] * sign)
+        for i in 0..count - 1
+            let a = base + (i * 2) as u32
+            m.facing_quad(a, a + 1, a + 3, a + 2)
+    if thickness <= 0.0: return
+    # The two edges and the two ends.
+    for edge in [-1.0, 1.0]
+        let base = m.positions.len as u32
+        for i in 0..count
+            let out = halves[i].length > 0.0 ? halves[i].normalized * edge : faces[i]
+            m.add_vertex(kept[i] + halves[i] * edge + faces[i] * t, out)
+            m.add_vertex(kept[i] + halves[i] * edge - faces[i] * t, out)
+        for i in 0..count - 1
+            let a = base + (i * 2) as u32
+            m.facing_quad(a, a + 1, a + 3, a + 2)
+    for end in 0..2
+        let i = end == 0 ? 0 : count - 1
+        let way = (end == 0 ? kept[0] - kept[1] : kept[count - 1] - kept[count - 2]).normalized
+        let a = m.vertex(kept[i] - halves[i] + faces[i] * t, way)
+        let b = m.vertex(kept[i] + halves[i] + faces[i] * t, way)
+        let c = m.vertex(kept[i] + halves[i] - faces[i] * t, way)
+        let d = m.vertex(kept[i] - halves[i] - faces[i] * t, way)
+        m.facing_quad(a, b, c, d)
+
+# Returns the triangles that fill `outline`, which runs counterclockwise and does not cross
+# itself, as indices into it, three a triangle: ears are cut off one at a time. An outline no ear
+# can be cut from (one that crosses itself) is filled as a fan from its first point.
+fn fill_outline(outline: []Vec2) -> [..]int
+    var out: [..]int
+    var left: [..]int
+    defer left.free()
+    for i in 0..outline.len: left.push(i as int)
+    var guard = 0
+    while left.len > 3 and guard < outline.len * outline.len + 8
+        guard += 1
+        var cut = -1
+        let n = left.len as int
+        for k in 0..n
+            let a = outline[left[(k + n - 1) % n]]
+            let b = outline[left[k]]
+            let c = outline[left[(k + 1) % n]]
+            if (b - a).cross(c - b) <= 1.0e-12: continue
+            var empty = true
+            for j in 0..n
+                if j == k or j == (k + n - 1) % n or j == (k + 1) % n: continue
+                let p = outline[left[j]]
+                if (b - a).cross(p - a) >= 0.0 and (c - b).cross(p - b) >= 0.0 and (a - c).cross(p - c) >= 0.0
+                    empty = false
+                    break
+            if empty
+                cut = k
+                break
+        if cut < 0: break
+        out.push(left[(cut + n - 1) % n])
+        out.push(left[cut])
+        out.push(left[(cut + 1) % n])
+        left.remove(cut)
+    if left.len == 3
+        out.push(left[0])
+        out.push(left[1])
+        out.push(left[2])
+    elif left.len > 3
+        for k in 1..left.len - 1
+            out.push(left[0])
+            out.push(left[k])
+            out.push(left[k + 1])
+    return out
+
+# Adds the outline `outline` of the xy plane made `half` thick on each side of it along z, the
+# edges of its faces rounded by `round`.
+fn make_slab(m: *SolidMesh, outline: []Vec2, half: f32, round: f32, tolerance: f32, fewest: int)
+    var points: [..]Vec2
+    defer points.free()
+    for p in outline
+        if points.len == 0 or points[points.len - 1].distance(p) > 1.0e-7: points.push(p)
+    if points.len > 1 and points[0].distance(points[points.len - 1]) <= 1.0e-7: let _ = points.pop()
+    if points.len < 3: return
+    if outline_area2(points[0..points.len]) < 0.0
+        var reversed: [..]Vec2
+        for i in 0..points.len: reversed.push(points[points.len - 1 - i])
+        points.free()
+        points = reversed
+    let count = points.len as int
+    let smooth = cos(CreaseDegrees * (Pi / 180.0))
+    var edge_normals: [..]Vec2
+    defer edge_normals.free()
+    for i in 0..count
+        let d = points[(i + 1) % count] - points[i]
+        let n = Vec2(d.y, -d.x)
+        edge_normals.push(n.length > 0.0 ? n.normalized : Vec2(1.0, 0.0))
+    # How far in each corner moves for a unit of inset: along the two edges' normals' middle,
+    # longer at a sharp corner, held to three units.
+    var miters: [..]Vec2
+    defer miters.free()
+    for i in 0..count
+        let before = edge_normals[(i + count - 1) % count]
+        let after = edge_normals[i]
+        let mid = before + after
+        let half_cos = mid.length * 0.5
+        miters.push(mid.length > 1.0e-6 ? mid.normalized / max(half_cos, 0.333) : after)
+    var fill = fill_outline(points[0..points.len])
+    defer fill.free()
+    let wall = half - round
+    let steps = round > 0.0 ? arc_steps(round, 90.0, tolerance, 4) : 0
+    # The rings of points round the outline from the bottom face's rim to the top face's: each
+    # ring is the outline set in by `inset` at height `z`, and turned out by its normals' tilt.
+    var insets: [..]f32
+    defer insets.free()
+    var heights: [..]f32
+    defer heights.free()
+    var tilts: [..]f32
+    defer tilts.free()
+    for j in 0..=steps
+        let a = steps == 0 ? 0.0 : Pi * 0.5 * (steps - j) as f32 / steps as f32
+        insets.push(round * (1.0 - cos(a)))
+        heights.push(-wall - round * sin(a))
+        tilts.push(-a)
+    for j in 0..=steps
+        let a = steps == 0 ? 0.0 : Pi * 0.5 * j as f32 / steps as f32
+        insets.push(round * (1.0 - cos(a)))
+        heights.push(wall + round * sin(a))
+        tilts.push(a)
+    let rings = insets.len as int
+    # The sides: each edge of the outline its own band, smooth across gentle corners.
+    for i in 0..count
+        let j_next = (i + 1) % count
+        let own = edge_normals[i]
+        let before = edge_normals[(i + count - 1) % count]
+        let after = edge_normals[j_next]
+        let na = own.dot(before) >= smooth ? (own + before).normalized : own
+        let nb = own.dot(after) >= smooth ? (own + after).normalized : own
+        let base = m.positions.len as u32
+        for r in 0..rings
+            let lift = tilts[r]
+            let pa = points[i] - miters[i] * insets[r]
+            let pb = points[j_next] - miters[j_next] * insets[r]
+            m.add_vertex(Vec3(pa.x, pa.y, heights[r]), Vec3(na.x * cos(lift), na.y * cos(lift), sin(lift)))
+            m.add_vertex(Vec3(pb.x, pb.y, heights[r]), Vec3(nb.x * cos(lift), nb.y * cos(lift), sin(lift)))
+        for r in 0..rings - 1
+            let a = base + (r * 2) as u32
+            if heights[r + 1] - heights[r] <= 1.0e-9: continue
+            m.facing_quad(a, a + 1, a + 3, a + 2)
+    # The two faces, filled from the innermost rings.
+    for face in 0..2
+        let r = face == 0 ? 0 : rings - 1
+        let z = heights[r]
+        let n = Vec3(0.0, 0.0, face == 0 ? -1.0 : 1.0)
+        let base = m.positions.len as u32
+        for i in 0..count
+            let p = points[i] - miters[i] * insets[r]
+            m.add_vertex(Vec3(p.x, p.y, z), n)
+        var t = 0
+        while t < fill.len
+            m.facing_triangle(base + fill[t] as u32, base + fill[t + 1] as u32, base + fill[t + 2] as u32)
+            t += 3
+
+# Returns the points of the curve through `path` with its bends rounded, as `smooth_path` makes
+# them, each with the size `sizes` gives it there: the sizes follow the same curve between their
+# points, so a body swells and narrows as smoothly as it bends.
+fn smooth_path_sized(path: []Vec3, sizes: []Vec2) -> ([..]Vec3, [..]Vec2)
+    var out: [..]Vec3
+    var out_sizes: [..]Vec2
+    out.push(path[0])
+    out_sizes.push(sizes[0])
+    let count = path.len as int
+    for i in 0..count - 1
+        let p0 = path[max(i - 1, 0)]
+        let p1 = path[i]
+        let p2 = path[i + 1]
+        let p3 = path[min(i + 2, count - 1)]
+        let s0 = sizes[max(i - 1, 0)]
+        let s1 = sizes[i]
+        let s2 = sizes[i + 1]
+        let s3 = sizes[min(i + 2, count - 1)]
+        # Cut by how much the run turns and how much the size changes beside its length.
+        var turn: f32 = 0.0
+        if i > 0
+            turn = max(turn, acos(clamp((p1 - p0).normalized.dot((p2 - p1).normalized), -1.0, 1.0)))
+        if i + 2 < count
+            turn = max(turn, acos(clamp((p2 - p1).normalized.dot((p3 - p2).normalized), -1.0, 1.0)))
+        let swell = (s2 - s1).length / max(p1.distance(p2), 0.000001)
+        let pieces = clamp(max(ceil(turn * (180.0 / Pi) / 6.0) as int, ceil(swell * 4.0) as int + 1), 2, 24)
+        for k in 1..=pieces
+            let t = k as f32 / pieces as f32
+            let t2 = t * t
+            let t3 = t2 * t
+            let h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+            let h10 = t3 - 2.0 * t2 + t
+            let h01 = -2.0 * t3 + 3.0 * t2
+            let h11 = t3 - t2
+            out.push(p1 * h00 + bend_tangent(p0, p1, p2) * h10 + p2 * h01 + bend_tangent(p1, p2, p3) * h11)
+            let s = s1 * h00 + (s2 - s0) * (0.5 * h10) + s2 * h01 + (s3 - s1) * (0.5 * h11)
+            out_sizes.push(Vec2(max(s.x, 0.0), max(s.y, 0.0)))
+    return out, out_sizes
+
+# Adds a body swept along the curve through `spine`, its cross-section at each point an ellipse
+# `sizes[i].x` wide and `sizes[i].y` high, square to the curve, its height turned as near to `up`
+# as the curve lets it. An end whose size is 0 closes to a point; any other is closed flat.
+fn make_loft(m: *SolidMesh, spine: []Vec3, sizes: []Vec2, up: Vec3, tolerance: f32, fewest: int)
+    var (points, widths) = smooth_path_sized(spine, sizes)
+    defer points.free()
+    defer widths.free()
+    # Points too close together are left out, keeping the larger section.
+    var kept: [..]Vec3
+    defer kept.free()
+    var kept_sizes: [..]Vec2
+    defer kept_sizes.free()
+    for i, p in points
+        if kept.len > 0 and kept[kept.len - 1].distance(p) <= 1.0e-6
+            kept_sizes[kept_sizes.len - 1] = kept_sizes[kept_sizes.len - 1].max(widths[i])
+            continue
+        kept.push(p)
+        kept_sizes.push(widths[i])
+    if kept.len < 2: return
+    let count = kept.len as int
+    var widest: f32 = 0.0
+    for s in kept_sizes: widest = max(widest, max(s.x, s.y) * 0.5)
+    let around = circle_segments(widest, tolerance, fewest)
+    # Each point's way along the curve, and the section's axes: its height as near `up` as can be,
+    # carried along where the curve runs along `up` itself.
+    var ways: [..]Vec3
+    defer ways.free()
+    for i in 0..count: ways.push((kept[min(i + 1, count - 1)] - kept[max(i - 1, 0)]).normalized)
+    var highs: [..]Vec3
+    defer highs.free()
+    let lifted = up.length > 0.0 ? up.normalized : Vec3(0.0, 1.0, 0.0)
+    for i in 0..count
+        var high = lifted - ways[i] * lifted.dot(ways[i])
+        if high.length < 0.3
+            if i > 0
+                let turn = Quat.between(ways[i - 1], ways[i])
+                high = turn.rotate(highs[i - 1])
+                high = high - ways[i] * high.dot(ways[i])
+            if high.length < 1.0e-6: high = square_to(ways[i])
+        highs.push(high.normalized)
+    let first = m.positions.len as u32
+    for i in 0..count
+        let wide = ways[i].cross(highs[i]).normalized
+        let half = kept_sizes[i] * 0.5
+        for k in 0..around
+            let phi = Tau * k as f32 / around as f32
+            m.add_vertex(kept[i] + wide * (half.x * cos(phi)) + highs[i] * (half.y * sin(phi)), Vec3(0.0, 0.0, 0.0))
+    # Each vertex's normal from the grid round it: across the ring and along the curve.
+    for i in 0..count
+        for k in 0..around
+            let v = first + (i * around + k) as u32
+            let next_k = first + (i * around + (k + 1) % around) as u32
+            let last_k = first + (i * around + (k + around - 1) % around) as u32
+            let ahead = first + (min(i + 1, count - 1) * around + k) as u32
+            let behind = first + (max(i - 1, 0) * around + k) as u32
+            var n = (m.positions[next_k] - m.positions[last_k]).cross(m.positions[ahead] - m.positions[behind])
+            # Where the section shrinks to a point, the surface faces along the curve.
+            if n.length < 1.0e-9 or kept_sizes[i].length < 1.0e-7: n = i == 0 ? -ways[0] : i == count - 1 ? ways[count - 1] : n
+            let out_way = m.positions[v] - kept[i]
+            if n.dot(out_way) < 0.0 and out_way.length > 1.0e-9: n = -n
+            m.normals[v] = n.length > 0.0 ? n.normalized : ways[i]
+    for i in 0..count - 1
+        for k in 0..around
+            let next = (k + 1) % around
+            let a = first + (i * around + k) as u32
+            let b = first + (i * around + next) as u32
+            let c = first + ((i + 1) * around + next) as u32
+            let d = first + ((i + 1) * around + k) as u32
+            m.facing_quad(a, b, c, d)
+    # The ends: closed flat where the section has a size.
+    for end in 0..2
+        let i = end == 0 ? 0 : count - 1
+        if kept_sizes[i].length < 1.0e-7: continue
+        let facing = end == 0 ? -ways[0] : ways[count - 1]
+        let middle = m.positions.len as u32
+        m.add_vertex(kept[i], facing)
+        for k in 0..around: m.add_vertex(m.positions[first + (i * around + k) as u32], facing)
+        for k in 0..around
+            m.facing_triangle(middle, middle + 1 + k as u32, middle + 1 + ((k + 1) % around) as u32)

@@ -1,5 +1,6 @@
-# Tests of sculpt/mesh: the triangles of a solid against the solid's exact measures, the closed
-# surface they form, the sharp corners they keep, and their normals and colors.
+# Tests of sculpt/mesh and sculpt/make: the triangles of a solid against the solid's exact
+# measures, the closed surface they form, the sharp corners they keep, how finely curves are cut
+# by the tolerance, and their normals and colors.
 
 use sculpt
 use sculpt/tests/models
@@ -7,23 +8,24 @@ use sculpt/tests/models
 test "a ball's mesh has a ball's volume, area and shape"
     var s: Sculpt
     let ball = s.sphere(0.5)
-    var mesh = ball.mesh(64)
-    # 4/3 pi r^3 and 4 pi r^2.
-    assert(abs(mesh.volume() - 0.5236) < 0.002)
-    assert(abs(mesh.area() - 3.1416) < 0.01)
+    var mesh = ball.mesh()
+    assert(mesh.within == s.tolerance)
+    # 4/3 pi r^3 and 4 pi r^2, a little less for the flat facets.
+    assert(mesh.volume() < 0.5236 and mesh.volume() > 0.5236 * 0.99)
+    assert(mesh.area() < 3.1416 and mesh.area() > 3.1416 * 0.99)
     # A closed surface with no handles: every edge between two triangles, and V - E + F = 2,
-    # where E is three halves of F.
+    # where E is three halves of F, counting the vertices at one place as one.
     assert(mesh.loose_edges() == 0)
-    assert(mesh.positions.len - mesh.triangle_count / 2 == 2)
-    let field = Field.of(ball)
+    assert(welded_count(&mesh) - mesh.triangle_count() / 2 == 2)
+    # Every vertex on the ball, its normal facing straight out, the poles' too.
     for i, position in mesh.positions
-        assert(abs(field.distance(position)) < 0.0001)
-        assert(mesh.normals[i].distance(position.normalized) < 0.01)
+        assert(abs(position.length - 0.5) < 0.00001)
+        assert(mesh.normals[i].distance(position.normalized) < 0.0001)
     mesh.free_all()
 
 test "triangles face out of the solid"
     var s: Sculpt
-    var mesh = s.sphere(0.5).move(Vec3(3.0, 0.0, 0.0)).mesh(32)
+    var mesh = s.sphere(0.5).move(Vec3(3.0, 0.0, 0.0)).mesh()
     var corner: i64 = 0
     while corner < mesh.indices.len
         let a = mesh.positions[mesh.indices[corner]]
@@ -34,130 +36,191 @@ test "triangles face out of the solid"
         assert(facing.dot(out) > 0.0)
         corner += 3
     mesh.free_all()
+    # A mirror image turns the winding back, so its triangles face out too.
+    var mirrored = s.cone(0.3, 0.5).move(Vec3(1.0, 0.0, 0.0)).flipped().mesh()
+    assert(mirrored.volume() > 0.0)
+    mirrored.free_all()
 
 test "a ring's mesh has one handle"
     var s: Sculpt
-    var mesh = s.torus(1.0, 0.4).mesh(64)
+    var mesh = s.torus(1.0, 0.4).mesh()
     assert(mesh.loose_edges() == 0)
-    assert(mesh.positions.len - mesh.triangle_count / 2 == 0)
+    assert(welded_count(&mesh) - mesh.triangle_count() / 2 == 0)
     # 2 pi^2 R r^2 with R = 1 and r = 0.2.
-    assert(abs(mesh.volume() - 0.7896) < 0.004)
+    assert(abs(mesh.volume() - 0.7896) < 0.7896 * 0.015)
     mesh.free_all()
 
-test "a box's mesh keeps its corners and edges sharp"
+test "a box's mesh is its six faces, its corners and edges sharp"
     var s: Sculpt
-    var mesh = s.box(Vec3(1.0, 1.0, 1.0)).mesh(32)
-    assert(abs(mesh.volume() - 1.0) < 0.001)
-    assert(abs(mesh.area() - 6.0) < 0.02)
+    var mesh = s.box(Vec3(1.0, 1.0, 1.0)).mesh()
+    assert(mesh.triangle_count() == 12 and mesh.positions.len == 24)
+    assert(abs(mesh.volume() - 1.0) < 0.00001)
+    assert(abs(mesh.area() - 6.0) < 0.00001)
     assert(mesh.loose_edges() == 0)
-    # A vertex sits at the corner itself and one on the edge, to a hundredth of a cell.
-    var to_corner: f32 = 1.0
-    var to_edge: f32 = 1.0
-    for position in mesh.positions
-        to_corner = min(to_corner, position.distance(Vec3(0.5, 0.5, 0.5)))
-        if abs(position.z) < mesh.cell
-            to_edge = min(to_edge, Vec3(position.x - 0.5, position.y - 0.5, 0.0).length)
-    assert(to_corner < mesh.cell * 0.01)
-    assert(to_edge < mesh.cell * 0.01)
+    assert(welded_count(&mesh) == 8)
+    assert(mesh.furthest(Vec3(1.0, 1.0, 1.0)) == Vec3(0.5, 0.5, 0.5))
+    # Every vertex faces as its face does.
+    assert(most_unlike_face(&mesh) < 0.00001)
     mesh.free_all()
+    # A rounded box is closed and smooth across its rounds.
+    var round = s.box(Vec3(1.0, 1.0, 1.0), 0.1).mesh()
+    assert(round.loose_edges() == 0)
+    assert(round.bounds().max.distance(Vec3(0.5, 0.5, 0.5)) < 0.00001)
+    round.free_all()
 
-test "more detail gives more triangles nearer the surface"
+test "a circle is cut into pieces by the tolerance, and a tiny post still has some"
+    # pi * sqrt(r / (2 tolerance)) pieces, at least 6, rounded up to a multiple of 4.
+    assert(circle_segments(1.0, 0.001, 6) == 72)
+    assert(circle_segments(4.0, 0.001, 6) == 144)
+    assert(circle_segments(0.0001, 0.001, 6) == 8)
+    assert(circle_segments(1.0, 0.01, 6) == 24)
+    assert(circle_segments(1.0, 0.001, 100) == 100)
+    assert(circle_segments(1000.0, 0.000001, 6) == 256)
     var s: Sculpt
-    let horn = s.capsule(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.7, 0.0), 0.1)
-    let solid = s.ellipsoid(Vec3(1.0, 0.6, 0.8)).union(horn, blend: 0.1)
-    let field = Field.of(solid)
-    var coarse = solid.mesh(16)
-    var fine = solid.mesh(64)
-    assert(fine.triangle_count > coarse.triangle_count * 8)
-    assert(abs(fine.volume() - coarse.volume()) < coarse.volume() * 0.02)
-    # A triangle's middle is off the surface by how far the surface bends across the triangle.
-    var coarse_worst: f32 = 0.0
-    var fine_worst: f32 = 0.0
-    var corner: i64 = 0
-    while corner < coarse.indices.len
-        let middle = (coarse.positions[coarse.indices[corner]] + coarse.positions[coarse.indices[corner + 1]]
-            + coarse.positions[coarse.indices[corner + 2]]) / 3.0
-        coarse_worst = max(coarse_worst, abs(field.distance(middle)))
-        corner += 3
-    corner = 0
-    while corner < fine.indices.len
-        let middle = (fine.positions[fine.indices[corner]] + fine.positions[fine.indices[corner + 1]]
-            + fine.positions[fine.indices[corner + 2]]) / 3.0
-        fine_worst = max(fine_worst, abs(field.distance(middle)))
-        corner += 3
-    assert(fine_worst < coarse_worst * 0.25)
+    # A post a fifth of a millimeter thick: 8 pieces round, two caps of 8 and a side of 16.
+    var post = s.cylinder(0.0001, 0.01).mesh()
+    assert(post.triangle_count() == 32)
+    assert(post.loose_edges() == 0)
+    post.free_all()
+    # Four times the radius, twice the pieces round.
+    var small = s.cylinder(1.0, 1.0).mesh()
+    var big = s.cylinder(4.0, 1.0).mesh()
+    assert(small.triangle_count() == 72 * 4 and big.triangle_count() == 144 * 4)
+    small.free_all()
+    big.free_all()
+    # A coarser tolerance for the whole workspace, or for one mesh, gives fewer pieces.
+    var coarse = s.cylinder(1.0, 1.0).mesh(tolerance: 0.01)
+    assert(coarse.triangle_count() == 24 * 4 and coarse.within == 0.01)
     coarse.free_all()
-    fine.free_all()
+    var s2: Sculpt
+    s2.tolerance = 0.01
+    assert(s2.cylinder(1.0, 1.0).made_mesh().triangle_count() == 24 * 4)
+    # A solid scaled up is made as finely as a solid made that size.
+    var grown = s.cylinder(0.25, 1.0).scale(4.0).mesh()
+    assert(grown.triangle_count() == 72 * 4)
+    grown.free_all()
+    # `fewest` is the fewest pieces round any circle.
+    var thick = s.cylinder(0.0001, 0.01).mesh(fewest: 12)
+    assert(thick.triangle_count() == 48)
+    thick.free_all()
 
-test "a mesh made on every core is the same each time"
-    # Threads take runs of blocks in whatever order they get to them; the runs are joined in order.
+test "every facet lies within the tolerance of the true curve"
+    var s: Sculpt
+    for tolerance in [0.01, 0.001, 0.0002]
+        var mesh = s.sphere(0.5).mesh(tolerance: tolerance)
+        var worst: f32 = 0.0
+        for t in 0..mesh.triangle_count()
+            let a = mesh.positions[mesh.indices[t * 3]]
+            let b = mesh.positions[mesh.indices[t * 3 + 1]]
+            let c = mesh.positions[mesh.indices[t * 3 + 2]]
+            # The middles of a triangle's edges, and its own middle.
+            for p in [(a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5, (a + b + c) / 3.0]
+                worst = max(worst, 0.5 - p.length)
+        assert(worst <= tolerance * 2.0)
+        assert(worst > tolerance * 0.25)
+        mesh.free_all()
+
+test "a mesh made twice is the same each time"
     var s: Sculpt
     let solid = busy_model(&s)
-    var first = solid.mesh(128)
-    assert(first.triangle_count > 20000)
-    for round in 0..3
-        var again = solid.mesh(128)
-        assert(again.positions.len == first.positions.len and again.indices.len == first.indices.len)
-        for i in 0..first.positions.len
-            assert(again.positions[i] == first.positions[i] and again.colors[i] == first.colors[i])
-        for i in 0..first.indices.len: assert(again.indices[i] == first.indices[i])
-        again.free_all()
+    var first = solid.mesh()
+    assert(first.triangle_count() > 5000)
+    var again = solid.mesh()
+    assert(again.positions.len == first.positions.len and again.indices.len == first.indices.len)
+    for i in 0..first.positions.len
+        assert(again.positions[i] == first.positions[i] and again.colors[i] == first.colors[i])
+    for i in 0..first.indices.len: assert(again.indices[i] == first.indices[i])
+    for t in 0..first.triangle_count(): assert(again.faces[t] == first.faces[t] and again.leaves[t] == first.leaves[t])
+    again.free_all()
     first.free_all()
+
+test "each triangle knows its basic solid and part"
+    var s: Sculpt
+    let ball = s.sphere(0.3)
+    let crate = s.box(Vec3(0.4, 0.4, 0.4)).move(Vec3(1.0, 0.0, 0.0)).part("crate")
+    var mesh = (ball + crate).mesh()
+    var balls = 0
+    var crates = 0
+    for t in 0..mesh.triangle_count()
+        if mesh.leaves[t] == ball.node
+            balls += 1
+            assert(mesh.faces[t] < 0)
+        else
+            crates += 1
+            assert(mesh.leaves[t] >= 0 and s.nodes[mesh.leaves[t]].kind == Box)
+            assert(s.parts[mesh.spaces[mesh.faces[t]].part].name == "crate")
+    assert(crates == 12 and balls == ball.made_mesh().triangle_count())
+    # Vertices of no part are a light gray.
+    assert(mesh.colors[0] == Color(0.8, 0.8, 0.8, 1.0))
+    # A mesh of one part alone.
+    var only = mesh.only_part(0)
+    assert(only.triangle_count() == 12)
+    only.free_all()
+    mesh.free_all()
 
 test "vertices take the colors of their parts"
     var s: Sculpt
     let red = s.sphere(0.5).move(Vec3(-0.4, 0.0, 0.0)).part("red", Color(1.0, 0.0, 0.0, 1.0))
     let blue = s.sphere(0.5).move(Vec3(0.4, 0.0, 0.0)).part("blue", Color(0.0, 0.0, 1.0, 1.0))
-    var mesh = red.union(blue, blend: 0.2).mesh(32)
-    var blended = 0
+    var mesh = (red + blue).mesh()
+    var reds = 0
     for i, position in mesh.positions
         let color = mesh.colors[i]
-        assert(abs(color.r + color.b - 1.0) < 0.0001 and color.g == 0.0)
-        if position.x < -0.3: assert(color.r == 1.0)
-        if position.x > 0.3: assert(color.b == 1.0)
-        if color.r > 0.1 and color.b > 0.1: blended += 1
-    assert(blended > 0)
+        assert(color == Color(1.0, 0.0, 0.0, 1.0) or color == Color(0.0, 0.0, 1.0, 1.0))
+        if color.r == 1.0
+            reds += 1
+            assert(position.distance(Vec3(-0.4, 0.0, 0.0)) < 0.5001)
+    assert(reds * 2 == mesh.positions.len as int)
     mesh.free_all()
 
 test "a mesh with creases is flat up to a box's edges and smooth over a ball"
     var s: Sculpt
-    let box = s.box(Vec3(1.0, 0.6, 0.8))
-    var mesh = box.mesh(48)
-    mesh.simplify(box, 0.002)
+    # A box roughened by nothing has its corners joined and its normals made smooth all over;
+    # creases split them again at its edges.
+    let box = s.box(Vec3(1.0, 0.6, 0.8)).roughen(0.0, 10.0)
+    var mesh = box.mesh()
+    assert(welded_count(&mesh) == mesh.positions.len as int)
+    assert(most_unlike_face(&mesh) > 0.3)
     var creased = mesh.with_creases()
-    # Every corner of every triangle faces as its triangle does.
-    var flat = true
-    var t = 0
-    while t < creased.indices.len
-        let a = creased.positions[creased.indices[t]]
-        let b = creased.positions[creased.indices[t + 1]]
-        let c = creased.positions[creased.indices[t + 2]]
-        let face = (b - a).cross(c - a).normalized
-        for k in 0..3
-            if creased.normals[creased.indices[t + k]].dot(face) < 0.999: flat = false
-        t += 3
-    assert(flat and creased.triangle_count() == mesh.triangle_count())
+    assert(most_unlike_face(&creased) < 0.001)
+    assert(creased.triangle_count() == mesh.triangle_count())
     creased.free_all()
     mesh.free_all()
     # A ball has no crease: its vertices stay as they were.
     let ball = s.sphere(0.5)
-    var round = ball.mesh(32)
+    var round = ball.mesh()
     var smooth = round.with_creases()
     assert(smooth.positions.len == round.positions.len)
     smooth.free_all()
     round.free_all()
 
-test "a surface through rows of the grid's corners meshes closed across blocks"
-    # A ramp sloping one in four passes exactly through every fourth row of corners, which is
-    # where the blocks meet; each block must see those corners on the same side.
+test "slabs, lathes and large flat solids are closed surfaces"
     var s: Sculpt
     let ramp = s.slab([Vec2(-1.1, 0.0), Vec2(1.1, 0.0), Vec2(1.1, 0.55)], 1.4)
-    for detail in [64, 128]
-        var mesh = ramp.mesh(detail)
-        assert(mesh.loose_edges() == 0)
-        mesh.free_all()
-    # A ground whose top is level with a row of corners.
+    var mesh = ramp.mesh()
+    assert(mesh.loose_edges() == 0)
+    assert(abs(mesh.volume() - 2.2 * 0.55 * 0.5 * 1.4) < 0.0001)
+    mesh.free_all()
+    let rounded = s.slab([Vec2(0.0, 0.0), Vec2(0.4, 0.1), Vec2(0.3, 0.5), Vec2(-0.2, 0.3)], 0.1, 0.02)
+    var soft = rounded.mesh()
+    assert(soft.loose_edges() == 0)
+    soft.free_all()
     let ground = s.box(Vec3(16.0, 0.2, 16.0)).move(Vec3(0.0, -0.1, 0.0))
-    var flat = ground.mesh(128)
+    var flat = ground.mesh()
     assert(flat.loose_edges() == 0)
     flat.free_all()
+    let vase = s.lathe([Vec2(0.0, 0.0), Vec2(0.3, 0.0), Vec2(0.4, 0.3), Vec2(0.2, 0.8), Vec2(0.25, 0.9),
+        Vec2(0.22, 0.9), Vec2(0.17, 0.8), Vec2(0.36, 0.3), Vec2(0.27, 0.05), Vec2(0.0, 0.05)])
+    var turned = vase.mesh()
+    assert(turned.loose_edges() == 0)
+    turned.free_all()
+
+test "a copy of a mesh is the same, with memory of its own"
+    var s: Sculpt
+    var mesh = s.sphere(0.4).part("ball").mesh()
+    var twin = mesh.copy()
+    assert(twin.triangle_count() == mesh.triangle_count() and twin.spaces.len == mesh.spaces.len)
+    for i in 0..mesh.positions.len: assert(twin.positions[i] == mesh.positions[i])
+    mesh.free_all()
+    assert(twin.loose_edges() == 0)
+    twin.free_all()

@@ -3,8 +3,8 @@
 # A solid is a node in a tree: a basic solid, or solids joined, cut, moved or named. Nodes never
 # change once made, so a solid can be used in several places, and every operation returns a new
 # solid. A solid has a frame, its own origin and axes in the workspace: it turns and scales about
-# that origin, and a combined solid keeps the frame of its first solid. `Field` (sculpt/field)
-# evaluates a solid's tree.
+# that origin, and a combined solid keeps the frame of its first solid. `Solid.mesh` (sculpt/make)
+# turns a solid's tree into triangles, and anchors and checks ask questions of those triangles.
 #
 # A `Solid` that was never made, as a `var all: Solid` is, is nothing: joined to a solid it gives
 # that solid, so a loop can start from it.
@@ -14,6 +14,8 @@ use math/mat4
 use math/geometry
 use math/color
 use sculpt/look
+use sculpt/mesh
+use sculpt/query
 
 enum SolidKind: u8
     Ball
@@ -23,44 +25,48 @@ enum SolidKind: u8
     Cylinder
     Cone
     Torus
-    Strip
+    Ribbon
+    Tube
     Slab
     Lathe
+    Loft
     Union
     Subtract
     Intersect
     Place
     Grow
     Shell
-    Negate
     Part
     Bare
     Joint
     Scatter
+    Smooth
+    Facet
+    Rough
+    Pieces
 
 struct SolidNode
     kind: SolidKind
     left: int = -1      # the first solid this one is made from, or -1
     right: int = -1     # the second, or -1
-    size: Vec3          # a basic solid's measures, in the order `Field` documents for its kind
+    size: Vec3          # a basic solid's measures, in the order `make_leaf` documents for its kind
     round: f32
-    amount: f32         # the blend radius of a union, subtraction or intersection; the distance
-                        # a Grow adds; the thickness of a Shell
+    amount: f32         # the distance a Grow adds, the thickness of a Shell, the height of a Rough
+    count: int          # the rounds of a Smooth; the pieces round a circle under Pieces
     place: Mat4         # Place: where it puts the points of `left`
     frame: Mat4         # the solid's origin and axes in the workspace
     part: int = -1      # Part: its index in the workspace's parts
     source: str         # where the program made it, as "file:line:col"
-    box: Aabb           # the smallest box around the solid, once `boxed`
-    boxed: bool
-    tip: Vec3           # where a capsule or tube ends, once `tipped`
+    tip: Vec3           # where a capsule, tube or ribbon ends, once `tipped`
     tipped: bool
+    across: Vec3        # the way a ribbon's width lies
     outline: int = -1   # a slab's or lathe's first point in the workspace's points
     outline_len: int    # and how many
     joint: int = -1     # Joint: its index in the workspace's joints; its pivot is `size`
-    scatter: int = -1   # Scatter: its layout in the workspace's scatters; `amount` is how far every
-                        # copy stays inside its cell
+    scatter: int = -1   # Scatter: its layout in the workspace's scatters
     path: int = -1      # a capsule's, tube's or ribbon's points in the workspace's paths, from its
-    path_len: int       # first to its last, as placed: what `along` and `side` follow
+    path_len: int       # first to its last, as placed: what `along` and `side` follow; a tube's or
+                        # ribbon's own node keeps the points it is made through
 
 # How a scatter lays out its copies (Sculpt.scatter).
 struct ScatterSpec
@@ -98,9 +104,16 @@ struct Sculpt
     paths: [..]Vec3     # the points capsules, tubes and ribbons run through
     scatters: [..]ScatterSpec
     scattered: [..]int  # the nodes scatters pick their copies from
+    # How far a curve's flat facets may stray from the true curve, in the model's lengths: a
+    # millimeter for a model measured in meters. Set it before building a model much larger or
+    # smaller than a person.
+    tolerance: f32 = 0.001
+    made: [..]*SolidMesh    # each node's triangles once asked for, for anchors and checks
+    asked: [..]*MeshQuery   # and their search tree
 
     # Removes every solid and part, keeping the memory. Solids made before it are no longer valid.
     fn clear()
+        forget_made()
         nodes.clear()
         parts.clear()
         for ref name in names: name.free()
@@ -112,6 +125,19 @@ struct Sculpt
         paths.clear()
         scatters.clear()
         scattered.clear()
+
+    # Lets go of the triangles kept for anchors and checks.
+    fn forget_made()
+        for mesh in made
+            if mesh != null
+                mesh.free_all()
+                free(mesh)
+        made.clear()
+        for query in asked
+            if query != null
+                query.free_all()
+                free(query)
+        asked.clear()
 
     # Frees the workspace's memory.
     fn free_all()
@@ -125,11 +151,13 @@ struct Sculpt
         paths.free()
         scatters.free()
         scattered.free()
+        made.free()
+        asked.free()
 
     # Returns a copy of the workspace with memory of its own, for work on another thread while
     # this one changes: a solid of this workspace is `Solid(&copy, solid.node)` in the copy.
     fn copy() -> Sculpt
-        var twin: Sculpt
+        var twin = Sculpt(tolerance: tolerance)
         twin.nodes.reserve(nodes.len)
         for ref node in nodes: twin.nodes.push(node)
         for point in points: twin.points.push(point)
@@ -161,10 +189,10 @@ struct Sculpt
     fn nothing() -> Solid
         return Solid(null, 0)
 
-    # Returns `solids` as one solid, melted into each other over `blend` when it is given.
-    fn all(solids: []Solid, blend: f32 = 0.0) -> Solid
+    # Returns `solids` as one solid.
+    fn all(solids: []Solid) -> Solid
         var joined = nothing()
-        for solid in solids: joined = joined.union(solid, blend)
+        for solid in solids: joined = joined.union(solid)
         return joined
 
     # Returns a ball of `radius` around the origin.
@@ -201,44 +229,41 @@ struct Sculpt
         nodes[placed_limb.node].path_len = 2
         return placed_limb
 
-    # Returns a bent limb through `points`, in order: `radius` thick at the first and `end_radius`
-    # thick at the last, or `radius` there too when `end_radius` is left out, and evenly between
-    # by the way along it. Its origin is the first point and its `end()` the last.
+    # Returns a bent limb through `points`, in order, straight between them with each bend rounded
+    # over half its thickness: `radius` thick at the first and `end_radius` thick at the last, or
+    # `radius` there too when `end_radius` is left out, and evenly between by the way along it,
+    # with round ends. Its origin
+    # is the first point, its y axis along the first run, and its `end()` the last point.
     fn tube(points: []Vec3, radius: f32, end_radius: f32 = -1.0, source: str = caller()) -> Solid
         require(points.len >= 2, "a tube needs two points or more", source)
         let far_radius = end_radius < 0.0 ? radius : end_radius
+        require(radius > 0.0 and far_radius > 0.0, "a tube needs its radii above zero", source)
         var whole: f32 = 0.0
         for i in 1..points.len: whole += points[i].distance(points[i - 1])
         require(whole > 0.0, "a tube needs points that are apart", source)
-        var joined = nothing()
-        var done: f32 = 0.0
+        let path = keep_path(points)
+        var first_run = Vec3(0.0, 1.0, 0.0)
         for i in 1..points.len
-            let from_radius = lerp(radius, far_radius, done / whole)
-            done += points[i].distance(points[i - 1])
-            let to_radius = lerp(radius, far_radius, done / whole)
-            if points[i].distance(points[i - 1]) <= 0.0: continue
-            # Each bend is rounded by half the tube's thickness there.
-            joined = joined.union(capsule(points[i - 1], points[i], from_radius, to_radius, source),
-                min(from_radius, to_radius) * 0.5)
-        nodes[joined.node].tip = points[points.len - 1]
-        nodes[joined.node].tipped = true
-        nodes[joined.node].path = keep_path(points)
-        nodes[joined.node].path_len = points.len as int
-        return joined
+            if points[i].distance(points[0]) > 0.0
+                first_run = (points[i] - points[0]).normalized
+                break
+        let frame = Mat4.trs(points[0], Quat.between(Vec3.up(), first_run), Vec3.splat(1.0))
+        return add(SolidNode(kind: Tube, size: Vec3(radius, far_radius, 0.0), frame: frame, tip: points[points.len - 1],
+            tipped: true, path: path, path_len: points.len as int, source: source))
 
     # Returns a flat ribbon through `points`, in order, as a blade of grass, a leaf or a strap:
     # `width` across at the first point and `end_width` at the last (`width` there too when it is
-    # left out), and `thickness` from face to face. Its width lies along `across`, turned square to
-    # the ribbon at each point; left out, `across` is level and square to the way from the first
-    # point to the last. Its distance is exact, however thin it is. Its origin is the first point
-    # and its `end()` the last.
+    # left out), and `thickness` from face to face (a tenth of the width when left out). Its width
+    # lies along `across`, turned square to the ribbon at each point; left out, `across` is level
+    # and square to the way from the first point to the last. Its origin is the first point and
+    # its `end()` the last.
     fn ribbon(points: []Vec3, width: f32, end_width: f32 = -1.0, thickness: f32 = -1.0,
         across: Vec3 = Vec3(0.0, 0.0, 0.0), source: str = caller()) -> Solid
         require(points.len >= 2, "a ribbon needs two points or more", source)
         let far_width = end_width < 0.0 ? width : end_width
-        require(width > 0.0 and far_width > 0.0, "a ribbon needs its widths above zero", source)
-        let thick = thickness < 0.0 ? min(width, far_width) * 0.1 : thickness
-        require(thick > 0.0, "a ribbon needs a thickness above zero", source)
+        require(width > 0.0 and far_width >= 0.0, "a ribbon needs its widths above zero", source)
+        let thick = thickness < 0.0 ? max(width, far_width) * 0.1 : thickness
+        require(thick >= 0.0, "a ribbon needs a thickness of zero or more", source)
         var whole: f32 = 0.0
         for i in 1..points.len: whole += points[i].distance(points[i - 1])
         require(whole > 0.0, "a ribbon needs points that are apart", source)
@@ -247,35 +272,15 @@ struct Sculpt
             let way = points[points.len - 1] - points[0]
             side = Vec3.up().cross(way)
             if side.length <= way.length * 0.001: side = Vec3(1.0, 0.0, 0.0)
-        var joined = nothing()
-        var done: f32 = 0.0
-        for i in 1..points.len
-            let length = points[i].distance(points[i - 1])
-            let r0 = lerp(width, far_width, done / whole) * 0.5
-            done += length
-            let r1 = lerp(width, far_width, done / whole) * 0.5
-            if length <= abs(r0 - r1) + 0.000001: continue
-            # The piece's own frame: y along it, x across it, z out of its face.
-            let y = (points[i] - points[i - 1]) / length
-            var x = side - y * side.dot(y)
-            x = x.length > 0.000001 ? x.normalized : y.cross(Vec3(0.0, 0.0, 1.0)).normalized
-            let z = x.cross(y)
-            let frame = Mat4(Vec4(x.x, x.y, x.z, 0.0), Vec4(y.x, y.y, y.z, 0.0), Vec4(z.x, z.y, z.z, 0.0),
-                Vec4(points[i - 1].x, points[i - 1].y, points[i - 1].z, 1.0))
-            let piece = add(SolidNode(kind: Strip, size: Vec3(r0, r1, length), round: thick * 0.5,
-                frame: Mat4.identity(), tip: Vec3(0.0, length, 0.0), tipped: true, source: source))
-            joined = joined.union(piece.placed(frame))
-        require(not joined.is_nothing(), "a ribbon needs points further apart than its widths differ", source)
-        nodes[joined.node].tip = points[points.len - 1]
-        nodes[joined.node].tipped = true
-        nodes[joined.node].path = keep_path(points)
-        nodes[joined.node].path_len = points.len as int
-        return joined
+        let frame = Mat4.translation(points[0])
+        return add(SolidNode(kind: Ribbon, size: Vec3(width, far_width, thick), across: side.normalized, frame: frame,
+            tip: points[points.len - 1], tipped: true, path: keep_path(points), path_len: points.len as int,
+            source: source))
 
     # Returns the outline `points` of the xy plane, x to the right and y up, made `thickness` thick
-    # along z around the plane: a leaf, a gear, a sign, a letter. The outline closes from its last
-    # point back to its first, may run either way round, and must not cross itself. `round` rounds
-    # the edges of its two faces. Its distance is exact. Its origin is the origin its points are
+    # along z around the plane: a leaf, a gear, a sign, a letter, a roof's gable. The outline
+    # closes from its last point back to its first, may run either way round, and must not cross
+    # itself. `round` rounds the edges of its two faces. Its origin is the origin its points are
     # measured from.
     fn slab(points: []Vec2, thickness: f32, round: f32 = 0.0, source: str = caller()) -> Solid
         require(points.len >= 3, "a slab needs an outline of three points or more", source)
@@ -288,8 +293,8 @@ struct Sculpt
     # Returns the solid the outline `points` sweeps as it turns around the y axis: a vase, a bottle,
     # a bowl, a lamp, a chess piece. Each point is (distance from the axis, height). The outline
     # closes from its last point back to its first, so a solid one starts and ends on the axis, at
-    # x = 0, and one that does not is a ring. Its distance is exact. Its origin is the origin its
-    # points are measured from, on the axis.
+    # x = 0, and one that does not is a ring. Corners sharper than 40 degrees stay sharp, gentler
+    # ones are smooth. Its origin is the origin its points are measured from, on the axis.
     fn lathe(points: []Vec2, source: str = caller()) -> Solid
         require(points.len >= 3, "a lathe needs an outline of three points or more", source)
         for point in points
@@ -297,6 +302,25 @@ struct Sculpt
         let first = keep_outline(points)
         return add(SolidNode(kind: Lathe, frame: Mat4.identity(), outline: first, outline_len: points.len as int,
             source: source))
+
+    # Returns a body swept along a smooth curve through `spine`, its cross-section at each point an
+    # ellipse `sizes[i].x` wide and `sizes[i].y` high, square to the curve: a fish, a boat's hull, a
+    # torso, a bottle on its side, a worm, a tail. The sizes swell and narrow smoothly between the
+    # points. The sections' height is turned as near to `up` as the curve lets it. An end whose
+    # size is `Vec2(0.0, 0.0)` closes to a point; any other end is closed flat. Its origin is the
+    # first point and its `end()` the last.
+    fn loft(spine: []Vec3, sizes: []Vec2, up: Vec3 = Vec3(0.0, 1.0, 0.0), source: str = caller()) -> Solid
+        require(spine.len >= 2, "a loft needs two points or more along its spine", source)
+        require(sizes.len == spine.len, "a loft needs a size for each point of its spine", source)
+        var whole: f32 = 0.0
+        for i in 1..spine.len: whole += spine[i].distance(spine[i - 1])
+        require(whole > 0.0, "a loft needs points that are apart", source)
+        for size in sizes
+            require(size.x >= 0.0 and size.y >= 0.0, "a loft's sizes are widths and heights of zero or more", source)
+        let first = keep_outline(sizes)
+        return add(SolidNode(kind: Loft, across: up, frame: Mat4.translation(spine[0]), tip: spine[spine.len - 1],
+            tipped: true, path: keep_path(spine), path_len: spine.len as int, outline: first,
+            outline_len: sizes.len as int, source: source))
 
     # Keeps `points` among the workspace's paths and returns where they start.
     fn keep_path(points: []Vec3) -> int
@@ -313,45 +337,26 @@ struct Sculpt
     # Returns copies of `solids` over a grid of cells `spacing` apart, `counts` of them along x, y
     # and z, around the origin: in each cell one of the solids, picked at random, moved from the
     # cell's middle by up to `jitter` of the cell, turned at random around y when `turn`, and
-    # scaled between `smallest` and `largest`. A meadow of tufts, a forest, a wall of bricks.
-    # However many copies there are, a point of the model runs one, the copy in its cell, so a
-    # thousand cost about what one does; each copy must therefore stay inside its cell, which the
-    # call checks. `seed` picks another arrangement. Its origin is the grid's middle.
+    # scaled between `smallest` and `largest`. A meadow of tufts, a forest, a scree of stones. A
+    # game draws the copies as instances of each solid's one mesh, so thousands cost little.
+    # `seed` picks another arrangement. Its origin is the grid's middle.
     fn scatter(solids: []Solid, spacing: Vec3, counts: [3]int, jitter: f32 = 0.3, turn: bool = true,
         smallest: f32 = 1.0, largest: f32 = 1.0, seed: u32 = 1, source: str = caller()) -> Solid
         require(solids.len >= 1, "a scatter needs a solid to copy", source)
         require(counts[0] >= 1 and counts[1] >= 1 and counts[2] >= 1, "a scatter needs a cell or more along each axis",
             source)
         require(smallest > 0.0 and largest >= smallest, "a scatter's scale needs 0 < smallest <= largest", source)
-        let wide = Vec3(counts[0] > 1 ? spacing.x : 1.0e30, counts[1] > 1 ? spacing.y : 1.0e30,
-            counts[2] > 1 ? spacing.z : 1.0e30)
-        require(wide.x > 0.0 and wide.y > 0.0 and wide.z > 0.0, "a scatter's spacing must be above zero", source)
-        # How far every copy stays inside its cell, however it is moved, turned and scaled.
-        var margin: f32 = 1.0e30
-        for solid in solids
-            require(not solid.is_nothing(), "a scatter cannot copy nothing", source)
-            let box = solid.bounds()
-            let across = turn ? solid.level_reach() : 0.0
-            let reach_x = (turn ? across : max(abs(box.min.x), abs(box.max.x))) * largest + jitter * wide.x
-            let reach_z = (turn ? across : max(abs(box.min.z), abs(box.max.z))) * largest + jitter * wide.z
-            let reach_y = max(abs(box.min.y), abs(box.max.y)) * largest
-            if counts[0] > 1: margin = min(margin, spacing.x * 0.5 - reach_x)
-            if counts[1] > 1: margin = min(margin, spacing.y * 0.5 - reach_y)
-            if counts[2] > 1: margin = min(margin, spacing.z * 0.5 - reach_z)
-        require(margin > 0.0, "a scatter's copies would reach out of their cells (by {-margin:.4}): space the cells " +
-            "wider, or make the copies smaller or move them less", source)
         let first = scattered.len as int
         for solid in solids
+            require(not solid.is_nothing(), "a scatter cannot copy nothing", source)
             require(solid.sculpt == self, "a scatter copies solids of its own workspace", source)
             scattered.push(solid.node)
         scatters.push(ScatterSpec(first: first, variants: solids.len as int, spacing: spacing, counts: counts,
             jitter: jitter, turn: turn, smallest: smallest, largest: largest, seed: seed))
-        return add(SolidNode(kind: Scatter, scatter: (scatters.len - 1) as int, amount: min(margin, 1.0e20),
-            frame: Mat4.identity(), source: source))
+        return add(SolidNode(kind: Scatter, scatter: (scatters.len - 1) as int, frame: Mat4.identity(), source: source))
 
     # Returns `counts` copies of `solid` along x, y and z, `spacing` apart around the origin, each
-    # just as it is: a row of posts, a wall of bricks, a grid of windows. They cost about what one
-    # does (see `scatter`), so each copy must stay inside its cell.
+    # just as it is: a row of posts, a wall of bricks, a grid of windows.
     fn repeat(solid: Solid, spacing: Vec3, counts: [3]int, source: str = caller()) -> Solid
         return scatter([solid], spacing, counts, 0.0, false, 1.0, 1.0, 1, source)
 
@@ -379,7 +384,7 @@ struct Sculpt
             source: source))
 
     # Returns an ellipsoid with its middle at the origin that is `size` along each axis, from side
-    # to side, with an exact distance however long and thin it is.
+    # to side: an egg, a lens, a flattened ball.
     fn ellipsoid(size: Vec3, source: str = caller()) -> Solid
         require(size.x > 0.0 and size.y > 0.0 and size.z > 0.0, "an ellipsoid needs every side above zero", source)
         return add(SolidNode(kind: Ellipsoid, size: size * 0.5, frame: Mat4.identity(), source: source))
@@ -398,6 +403,12 @@ struct Solid
         if sculpt == null: return Vec3(0.0, 0.0, 0.0)
         let frame = sculpt.nodes[node].frame
         return Vec3(frame.c3.x, frame.c3.y, frame.c3.z)
+
+    # Returns a node over this solid's of `kind`, carrying its frame, tip and path.
+    fn over(kind: SolidKind) -> SolidNode
+        let mine = sculpt.nodes[node]
+        return SolidNode(kind: kind, left: node, frame: mine.frame, tip: mine.tip, tipped: mine.tipped, path: mine.path,
+            path_len: mine.path_len, source: mine.source)
 
     # Returns the solid with every point sent through `place`, and its frame and tip with them.
     fn placed(place: Mat4) -> Solid
@@ -423,11 +434,10 @@ struct Solid
     # about from then on, as a door turns about its hinge.
     fn pivot(point: Vec3) -> Solid
         if sculpt == null: return Solid(null, 0)
-        let mine = sculpt.nodes[node]
-        var frame = mine.frame
-        frame.c3 = Vec4(point.x, point.y, point.z, 1.0)
-        return sculpt.add(SolidNode(kind: Place, left: node, place: Mat4.identity(), frame: frame, tip: mine.tip,
-            tipped: mine.tipped, path: mine.path, path_len: mine.path_len, source: mine.source))
+        var made = over(Place)
+        made.place = Mat4.identity()
+        made.frame.c3 = Vec4(point.x, point.y, point.z, 1.0)
+        return sculpt.add(made)
 
     # Returns the solid turned by `degrees` around `axis`, a direction of the workspace, about the
     # solid's own origin. The turn is right-handed: seen from the tip of `axis`, a positive angle
@@ -441,8 +451,8 @@ struct Solid
     fn scale(factor: f32) -> Solid
         return stretch(Vec3.splat(factor))
 
-    # Returns the solid scaled by `factors` along the workspace's axes, about its own origin.
-    # Unequal factors keep the surface right but make distances away from it a lower bound.
+    # Returns the solid scaled by `factors` along the workspace's axes, about its own origin: a
+    # ball stretched into an egg, a box into a plank.
     fn stretch(factors: Vec3) -> Solid
         if factors.x <= 0.0 or factors.y <= 0.0 or factors.z <= 0.0: panic("a solid is scaled by factors above zero")
         let pivot = origin()
@@ -480,48 +490,80 @@ struct Solid
         for i in 1..count: all = all.union(move(step * i as f32))
         return all
 
-    # Returns this solid and `other` as one. With `blend`, the two melt into each other over that
-    # distance in place of meeting at a crease, and the surface between them swells by up to a
-    # quarter of it. Nothing joined to a solid is that solid.
-    fn union(other: Solid, blend: f32 = 0.0) -> Solid
+    # Returns this solid and `other` as one. Their triangles are kept as they are, overlapping
+    # where they overlap, which draws the same as a true union and costs nothing. Nothing joined to
+    # a solid is that solid.
+    fn union(other: Solid) -> Solid
         if sculpt == null: return other
         if other.sculpt == null: return Solid(sculpt, node)
-        return combined(Union, other, blend)
+        return combined(Union, other)
 
-    # Returns this solid with `other` cut out of it. With `blend`, the cut's rim is rounded over
-    # that distance. The walls of the cut are of `other`'s part and color when it has one, and of
-    # this solid's otherwise.
-    fn subtract(other: Solid, blend: f32 = 0.0) -> Solid
+    # Returns this solid with `other` cut out of it: a window, a door, a hole, a bite. The walls of
+    # the cut are of `other`'s part and color when it has one, and of this solid's otherwise.
+    fn subtract(other: Solid) -> Solid
         if sculpt == null or other.sculpt == null: return Solid(sculpt, node)
-        return combined(Subtract, other, blend)
+        return combined(Subtract, other)
 
-    # Returns what this solid and `other` share. With `blend`, the edge where their surfaces meet is
-    # rounded over that distance.
-    fn intersect(other: Solid, blend: f32 = 0.0) -> Solid
+    # Returns what this solid and `other` share.
+    fn intersect(other: Solid) -> Solid
         if sculpt == null or other.sculpt == null: return Solid(null, 0)
-        return combined(Intersect, other, blend)
+        return combined(Intersect, other)
 
     # Returns the node of `kind` over this solid and `other`, in this solid's frame.
-    fn combined(kind: SolidKind, other: Solid, blend: f32) -> Solid
-        let mine = sculpt.nodes[node]
-        return sculpt.add(SolidNode(kind: kind, left: node, right: other.node, amount: max(blend, 0.0),
-            frame: mine.frame, tip: mine.tip, tipped: mine.tipped, path: mine.path, path_len: mine.path_len, source: mine.source))
+    fn combined(kind: SolidKind, other: Solid) -> Solid
+        var made = over(kind)
+        made.right = other.node
+        return sculpt.add(made)
 
-    # Returns the solid with its surface moved outward by `by`, which rounds its edges, or inward
-    # when `by` is negative.
+    # Returns the solid with its surface moved outward by `by`, or inward when `by` is negative,
+    # each point along the way the surface faces there.
     fn grow(by: f32) -> Solid
         if sculpt == null: return Solid(null, 0)
-        let mine = sculpt.nodes[node]
-        return sculpt.add(SolidNode(kind: Grow, left: node, amount: by, frame: mine.frame, tip: mine.tip,
-            tipped: mine.tipped, path: mine.path, path_len: mine.path_len, source: mine.source))
+        var made = over(Grow)
+        made.amount = by
+        return sculpt.add(made)
 
     # Returns the solid hollowed to a wall `thickness` thick inside its surface, which stays where
-    # it was: a 1.3 wide egg shelled is still 1.3 wide.
+    # it was: a 1.3 wide egg shelled is still 1.3 wide. Cut it open to see inside.
     fn shell(thickness: f32) -> Solid
         if sculpt == null: return Solid(null, 0)
-        let mine = sculpt.nodes[node]
-        return sculpt.add(SolidNode(kind: Shell, left: node, amount: thickness, frame: mine.frame,
-            tip: mine.tip, tipped: mine.tipped, path: mine.path, path_len: mine.path_len, source: mine.source))
+        var made = over(Shell)
+        made.amount = thickness
+        return sculpt.add(made)
+
+    # Returns the solid smoothed `rounds` times: each round cuts every face into four and draws
+    # the corners in, as a sculptor rounds a block, so a box becomes a pebble and a blocky body a
+    # soft one. Two rounds are smooth; each one makes four times the triangles.
+    fn smooth(rounds: int = 2) -> Solid
+        if sculpt == null: return Solid(null, 0)
+        var made = over(Smooth)
+        made.count = clamp(rounds, 0, 5)
+        return sculpt.add(made)
+
+    # Returns the solid with every face lit flat, its facets showing: the low-poly look of a cut
+    # gem, a rock, a paper model.
+    fn faceted() -> Solid
+        if sculpt == null: return Solid(null, 0)
+        return sculpt.add(over(Facet))
+
+    # Returns the solid with its surface pushed in and out by noise up to `height`, in lumps about
+    # `size` across: a boulder from a ball, a rough wall, bark. `seed` picks other lumps. Curves are
+    # made finer first where the lumps need it.
+    fn roughen(height: f32, size: f32, seed: u32 = 1) -> Solid
+        if sculpt == null: return Solid(null, 0)
+        var made = over(Rough)
+        made.amount = height
+        made.size = Vec3(size, seed as f32, 0.0)
+        return sculpt.add(made)
+
+    # Returns the solid with every circle in it cut into `pieces` straight pieces, whatever its
+    # size: 6 to 12 give the low-poly look of a game whose rocks, trees and barrels show their
+    # facets (with `faceted`), and a cheap far copy of a model.
+    fn lowpoly(pieces: int = 8) -> Solid
+        if sculpt == null: return Solid(null, 0)
+        var made = over(Pieces)
+        made.count = clamp(pieces, 3, 256)
+        return sculpt.add(made)
 
     # Returns the solid as the part `name`, drawn in `color` with the surface `look` (sculpt/look:
     # glossy(), metal(), stripes(color, width) and the rest). Checks and pictures name a model's
@@ -529,19 +571,20 @@ struct Solid
     # first given. The name is copied.
     fn part(name: str, color: Color = Color(0.8, 0.8, 0.8, 1.0), look: Look = Look(), source: str = caller()) -> Solid
         if sculpt == null: return Solid(null, 0)
-        let mine = sculpt.nodes[node]
         var index = -1
         for i, ref known in sculpt.parts
             if known.name == name: index = i as int
-        let made = sculpt.add(SolidNode(kind: Part, left: node, part: index < 0 ? sculpt.parts.len as int : index,
-            frame: mine.frame, tip: mine.tip, tipped: mine.tipped, path: mine.path, path_len: mine.path_len, source: source))
+        var made = over(Part)
+        made.part = index < 0 ? sculpt.parts.len as int : index
+        made.source = source
+        let named = sculpt.add(made)
         if index < 0
             var kept: [..]u8
             kept += name
             sculpt.names.push(kept)
             sculpt.parts.push(SolidPart(name: str(sculpt.names[sculpt.names.len - 1]), color: color, look: look,
-                node: made.node, source: source))
-        return made
+                node: named.node, source: source))
+        return named
 
 extend Solid
     # Returns the solid without its parts: the part it is given next names all of it, whatever
@@ -549,19 +592,18 @@ extend Solid
     # the body.
     fn bare() -> Solid
         if sculpt == null: return Solid(null, 0)
-        let mine = sculpt.nodes[node]
-        return sculpt.add(SolidNode(kind: Bare, left: node, frame: mine.frame, tip: mine.tip, tipped: mine.tipped, path: mine.path, path_len: mine.path_len,
-            source: mine.source))
+        return sculpt.add(over(Bare))
 
 extend Solid
     # Returns the solid as a joint named `name`: a rigid piece of the model that a `Pose` turns
     # about `pivot` and moves, with everything in it, as an arm turns at its shoulder. A joint
     # inside a joint moves with it, as a hand with its arm. Join a joint to the rest of the model
-    # with `+` or `union`, blended or not; it cannot be cut, intersected, grown or shelled. Copies
-    # of it, as `mirror` makes, are the same joint, each posed in its own frame.
-    fn joint(name: str, pivot: Vec3, source: str = caller()) -> Solid
+    # with `+` or `union`; it cannot be cut, intersected, grown or shelled. Copies of it, as
+    # `mirror` makes, are the same joint, each posed in its own frame. `bend` is how far from where
+    # it meets the rest the skin bends smoothly when the joint turns, as an elbow's does, in place
+    # of a crease: 0 keeps it rigid.
+    fn joint(name: str, pivot: Vec3, bend: f32 = 0.0, source: str = caller()) -> Solid
         if sculpt == null: return Solid(null, 0)
-        let mine = sculpt.nodes[node]
         var index = -1
         for i, known in sculpt.joints
             if known == name: index = i as int
@@ -571,8 +613,12 @@ extend Solid
             sculpt.joint_names.push(kept)
             sculpt.joints.push(str(sculpt.joint_names[sculpt.joint_names.len - 1]))
             index = (sculpt.joints.len - 1) as int
-        return sculpt.add(SolidNode(kind: Joint, left: node, size: pivot, joint: index, frame: mine.frame,
-            tip: mine.tip, tipped: mine.tipped, path: mine.path, path_len: mine.path_len, source: source))
+        var made = over(Joint)
+        made.size = pivot
+        made.joint = index
+        made.amount = max(bend, 0.0)
+        made.source = source
+        return sculpt.add(made)
 
 # Returns `a` and `b` as one solid.
 fn +(a: Solid, b: Solid) -> Solid

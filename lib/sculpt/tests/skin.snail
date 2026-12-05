@@ -1,21 +1,22 @@
-# Tests of sculpt/skin: a model meshed as made bends with its joints, each vertex following the
-# bodies near it, and stays on the posed model's surface.
+# Tests of sculpt/skin: a model made whole as made bends with its joints, each vertex following the
+# bodies near it.
 
 use sculpt
 
-# An arm: an upper arm blended into a forearm on a joint at the elbow.
+# An arm: an upper arm joined to a forearm on a joint at the elbow whose skin bends.
 fn arm(s: *Sculpt) -> Solid
     let elbow = Vec3(0.4, 0.0, 0.0)
     let upper = s.capsule(Vec3(0.0, 0.0, 0.0), elbow, 0.08).part("arm")
-    let forearm = s.capsule(elbow, Vec3(0.8, 0.0, 0.0), 0.07).part("arm").joint("elbow", elbow)
-    return upper.union(forearm, blend: 0.06)
+    let forearm = s.capsule(elbow, Vec3(0.8, 0.0, 0.0), 0.07).part("arm").joint("elbow", elbow, bend: 0.06)
+    return upper + forearm
 
-test "a vertex follows the body it is on, and both where they blend"
+test "a vertex follows the body it is on, and both where it bends"
     var s: Sculpt
     let model = arm(&s)
-    var split = model.body_fields()
-    var mesh = model.mesh(64)
-    var skin = skin_of(&mesh, &split, 0.06)
+    var split = model.bodies()
+    assert(split.meshes.len == 2 and abs(split.most_bend() - 0.06) < 0.00001)
+    var mesh = model.mesh()
+    var skin = skin_of(&mesh, &split, split.most_bend())
     var upper_only = 0
     var forearm_only = 0
     var shared = 0
@@ -35,12 +36,12 @@ test "a vertex follows the body it is on, and both where they blend"
     mesh.free_all()
     split.free_all()
 
-test "a skinned mesh bent at its joint stays on the posed model's surface"
+test "a skinned mesh bent at its joint moves its rigid vertices onto the posed model"
     var s: Sculpt
     let model = arm(&s)
-    var split = model.body_fields()
-    var mesh = model.mesh(64)
-    var skin = skin_of(&mesh, &split, 0.06)
+    var split = model.bodies()
+    var mesh = model.mesh()
+    var skin = skin_of(&mesh, &split, split.most_bend())
     var pose: Pose
     pose.turn("elbow", Vec3(0.0, 0.0, 1.0), 60.0)
     var moves = skin_matrices(&split, &pose, Mat4.identity())
@@ -49,26 +50,21 @@ test "a skinned mesh bent at its joint stays on the posed model's surface"
     positions.resize(mesh.positions.len)
     normals.resize(mesh.positions.len)
     skinned(&mesh, &skin, moves[0..moves.len], positions.ptr, normals.ptr)
-    var posed = Field.of(model, &pose)
-    var furthest: f32 = 0.0
+    var posed = model.mesh(0.0, &pose)
+    var asked = query_of(&posed)
     var furthest_rigid: f32 = 0.0
-    var furthest_shared: f32 = 0.0
+    let elbow = Vec3(0.4, 0.0, 0.0)
     for v, p in positions
-        let off = abs(posed.distance(p))
-        furthest = max(furthest, off)
-        if skin.weights[v][0] == 1.0: furthest_rigid = max(furthest_rigid, off)
-        else: furthest_shared = max(furthest_shared, off)
-    # Linear skinning loses volume in the blend; settling puts those vertices back on the surface.
-    assert(furthest_rigid < 0.0001 and furthest_shared > 0.01)
-    settle(&mesh, &skin, &split, moves[0..moves.len], 0.06, positions.ptr, normals.ptr)
-    furthest = 0.0
-    for p in positions: furthest = max(furthest, abs(posed.distance(p)))
-    # The arm is about 0.95 long; its settled surface stays within 0.3% of that of the true one.
-    assert(furthest < 0.003)
+        # Away from the elbow, where the upper arm's end hides inside the forearm and follows it.
+        if skin.weights[v][0] == 1.0 and mesh.positions[v].distance(elbow) > 0.15
+            furthest_rigid = max(furthest_rigid, asked.nearest(p).distance)
+    # A vertex that follows one body moves with it rigidly, onto the posed model's own triangles.
+    assert(furthest_rigid < 0.0001)
     # The wrist went up with the forearm.
     var highest: f32 = -1.0e30
     for p in positions: highest = max(highest, p.y)
     assert(highest > 0.3)
+    asked.free_all()
     posed.free_all()
     positions.free()
     normals.free()

@@ -1,15 +1,15 @@
-# game/sculpted without a screen: a sculpted model meshed at levels of detail, each coarser one with
+# game/sculpted without a screen: a sculpted model made at levels of detail, each coarser one with
 # fewer triangles and further from the true surface, drawn at the finest level close up and the
-# coarsest far away, in its part's color; a model with a joint drawn as made and posed; a scatter's
-# copies placed where its field puts them and drawn as instances; meshes kept between runs and
-# loaded again; and a ball stopped by a collider from the same solid.
+# coarsest far away, in its part's color; a model with a joint drawn as made and posed, and one
+# whose elbow bends smoothly; a scatter's copies placed where the solid's own triangles put them and
+# drawn as instances, in a few draws; and a ball stopped by a collider from the same solid.
 use game
 use game/sculpted
 
 fn rock(s: *Sculpt) -> Solid
     let body = s.ellipsoid(Vec3(1.2, 0.8, 1.0)).part("rock", rgb(200, 60, 50))
     let bump = s.sphere(0.3).move(Vec3(0.4, 0.3, 0.2)).part("rock")
-    return body.union(bump, blend: 0.1)
+    return body.union(bump)
 
 # A post with an arm out along +x on a joint at its top.
 fn signpost(s: *Sculpt) -> Solid
@@ -39,13 +39,13 @@ fn red_pixels(win: *Window) -> int
     SDL_DestroySurface(surface)
     return red
 
-# An arm out along +x whose forearm blends into the upper arm at a joint at the elbow: it bends
-# there smoothly, meshed whole.
+# An arm out along +x whose forearm turns at a joint at the elbow that bends its skin smoothly: it
+# is made whole and skinned, not cut into rigid bodies.
 fn bent_arm(s: *Sculpt) -> Solid
     let elbow = Vec3(0.0, 0.0, 0.0)
     let upper = s.capsule(Vec3(-0.6, 0.0, 0.0), elbow, 0.1).part("arm", rgb(200, 60, 50))
-    let forearm = s.capsule(elbow, Vec3(0.6, 0.0, 0.0), 0.09).part("arm").joint("elbow", elbow)
-    return upper.union(forearm, blend: 0.08)
+    let forearm = s.capsule(elbow, Vec3(0.6, 0.0, 0.0), 0.09).part("arm").joint("elbow", elbow, bend: 0.08)
+    return upper + forearm
 
 # A slab checked red and blue: its mesh is a box's twelve triangles, and the checks are the
 # shader's.
@@ -111,43 +111,11 @@ struct MeshJob
 fn run_mesh_job(job: *MeshJob)
     job.model = make_sculpted(Solid(&job.sculpt, job.node))
 
-# Removes the folder `folder` and the meshes kept in it.
-fn remove_kept(folder: str)
-    var count = 0
-    let names = SDL_GlobDirectory("{folder}", "*.mesh", 0, &count)
-    for i in 0..count: SDL_RemovePath("{folder}/{str(names[i] as cstr)}")
-    if names != null: SDL_free(names as *void)
-    SDL_RemovePath("{folder}")
-
 fn main()
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen")
     SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy")
     var win = window("test", 320, 240)
     let scene = win.scene3d()
-    # Meshes are kept in a folder of the test's own, emptied first; then a model meshed once is
-    # read back the second time, and a changed one is meshed again.
-    remove_kept("sculpted-kept")
-    keep_sculpted_meshes_in("sculpted-kept")
-    var k1: Sculpt
-    var started = now_ms()
-    var made = scene.sculpted(rock(&k1))
-    let made_ms = now_ms() - started
-    var k2: Sculpt
-    started = now_ms()
-    var read = scene.sculpted(rock(&k2))
-    let read_ms = now_ms() - started
-    var same = made.bodies[0].triangles.len == read.bodies[0].triangles.len
-    for i, count in made.bodies[0].triangles
-        if same and (count != read.bodies[0].triangles[i] or made.bodies[0].meshes[i] != read.bodies[0].meshes[i]): same = false
-    var k3: Sculpt
-    var changed = scene.sculpted(rock(&k3).move(Vec3(0.0, 0.1, 0.0)).grow(0.01))
-    print("kept between runs: the same meshes {same}, read back faster {read_ms * 3.0 < made_ms}, " +
-        "a changed model is new {changed.bodies[0].meshes[0] != made.bodies[0].meshes[0]}")
-    made.free_all()
-    read.free_all()
-    changed.free_all()
-    keep_sculpted_meshes_in("-")
-    remove_kept("sculpted-kept")
     var s: Sculpt
     var s2: Sculpt
     let shape = rock(&s)
@@ -163,7 +131,7 @@ fn main()
     var arm = scene.sculpted(bent_arm(&s6))
     var bend: Pose
     bend.turn("elbow", Vec3(0.0, 0.0, 1.0), 90.0)
-    print("the blended arm bends: {arm.bends}, {arm.skinned.pieces.len > 0}")
+    print("the arm whose elbow bends is skinned: {arm.bends}, {arm.skinned.pieces.len > 0}")
     var s7: Sculpt
     var shaded = scene.sculpted(ball_over_ground(&s7))
     var s5: Sculpt
@@ -188,16 +156,17 @@ fn main()
     pose.turn("arm", Vec3(0.0, 0.0, 1.0), 90.0)
     var s3: Sculpt
     let meadow = patch(&s3)
-    var field = Field.of(meadow)
+    # The copies drawn as instances stand where the solid's own triangles, made whole, put them.
+    let whole = meadow.query()
     var scattered = scene.sculpted(meadow)
     let copies = &scattered.scatters[0]
     var on_surface = true
     for i, copy in copies.copies
         if copies.picks[i] != 0: continue
         let tip = (copies.place * copy).transform_point(Vec3(0.0, 0.5, 0.0))
-        if abs(field.distance(tip)) > 0.001: on_surface = false
-    print("scatters {scattered.scatters.len}, copies {copies.copies.len}, spikes' tips on the field's surface {on_surface}")
-    field.free_all()
+        if abs(whole.distance(tip)) > 0.001: on_surface = false
+    print("scatters {scattered.scatters.len}, copies {copies.copies.len}, " +
+        "spikes' tips on the solid's surface {on_surface}")
     scene.camera.position = Vec3(0.0, 0.3, 3.0)
     scene.camera.look_at(Vec3(0.0, 0.0, 0.0))
     var step = 0
@@ -276,7 +245,9 @@ fn main()
             scene.draw_sculpted(&scattered, Mat4.identity())
             scene.show()
             let red = red_pixels(&win)
-            print("the copies show from above {red > 400}")
+            # The ground, then each solid the scatter picks among drawn once for all its copies.
+            let draws = scene.renderer.draw_calls
+            print("the copies show from above {red > 400}, drawn as instances in a few draws {draws <= 5}")
             win.quit()
     var ground = shape.collider()
     ground.place(Mat4.translation(Vec3(0.0, -2.0, 0.0)))

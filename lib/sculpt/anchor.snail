@@ -9,9 +9,9 @@ use math/scalar
 use math/mat4
 use math/geometry
 use sculpt/solid
-use sculpt/field
-use sculpt/probe
-use sculpt/grid
+use sculpt/mesh
+use sculpt/query
+use sculpt/make
 use sculpt/pose
 
 # A point of a solid's surface and the unit direction the surface faces there.
@@ -64,21 +64,18 @@ struct Anchor
         if met: return landed
         return solid.surface(aside - solid.center())
 
-# Returns the anchor of `solid` at `position`, a point of its surface: the way it faces is the
-# slope of `field`, the solid's field.
-private fn anchor_at(solid: Solid, field: *Field, position: Vec3, reach: f32) -> Anchor
-    return Anchor(position, field.slope(position, reach * 0.0005), solid.sculpt, solid.node)
+# Returns the anchor of `solid` at `position`, a point of its surface, facing the way the surface
+# faces there.
+private fn anchor_at(solid: Solid, position: Vec3) -> Anchor
+    return Anchor(position, solid.query().normal_near(position), solid.sculpt, solid.node)
 
 extend Solid
-    # Returns the smallest box around the solid. It is searched for once and kept.
+    # Returns the smallest box around the solid's triangles.
     fn bounds() -> Aabb
         if sculpt == null: panic("nothing has no bounds: the solid was never made")
-        if not sculpt.nodes[node].boxed
-            var field = Field.of(Solid(sculpt, node))
-            sculpt.nodes[node].box = field.tight_bounds()
-            sculpt.nodes[node].boxed = true
-            field.free_all()
-        return sculpt.nodes[node].box
+        let box = query().bounds()
+        if box.min.x > box.max.x: return Aabb(origin(), origin())
+        return box
 
     # Returns the solid's width, height and depth.
     fn size() -> Vec3
@@ -92,13 +89,12 @@ extend Solid
     # Returns whether the ray from `from` along `toward` meets the solid, and the anchor where it
     # first does.
     fn try_cast(from: Vec3, toward: Vec3) -> (bool, Anchor)
-        var field = Field.of(Solid(sculpt, node))
-        defer field.free_all()
         let way = toward.normalized
         let reach = from.distance(center()) + size().length + 0.001
-        let along = field.trace(from, way, reach)
-        if along < 0.0: return false, Anchor(from, -way, sculpt, node)
-        return true, anchor_at(Solid(sculpt, node), &field, from + way * along, reach)
+        let asked = query()
+        let hit = asked.ray(from, way, reach)
+        if not hit.hit: return false, Anchor(from, -way, sculpt, node)
+        return true, Anchor(from + way * hit.distance, asked.normal_at(hit.triangle, hit.u, hit.v), sculpt, node)
 
     # Returns the anchor where the ray from `from` along `toward` first meets the solid. Panics,
     # naming the call, if the ray misses it.
@@ -113,30 +109,25 @@ extend Solid
     fn surface(direction: Vec3) -> Anchor
         let box = bounds()
         let way = direction.normalized
-        var field = Field.of(Solid(sculpt, node))
-        defer field.free_all()
         let reach = (box.max - box.min).length + 0.001
         let outside = box.center + way * reach
-        let back = field.trace(outside, -way, reach)
-        let position = back < 0.0 ? field.furthest(way) : outside - way * back
-        return anchor_at(Solid(sculpt, node), &field, position, reach)
+        let (met, landed) = try_cast(outside, -way)
+        if met: return landed
+        return anchor_at(Solid(sculpt, node), made_mesh().furthest(way))
 
     # Returns the anchor on the side of the solid that faces `way`, a unit direction: the point
     # that reaches furthest that way. Where a whole face is furthest, as on a box, it is the
     # point of that face in line with the solid's middle.
     fn far_side(way: Vec3) -> Anchor
         let box = bounds()
-        var field = Field.of(Solid(sculpt, node))
-        defer field.free_all()
         let reach = (box.max - box.min).length + 0.001
-        let furthest = field.furthest(way)
+        let furthest = made_mesh().furthest(way)
         let outside = box.center + way * reach
-        let back = field.trace(outside, -way, reach)
-        let in_line = outside - way * back
+        let (met, landed) = try_cast(outside, -way)
         # In line with the middle only where that point is as far out as the furthest: on a flat
         # face. On a curved side the furthest point is the side, wherever it lies.
-        let position = back >= 0.0 and in_line.dot(way) >= furthest.dot(way) - reach * 0.00002 ? in_line : furthest
-        return anchor_at(Solid(sculpt, node), &field, position, reach)
+        if met and landed.position.dot(way) >= furthest.dot(way) - reach * 0.00002: return landed
+        return anchor_at(Solid(sculpt, node), furthest)
 
     # Return the anchors on the six sides of the solid: its highest point, its lowest, and its
     # furthest to each side. Left is +x, the model's own left when it faces +z, and front is +z.
@@ -179,12 +170,10 @@ extend Solid
     # solid's own y axis leaves it.
     fn end() -> Vec3
         if sculpt.nodes[node].tipped: return sculpt.nodes[node].tip
-        var field = Field.of(Solid(sculpt, node))
-        defer field.free_all()
         let from = origin()
         let reach = size().length + 0.001
-        let back = field.trace(from + axis() * reach, -axis(), reach)
-        return back < 0.0 ? from : from + axis() * (reach - back)
+        let hit = query().ray(from + axis() * reach, -axis(), reach)
+        return hit.hit ? from + axis() * (reach - hit.distance) : from
 
     # Returns the point `share` of the way along a capsule, tube or ribbon, following its bends:
     # 0 is the middle of its first ball and 1 of its last. For any other solid it is on the line
@@ -225,9 +214,7 @@ extend Solid
         if out.length < 0.0001: out = run.cross(Vec3(0.0, 0.0, 1.0))
         # From a little outside the surface there, so the ray meets this stretch of a curling
         # solid and not another: the path's point is inside, as deep as the solid is thick there.
-        var field = Field.of(Solid(sculpt, node))
-        let depth = -field.distance(from)
-        field.free_all()
+        let depth = -query().distance(from)
         let reach = depth > 0.0 ? depth * 3.0 + 0.0001 : size().length + 0.001
         return cast(from + out.normalized * reach, -out, source)
 
@@ -236,13 +223,11 @@ extend Solid
     # subtract it for a groove or a mouth, join it for a seam or a ridge. The line walks over the
     # outside of the solid, so on a hollow one it stays on the outer wall.
     fn stroke(from: Anchor, to: Anchor, width: f32, pieces: int = 8, source: str = caller()) -> Solid
-        var field = Field.of(Solid(sculpt, node))
-        defer field.free_all()
+        let asked = query()
         let length = from.position.distance(to.position)
-        let h = (length + width) * 0.001
-        # Steps along the surface toward `to`, each turned to lie along it and settled back onto
-        # it, short beside the whole line, so no step crosses a wall onto a surface behind it.
-        let stride = max(length / (pieces * 16) as f32, h * 4.0)
+        # Steps along the surface toward `to`, each laid along the surface and set back onto it,
+        # short beside the whole line, so no step crosses a wall onto a surface behind it.
+        let stride = max(length / (pieces * 16) as f32, (length + width) * 0.004)
         var walk: [..]Vec3
         defer walk.free()
         var at = from.position
@@ -250,12 +235,10 @@ extend Solid
         for k in 0..pieces * 64
             let left = to.position - at
             if left.length <= stride: break
-            let facing = field.slope(at, h)
+            let facing = asked.normal_near(at)
             var ahead = left - facing * left.dot(facing)
             if ahead.length < stride * 0.001: ahead = left
-            var p = at + ahead.normalized * stride
-            for settle in 0..4: p = p - field.slope(p, h) * field.distance(p)
-            at = p
+            at = asked.nearest(at + ahead.normalized * stride).point
             walk.push(at)
         walk.push(to.position)
         # The walk cut into `pieces` runs of even length.
@@ -281,74 +264,42 @@ extend Solid
     # 0.02 into a head is -0.02 from it. What a model means and a check cannot know, held in a
     # test: `assert(model.gap("hat", "head") <= 0.0)`.
     fn gap(a: str, b: str, pose: *Pose = null) -> f32
-        var only_a = Field.of(Solid(sculpt, node), pose)
-        var only_b = Field.of(Solid(sculpt, node), pose)
+        var index_a = -1
+        var index_b = -1
+        for i, ref part in sculpt.parts
+            if part.name == a: index_a = i as int
+            if part.name == b: index_b = i as int
+        if index_a < 0 or index_b < 0: return 1.0e30
+        var whole = Solid(sculpt, node).mesh(0.0, pose)
+        defer whole.free_all()
+        var only_a = whole.only_part(index_a)
         defer only_a.free_all()
+        var only_b = whole.only_part(index_b)
         defer only_b.free_all()
-        only_a.hide_parts([a], true)
-        only_b.hide_parts([b], true)
-        var grid = FieldGrid.around(&only_a, 32)
-        defer grid.free_all()
-        let cell = grid.block / 4.0
-        let h = cell * 0.05
-        # Points of a's surface, a few to a block, and the one nearest b.
+        var asked_a = query_of(&only_a)
+        defer asked_a.free_all()
+        var asked_b = query_of(&only_b)
+        defer asked_b.free_all()
+        if asked_a.is_empty() or asked_b.is_empty(): return 1.0e30
+        # The deepest point of a in b, or the nearest approach of the two surfaces: from a's corners
+        # and middles to b, and from b's to a.
         var best: f32 = 1.0e30
-        var nearest = Vec3(0.0, 0.0, 0.0)
-        for index, home in grid.homes
-            let corner = grid.block_corner(home % grid.count, (home / grid.count) % grid.count, home / (grid.count * grid.count))
-            for k in 0..64
-                var p = corner + Vec3((k % 4) as f32 + 0.5, ((k / 4) % 4) as f32 + 0.5, (k / 16) as f32 + 0.5) * cell
-                if abs(only_a.distance(p)) > cell: continue
-                for step in 0..3: p = p - only_a.slope(p, h) * only_a.distance(p)
-                let apart = only_b.distance(p)
-                if apart < best
-                    best = apart
-                    nearest = p
-        if best >= 1.0e30: return best
-        # The two nearest points drawn together: each stepped onto its own surface from a quarter of
-        # the way across.
-        var on_a = nearest
-        var on_b = nearest - only_b.slope(nearest, h) * only_b.distance(nearest)
-        for round in 0..60
-            let near_a = on_a.lerp(on_b, 0.25)
-            on_a = near_a - only_a.slope(near_a, h) * only_a.distance(near_a)
-            let near_b = on_b.lerp(on_a, 0.25)
-            on_b = near_b - only_b.slope(near_b, h) * only_b.distance(near_b)
-        let inside = only_b.distance(on_a)
-        if inside > 0.0: return min(best, on_a.distance(on_b))
-        # They overlap: walk over a's surface down b's slope to the point of it deepest in b.
-        var deepest = on_a
-        var depth = inside
-        var stride = cell
-        for round in 0..80
-            if stride < h * 0.1: break
-            let facing = only_a.slope(deepest, h)
-            let rise = only_b.slope(deepest, h)
-            let down = facing * rise.dot(facing) - rise
-            if down.length < 0.000001: break
-            var next = deepest + down.normalized * stride
-            for settle in 0..3: next = next - only_a.slope(next, h) * only_a.distance(next)
-            let there = only_b.distance(next)
-            if there < depth
-                deepest = next
-                depth = there
-            else
-                stride *= 0.5
-        return min(depth, best)
-
-    # Returns how far the solid reaches from the y axis through the workspace's origin, at most:
-    # the room a copy turned at random around y needs (`Sculpt.scatter`). Measured in 16 directions
-    # and widened by what the ways between them could hide.
-    fn level_reach() -> f32
-        var field = Field.of(Solid(sculpt, node))
-        defer field.free_all()
-        var most: f32 = 0.0
-        for k in 0..16
-            let angle = k as f32 * (Tau / 16.0)
-            let way = Vec3(cos(angle), 0.0, sin(angle))
-            most = max(most, field.furthest(way).dot(way))
-        let box = field.bounds()
-        return most / cos(Pi / 16.0) + (box.max - box.min).length * 0.004
+        for t in 0..only_a.triangle_count()
+            let p0 = only_a.positions[only_a.indices[t * 3]]
+            let p1 = only_a.positions[only_a.indices[t * 3 + 1]]
+            let p2 = only_a.positions[only_a.indices[t * 3 + 2]]
+            for p in [p0, (p0 + p1 + p2) / 3.0]
+                best = min(best, asked_b.distance(p))
+        if best >= 0.0
+            for t in 0..only_b.triangle_count()
+                let p0 = only_b.positions[only_b.indices[t * 3]]
+                let p1 = only_b.positions[only_b.indices[t * 3 + 1]]
+                let p2 = only_b.positions[only_b.indices[t * 3 + 2]]
+                # The point of a's surface nearest b's, which may lie deep in b inside one of a's
+                # large triangles, far from its corners.
+                for p in [p0, (p0 + p1 + p2) / 3.0]
+                    best = min(best, asked_b.distance(asked_a.nearest(p).point))
+        return best
 
     # Returns the anchor at the very end of a capsule or tube, facing the way it runs there: where
     # a hand, a leaf or the next limb goes.
@@ -358,14 +309,12 @@ extend Solid
         let (end_point, last_way) = on_path(1.0)
         var way = last_way
         if way.length < 0.0001: way = axis()
-        var field = Field.of(Solid(sculpt, node))
-        defer field.free_all()
         let reach = size().length + 0.001
         # The surface point nearest beyond the end: straight out from the last ball.
         let out = way.normalized
-        let back = field.trace(last + out * reach, -out, reach)
-        let position = back < 0.0 ? last : last + out * (reach - back)
-        return anchor_at(Solid(sculpt, node), &field, position, reach)
+        let hit = query().ray(last + out * reach, -out, reach)
+        let position = hit.hit ? last + out * (reach - hit.distance) : last
+        return anchor_at(Solid(sculpt, node), position)
 
     # Returns the solid turned about its origin, the shortest way, so its own y axis points along
     # `direction`.
@@ -374,20 +323,43 @@ extend Solid
         let turned = Mat4.rotation(Quat.between(axis(), direction.normalized))
         return placed(Mat4.translation(pivot) * turned * Mat4.translation(-pivot))
 
-    # Returns the solid standing on `anchor`: turned so its own y axis points the way the surface
-    # faces, and moved so its base, its lowest point along that axis, rests on the anchor's point
-    # with its origin straight above. `lift` raises it off the surface and `sink` lowers it into
-    # it: a capsule sunk by its radius grows out of the surface, a ball sunk by its radius is a
-    # dome. `roll` turns it by that many degrees about the anchor's direction. `lean` then tips
-    # it by that many degrees about the anchor's point, toward the direction `toward`, as a hat
-    # is tipped forward.
+    # Returns the solid standing on `anchor`, turned as a `recess` there is cut: its own y axis out
+    # of the surface, its x axis across the surface (to the right for someone facing it, `across`)
+    # and its z axis down the surface, so a box `Vec3(width, depth, height)` on a wall is a panel
+    # `width` wide and `height` high, as `recess(anchor, width, height, depth)` is. On a top, its
+    # axes stay as they were made. It is moved so its base, its lowest point along the anchor's
+    # direction, rests on the anchor's point with its origin straight above. `lift` raises it off
+    # the surface and `sink` lowers it into it: a capsule sunk by its radius grows out of the
+    # surface, a ball sunk by its radius is a dome. `roll` turns it by that many degrees about the
+    # anchor's direction. `lean` then tips it by that many degrees about the anchor's point,
+    # toward the direction `toward`, as a hat is tipped forward.
     fn on(anchor: Anchor, lift: f32 = 0.0, sink: f32 = 0.0, roll: f32 = 0.0, lean: f32 = 0.0,
         toward: Vec3 = Vec3(0.0, 0.0, 1.0)) -> Solid
-        var standing = aim(anchor.normal)
-        if roll != 0.0: standing = standing.turn(anchor.normal, roll)
-        var field = Field.of(standing)
-        let lowest = field.furthest(-anchor.normal)
-        field.free_all()
+        let pivot = origin()
+        # The solid's own axes, and the anchor's frame they are turned onto.
+        let frame = sculpt.nodes[node].frame
+        let own_y = axis()
+        var own_x = Vec3(frame.c0.x, frame.c0.y, frame.c0.z)
+        own_x = own_x - own_y * own_x.dot(own_y)
+        if own_x.length < 0.0001: own_x = abs(own_y.x) < 0.9 ? Vec3(1.0, 0.0, 0.0).cross(own_y).cross(own_y) : Vec3(0.0, 0.0, 1.0)
+        own_x = own_x.normalized
+        let to_x = anchor.across()
+        let to_y = anchor.normal.normalized
+        let from_turn = Quat.from_basis(own_x, own_y, own_x.cross(own_y))
+        let to_turn = Quat.from_basis(to_x, to_y, to_x.cross(to_y))
+        var turned = Mat4.rotation(to_turn * from_turn.inverse)
+        if roll != 0.0: turned = Mat4.rotation(Quat.axis_angle(anchor.normal.normalized, roll * (Pi / 180.0))) * turned
+        let place = Mat4.translation(pivot) * turned * Mat4.translation(-pivot)
+        var standing = placed(place)
+        # Its lowest point along the anchor's direction, found on its own triangles turned.
+        var lowest = pivot
+        var least: f32 = 1.0e30
+        for p in made_mesh().positions
+            let q = place.transform_point(p)
+            let along = q.dot(anchor.normal)
+            if along < least
+                least = along
+                lowest = q
         let under = (standing.origin() - lowest).dot(anchor.normal)
         standing = standing.at(anchor.position + anchor.normal * (under + lift - sink))
         let hinge = anchor.normal.cross(toward)

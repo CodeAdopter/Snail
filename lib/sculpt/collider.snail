@@ -1,7 +1,7 @@
 # A solid as a game asks about it: how far a point is from its surface and which way the surface
 # faces there, where a ray first meets it, and where a ball that sinks into it must go to rest
-# against it. A game draws a sculpted model as triangles (game/sculpted) and asks its field about
-# collisions, which the field answers exactly, however the model curves:
+# against it. The questions are asked of the same triangles a game draws, through a tree of boxes
+# around them (sculpt/query), so each looks at the few triangles near it:
 #
 #     var rock = boulder(&s).collider()
 #     rock.place(Mat4.translation(Vec3(4.0, 0.0, 2.0)))
@@ -15,29 +15,34 @@
 #     for spot in spots: props.add(&rock, Mat4.translation(spot))
 #     player = props.push_out(player, 0.4)
 #
-# The solid is packed over a grid (Solid.packed's blocks), each block holding the few basic solids
-# near it, so a point near the surface runs those few; a point elsewhere runs the whole solid.
 # Every question only reads, so it may be asked of a `let` or of a loop's copy.
 
 use math/scalar
 use math/mat4
 use math/geometry
 use sculpt/solid
-use sculpt/field
-use sculpt/pack
+use sculpt/mesh
+use sculpt/query
+use sculpt/make
 
-# A solid's field placed in a game's world, for collisions.
+# A solid's triangles placed in a game's world, for collisions. Copies of it share its triangles.
 struct SolidCollider
-    pack: PackedField   # the field's steps by block
-    field: Field        # the whole field, for points away from the surface
+    mesh: *SolidMesh    # the solid's triangles in its own space
+    asked: *MeshQuery   # and the tree of boxes around them
     to_own: Mat4        # world space into the solid's own
     place_matrix: Mat4  # the solid's own space into the world
-    scale: f32          # how much a unit of the solid's own distance is worth in the world
+    scale: f32          # how much a unit of the solid's own lengths is worth in the world
 
     # Frees the collider's memory. The places made of it (`placed`, ColliderSet) stop working.
     fn free_all()
-        pack.free_all()
-        field.free_all()
+        if asked != null
+            asked.free_all()
+            free(asked)
+            asked = null
+        if mesh != null
+            mesh.free_all()
+            free(mesh)
+            mesh = null
 
     # Puts the solid where `place` puts it in the world: moved, turned and scaled. Distances stay
     # exact under a scale that is the same along every axis.
@@ -49,7 +54,7 @@ struct SolidCollider
     # Returns the solid placed by `place` as one more place of this collider, which it shares and
     # must outlive; this collider's own place stays as it is.
     fn placed(place: Mat4) -> PlacedCollider
-        let box = pack.box
+        let box = asked.bounds()
         let own_middle = (box.min + box.max) * 0.5
         return PlacedCollider(shape: self, to_own: place.inverse, place_matrix: place, scale: least_stretch(place),
             ball_middle: place.transform_point(own_middle),
@@ -57,30 +62,29 @@ struct SolidCollider
 
     # Returns the distance from the world point `p` to the solid's surface, below 0 inside it.
     fn distance(p: Vec3) -> f32
-        return own_distance(self, to_own.transform_point(p)) * scale
+        return asked.distance(to_own.transform_point(p)) * scale
 
-    # Returns which way the surface nearest the world point `p` faces: the field's slope there, a
-    # unit vector.
+    # Returns which way the surface nearest the world point `p` faces, a unit vector.
     fn normal(p: Vec3) -> Vec3
-        return slope_at(self, to_own, scale, p)
+        return normal_at(asked, to_own, place_matrix, p)
 
     # Returns how far along the ray from the world point `origin` along the unit `direction` it
     # first meets the surface within `reach`, or -1 if it does not.
     fn ray(origin: Vec3, direction: Vec3, reach: f32) -> f32
-        return march(self, to_own, scale, origin, direction, reach)
+        return ray_at(asked, to_own, scale, origin, direction, reach)
 
     # Returns where a ball of `radius` around the world point `center` rests once moved out of the
-    # solid along the surface's normal, or `center` when it does not touch the solid. Each push
-    # looks again, so a ball in a corner is pushed out of both faces.
+    # solid, or `center` when it does not touch the solid. Each push looks again, so a ball in a
+    # corner is pushed out of both faces.
     fn push_out(center: Vec3, radius: f32) -> Vec3
-        return pushed_out(self, to_own, scale, center, radius)
+        return pushed_out(asked, to_own, place_matrix, scale, center, radius)
 
     # Returns true if a ball of `radius` around the world point `center` touches the solid.
     fn touches(center: Vec3, radius: f32) -> bool
         return distance(center) < radius
 
 # One place of a collider's solid in the world, as `SolidCollider.placed` makes it: the collider is
-# shared, so a prop standing in fifty places packs its field once. A collider made again in place,
+# shared, so a prop standing in fifty places keeps its triangles once. A collider made again in place,
 # as `LiveSculpted` makes its own after a change, is found by its places as it is.
 struct PlacedCollider
     shape: *SolidCollider
@@ -92,22 +96,22 @@ struct PlacedCollider
 
     # Returns the distance from the world point `p` to the solid's surface, below 0 inside it.
     fn distance(p: Vec3) -> f32
-        return own_distance(shape, to_own.transform_point(p)) * scale
+        return shape.asked.distance(to_own.transform_point(p)) * scale
 
     # Returns which way the surface nearest the world point `p` faces, a unit vector.
     fn normal(p: Vec3) -> Vec3
-        return slope_at(shape, to_own, scale, p)
+        return normal_at(shape.asked, to_own, place_matrix, p)
 
     # Returns how far along the ray from `origin` along the unit `direction` it first meets the
     # surface within `reach`, or -1 if it does not.
     fn ray(origin: Vec3, direction: Vec3, reach: f32) -> f32
-        return march(shape, to_own, scale, origin, direction, reach)
+        return ray_at(shape.asked, to_own, scale, origin, direction, reach)
 
     # Returns where a ball of `radius` around `center` rests once moved out of the solid, or
     # `center` when it does not touch it.
     fn push_out(center: Vec3, radius: f32) -> Vec3
         if reach_from(center) >= radius: return center
-        return pushed_out(shape, to_own, scale, center, radius)
+        return pushed_out(shape.asked, to_own, place_matrix, scale, center, radius)
 
     # Returns true if a ball of `radius` around `center` touches the solid.
     fn touches(center: Vec3, radius: f32) -> bool
@@ -196,62 +200,50 @@ struct ColliderSet
                 hit = true
         return hit ? nearest : -1.0
 
-# Returns the distance from `q`, a point in the solid's own space, to the surface of `shape`'s
-# solid, in its own lengths: from the few steps of the block it falls in when there are any, from
-# the whole field otherwise.
-private fn own_distance(shape: *SolidCollider, q: Vec3) -> f32
-    let (entry, low, edge) = shape.pack.entry_at(q)
-    if entry >= 0
-        let many = shape.pack.blocks[entry * 2 + 1]
-        if many != 0 and many != PackedInside and many != PackedSplit
-            return shape.pack.entry_distance(entry, q)
-    return shape.field.distance(q)
+# Returns which way the surface of `asked`, placed by `place` (and back by `to_own`), faces nearest
+# the world point `p`.
+private fn normal_at(asked: *MeshQuery, to_own: Mat4, place: Mat4, p: Vec3) -> Vec3
+    let n = to_own.transposed.transform_direction(asked.normal_near(to_own.transform_point(p)))
+    return n.length > 0.0 ? n.normalized : Vec3(0.0, 1.0, 0.0)
 
-# Returns the unit slope of `shape`'s field at the world point `p`, placed by `to_own` and `scale`.
-private fn slope_at(shape: *SolidCollider, to_own: Mat4, scale: f32, p: Vec3) -> Vec3
-    let h = shape.pack.block * 0.002 * scale
-    let x = world_distance(shape, to_own, scale, p + Vec3(h, 0.0, 0.0)) -
-        world_distance(shape, to_own, scale, p - Vec3(h, 0.0, 0.0))
-    let y = world_distance(shape, to_own, scale, p + Vec3(0.0, h, 0.0)) -
-        world_distance(shape, to_own, scale, p - Vec3(0.0, h, 0.0))
-    let z = world_distance(shape, to_own, scale, p + Vec3(0.0, 0.0, h)) -
-        world_distance(shape, to_own, scale, p - Vec3(0.0, 0.0, h))
-    let slope = Vec3(x, y, z)
-    return slope.length > 0.0 ? slope.normalized : Vec3(0.0, 1.0, 0.0)
+# Returns how far the ray from the world point `origin` along the unit `direction` goes before it
+# meets the surface of `asked`, placed by `to_own` and `scale`, within `reach`; -1 if it does not.
+private fn ray_at(asked: *MeshQuery, to_own: Mat4, scale: f32, origin: Vec3, direction: Vec3, reach: f32) -> f32
+    let own_origin = to_own.transform_point(origin)
+    let own_way = to_own.transform_direction(direction)
+    let stretch = own_way.length
+    if stretch <= 0.0: return -1.0
+    let hit = asked.ray(own_origin, own_way / stretch, reach * stretch)
+    if not hit.hit: return -1.0
+    return hit.distance / stretch
 
-# Returns the distance from the world point `p` to `shape`'s surface placed by `to_own` and `scale`.
-private fn world_distance(shape: *SolidCollider, to_own: Mat4, scale: f32, p: Vec3) -> f32
-    return own_distance(shape, to_own.transform_point(p)) * scale
-
-# Returns how far the ray from `origin` along `direction` goes before it meets `shape`'s surface
-# within `reach`, or -1, stepping by the distance to the surface.
-private fn march(shape: *SolidCollider, to_own: Mat4, scale: f32, origin: Vec3, direction: Vec3, reach: f32) -> f32
-    var along: f32 = 0.0
-    let close = shape.pack.block * 0.0005 * scale
-    for i in 0..512
-        if along > reach: return -1.0
-        let d = world_distance(shape, to_own, scale, origin + direction * along)
-        if d < close: return along
-        along += d
-    return -1.0
-
-# Returns where a ball of `radius` around `center` rests once pushed out of `shape`'s solid along
-# its normal, looking again after each push.
-private fn pushed_out(shape: *SolidCollider, to_own: Mat4, scale: f32, center: Vec3, radius: f32) -> Vec3
+# Returns where a ball of `radius` around the world point `center` rests once pushed out of the
+# surface of `asked`, placed by `to_own`, `place` and `scale`, looking again after each push.
+private fn pushed_out(asked: *MeshQuery, to_own: Mat4, place: Mat4, scale: f32, center: Vec3, radius: f32) -> Vec3
     var at = center
     for round in 0..4
-        let d = world_distance(shape, to_own, scale, at)
+        let own = to_own.transform_point(at)
+        let near = asked.nearest(own)
+        if near.triangle < 0: return at
+        let inside = asked.inside(own)
+        let d = (inside ? -near.distance : near.distance) * scale
         if d >= radius: return at
-        at = at + slope_at(shape, to_own, scale, at) * (radius - d)
+        # Out along the line from the nearest point, or along the surface's normal there when the
+        # ball's middle is on the surface.
+        var way = place.transform_point(near.point)
+        way = inside ? way - at : at - way
+        if way.length < radius * 0.0001: way = normal_at(asked, to_own, place, at)
+        at = at + way.normalized * (radius - d)
     return at
 
 extend Solid
-    # Returns the solid as a game asks about it for collisions, over a grid of `detail` blocks
-    # along its longest side, placed in the world as it was made until `place` moves it.
-    fn collider(detail: int = 64) -> SolidCollider
+    # Returns the solid as a game asks about it for collisions, placed in the world as it was made
+    # until `place` moves it.
+    fn collider() -> SolidCollider
         var collider: SolidCollider
-        collider.field = Field.of(Solid(sculpt, node))
-        collider.pack = pack_field(&collider.field, detail)
-        for point in sculpt.points: collider.pack.points.push(point)
+        collider.mesh = new SolidMesh
+        *collider.mesh = mesh()
+        collider.asked = new MeshQuery
+        *collider.asked = query_of(collider.mesh)
         collider.place(Mat4.identity())
         return collider

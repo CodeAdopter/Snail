@@ -1,0 +1,341 @@
+# Questions asked of a mesh's triangles: where a ray first meets them, the nearest point of them to
+# a point, whether a point is inside, and how far it is from the surface. A tree of boxes around
+# the triangles (a bounding volume hierarchy) answers each by looking at only the few triangles
+# near the question.
+
+use math/scalar
+use math/geometry
+use sculpt/mesh
+
+# The most triangles in one box at the bottom of the tree.
+private const LeafTriangles = 4
+
+# One box of the tree: a leaf holds `count` triangles from `first` in the tree's order; an inner
+# box holds two boxes, `first` and `first + 1`.
+struct QueryNode
+    low: Vec3
+    high: Vec3
+    first: int
+    count: int
+
+# Where a ray met a mesh: how far along it, which triangle, and where on the triangle, by the
+# weights of its second and third corners.
+struct RayHit
+    hit: bool
+    distance: f32
+    triangle: int
+    u: f32
+    v: f32
+
+# The point of a mesh nearest to a point: where it is, how far, which triangle, and where on it.
+struct NearPoint
+    point: Vec3
+    distance: f32
+    triangle: int
+    u: f32
+    v: f32
+
+# A mesh's triangles in a tree of boxes. It reads the mesh's normals and parts, so the mesh must
+# live as long as the query does; the corners are its own.
+struct MeshQuery
+    mesh: *SolidMesh
+    nodes: [..]QueryNode
+    order: [..]int      # the mesh's triangles in the order the leaves hold them
+    corners: [..]Vec3   # three for each triangle, in that order
+
+    # Frees the query's memory; the mesh stays.
+    fn free_all()
+        nodes.free()
+        order.free()
+        corners.free()
+
+    # Returns true if the mesh has no triangles.
+    fn is_empty() -> bool
+        return nodes.len == 0
+
+    # Returns the box around the whole mesh.
+    fn bounds() -> Aabb
+        if nodes.len == 0: return Aabb.empty()
+        return Aabb(nodes[0].low, nodes[0].high)
+
+    # Returns where the ray from `origin` along the unit direction `way` first meets a triangle,
+    # from either side, within `reach`.
+    fn ray(origin: Vec3, way: Vec3, reach: f32) -> RayHit
+        var best = RayHit(distance: reach)
+        if nodes.len == 0: return best
+        let inv = Vec3(1.0 / non_zero(way.x), 1.0 / non_zero(way.y), 1.0 / non_zero(way.z))
+        var stack: [64]int = undefined
+        var top = 1
+        stack[0] = 0
+        while top > 0
+            top -= 1
+            let node = nodes[stack[top]]
+            if box_entry(node.low, node.high, origin, inv, best.distance) < 0.0: continue
+            if node.count > 0
+                for k in node.first..node.first + node.count
+                    let (t, u, v) = ray_corners(origin, way, corners[k * 3], corners[k * 3 + 1], corners[k * 3 + 2])
+                    if t >= 0.0 and t < best.distance
+                        best = RayHit(true, t, order[k], u, v)
+                continue
+            if top + 2 > 64: continue
+            stack[top] = node.first
+            stack[top + 1] = node.first + 1
+            top += 2
+        return best
+
+    # Returns the sum along the whole ray from `origin` along `way` of +1 for each triangle it
+    # leaves through, facing the way it runs, and -1 for each it enters through: how many times
+    # over the point lies inside the mesh's solids.
+    fn winding(origin: Vec3, way: Vec3) -> int
+        if nodes.len == 0: return 0
+        let inv = Vec3(1.0 / non_zero(way.x), 1.0 / non_zero(way.y), 1.0 / non_zero(way.z))
+        var total = 0
+        var stack: [64]int = undefined
+        var top = 1
+        stack[0] = 0
+        while top > 0
+            top -= 1
+            let node = nodes[stack[top]]
+            if box_entry(node.low, node.high, origin, inv, 1.0e30) < 0.0: continue
+            if node.count > 0
+                for k in node.first..node.first + node.count
+                    let a = corners[k * 3]
+                    let b = corners[k * 3 + 1]
+                    let c = corners[k * 3 + 2]
+                    let (t, u, v) = ray_corners(origin, way, a, b, c)
+                    if t < 0.0: continue
+                    total += (b - a).cross(c - a).dot(way) > 0.0 ? 1 : -1
+                continue
+            if top + 2 > 64: continue
+            stack[top] = node.first
+            stack[top + 1] = node.first + 1
+            top += 2
+        return total
+
+    # Returns true if `p` is inside the mesh's solids: inside by the count along three rays, two of
+    # which must agree, so a ray grazing an edge does not decide alone.
+    fn inside(p: Vec3) -> bool
+        var votes = 0
+        if winding(p, Vec3(0.5773, 0.5779, 0.5767).normalized) > 0: votes += 1
+        if winding(p, Vec3(-0.6213, 0.3361, -0.7076).normalized) > 0: votes += 1
+        if votes == 1 and winding(p, Vec3(0.2117, -0.9441, 0.2526).normalized) > 0: votes += 1
+        return votes >= 2
+
+    # Returns the point of the mesh nearest to `p`.
+    fn nearest(p: Vec3) -> NearPoint
+        var best = NearPoint(point: p, distance: 1.0e30, triangle: -1)
+        if nodes.len == 0: return best
+        var best2: f32 = 1.0e30
+        var stack: [64]int = undefined
+        var top = 1
+        stack[0] = 0
+        while top > 0
+            top -= 1
+            let node = nodes[stack[top]]
+            if box_distance2(node.low, node.high, p) >= best2: continue
+            if node.count > 0
+                for k in node.first..node.first + node.count
+                    let (q, u, v) = nearest_on_triangle(p, corners[k * 3], corners[k * 3 + 1], corners[k * 3 + 2])
+                    let d2 = q.distance_squared(p)
+                    if d2 < best2
+                        best2 = d2
+                        best = NearPoint(q, 0.0, order[k], u, v)
+                continue
+            if top + 2 > 64: continue
+            # The nearer box last, so it is looked in first.
+            let a = nodes[node.first]
+            let b = nodes[node.first + 1]
+            let near_a = box_distance2(a.low, a.high, p) <= box_distance2(b.low, b.high, p)
+            stack[top] = near_a ? node.first + 1 : node.first
+            stack[top + 1] = near_a ? node.first : node.first + 1
+            top += 2
+        best.distance = sqrt(best2)
+        return best
+
+    # Returns how far `p` is from the surface: below 0 inside.
+    fn distance(p: Vec3) -> f32
+        let near = nearest(p)
+        return inside(p) ? -near.distance : near.distance
+
+    # Returns the normal of the mesh at a point of `triangle` weighted `u` and `v` toward its
+    # second and third corners: its vertices' normals blended.
+    fn normal_at(triangle: int, u: f32, v: f32) -> Vec3
+        let m = mesh
+        let n = m.normals[m.indices[triangle * 3]] * (1.0 - u - v) + m.normals[m.indices[triangle * 3 + 1]] * u +
+            m.normals[m.indices[triangle * 3 + 2]] * v
+        if n.length > 0.000001: return n.normalized
+        return face_normal(triangle)
+
+    # Returns the unit normal of `triangle`'s plane, the way it faces.
+    fn face_normal(triangle: int) -> Vec3
+        let m = mesh
+        let a = m.positions[m.indices[triangle * 3]]
+        let n = (m.positions[m.indices[triangle * 3 + 1]] - a).cross(m.positions[m.indices[triangle * 3 + 2]] - a)
+        return n.length > 0.0 ? n.normalized : Vec3(0.0, 1.0, 0.0)
+
+    # Returns the way the surface faces at the point of the mesh nearest to `p`.
+    fn normal_near(p: Vec3) -> Vec3
+        let near = nearest(p)
+        if near.triangle < 0: return Vec3(0.0, 1.0, 0.0)
+        return normal_at(near.triangle, near.u, near.v)
+
+# Returns `x`, or a tiny number of its sign in place of zero, so its reciprocal is finite.
+private fn non_zero(x: f32) -> f32
+    if abs(x) > 1.0e-12: return x
+    return x < 0.0 ? -1.0e-12 : 1.0e-12
+
+# Returns how far along a ray, its start `origin` and the reciprocals of its direction `inv`, it
+# enters the box from `low` to `high`, 0 if it starts inside, or -1 if it misses the box within
+# `reach`.
+private fn box_entry(low: Vec3, high: Vec3, origin: Vec3, inv: Vec3, reach: f32) -> f32
+    let t1x = (low.x - origin.x) * inv.x
+    let t2x = (high.x - origin.x) * inv.x
+    let t1y = (low.y - origin.y) * inv.y
+    let t2y = (high.y - origin.y) * inv.y
+    let t1z = (low.z - origin.z) * inv.z
+    let t2z = (high.z - origin.z) * inv.z
+    let near = max(max(min(t1x, t2x), min(t1y, t2y)), min(t1z, t2z))
+    let far = min(min(max(t1x, t2x), max(t1y, t2y)), max(t1z, t2z))
+    if far < max(near, 0.0) or near > reach: return -1.0
+    return max(near, 0.0)
+
+# Returns the square of the distance from `p` to the box from `low` to `high`, 0 inside it.
+private fn box_distance2(low: Vec3, high: Vec3, p: Vec3) -> f32
+    let dx = max(max(low.x - p.x, 0.0), p.x - high.x)
+    let dy = max(max(low.y - p.y, 0.0), p.y - high.y)
+    let dz = max(max(low.z - p.z, 0.0), p.z - high.z)
+    return dx * dx + dy * dy + dz * dz
+
+# Returns how far along the ray from `origin` along `way` it meets the triangle `a`, `b`, `c` from
+# either side, and the weights of `b` and `c` there; a distance below 0 when it misses
+# (Moller and Trumbore, 1997).
+fn ray_corners(origin: Vec3, way: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (f32, f32, f32)
+    let e1 = b - a
+    let e2 = c - a
+    let p = way.cross(e2)
+    let det = e1.dot(p)
+    if abs(det) < 1.0e-20: return -1.0, 0.0, 0.0
+    let inv = 1.0 / det
+    let s = origin - a
+    let u = s.dot(p) * inv
+    if u < 0.0 or u > 1.0: return -1.0, 0.0, 0.0
+    let q = s.cross(e1)
+    let v = way.dot(q) * inv
+    if v < 0.0 or u + v > 1.0: return -1.0, 0.0, 0.0
+    let t = e2.dot(q) * inv
+    if t < 0.0: return -1.0, 0.0, 0.0
+    return t, u, v
+
+# Returns the point of the triangle `a`, `b`, `c` nearest to `p`, and its weights toward `b` and
+# `c` (Ericson, Real-Time Collision Detection, 5.1.5).
+fn nearest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f32, f32)
+    let ab = b - a
+    let ac = c - a
+    let ap = p - a
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 and d2 <= 0.0: return a, 0.0, 0.0
+    let bp = p - b
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 and d4 <= d3: return b, 1.0, 0.0
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0
+        let t = d1 / (d1 - d3)
+        return a + ab * t, t, 0.0
+    let cp = p - c
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 and d5 <= d6: return c, 0.0, 1.0
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0
+        let t = d2 / (d2 - d6)
+        return a + ac * t, 0.0, t
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 and d4 - d3 >= 0.0 and d5 - d6 >= 0.0
+        let t = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return b + (c - b) * t, 1.0 - t, t
+    let denom = 1.0 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    return a + ab * v + ac * w, v, w
+
+# A stretch of the tree's order still to be cut into boxes.
+private struct BuildRange
+    node: int
+    start: int
+    end: int
+
+# Returns the triangles of `mesh` in a tree of boxes, for questions about them. `mesh` must live as
+# long as the query.
+fn query_of(mesh: *SolidMesh) -> MeshQuery
+    var q = MeshQuery(mesh: mesh)
+    let count = mesh.triangle_count()
+    if count == 0: return q
+    var middles: [..]Vec3
+    defer middles.free()
+    var lows: [..]Vec3
+    defer lows.free()
+    var highs: [..]Vec3
+    defer highs.free()
+    middles.reserve(count)
+    for t in 0..count
+        let a = mesh.positions[mesh.indices[t * 3]]
+        let b = mesh.positions[mesh.indices[t * 3 + 1]]
+        let c = mesh.positions[mesh.indices[t * 3 + 2]]
+        lows.push(a.min(b).min(c))
+        highs.push(a.max(b).max(c))
+        middles.push((a + b + c) / 3.0)
+        q.order.push(t)
+    q.nodes.push(QueryNode())
+    var ranges: [..]BuildRange
+    defer ranges.free()
+    ranges.push(BuildRange(0, 0, count))
+    while ranges.len > 0
+        let range = ranges.pop()
+        var low = Vec3.splat(1.0e30)
+        var high = Vec3.splat(-1.0e30)
+        var middle_low = Vec3.splat(1.0e30)
+        var middle_high = Vec3.splat(-1.0e30)
+        for k in range.start..range.end
+            let t = q.order[k]
+            low = low.min(lows[t])
+            high = high.max(highs[t])
+            middle_low = middle_low.min(middles[t])
+            middle_high = middle_high.max(middles[t])
+        q.nodes[range.node].low = low
+        q.nodes[range.node].high = high
+        let n = range.end - range.start
+        if n <= LeafTriangles
+            q.nodes[range.node].first = range.start
+            q.nodes[range.node].count = n
+            continue
+        # Cut across the longest side of the triangles' middles, at its middle; at the median of
+        # the order when every middle falls on one side.
+        let span = middle_high - middle_low
+        let axis = span.x >= span.y and span.x >= span.z ? 0 : span.y >= span.z ? 1 : 2
+        let middle = (middle_low + middle_high) * 0.5
+        let cut = axis == 0 ? middle.x : axis == 1 ? middle.y : middle.z
+        var split = range.start
+        for k in range.start..range.end
+            let t = q.order[k]
+            let along = axis == 0 ? middles[t].x : axis == 1 ? middles[t].y : middles[t].z
+            if along < cut
+                let held = q.order[split]
+                q.order[split] = t
+                q.order[k] = held
+                split += 1
+        if split == range.start or split == range.end: split = range.start + n / 2
+        let left = q.nodes.len as int
+        q.nodes.push(QueryNode())
+        q.nodes.push(QueryNode())
+        q.nodes[range.node].first = left
+        q.nodes[range.node].count = 0
+        ranges.push(BuildRange(left, range.start, split))
+        ranges.push(BuildRange(left + 1, split, range.end))
+    q.corners.reserve(count * 3)
+    for t in q.order
+        q.corners.push(mesh.positions[mesh.indices[t * 3]])
+        q.corners.push(mesh.positions[mesh.indices[t * 3 + 1]])
+        q.corners.push(mesh.positions[mesh.indices[t * 3 + 2]])
+    return q

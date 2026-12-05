@@ -221,9 +221,9 @@ fn main()
 | `scene.model("car.glb")` | A model number: a glTF file (`.gltf` or `.glb`, as Blender, Poly Haven and Sketchfab export them) with its meshes, PNG or JPEG textures and materials |
 | `scene.draw_model(model, Mat4 place)` | The model this frame, each part placed by the file's own node tree, then by `place` |
 | `scene.model_of(model)` | The `Model`: `bounds()` (an `Aabb`) to size or place it, `nodes` to move its parts, `animate(m.animation("Walk"), seconds)` to play an animation, skins and morph targets included |
-| `scene.sculpted(solid)`, `scene.draw_sculpted(&model, Mat4 place)` | With `use game/sculpted`: a model made with lib/sculpt, meshed at levels of detail, drawn at the coarsest that looks the same on screen; `draw_sculpted_all(&model, places)` draws many copies |
+| `scene.sculpted(solid)`, `scene.draw_sculpted(&model, Mat4 place)` | With `use game/sculpted`: a model made with lib/sculpt (`snailc guide sculpt`), sent at levels of detail, drawn at the coarsest that looks the same on screen; `draw_sculpted_all(&model, places)` draws many copies |
 | `scene.live_sculpted(model_fn, name: "rock")`, `scene.draw_live(&live, place)` | A sculpted model made again, meshes and collider, whenever the code changes under `--hot`; keep it in a `var`; `live.collider()` |
-| `solid.collider()` | Collisions from a sculpted model's field: `place(m)`, then `distance(p)`, `normal(p)`, `ray(o, dir, reach)`, `push_out(center, radius)`; questions only read |
+| `solid.collider()` | Collisions from a sculpted model's triangles: `place(m)`, then `distance(p)`, `normal(p)`, `ray(o, dir, reach)`, `push_out(center, radius)`; questions only read |
 | `ColliderSet`: `set.add(&collider, place)` | Many props sharing colliders, asked as one: `distance`, `nearest`, `touches`, `push_out`, `ray` |
 | `scene.draw_look(mesh, place, color, look)` | A plain mesh in a sculpt look: `glossy()`, `metal()`, `glow(2.0)`, patterns |
 | `scene.sun(Aabb over, toward)` | A sun from `toward` with its shadow over the box `over`; a game following a player calls it each frame with a box around the player |

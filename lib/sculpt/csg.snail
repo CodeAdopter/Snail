@@ -1,0 +1,507 @@
+# Cutting one mesh with another: the part of `a` outside `b`, or what the two share, as triangles
+# with their normals, parts and basic solids carried along. Each mesh's triangles are sorted into a
+# tree of planes (a BSP tree), and each mesh's polygons are cut by the other's tree into what lies
+# inside and what lies outside (as Laidlaw, Trumbore and Hughes did in 1986, and csg.js does).
+#
+# Only the triangles near the other mesh take part: a triangle of `a` outside the box around `b`
+# is kept as it is when cutting, so a window cut into a wall costs the triangles round the window,
+# not the wall. The work is done in double precision, with points within a millionth of the
+# meshes' size of a plane counted as on it.
+
+use math/scalar
+use math/geometry
+use sculpt/mesh
+use sculpt/query
+
+# What a cut keeps.
+enum CutKeeps: u8
+    Outside     # `a` with `b` cut out of it
+    Shared      # what `a` and `b` share
+
+# A point in double precision.
+private struct D3
+    x: f64
+    y: f64
+    z: f64
+
+    fn dot(o: D3) -> f64
+        return x * o.x + y * o.y + z * o.z
+
+    fn cross(o: D3) -> D3
+        return D3(y * o.z - z * o.y, z * o.x - x * o.z, x * o.y - y * o.x)
+
+private fn d3_of(v: Vec3) -> D3
+    return D3(v.x as f64, v.y as f64, v.z as f64)
+
+private fn vec_of(d: D3) -> Vec3
+    return Vec3(d.x as f32, d.y as f32, d.z as f32)
+
+private fn sub(a: D3, b: D3) -> D3
+    return D3(a.x - b.x, a.y - b.y, a.z - b.z)
+
+private fn along(a: D3, b: D3, t: f64) -> D3
+    return D3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t)
+
+# A corner of a polygon: where it is and the surface's normal there.
+private struct CutCorner
+    at: D3
+    normal: Vec3
+
+# A flat convex polygon: its corners in the work's pool, its plane, and what it carries.
+private struct CutPolygon
+    first: int
+    count: int
+    normal: D3
+    w: f64
+    face: i32
+    leaf: i32
+
+# A node of a tree of planes: its plane, the trees in front of it and behind it (-1 for none), and
+# the polygons that lie on it.
+private struct CutNode
+    normal: D3
+    w: f64
+    planed: bool
+    front: int
+    back: int
+    polygons: [..]int
+
+# A tree of planes over some of the work's polygons.
+private struct CutTree
+    nodes: [..]CutNode
+
+    fn free_all()
+        for ref node in nodes: node.polygons.free()
+        nodes.free()
+
+# Everything a cut works on: the corners and polygons of both meshes, and the nearness counted as
+# touching a plane.
+private struct CutWork
+    corners: [..]CutCorner
+    polygons: [..]CutPolygon
+    epsilon: f64
+
+    fn free_all()
+        corners.free()
+        polygons.free()
+
+    # Adds the polygon of the corners `ids`, in order, carrying `face` and `leaf`, with the plane
+    # of `normal` and `w`, and returns its number.
+    fn add_polygon(ids: []CutCorner, normal: D3, w: f64, face: i32, leaf: i32) -> int
+        let first = corners.len as int
+        for c in ids: corners.push(c)
+        polygons.push(CutPolygon(first, ids.len as int, normal, w, face, leaf))
+        return (polygons.len - 1) as int
+
+    # Turns polygon `id` to face the other way.
+    fn flip(id: int)
+        let p = polygons[id]
+        var i = p.first
+        var j = p.first + p.count - 1
+        while i < j
+            let held = corners[i]
+            corners[i] = corners[j]
+            corners[j] = held
+            i += 1
+            j -= 1
+        for k in p.first..p.first + p.count: corners[k].normal = -corners[k].normal
+        polygons[id].normal = D3(-p.normal.x, -p.normal.y, -p.normal.z)
+        polygons[id].w = -p.w
+
+    # Sorts polygon `id` against the plane of `normal` and `w`: into `on_front` or `on_back` when
+    # it lies on the plane (by the way it faces), into `front` or `back` when it lies wholly on one
+    # side, and cut in two when it crosses the plane.
+    fn split(id: int, normal: D3, w: f64, on_front: *[..]int, on_back: *[..]int, front: *[..]int, back: *[..]int)
+        let p = polygons[id]
+        var kinds: [..]u8
+        defer kinds.free()
+        var all: u8 = 0
+        for k in p.first..p.first + p.count
+            let t = normal.dot(corners[k].at) - w
+            let kind: u8 = t < -epsilon ? 2 : t > epsilon ? 1 : 0
+            kinds.push(kind)
+            all |= kind
+        if all == 0
+            if normal.dot(p.normal) > 0.0: on_front.push(id)
+            else: on_back.push(id)
+            return
+        if all == 1
+            front.push(id)
+            return
+        if all == 2
+            back.push(id)
+            return
+        var ahead: [..]CutCorner
+        defer ahead.free()
+        var behind: [..]CutCorner
+        defer behind.free()
+        for i in 0..p.count
+            let j = (i + 1) % p.count
+            let ki = kinds[i]
+            let kj = kinds[j]
+            let vi = corners[p.first + i]
+            let vj = corners[p.first + j]
+            if ki != 2: ahead.push(vi)
+            if ki != 1: behind.push(vi)
+            if (ki | kj) == 3
+                let t = (w - normal.dot(vi.at)) / normal.dot(sub(vj.at, vi.at))
+                let n = vi.normal.lerp(vj.normal, t as f32)
+                let mid = CutCorner(along(vi.at, vj.at, t), n.length > 0.0 ? n.normalized : vi.normal)
+                ahead.push(mid)
+                behind.push(mid)
+        if ahead.len >= 3: front.push(add_polygon(ahead[0..ahead.len], p.normal, p.w, p.face, p.leaf))
+        if behind.len >= 3: back.push(add_polygon(behind[0..behind.len], p.normal, p.w, p.face, p.leaf))
+
+    # Adds `ids` to the tree `tree`, splitting polygons and making nodes as needed.
+    fn build(tree: *CutTree, ids: []int)
+        if ids.len == 0: return
+        if tree.nodes.len == 0: tree.nodes.push(CutNode(front: -1, back: -1))
+        var stack: [..](int, [..]int)
+        defer stack.free()
+        var first: [..]int
+        for id in ids: first.push(id)
+        stack.push((0, first))
+        while stack.len > 0
+            let (index, held) = stack.pop()
+            var list = held
+            defer list.free()
+            if list.len == 0: continue
+            if not tree.nodes[index].planed
+                let p = polygons[list[0]]
+                tree.nodes[index].normal = p.normal
+                tree.nodes[index].w = p.w
+                tree.nodes[index].planed = true
+            let normal = tree.nodes[index].normal
+            let w = tree.nodes[index].w
+            var front: [..]int
+            var back: [..]int
+            var on: [..]int
+            for id in list: split(id, normal, w, &on, &on, &front, &back)
+            for id in on: tree.nodes[index].polygons.push(id)
+            on.free()
+            if front.len > 0
+                if tree.nodes[index].front < 0
+                    tree.nodes.push(CutNode(front: -1, back: -1))
+                    tree.nodes[index].front = (tree.nodes.len - 1) as int
+                stack.push((tree.nodes[index].front, front))
+            else
+                front.free()
+            if back.len > 0
+                if tree.nodes[index].back < 0
+                    tree.nodes.push(CutNode(front: -1, back: -1))
+                    tree.nodes[index].back = (tree.nodes.len - 1) as int
+                stack.push((tree.nodes[index].back, back))
+            else
+                back.free()
+
+    # Returns the pieces of the polygons `ids` that lie outside the solid of `tree`.
+    fn clip(tree: *CutTree, ids: []int) -> [..]int
+        var kept: [..]int
+        if tree.nodes.len == 0
+            for id in ids: kept.push(id)
+            return kept
+        var stack: [..](int, [..]int)
+        defer stack.free()
+        var first: [..]int
+        for id in ids: first.push(id)
+        stack.push((0, first))
+        while stack.len > 0
+            let (index, held) = stack.pop()
+            var list = held
+            defer list.free()
+            let node = &tree.nodes[index]
+            if not node.planed
+                for id in list: kept.push(id)
+                continue
+            var front: [..]int
+            var back: [..]int
+            for id in list: split(id, node.normal, node.w, &front, &back, &front, &back)
+            if node.front >= 0: stack.push((node.front, front))
+            else
+                for id in front: kept.push(id)
+                front.free()
+            if node.back >= 0: stack.push((node.back, back))
+            else: back.free()
+        return kept
+
+    # Cuts away the parts of every polygon of `tree` that lie inside the solid of `other`.
+    fn clip_to(tree: *CutTree, other: *CutTree)
+        for ref node in tree.nodes
+            let kept = clip(other, node.polygons[0..node.polygons.len])
+            node.polygons.free()
+            node.polygons = kept
+
+    # Turns the solid of `tree` inside out.
+    fn invert(tree: *CutTree)
+        for ref node in tree.nodes
+            for id in node.polygons: flip(id)
+            node.normal = D3(-node.normal.x, -node.normal.y, -node.normal.z)
+            node.w = -node.w
+            let held = node.front
+            node.front = node.back
+            node.back = held
+
+    # Returns every polygon of `tree`.
+    fn all_of(tree: *CutTree) -> [..]int
+        var out: [..]int
+        for ref node in tree.nodes
+            for id in node.polygons: out.push(id)
+        return out
+
+    # Adds the triangles of `mesh` for which `take` holds as polygons, and returns their numbers.
+    # The mesh's part spaces are numbered from `face_base` on.
+    fn take_triangles(mesh: *SolidMesh, take: []bool, face_base: i32) -> [..]int
+        var ids: [..]int
+        for t in 0..mesh.triangle_count()
+            if not take[t]: continue
+            let a = d3_of(mesh.positions[mesh.indices[t * 3]])
+            let b = d3_of(mesh.positions[mesh.indices[t * 3 + 1]])
+            let c = d3_of(mesh.positions[mesh.indices[t * 3 + 2]])
+            let n = sub(b, a).cross(sub(c, a))
+            let length = sqrt(n.dot(n))
+            if length <= 0.0: continue
+            let unit = D3(n.x / length, n.y / length, n.z / length)
+            let corners_of = [CutCorner(a, mesh.normals[mesh.indices[t * 3]]), CutCorner(b, mesh.normals[mesh.indices[t * 3 + 1]]),
+                CutCorner(c, mesh.normals[mesh.indices[t * 3 + 2]])]
+            let face = mesh.faces[t] < 0 ? -1 : mesh.faces[t] + face_base
+            ids.push(add_polygon(corners_of[0..3], unit, unit.dot(a), face, mesh.leaves[t]))
+        return ids
+
+    # Adds the polygons `ids` to `out` as triangles, each fanned from its first corner.
+    fn emit(out: *SolidMesh, ids: []int)
+        for id in ids
+            let p = polygons[id]
+            let base = out.positions.len as u32
+            for k in p.first..p.first + p.count
+                out.add_vertex(vec_of(corners[k].at), corners[k].normal)
+            for k in 1..p.count - 1
+                out.triangle(base, base + k as u32, base + k as u32 + 1)
+                out.faces[out.faces.len - 1] = p.face
+                out.leaves[out.leaves.len - 1] = p.leaf
+
+# Returns true if the triangle `t` of `mesh` reaches into `box`.
+private fn triangle_meets(mesh: *SolidMesh, t: int, box: Aabb) -> bool
+    let a = mesh.positions[mesh.indices[t * 3]]
+    let b = mesh.positions[mesh.indices[t * 3 + 1]]
+    let c = mesh.positions[mesh.indices[t * 3 + 2]]
+    let low = a.min(b).min(c)
+    let high = a.max(b).max(c)
+    return low.x <= box.max.x and high.x >= box.min.x and low.y <= box.max.y and high.y >= box.min.y and
+        low.z <= box.max.z and high.z >= box.min.z
+
+# Returns the separate surfaces of `mesh`, each its own mesh with all of `mesh`'s part spaces:
+# triangles joined where their corners share a place.
+fn surfaces_of(mesh: *SolidMesh) -> [..]SolidMesh
+    var parts: [..]SolidMesh
+    let count = mesh.triangle_count()
+    if count == 0: return parts
+    var welded = mesh.weld_map()
+    defer welded.free()
+    var parents: [..]int
+    defer parents.free()
+    for i in 0..mesh.positions.len: parents.push(i as int)
+    for t in 0..count
+        var a = welded[mesh.indices[t * 3]] as int
+        while parents[a] != a: a = parents[a]
+        for k in 1..3
+            var b = welded[mesh.indices[t * 3 + k]] as int
+            while parents[b] != b: b = parents[b]
+            if a != b: parents[b] = a
+    var roots: [..]int
+    defer roots.free()
+    var surface_of: [..]int
+    defer surface_of.free()
+    for t in 0..count
+        var r = welded[mesh.indices[t * 3]] as int
+        while parents[r] != r: r = parents[r]
+        var found = -1
+        for i, seen in roots
+            if seen == r: found = i as int
+        if found < 0
+            found = roots.len as int
+            roots.push(r)
+        surface_of.push(found)
+    if roots.len == 1
+        parts.push(mesh.copy())
+        return parts
+    var keep: [..]bool
+    defer keep.free()
+    keep.resize(count)
+    for s in 0..roots.len
+        for t in 0..count: keep[t] = surface_of[t] == s
+        parts.push(mesh.picked(keep[0..keep.len]))
+    return parts
+
+# Returns `a` cut by `b`: the part of `a` outside `b`, with the part of `b`'s surface inside `a` as
+# the walls of the cut, or what the two share. The result holds `a`'s part spaces, then `b`'s.
+# `touched` is set to whether any triangle of `a` came near `b`. Each mesh may hold several closed
+# surfaces that overlap, as solids joined with `+` do: each surface of `a` is cut by each surface
+# of `b` in turn, which gives the same as cutting the union, as (A + B) - C is (A - C) + (B - C).
+fn cut_mesh(a: *SolidMesh, b: *SolidMesh, keeps: CutKeeps, touched: *bool) -> SolidMesh
+    var out = SolidMesh(within: max(a.within, b.within), plain: a.plain)
+    for ref space in a.spaces: out.spaces.push(space)
+    for ref space in b.spaces: out.spaces.push(space)
+    let b_base = a.spaces.len as i32
+    var pieces_a = surfaces_of(a)
+    var pieces_b = surfaces_of(b)
+    # The cutters' part spaces count from after `a`'s, as they will in the result.
+    for ref piece in pieces_b
+        piece.spaces.clear()
+        for ref space in out.spaces: piece.spaces.push(space)
+        for ref f in piece.faces
+            if f >= 0: f += b_base
+    for ref piece in pieces_a
+        piece.spaces.clear()
+        for ref space in out.spaces: piece.spaces.push(space)
+    *touched = false
+    for ref piece in pieces_a
+        if keeps == Outside
+            var current = piece.copy()
+            for ref cutter in pieces_b
+                var met = false
+                var next = cut_surface(&current, &cutter, Outside, &met)
+                if met: *touched = true
+                current.free_all()
+                current = next
+            add_triangles(&out, &current)
+            current.free_all()
+        else
+            for ref cutter in pieces_b
+                var met = false
+                var shared = cut_surface(&piece, &cutter, Shared, &met)
+                if met: *touched = true
+                add_triangles(&out, &shared)
+                shared.free_all()
+    for ref piece in pieces_a: piece.free_all()
+    pieces_a.free()
+    for ref piece in pieces_b: piece.free_all()
+    pieces_b.free()
+    return out
+
+# Adds the triangles of `piece`, whose faces already count `out`'s part spaces, to `out`.
+private fn add_triangles(out: *SolidMesh, piece: *SolidMesh)
+    let base = out.positions.len as u32
+    for i in 0..piece.positions.len: out.add_vertex(piece.positions[i], piece.normals[i])
+    for t in 0..piece.triangle_count()
+        out.triangle(piece.indices[t * 3] + base, piece.indices[t * 3 + 1] + base, piece.indices[t * 3 + 2] + base)
+        out.faces[out.faces.len - 1] = piece.faces[t]
+        out.leaves[out.leaves.len - 1] = piece.leaves[t]
+
+# Returns true if the closed surface `inner`, which does not cross `outer`, lies inside it: the
+# middle of its first triangle is.
+private fn surface_inside(inner: *SolidMesh, outer: *SolidMesh) -> bool
+    if inner.triangle_count() == 0 or outer.triangle_count() == 0: return false
+    let middle = (inner.positions[inner.indices[0]] + inner.positions[inner.indices[1]] + inner.positions[inner.indices[2]]) / 3.0
+    var asked = query_of(outer)
+    defer asked.free_all()
+    return asked.inside(middle)
+
+# Adds every triangle of `piece`, whose faces count `out`'s part spaces, to `out`; turned inside out
+# when `flipped`, as the wall of a hollow faces in.
+private fn add_surface(out: *SolidMesh, piece: *SolidMesh, flipped: bool)
+    let base = out.positions.len as u32
+    for i in 0..piece.positions.len: out.add_vertex(piece.positions[i], flipped ? -piece.normals[i] : piece.normals[i])
+    for t in 0..piece.triangle_count()
+        let a = piece.indices[t * 3] + base
+        let b = piece.indices[t * 3 + 1] + base
+        let c = piece.indices[t * 3 + 2] + base
+        if flipped: out.triangle(a, c, b)
+        else: out.triangle(a, b, c)
+        out.faces[out.faces.len - 1] = piece.faces[t]
+        out.leaves[out.leaves.len - 1] = piece.leaves[t]
+
+# Returns the closed surface `a` cut by the closed surface `b`, both with the same part spaces,
+# which the result keeps; `touched` says whether `a` came near `b`.
+private fn cut_surface(a: *SolidMesh, b: *SolidMesh, keeps: CutKeeps, touched: *bool) -> SolidMesh
+    var out = SolidMesh(within: max(a.within, b.within), plain: a.plain)
+    for ref space in a.spaces: out.spaces.push(space)
+    let box_a = a.bounds()
+    let box_b = b.bounds()
+    let span = (box_a.union(box_b).max - box_a.union(box_b).min).length
+    let margin = span * 0.0001 + 0.000001
+    let near_b = Aabb(box_b.min - Vec3.splat(margin), box_b.max + Vec3.splat(margin))
+    let near_a = Aabb(box_a.min - Vec3.splat(margin), box_a.max + Vec3.splat(margin))
+    var take_a: [..]bool
+    defer take_a.free()
+    var take_b: [..]bool
+    defer take_b.free()
+    var any = false
+    for t in 0..a.triangle_count()
+        let meets = triangle_meets(a, t, near_b)
+        take_a.push(meets)
+        if meets: any = true
+    var any_b = false
+    for t in 0..b.triangle_count()
+        let meets = triangle_meets(b, t, near_a)
+        take_b.push(meets)
+        if meets: any_b = true
+    *touched = any
+    # Surfaces that come nowhere near each other: one holds the other whole, or they are apart.
+    if not any or not any_b
+        if not any
+            # `a`'s surface keeps clear of `b`'s box: `b` lies wholly inside `a`, or outside it.
+            let inner = surface_inside(b, a)
+            if inner: *touched = true
+            if keeps == Outside
+                add_surface(&out, a, false)
+                if inner: add_surface(&out, b, true)
+            elif inner
+                add_surface(&out, b, false)
+        else
+            # `b`'s surface keeps clear of `a`'s box: `a` lies wholly inside `b`, or outside it.
+            let inner = surface_inside(a, b)
+            if keeps == Outside and not inner: add_surface(&out, a, false)
+            if keeps == Shared and inner: add_surface(&out, a, false)
+        return out
+    # The triangles of `a` far from `b`: kept whole when cutting, gone when sharing.
+    if keeps == Outside
+        var far: [..]bool
+        defer far.free()
+        for meets in take_a: far.push(not meets)
+        var kept = a.picked(far[0..far.len])
+        # Its faces count `a`'s part spaces, which come first in the result too.
+        let base = out.positions.len as u32
+        for i in 0..kept.positions.len
+            out.add_vertex(kept.positions[i], kept.normals[i])
+        for t in 0..kept.triangle_count()
+            out.triangle(kept.indices[t * 3] + base, kept.indices[t * 3 + 1] + base, kept.indices[t * 3 + 2] + base)
+            out.faces[out.faces.len - 1] = kept.faces[t]
+            out.leaves[out.leaves.len - 1] = kept.leaves[t]
+        kept.free_all()
+    var work = CutWork(epsilon: span as f64 * 0.000001 + 1.0e-9)
+    defer work.free_all()
+    var ids_a = work.take_triangles(a, take_a[0..take_a.len], 0)
+    defer ids_a.free()
+    var ids_b = work.take_triangles(b, take_b[0..take_b.len], 0)
+    defer ids_b.free()
+    var tree_a: CutTree
+    defer tree_a.free_all()
+    var tree_b: CutTree
+    defer tree_b.free_all()
+    work.build(&tree_a, ids_a[0..ids_a.len])
+    work.build(&tree_b, ids_b[0..ids_b.len])
+    if keeps == Outside
+        work.invert(&tree_a)
+        work.clip_to(&tree_a, &tree_b)
+        work.clip_to(&tree_b, &tree_a)
+        work.invert(&tree_b)
+        work.clip_to(&tree_b, &tree_a)
+        work.invert(&tree_b)
+        var walls = work.all_of(&tree_b)
+        work.build(&tree_a, walls[0..walls.len])
+        walls.free()
+        work.invert(&tree_a)
+    else
+        work.invert(&tree_a)
+        work.clip_to(&tree_b, &tree_a)
+        work.invert(&tree_b)
+        work.clip_to(&tree_a, &tree_b)
+        work.clip_to(&tree_b, &tree_a)
+        var inner = work.all_of(&tree_b)
+        work.build(&tree_a, inner[0..inner.len])
+        inner.free()
+        work.invert(&tree_a)
+    var result = work.all_of(&tree_a)
+    defer result.free()
+    work.emit(&out, result[0..result.len])
+    return out

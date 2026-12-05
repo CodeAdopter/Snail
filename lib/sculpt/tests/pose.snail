@@ -1,7 +1,6 @@
 # Tests of joints and poses: a pose turns a joint about its pivot, a joint in a joint moves with it,
-# and the bodies packed for a GPU give the posed field's values.
+# and the bodies a model is cut into at its joints, placed by a pose, are the posed model.
 
-use math/random
 use base/text
 use sculpt
 
@@ -20,76 +19,90 @@ test "a pose turns a joint about its pivot, and a joint inside it with it"
     let model = figure(&s)
     var pose: Pose
     pose.turn("shoulder", Vec3(0.0, 0.0, 1.0), 90.0)
-    var field = Field.of(model, &pose)
+    var mesh = model.mesh(pose: &pose)
+    var asked = query_of(&mesh)
     # The arm points straight up from the shoulder, and the hand is above it.
-    assert(abs(field.distance(Vec3(0.2, 1.5, 0.0)) + 0.06) < 0.001)
-    assert(field.distance(Vec3(0.2, 1.56, 0.0)) < 0.0)
-    assert(field.distance(Vec3(0.8, 0.9, 0.0)) > 0.1)
+    assert(asked.inside(Vec3(0.2, 1.5, 0.0)))
+    assert(asked.inside(Vec3(0.2, 1.56, 0.0)))
+    assert(not asked.inside(Vec3(0.8, 0.9, 0.0)))
+    assert(asked.distance(Vec3(0.8, 0.9, 0.0)) > 0.1)
+    # The arm's top is the hand's top.
+    assert(abs(mesh.bounds().max.y - 1.64) < 0.0001)
     # Its mirror image turns as a mirror image: up as well.
-    assert(abs(field.distance(Vec3(-0.2, 1.5, 0.0)) + 0.06) < 0.001)
-    field.free_all()
+    assert(asked.inside(Vec3(-0.2, 1.5, 0.0)))
+    asked.free_all()
+    mesh.free_all()
     # Turned at the wrist as well, the hand leaves the arm's line.
     pose.turn("wrist", Vec3(0.0, 0.0, 1.0), 90.0)
-    var bent = Field.of(model, &pose)
-    assert(bent.distance(Vec3(0.2, 1.56, 0.0)) > 0.0)
-    assert(bent.distance(Vec3(0.14, 1.5, 0.0)) < 0.0)
+    var bent = model.mesh(pose: &pose)
+    var bent_asked = query_of(&bent)
+    assert(not bent_asked.inside(Vec3(0.2, 1.575, 0.0)))
+    # The hand's middle, now at (0.14, 1.5, 0), beside the arm's end; a point near it, not on
+    # the arm's surface, where an inside test cannot tell.
+    assert(bent_asked.inside(Vec3(0.14, 1.51, 0.01)))
+    bent_asked.free_all()
     bent.free_all()
     pose.free_all()
 
 test "a model without a pose is as it was made"
     var s: Sculpt
     let model = figure(&s)
-    var posed = Field.of(model)
-    assert(posed.distance(Vec3(0.5, 0.9, 0.0)) < 0.0)
+    assert(model.query().inside(Vec3(0.5, 0.9, 0.0)))
+    var pose: Pose
+    var unposed = model.mesh(pose: &pose)
+    assert(unposed.positions.len == model.made_mesh().positions.len)
+    for i, p in unposed.positions: assert(p == model.made_mesh().positions[i])
+    unposed.free_all()
     var report = model.check()
     assert(report.ok() and report.pieces == 1)
     report.free_all()
-    posed.free_all()
+    pose.free_all()
 
-test "the bodies packed for a GPU give the posed field's values"
+test "a model cut at its joints is its bodies, which a pose places as it poses the model"
     var s: Sculpt
     let model = figure(&s)
-    var pack = model.bodies()
+    var split = model.bodies()
     # The model's own body, two shoulders and two wrists.
-    assert(pack.bodies.len == 5)
+    assert(split.meshes.len == 5)
+    assert(split.joints[0] == "" and split.parents[0] == -1)
+    var shoulders = 0
+    for i in 1..5
+        if split.joints[i] == "shoulder"
+            shoulders += 1
+            assert(split.parents[i] == 0)
+        else
+            assert(split.joints[i] == "wrist" and split.joints[split.parents[i]] == "shoulder")
+    assert(shoulders == 2)
+    assert(split.most_bend() == 0.0)
+    # Every triangle of the model is in one body.
+    var total = 0
+    for ref mesh in split.meshes: total += mesh.triangle_count()
+    assert(total == model.made_mesh().triangle_count())
     var pose: Pose
-    var rng = Rng.seeded(7)
     for round in 0..4
         pose.clear()
         pose.turn("shoulder", Vec3(0.0, 0.0, 1.0), round as f32 * 30.0)
         pose.turn("wrist", Vec3(0.0, 1.0, 0.0), round as f32 * 20.0)
-        pack.pose(&pose)
-        var field = Field.of(model, &pose)
-        for i in 0..3000
-            let p = Vec3(rng.range(-1.2, 1.2), rng.range(-0.2, 1.8), rng.range(-0.5, 0.5))
-            let want = field.distance(p)
-            let got = pack.distance(p)
-            # A body's grid gives its steps near the surface and bounds it elsewhere, as its ball
-            # bounds a body far away: never above the truth outside, and below zero inside.
-            if abs(want) < 0.003: assert(abs(got - want) < 1.0e-4)
-            if want > 0.0: assert(got <= want + 1.0e-4)
-            if want < -0.0001: assert(got < 0.0)
-        field.free_all()
+        var whole = model.mesh(pose: &pose)
+        var worlds = split.worlds(&pose)
+        # The bodies placed by the pose cover what the posed model does, and hold as much.
+        var box = Aabb.empty()
+        var volume: f32 = 0.0
+        for i, ref mesh in split.meshes
+            var placed = SolidMesh()
+            placed.append(&mesh, worlds[i])
+            box = box.union(placed.bounds())
+            volume += placed.volume()
+            placed.free_all()
+        assert(box.min.distance(whole.bounds().min) < 0.0001)
+        assert(box.max.distance(whole.bounds().max) < 0.0001)
+        assert(abs(volume - whole.volume()) < 0.0001)
+        worlds.free()
+        whole.free_all()
     pose.free_all()
-    pack.free_all()
+    split.free_all()
 
-test "a joint cut out of a model poses on the CPU"
-    # Bodies for the GPU join only by union, but a field of the posed model can be cut by a joint.
-    var s: Sculpt
-    let block = s.box(Vec3(1.0, 1.0, 1.0))
-    let door = s.box(Vec3(0.4, 0.8, 2.0)).joint("door", Vec3(0.2, 0.0, 0.0))
-    let model = block - door
-    var pose: Pose
-    var shut = Field.of(model, &pose)
-    assert(shut.distance(Vec3(0.0, 0.0, 0.0)) > 0.0)
-    pose.move("door", Vec3(0.0, 1.0, 0.0))
-    var open = Field.of(model, &pose)
-    assert(open.distance(Vec3(0.0, 0.0, 0.0)) < 0.0)
-    shut.free_all()
-    open.free_all()
-    pose.free_all()
-
-test "a check and a sheet take a pose"
+test "a joint is joined to the model, and a check and a sheet take a pose"
     var s: Sculpt
     let base = s.box(Vec3(1.0, 0.2, 1.0)).part("base")
     let lid = s.box(Vec3(1.0, 0.1, 1.0)).move(Vec3(0.0, 0.15, 0.0)).part("lid").joint("lid", Vec3(0.0, 0.15, -0.5))
@@ -99,11 +112,12 @@ test "a check and a sheet take a pose"
     var shut = model.check()
     assert(shut.pieces == 1)
     shut.free_all()
-    var open = model.check(64, &pose)
+    var open = model.check(&pose)
     assert(open.pieces == 2)
     assert(open.findings.len == 1)
+    assert(contains_text(str(open.findings[0].text), "'lid' floats: it is 0.500 from 'base'"))
     open.free_all()
-    var picture = model.sheet(32, "", &pose)
+    var picture = model.sheet(pose: &pose)
     assert(picture.width == 1536)
     picture.free_all()
     pose.free_all()
@@ -116,33 +130,66 @@ test "a pose keeps its own copy of a joint's name"
     name += "arm {1}"
     pose.turn(str(name), Vec3(0.0, 0.0, 1.0), 90.0)
     name.free()
-    var field = Field.of(arm, &pose)
-    assert(abs(field.distance(Vec3(0.0, 1.0, 0.0)) + 0.05) < 0.001)
-    field.free_all()
+    var mesh = arm.mesh(pose: &pose)
+    var asked = query_of(&mesh)
+    assert(abs(asked.distance(Vec3(0.0, 1.0, 0.0)) + 0.05) < 0.002)
+    assert(abs(mesh.bounds().max.y - 1.05) < 0.0001)
+    asked.free_all()
+    mesh.free_all()
     # Cleared and set again, the pose takes no new memory for a name it has.
     pose.clear()
     pose.turn("arm 1", Vec3(0.0, 0.0, 1.0), 45.0)
     assert(pose.joints.len == 1 and pose.names.len == 1)
     pose.free_all()
 
-test "a model cut at its joints gives each body's steps in its own space, placed by a pose"
+test "each body is made in its own space, and placed by a pose"
     var s: Sculpt
     let post = s.box(Vec3(0.1, 1.0, 0.1)).move(Vec3(0.0, -0.5, 0.0))
     let arm = s.capsule(Vec3(0.0, 0.0, 0.0), Vec3(0.8, 0.0, 0.0), 0.08).joint("arm", Vec3(0.0, 0.0, 0.0))
-    var split = (post + arm).body_fields()
-    assert(split.fields.len == 2 and split.joints[1] == "arm" and split.parents[1] == 0)
+    var split = (post + arm).bodies()
+    assert(split.meshes.len == 2 and split.joints[1] == "arm" and split.parents[1] == 0)
+    assert(split.meshes[0].triangle_count() == 12)
+    assert(split.pivots[1] == Vec3(0.0, 0.0, 0.0))
     # The arm's tip, in its own space, is where the pose puts it in the model's.
     var pose: Pose
     pose.turn("arm", Vec3(0.0, 0.0, 1.0), 90.0)
     var worlds = split.worlds(&pose)
     let tip = worlds[1].transform_point(Vec3(0.88, 0.0, 0.0))
     assert(tip.distance(Vec3(0.0, 0.88, 0.0)) < 0.0001)
-    assert(abs(split.fields[1].distance(Vec3(0.88, 0.0, 0.0))) < 0.0001)
-    # Each body meshes and simplifies on its own.
-    var levels = field_levels(&split.fields[1], 3, detail: 64)
-    assert(levels.len == 3 and levels[2].triangle_count() < levels[0].triangle_count())
-    for ref level in levels: level.free_all()
-    levels.free()
+    var arm_asked = query_of(&split.meshes[1])
+    assert(abs(arm_asked.distance(Vec3(0.88, 0.0, 0.0))) < 0.0001)
+    arm_asked.free_all()
+    # Without a pose, each body is where the model made it.
+    var rests = split.worlds()
+    assert(rests[1].transform_point(Vec3(0.88, 0.0, 0.0)).distance(Vec3(0.88, 0.0, 0.0)) < 0.0001)
+    rests.free()
     worlds.free()
     pose.free_all()
     split.free_all()
+
+test "a joint that bends says how far its skin bends, in the model's lengths"
+    var s: Sculpt
+    let upper = s.capsule(Vec3(0.0, 0.0, 0.0), Vec3(0.4, 0.0, 0.0), 0.08)
+    let lower = s.capsule(Vec3(0.4, 0.0, 0.0), Vec3(0.8, 0.0, 0.0), 0.07).joint("elbow", Vec3(0.4, 0.0, 0.0), bend: 0.06)
+    var split = (upper + lower).bodies()
+    assert(split.bends.len == 2 and split.bends[0] == 0.0 and abs(split.bends[1] - 0.06) < 0.000001)
+    assert(abs(split.most_bend() - 0.06) < 0.000001)
+    split.free_all()
+    # Scaled with the model, the bend scales too.
+    var big = (upper + lower).scale(2.0).bodies()
+    assert(abs(big.most_bend() - 0.12) < 0.000001)
+    big.free_all()
+
+test "a model's scatters can be left for a game to draw as instances"
+    var s: Sculpt
+    let ground = s.box(Vec3(2.0, 0.1, 2.0))
+    let stone = s.sphere(0.05)
+    let field = ground + s.scatter([stone], Vec3(0.4, 1.0, 0.4), [4, 1, 4], 0.1, true)
+    var drawn = field.bodies()
+    assert(drawn.scatters.len == 0)
+    assert(drawn.meshes[0].triangle_count() == 12 + 16 * stone.made_mesh().triangle_count())
+    drawn.free_all()
+    var kept = field.bodies(keep_scatters: true)
+    assert(kept.scatters.len == 1 and kept.scatters[0].body == 0)
+    assert(kept.meshes[0].triangle_count() == 12)
+    kept.free_all()

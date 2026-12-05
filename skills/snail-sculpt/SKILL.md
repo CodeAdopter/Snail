@@ -1,15 +1,17 @@
 ---
 name: snail-sculpt
-description: Make 3D models in Snail with lib/sculpt, from code - solids joined, cut and blended, placed by anchors on each other, checked for floating or buried parts, and looked at as review sheets (PNG) or in a live window (game/workshop). Use when a Snail project mounts sculpt, uses game/workshop, or a 3D model, character, prop or shape is asked for in Snail. Read the snail skill first for the language.
+description: Make 3D models in Snail with lib/sculpt, from code - basic solids and outlines (lathe, slab, tube, ribbon) made into triangle meshes, joined and cut, placed by anchors on each other, smoothed, roughened or faceted, checked for floating or buried parts, and looked at as review sheets (PNG) or in a live window (game/workshop); games draw the same meshes. Use when a Snail project mounts sculpt, uses game/workshop or game/sculpted, or a 3D model, character, prop or shape is asked for in Snail. Read the snail skill first for the language.
 ---
 
 # 3D models in Snail
 
 `lib/sculpt` builds a model from basic solids and tells you, in text and pictures, what you built.
-You do not see the model while you write it, so work in a loop: build, read the report, look at
-the sheet, change the code. The language is in `snailc guide`; the full reference is
-`docs/sculpt.md`, and `snailc api sculpt solid` and `snailc api sculpt anchor` list the calls with
-their comments. Helper functions of a model are global names: declare them `private fn`.
+Every solid is made into triangles, as finely as its size needs, in milliseconds, and a game draws
+those same triangles. You do not see the model while you write it, so work in a loop: build, read
+the report, look at the sheet, change the code. The language is in `snailc guide`; the full
+reference is `docs/sculpt.md` (`snailc docs sculpt`), and `snailc api sculpt solid` and
+`snailc api sculpt anchor` list the calls with their comments. Helper functions of a model are
+global names: declare them `private fn`.
 
 ```toml
 main = "main.snail"
@@ -52,10 +54,10 @@ fn main()
 1 piece, 0 problems, lowest part 'foot'
 ```
 
-- `report.print_all("lamp")` prints the size of the model, a line for each part with the box of
-  what shows of it, and every problem at the line of your program that made the solid. Read the
-  parts' lines: a check finds what floats, is buried or cuts nothing, but not a leg twice too
-  thin or two legs melted into one.
+- `report.print_all("lamp")` prints the size of the model, its triangles, a line for each part with
+  its box, and every problem at the line of your program that made the solid. Read the parts'
+  lines: a check finds what floats, is buried or cuts nothing, but not a leg twice too thin or two
+  legs melted into one.
 - The sheet is a PNG, 1536 by 1024: look at it with your image tool after every change. It has
   two views in depth and the front, side, top and back flat over rulers. `model.sheet(focus:
   "shade")` closes in on one part when it is too small to judge, and `copy: 1` on one copy of a
@@ -64,35 +66,42 @@ fn main()
 
 ## Traps: where a guess fails
 
-- **A flat thing is a `ribbon`, not a squashed solid.** `stretch` with a small factor gives
-  distances that fall short by that factor, so checks and the workshop's drawing go wrong and
-  slow. `s.ribbon(points, width, end_width, thickness)` is a blade, a leaf or a strap with an
-  exact distance, however thin, and `s.ellipsoid(size)` an egg, a lens or a flattened ball.
 - **Sizes are from side to side, and origins are middles.** `box(size)`, `ellipsoid(size)`, a
   cylinder's and cone's `height` and a torus's `thickness` are full extents; only `radius` is a
   radius. A sphere, box, cylinder, cone and torus are made with their middle at the origin: a
-  cone of height 1 spans y -0.5 to 0.5. `s.capsule(from, to, r)` and `s.tube(points, r)` are the
-  exceptions: their origin is their first point.
-- **`on` stands a solid on an anchor by its base**, its y axis along the way the surface faces.
+  cone of height 1 spans y -0.5 to 0.5. `s.capsule(from, to, r)`, `s.tube(points, r)` and
+  `s.ribbon(points, ...)` are the exceptions: their origin is their first point.
+- **`on` stands a solid on an anchor in the anchor's own frame**: its y axis out of the surface,
+  its x axis across it (to the right for someone facing it) and its z axis down it, as `recess`
+  cuts. So `s.box(Vec3(w, d, h)).on(wall_anchor)` is a panel `w` wide and `h` high, and fits
+  `wall.recess(wall_anchor, w, h, d)` exactly. On a top, a solid keeps the axes it was made with.
   `.on(anchor, sink: 0.05)` sets it into the surface, `lift:` raises it, `roll: 30.0` turns it
   about the surface's direction and `lean: 12.0` tips it forward about the point it stands on (a
   hat). A limb that should grow out of a body starts inside it: `s.capsule(hip.sink(0.05), foot,
   0.1)`. To put a solid's middle on a point without turning it, use `.at(anchor.position)`.
-- **`on` turns a solid the shortest way**, so a flat one (a slab leaf, a ribbon) keeps facing
-  as near as it can to how it was made: add `roll:` to face it where it should, and check the
-  side view of the sheet.
 - **`sink` and `lift` give a point, `sunk` and `lifted` an anchor.** `anchor.sink(0.05)` is a
   `Vec3` for a capsule's end; `anchor.sunk(0.05)` is the anchor moved in, to stand something on.
+- **`+` keeps both solids' triangles as they are.** Overlapping solids draw as one, and a check
+  counts them as one piece, but a see-through look would show the hidden faces. `-`, `&`,
+  `recess`, `drill`, `cut_below` and `stroke` cut real holes; they cost more than `+`, so join with
+  `+` and cut only where a hole must show.
+- **A body that swells and narrows (a fish, a torso, a hull) is a `loft`**: `s.loft(spine,
+  sizes)` sweeps an ellipse `sizes[i].x` wide and `sizes[i].y` high along a smooth curve through
+  the spine points; an end of size `Vec2(0.0, 0.0)` closes to a point. Blends of the old field
+  library are gone: shape organic bodies as lofts, tubes and `smooth`ed solids.
+- **Curves are made of flat facets**, as many as keep each within `s.tolerance` (a millimeter,
+  0.001) of the true curve: a big ball gets more than a thin post, and no part is ever too thin
+  to show. A model far from a person's size (a 1 mm gem, a 500 m castle) sets `s.tolerance` to a
+  thousandth of its size before building. `.lowpoly(8)` cuts every circle in a solid into exactly
+  8 pieces, for a low-poly look or a cheap far copy.
 - **A spot, a badge or a panel on a curved surface is a `patch`**, not a flat solid pressed
   against it: `skin.patch(anchor, width, height)` is the skin itself there, raised a little. Take
   it of the skin alone (the body, before the rest is joined), name it, and join it.
 - **Left is `+x`.** The model faces `+z`, so its own left is on the right of the front view.
   Build one side and `.mirror()` it.
-- **A mouth or a seam is a `stroke`**: `head.stroke(left_corner, right_corner, 0.02)` is a line
-  along the surface between two anchors; subtract it for a groove, join it for a ridge.
 - **A check finds what floats; `gap` finds what was meant.** `model.gap("hat", "head")` is how far
-  apart two parts are, 0 where they touch, minus how deep they overlap. `sheet(hide: ["hat"])` shows what a part covers,
-  and `check(hide: ["leaves"])` checks the rest without it.
+  apart two parts are, 0 where they touch, minus how deep they overlap. `sheet(hide: ["hat"])`
+  shows what a part covers, and `check(hide: ["leaves"])` checks the rest without it.
 - **`top()`, `front()` and the other sides are the furthest points that way.** For a point
   elsewhere use `anchor.shift(right, up)` (slid along the surface: the way to spread things over
   a long body), `top_at(x, z)` and `bottom_at(x, z)` (above a ground point), `cast(from, toward)`
@@ -100,8 +109,7 @@ fn main()
   solid crowds toward its middle), or on a limb `side(share, toward)` and `tip()`.
 - **Solids given the same name are one part.** Name each thing once, or give copies the same
   name on purpose.
-- **A blend swells the surface** by up to a quarter of its distance. Call `.grounded()` on the
-  finished model, not on its pieces, when it must stand on y = 0.
+- **Call `.grounded()` on the finished model**, not on its pieces, when it must stand on y = 0.
 - **A `Solid` is a value.** Every call returns a new solid; `body.move(up)` alone changes
   nothing. A `var all: Solid` is nothing, and `all = all + piece` in a loop builds on it.
 - **Directions are the workspace's**, whatever the solid was turned by: `turn(Vec3.up(), 30.0)`
@@ -124,19 +132,30 @@ fn main()
     let ring = s.torus(0.5, 0.1)                                # around y: radius, thickness of the tube
     let limb = s.capsule(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0), 0.1, 0.06)
     let tail = s.tube([Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.3, -0.4), Vec3(0.0, 0.8, -0.5)], 0.08, 0.02)
-    let blade = s.ribbon([Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.3, 0.05), Vec3(0.0, 0.5, 0.2)], 0.04, 0.005, 0.003)
+    let blade = s.ribbon([Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.3, 0.05), Vec3(0.0, 0.5, 0.2)], 0.04, 0.005, 0.0)
 
-    # Joining and cutting. `blend` melts the two together over that distance.
-    let joined = ball.union(crate, blend: 0.1) + horn.move(Vec3(0.0, 0.8, 0.0))
+    # Outlines: turned round y, or pushed out along z; and a body swept through ellipses (width, height).
+    let vase = s.lathe([Vec2(0.0, 0.0), Vec2(0.2, 0.0), Vec2(0.25, 0.15), Vec2(0.12, 0.35), Vec2(0.15, 0.45), Vec2(0.0, 0.45)])
+    let gable = s.slab([Vec2(-0.4, 0.0), Vec2(0.4, 0.0), Vec2(0.0, 0.3)], 0.9, 0.01)
+    let fish = s.loft([Vec3(0.0, 0.0, 0.4), Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, -0.4)], [Vec2(0.0, 0.0), Vec2(0.2, 0.3), Vec2(0.02, 0.04)])
+
+    # Joining and cutting.
+    let joined = ball + crate.move(Vec3(0.0, -0.4, 0.0)) + horn.move(Vec3(0.0, 0.8, 0.0))
     let cut = joined - can.turn(Vec3(1.0, 0.0, 0.0), 90.0)
     let shared = ball & crate
     let hollow = egg.shell(0.03).cut_below(0.0)
-    let puffed = crate.grow(0.03)                               # the surface moved out by 0.03, edges rounded
+    let puffed = crate.grow(0.03)                               # the surface moved out by 0.03
     let lid = crate.pivot(crate.back().position).turn(Vec3(1.0, 0.0, 0.0), -30.0)   # turned about its back edge
+
+    # Surfaces: smoothed, roughened, faceted, made coarse on purpose.
+    let pebble = s.box(Vec3(0.3, 0.2, 0.25)).smooth(2)
+    let boulder = s.sphere(0.4).lowpoly(10).roughen(0.06, 0.25, seed: 3).faceted()
 
     # Anchors: a point of the surface and the way it faces.
     let chest = crate.front().shift(0.2, 0.1)                   # slid 0.2 right and 0.1 up on the front face
     let badge = s.cylinder(0.05, 0.02).on(chest)                # stands on the face by its base
+    let window = crate.recess(crate.front(), 0.2, 0.15, 0.04)   # a box-shaped hollow, 0.2 wide, 0.15 high
+    let pane = s.box(Vec3(0.2, 0.01, 0.15)).on(crate.front().sunk(0.04))   # fits the hollow: x across, z down
     let dial = crate.drill(crate.top(), 0.1, 0.05)              # a round hole 0.05 deep
     let knob = s.sphere(0.04).on(crate.top().sunk(0.05))        # on the floor of that hole
     let elbow = limb.side(0.5, Vec3(1.0, 0.0, 0.0))             # half way up the limb, on its +x side
@@ -155,24 +174,24 @@ fn main()
     for i in 0..4: bumps = bumps + s.sphere(0.1).move(Vec3(i as f32 * 0.3, 0.0, 0.0))
 
     # Measures.
-    let size = joined.size()                                    # 1.05 wide: the blend swells the 1.0 crate
-    let middle = joined.center()
-    print("{size.x:.2} wide, middle at y {middle.y:.2}, limb ends at y {limb.end().y:.1}")
-    let all = s.all([cut, shared, hollow, puffed, lid, badge, dial, knob, hand, leaf, spot, hat, spike, pair, legs,
-        spokes, slots, bumps, blade])
-    print("{s.nodes.len > 0} {not all.is_nothing()} {elbow.normal.x:.1} {ring.size().y:.1}")
+    let size = crate.size()
+    print("{size.x:.2} wide, middle at y {joined.center().y:.2}, limb ends at y {limb.end().y:.1}")
+    let all = s.all([cut, shared, hollow, puffed, lid, vase, gable, fish, pebble, boulder, badge, window, pane, dial, knob,
+        hand, leaf, spot, hat, spike, pair, legs, spokes, slots, bumps, ring, blade])
+    var mesh = all.mesh()
+    print("{mesh.triangle_count() > 0} {elbow.normal.x:.1} {ring.size().y:.1}")
 ```
 
 ```text
-1.05 wide, middle at y 0.30, limb ends at y 1.0
-true true 1.0 0.1
+1.00 wide, middle at y 0.23, limb ends at y 1.0
+true 1.0 0.1
 ```
 
 ## A model in a window, live
 
-`game/workshop` (Windows only for now) draws the model in a window straight from its field on the
-GPU, and builds it again whenever the program's code changes, so under `snailc run --hot` each save
-of the model's code shows a moment later. See `snailc guide hot` for running a hot session.
+`game/workshop` (Windows only for now) draws the model in a window as a game draws it, and builds
+it again whenever the program's code changes, so under `snailc run --hot` each save of the
+model's code shows at once. See `snailc guide hot` for running a hot session.
 
 ```snail
 use game/workshop
@@ -181,7 +200,7 @@ fn pawn(s: *Sculpt) -> Solid
     let base = s.cylinder(0.3, 0.1, 0.03).grounded().part("base", rgb(230, 225, 210))
     let body = s.cone(0.22, 0.5, 0.08).on(base.top(), sink: 0.02).part("body", rgb(230, 225, 210))
     let head = s.sphere(0.14).on(body.top(), sink: 0.04).part("head", rgb(230, 225, 210))
-    return base.union(body, blend: 0.03).union(head, blend: 0.02)
+    return base + body + head
 
 fn main()
     var shop = workshop("pawn")
@@ -196,19 +215,27 @@ fn main()
   size)` and the rest are in `docs/sculpt.md`. Sheets show the patterns, so you can review them
   without a window. A pattern goes with what is done to the solid after `.part(...)`: stripes run
   across the part's y, so name a plank standing on its edge, then turn it flat, for grain.
-  `snailc hot send "style clay"` (or `toon`, `parts`, `lit`) changes how the window draws the
-  whole model; `style mesh` shows it as a game will draw it, as meshes, with their triangles.
+  `snailc hot send "style clay"` (or `parts`, `lit`) changes how the window draws the whole
+  model, and `"level 2"` shows a coarser level of detail, as a game draws it far away.
 - Many copies (a meadow, a forest, a wall) are one `s.scatter([tuft, stone], Vec3(0.3, 1.0,
-  0.3), [40, 1, 40], jitter: 0.1)`, not a loop of unions: a point runs only the copies near it, so
-  1,600 tufts cost about what a few do. Each copy must stay inside its cell; the call says by how
-  much one would not.
+  0.3), [40, 1, 40], jitter: 0.1)`, not a loop of unions: a game draws each copy as an instance of
+  one of a few meshes.
 - A model moves by joints: `limb.joint("elbow", elbow_point)` makes a rigid piece, and
   `shop.play(model, move)` with `fn move(pose: *Pose, t: f32)` calling `pose.turn("elbow",
-  axis, degrees)` animates it; `snailc hot send "time 0.5"` shows a moment, paused. Join joints
-  with `+`, not by cutting. `docs/sculpt.md` has the rest.
+  axis, degrees)` animates it; `joint("elbow", point, bend: 0.1)` bends the skin round the joint
+  in a game instead of folding it. `snailc hot send "time 0.5"` shows a moment, paused. Join
+  joints with `+`, not by cutting. `docs/sculpt.md` has the rest.
 - `snailc hot send "report"` answers with the model's measures and problems, `"sheet pawn.png"`
   saves its review sheet and `"sheet head.png head"` a close-up of a part, `"view front"` (or
   `back`, `left`, `right`, `top`, `corner`) turns the view for `snailc hot shot`.
 - Someone watching can click the model and type a note. `snailc hot send "notes"` gives them to
   you with the part and the line of your program each is about: `'head', made at main.snail:6:20,
   at (0.02, 0.61, 0.11): a bit bigger`. Act on them, then `snailc hot send "notes clear"`.
+
+## In a game
+
+`use game/sculpted` draws a model in a lib/game window's 3D scene: `scene.sculpted(shape)` sends
+it at four levels of detail and `scene.draw_sculpted(&model, place)` draws the coarsest that looks
+the same on screen. `shape.collider()` answers collisions from the same triangles.
+`scene.live_sculpted(model_fn, name: "rock")` makes a model again whenever its code changes under
+`--hot`. `snailc guide game` and `docs/sculpt.md` ("In a game") have the rest.

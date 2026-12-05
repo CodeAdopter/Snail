@@ -1,53 +1,51 @@
-# Tests of Sculpt.ribbon: a flat strip through points whose distance is exact, however thin it is.
+# Tests of Sculpt.ribbon: a flat strip along a curve through points, as thin as asked, or one sheet
+# seen from both sides.
 
 use math/random
 use base/text
 use sculpt
 
-# Returns the length of `field`'s slope at `p`, measured over `h`: 1 wherever a distance is exact.
-fn slope_length(field: *Field, p: Vec3, h: f32) -> f32
-    let dx = field.distance(p + Vec3(h, 0.0, 0.0)) - field.distance(p - Vec3(h, 0.0, 0.0))
-    let dy = field.distance(p + Vec3(0.0, h, 0.0)) - field.distance(p - Vec3(0.0, h, 0.0))
-    let dz = field.distance(p + Vec3(0.0, 0.0, h)) - field.distance(p - Vec3(0.0, 0.0, h))
-    return Vec3(dx, dy, dz).length / (2.0 * h)
-
 test "a ribbon is as wide, long and thick as asked"
     var s: Sculpt
     let blade = s.ribbon([Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.5, 0.1), Vec3(0.0, 1.0, 0.3)], 0.1, 0.02, 0.01)
     let size = blade.size()
-    # Across x: the widest end; the round ends add half a width below the root.
+    # Across x: the widest end. Its ends are cut square at the first and last points.
     assert(abs(size.x - 0.1) < 0.002)
-    assert(abs(blade.bounds().min.y + 0.05) < 0.003)
+    assert(abs(blade.bounds().min.y) < 0.006)
     assert(blade.end() == Vec3(0.0, 1.0, 0.3))
     assert(blade.tip().position.distance(Vec3(0.0, 1.0, 0.3)) < 0.02)
     var report = blade.check()
     assert(report.ok() and report.pieces == 1)
     report.free_all()
 
-test "a ribbon's distance is exact on both sides, unlike a squashed capsule"
+test "a ribbon's faces lie its thickness apart, and it is closed"
     var s: Sculpt
-    let blade = s.ribbon([Vec3(0.0, 0.0, 0.0), Vec3(0.05, 0.4, 0.1), Vec3(0.0, 0.8, 0.35)], 0.06, 0.01, 0.004)
-    var field = Field.of(blade)
-    var rng = Rng.seeded(4)
-    var measured = 0
-    for i in 0..4000
-        let p = Vec3(rng.range(-0.2, 0.2), rng.range(-0.1, 0.9), rng.range(-0.2, 0.5))
-        # Away from the creases where two pieces meet or the nearest point jumps.
-        if abs(field.distance(p)) < 0.003: continue
-        let slope = slope_length(&field, p, 0.0002)
-        if slope < 0.98: continue
-        measured += 1
-        assert(slope < 1.02)
-    assert(measured > 2500)
-    field.free_all()
-    # The same strip made by squashing a capsule: its distances fall far short away from it.
-    var s2: Sculpt
-    let squashed = s2.capsule(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.8, 0.0), 0.03, 0.005).stretch(Vec3(1.0, 1.0, 0.067))
-    var flat_field = Field.of(squashed)
-    assert(slope_length(&flat_field, Vec3(0.2, 0.4, 0.0), 0.0002) < 0.1)
-    flat_field.free_all()
+    let blade = s.ribbon([Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.8, 0.0)], 0.06, 0.06, 0.004)
+    let asked = blade.query()
+    # Its faces look along z, as its width lies along x.
+    assert(abs(asked.distance(Vec3(0.0, 0.4, 0.0)) + 0.002) < 0.0002)
+    assert(abs(asked.distance(Vec3(0.0, 0.4, 0.012)) - 0.010) < 0.0002)
+    var mesh = blade.mesh()
+    assert(mesh.loose_edges() == 0)
+    assert(abs(mesh.volume() - 0.06 * 0.8 * 0.004) < 0.00001)
 
-test "a tuft of ribbons packs into few steps a block"
+test "a ribbon with no thickness is one sheet, seen from both sides"
+    var s: Sculpt
+    let leaf = s.ribbon([Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.3, 0.05), Vec3(0.0, 0.5, 0.2)], 0.04, 0.005, 0.0)
+    var mesh = leaf.mesh()
+    # Two faces, back to back, and nothing else.
+    var facing_front = 0
+    var facing_back = 0
+    for n in mesh.normals
+        if n.z > 0.1: facing_front += 1
+        if n.z < -0.1: facing_back += 1
+    assert(facing_front == facing_back and facing_front + facing_back == mesh.positions.len as int)
+    assert(abs(mesh.volume()) < 0.000001)
+    # A ray meets it from either side.
+    assert(leaf.query().ray(Vec3(0.0, 0.1, 1.0), Vec3(0.0, 0.0, -1.0), 2.0).hit)
+    assert(leaf.query().ray(Vec3(0.0, 0.1, -1.0), Vec3(0.0, 0.0, 1.0), 2.0).hit)
+
+test "a tuft of thin ribbons costs few triangles"
     var s: Sculpt
     var tuft: Solid
     var rng = Rng.seeded(2)
@@ -56,15 +54,9 @@ test "a tuft of ribbons packs into few steps a block"
         let out = Vec3(sin(heading), 0.0, cos(heading))
         let lean = rng.range(0.1, 0.5)
         let points = [Vec3(0.0, 0.0, 0.0), out * (lean * 0.1) + Vec3(0.0, 0.1, 0.0), out * (lean * 0.3) + Vec3(0.0, 0.18, 0.0)]
-        tuft = tuft + s.ribbon(points, 0.006, 0.001, 0.0008)
-    var pack = tuft.packed(64)
-    var crossed = 0
-    for i in 0..pack.blocks.len / 2
-        let many = pack.blocks[i * 2 + 1]
-        if many != PackedInside and many > 0: crossed += 1
-    let mean = pack.steps.len / crossed
-    assert(mean < 16)
-    pack.free_all()
+        tuft = tuft + s.ribbon(points, 0.006, 0.001, 0.0)
+    var mesh = tuft.mesh()
+    assert(mesh.triangle_count() < 40 * 40)
 
 test "a floating ribbon is named in the check"
     var s: Sculpt

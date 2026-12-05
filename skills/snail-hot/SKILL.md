@@ -42,7 +42,7 @@ It works on Windows and Linux. The language is in `snailc guide`, games in `snai
 6. `snailc hot get score lives pos.x drops.len drops[0]` prints the game's values by name, between
    frames: globals and `main`'s locals, fields, list lengths and items. Use it instead of prints
    and guessing from shots.
-7. A frame that takes long, such as a first frame that meshes sculpted models in a debug build,
+7. A frame that takes long, such as a first frame that loads big models in a debug build,
    delays `shot`, `send` and `get` until it ends (up to a minute); the session prints `Busy  frame 1
    has run 4.2 s, in Scene3D_sculpted > make_sculpted > ...` meanwhile, and `snailc hot status`
    shows it too.
@@ -70,7 +70,7 @@ It works on Windows and Linux. The language is in `snailc guide`, games in `snai
 | `Saved  1: 23 values and 349 blocks, 113.4 MB, in 22.7 ms` | `snailc hot save`: a checkpoint of the whole state |
 | `Restored  1, in 8.7 ms` | A checkpoint came back, by `snailc hot restore` or after a change in a loop |
 | `Unchanged  the running program has this code already` | The save changed nothing that runs, such as a comment, or it undid an error |
-| `Busy  frame 1 has run 4.2 s, in Scene3D_sculpted > make_sculpted > ...` | A frame is taking long, such as one meshing models in a debug build; messages, shots and `get` wait for it to end |
+| `Busy  frame 1 has run 4.2 s, in Scene3D_sculpted > make_sculpted > ...` | A frame is taking long, such as one loading big models in a debug build; messages, shots and `get` wait for it to end |
 | `Waiting  the program has not reached a hot point...` | The program is not in its frame loop: it is paused in a dialog, or it is not a game |
 | `Restarting  <reason>`, then `Built  <name>  450 ms` | Rare: a crash outside main's frame loop, or a change the program cannot take; a new process |
 

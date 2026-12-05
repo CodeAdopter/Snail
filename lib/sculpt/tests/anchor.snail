@@ -1,64 +1,99 @@
-# Tests of sculpt/probe and sculpt/anchor: how far a solid reaches, its box, and solids placed by
-# where others are.
+# Tests of sculpt/anchor: how far a solid reaches, its box, and solids placed by where others are,
+# all asked of the solid's triangles.
 
 use math/random
 use sculpt
+use sculpt/tests/models
 
 test "the furthest point of a ball is on its surface along the direction"
     var s: Sculpt
-    var field = Field.of(s.sphere(0.5).move(Vec3(1.0, 2.0, 3.0)))
-    assert(field.furthest(Vec3(1.0, 0.0, 0.0)).distance(Vec3(1.5, 2.0, 3.0)) < 0.0001)
-    # Along a slanted direction the reach is as exact; the point itself may sit a little aside,
-    # where the surface is nearly as far out.
+    let mesh = s.sphere(0.5).move(Vec3(1.0, 2.0, 3.0)).made_mesh()
+    # A ball's mesh has a vertex at each end of every axis.
+    assert(mesh.furthest(Vec3(1.0, 0.0, 0.0)).distance(Vec3(1.5, 2.0, 3.0)) < 0.0001)
+    # Along a slanted direction the nearest vertex reaches as far to within the tolerance.
     let diagonal = Vec3(1.0, 1.0, 0.0).normalized
-    let found = field.furthest(diagonal)
-    assert(abs(found.dot(diagonal) - (Vec3(1.0, 2.0, 3.0).dot(diagonal) + 0.5)) < 0.00001)
-    assert(found.distance(Vec3(1.0, 2.0, 3.0) + diagonal * 0.5) < 0.002)
+    let found = mesh.furthest(diagonal)
+    assert(abs(found.dot(diagonal) - (Vec3(1.0, 2.0, 3.0).dot(diagonal) + 0.5)) < s.tolerance)
+    assert(abs(found.distance(Vec3(1.0, 2.0, 3.0)) - 0.5) < 0.00001)
 
 test "the furthest point of a cone standing on its tip is the tip"
     var s: Sculpt
-    var field = Field.of(s.cone(0.4, 1.0).turn(Vec3(1.0, 0.0, 0.0), 180.0))
-    assert(field.furthest(Vec3(0.0, -1.0, 0.0)).distance(Vec3(0.0, -0.5, 0.0)) < 0.0001)
+    let mesh = s.cone(0.4, 1.0).turn(Vec3(1.0, 0.0, 0.0), 180.0).made_mesh()
+    assert(mesh.furthest(Vec3(0.0, -1.0, 0.0)).distance(Vec3(0.0, -0.5, 0.0)) < 0.0001)
 
-test "a solid's box is the smallest around it, cuts and turns included"
+test "a solid's box is the smallest around its triangles, cuts and turns included"
     var s: Sculpt
     let turned = s.box(Vec3(1.0, 1.0, 1.0)).turn(Vec3.up(), 45.0)
     assert(abs(turned.bounds().max.x - 0.70710678) < 0.0001)
     assert(abs(turned.size().y - 1.0) < 0.0001)
-    # A box with its right half cut away: the box of its basic solids is twice too wide.
+    # A box with its right half cut away.
     let halved = s.box(Vec3(2.0, 1.0, 1.0)) - s.box(Vec3(2.0, 2.0, 2.0)).move(Vec3(1.0, 0.0, 0.0))
-    let loose = Field.of(halved).bounds()
-    assert(loose.max.x == 1.0)
     assert(abs(halved.bounds().max.x) < 0.0001)
     assert(abs(halved.bounds().min.x + 1.0) < 0.0001)
     assert(halved.center().distance(Vec3(-0.5, 0.0, 0.0)) < 0.0001)
-    # The box is searched for once: the second answer is the first.
     assert(halved.bounds() == halved.bounds())
 
-test "a ray through the whole field stops at the surface"
+test "a solid's triangles and their tree are made once and kept"
     var s: Sculpt
-    let field = Field.of(s.sphere(0.5))
-    assert(abs(field.trace(Vec3(0.0, 0.0, 3.0), Vec3(0.0, 0.0, -1.0), 10.0) - 2.5) < 0.0001)
-    assert(field.trace(Vec3(0.0, 2.0, 3.0), Vec3(0.0, 0.0, -1.0), 10.0) < 0.0)
+    let ball = s.sphere(0.5)
+    let mesh = ball.made_mesh()
+    assert(ball.made_mesh() == mesh)
+    let asked = ball.query()
+    assert(ball.query() == asked)
+    assert(asked.mesh == mesh)
+    # Anchors ask the same kept tree.
+    let top = ball.top()
+    assert(ball.query() == asked)
+    # Another solid has triangles of its own.
+    let other = s.sphere(0.5).move(Vec3(1.0, 0.0, 0.0))
+    assert(other.made_mesh() != mesh)
+    assert(mesh.triangle_count() == other.made_mesh().triangle_count())
+    # Letting go of them makes them again when next asked.
+    s.forget_made()
+    assert(s.made.len == 0 and s.asked.len == 0)
+    assert(ball.made_mesh().triangle_count() == other.made_mesh().triangle_count())
+    s.free_all()
+
+test "a ray stops at the surface, and points inside are inside"
+    var s: Sculpt
+    let asked = s.sphere(0.5).query()
+    # Off the axis, so the ray meets the inside of a facet: within the tolerance of the true ball.
+    let hit = asked.ray(Vec3(0.01, 0.02, 3.0), Vec3(0.0, 0.0, -1.0), 10.0)
+    assert(hit.hit)
+    let want = 3.0 - sqrt(0.25 - 0.01 * 0.01 - 0.02 * 0.02)
+    assert(hit.distance >= want - 0.0001 and hit.distance < want + s.tolerance * 2.0)
+    assert(not asked.ray(Vec3(0.0, 2.0, 3.0), Vec3(0.0, 0.0, -1.0), 10.0).hit)
+    assert(not asked.ray(Vec3(0.01, 0.02, 3.0), Vec3(0.0, 0.0, -1.0), 2.0).hit)
+    assert(asked.inside(Vec3(0.0, 0.0, 0.0)) and asked.inside(Vec3(0.3, -0.2, 0.1)))
+    assert(not asked.inside(Vec3(0.0, 0.6, 0.0)) and not asked.inside(Vec3(2.0, 0.0, 0.0)))
+    # The distance is below zero inside, and the faceted ball lies within the tolerance of the true one.
+    assert(abs(asked.distance(Vec3(0.0, 0.0, 0.0)) + 0.5) < s.tolerance * 2.0)
+    assert(abs(asked.distance(Vec3(0.0, 1.5, 0.0)) - 1.0) < 0.0001)
+    assert(asked.winding(Vec3(0.0, 0.0, 0.0), Vec3(0.5773, 0.5779, 0.5767).normalized) == 1)
 
 test "an anchor is a point of the surface and the way it faces"
     var s: Sculpt
     let ball = s.sphere(0.5).move(Vec3(0.0, 1.0, 0.0))
+    # The top of a ball is its pole, a vertex, facing straight up.
     let top = ball.top()
     assert(top.position.distance(Vec3(0.0, 1.5, 0.0)) < 0.0001)
     assert(top.normal.distance(Vec3.up()) < 0.001)
     let side = ball.surface(Vec3(1.0, 1.0, 0.0))
     let way = Vec3(1.0, 1.0, 0.0).normalized
-    assert(side.position.distance(Vec3(0.0, 1.0, 0.0) + way * 0.5) < 0.0001)
-    assert(side.normal.distance(way) < 0.001)
-    assert(side.lift(0.1).distance(Vec3(0.0, 1.0, 0.0) + way * 0.6) < 0.0001)
-    assert(side.sink(0.1).distance(Vec3(0.0, 1.0, 0.0) + way * 0.4) < 0.0001)
+    # On a facet, within the tolerance of the true ball.
+    assert(side.position.distance(Vec3(0.0, 1.0, 0.0) + way * 0.5) < s.tolerance * 2.0)
+    assert(side.normal.distance(way) < 0.01)
+    assert(side.lift(0.1).distance(side.position + side.normal * 0.1) < 0.00001)
+    assert(side.sink(0.1).distance(side.position - side.normal * 0.1) < 0.00001)
+    assert(side.lift(0.1).distance(Vec3(0.0, 1.0, 0.0) + way * 0.6) < 0.003)
     # The sides of a box are the middles of its faces. Left is +x.
     let crate = s.box(Vec3(1.0, 2.0, 4.0))
     assert(crate.left().position.distance(Vec3(0.5, 0.0, 0.0)) < 0.0001)
-    assert(crate.right().normal.distance(Vec3(-1.0, 0.0, 0.0)) < 0.001)
+    assert(crate.left().normal.distance(Vec3(1.0, 0.0, 0.0)) < 0.0001)
+    assert(crate.right().normal.distance(Vec3(-1.0, 0.0, 0.0)) < 0.0001)
     assert(crate.front().position.distance(Vec3(0.0, 0.0, 2.0)) < 0.0001)
     assert(crate.back().position.distance(Vec3(0.0, 0.0, -2.0)) < 0.0001)
+    assert(crate.top().position.distance(Vec3(0.0, 1.0, 0.0)) < 0.0001)
     assert(crate.bottom().position.distance(Vec3(0.0, -1.0, 0.0)) < 0.0001)
 
 test "a line that misses the solid gives its furthest point"
@@ -68,6 +103,7 @@ test "a line that misses the solid gives its furthest point"
     let top = ring.top()
     assert(abs(top.position.y - 0.1) < 0.0001)
     assert(abs(Vec3(top.position.x, 0.0, top.position.z).length - 1.0) < 0.01)
+    assert(top.normal.y > 0.99)
 
 test "a capsule knows its ends, and they follow it"
     var s: Sculpt
@@ -104,11 +140,44 @@ test "a solid put on an anchor stands on it by its base"
     assert(raised.origin().distance(Vec3(0.0, 0.7, 0.0)) < 0.0001)
     let dome = s.sphere(0.1).on(head.front(), sink: 0.1)
     assert(dome.origin().distance(Vec3(0.0, 0.0, 0.5)) < 0.0001)
-    # A solid that was turned still stands on its lowest point along the anchor's direction.
+    # A solid turned onto a side still stands on its lowest point along the anchor's direction.
     let tilted = s.box(Vec3(0.2, 0.2, 0.6)).on(head.left())
     assert(abs(tilted.bounds().min.x - 0.5) < 0.0001)
     let aimed = s.cone(0.1, 0.4).aim(Vec3(0.0, 0.0, -1.0))
     assert(aimed.axis().distance(Vec3(0.0, 0.0, -1.0)) < 0.00001)
+
+test "a solid on an anchor turns as a recess there is cut"
+    var s: Sculpt
+    let block = s.box(Vec3(2.0, 2.0, 1.0))
+    # On the front, own x is across (+x), own y the normal (+z) and own z down the wall (-y).
+    let spot = block.front().shift(0.3, 0.2)
+    let panel = s.box(Vec3(0.6, 0.1, 0.4)).on(spot)
+    let box = panel.bounds()
+    assert(box.min.distance(Vec3(0.0, 0.0, 0.5)) < 0.0001)
+    assert(box.max.distance(Vec3(0.6, 0.4, 0.6)) < 0.0001)
+    # The panel sunk as deep as the recess fills it exactly: the hollow is gone, and the volume of
+    # the two is the block's.
+    let hollowed = block.recess(spot, 0.6, 0.4, 0.1)
+    let inlaid = hollowed + s.box(Vec3(0.6, 0.1, 0.4)).on(spot, sink: 0.1)
+    assert(not hollowed.query().inside(Vec3(0.3, 0.2, 0.45)))
+    assert(inlaid.query().inside(Vec3(0.3, 0.2, 0.45)))
+    assert(abs(hollowed.made_mesh().volume() - (4.0 - 0.6 * 0.4 * 0.1)) < 0.0001)
+    assert(abs(inlaid.made_mesh().volume() - 4.0) < 0.0001)
+    # On a side wall (+x), across is -z: a panel as wide as asked along the wall, as high as asked
+    # up it.
+    let wall = block.left()
+    let side_panel = s.box(Vec3(0.6, 0.1, 0.4)).on(wall)
+    let side_size = side_panel.size()
+    assert(side_size.distance(Vec3(0.1, 0.4, 0.6)) < 0.0001)
+    assert(abs(side_panel.bounds().min.x - 1.0) < 0.0001)
+    let cut = block.recess(wall, 0.6, 0.4, 0.1)
+    assert(abs(cut.made_mesh().volume() - (4.0 - 0.6 * 0.4 * 0.1)) < 0.0001)
+    assert(not cut.query().inside(Vec3(0.95, 0.15, 0.25)))
+    assert(cut.query().inside(Vec3(0.95, 0.25, 0.25)))
+    assert(cut.query().inside(Vec3(0.95, 0.15, 0.35)))
+    # On a top the axes stay as they were made.
+    let lid = s.box(Vec3(0.6, 0.1, 0.4)).on(block.top())
+    assert(lid.size().distance(Vec3(0.6, 0.1, 0.4)) < 0.0001)
 
 test "a roll turns a solid about the anchor's direction"
     var s: Sculpt
@@ -116,18 +185,19 @@ test "a roll turns a solid about the anchor's direction"
     let plank = s.box(Vec3(0.8, 0.1, 0.2))
     let flat = plank.on(wall.front())
     let upright = plank.on(wall.front(), roll: 90.0)
-    assert(flat.size().distance(upright.size()) > 0.5)
-    assert(abs(upright.size().z - 0.1) < 0.0001)
-    assert(abs(flat.size().x + flat.size().y - upright.size().x - upright.size().y) < 0.0001)
+    assert(flat.size().distance(Vec3(0.8, 0.2, 0.1)) < 0.0001)
+    assert(upright.size().distance(Vec3(0.2, 0.8, 0.1)) < 0.0001)
 
 test "the six sides are the furthest points, in line with the middle where a face is furthest"
     var s: Sculpt
-    # A leaning limb's top is the top of its upper ball, not a point on its side.
+    # A leaning limb's top is the top of its upper ball, not a point on its side: the vertex of
+    # it highest up.
     let trunk = s.capsule(Vec3(0.0, 0.0, 0.0), Vec3(0.3, 2.7, 0.1), 0.25, 0.15)
     let top = trunk.top()
-    assert(abs(top.position.y - 2.85) < 0.001)
-    assert(top.normal.distance(Vec3.up()) < 0.01)
-    assert(abs(top.position.x - 0.3) < 0.01)
+    assert(abs(top.position.y - 2.85) < 0.003)
+    assert(top.normal.distance(Vec3.up()) < 0.15)
+    assert(abs(top.position.x - 0.3) < 0.03)
+    assert(abs(top.position.y - trunk.bounds().max.y) < 0.00001)
     # A solid with a horn: its top is the horn's tip.
     let horned = s.sphere(0.5) + s.cone(0.1, 0.6).move(Vec3(0.3, 0.6, 0.0))
     assert(horned.top().position.distance(Vec3(0.3, 0.9, 0.0)) < 0.001)
@@ -147,9 +217,9 @@ test "an anchor slides along the surface and keeps to it"
     # On a ball the slid anchor is set back onto the ball, facing out from it.
     let ball = s.sphere(1.0)
     let slid = ball.front().shift(0.6, 0.0)
-    assert(abs(slid.position.length - 1.0) < 0.0001)
+    assert(abs(slid.position.length - 1.0) < s.tolerance * 2.0)
     assert(abs(slid.position.x - 0.6) < 0.0001)
-    assert(slid.normal.distance(slid.position) < 0.005)
+    assert(slid.normal.distance(slid.position.normalized) < 0.01)
     # Sunk and lifted anchors face the same way.
     assert(front.sunk(0.1).position.distance(Vec3(0.0, 0.0, 0.4)) < 0.0001)
     assert(front.lifted(0.1).position.distance(Vec3(0.0, 0.0, 0.6)) < 0.0001)
@@ -162,6 +232,7 @@ test "a ray gives the anchor where it first meets the solid"
     assert(abs(under.position.x - 0.5) < 0.0001 and abs(under.position.z - 1.0) < 0.0001)
     assert(under.position.y > 0.5 and under.position.y < 1.0)
     assert(under.normal.y < -0.5)
+    # The mesh is the same above and below its middle.
     let over = body.top_at(0.5, 1.0)
     assert(abs(over.position.y - (2.0 - under.position.y)) < 0.0001)
     let side = body.cast(Vec3(5.0, 1.0, 0.0), Vec3(-1.0, 0.0, 0.0))
@@ -182,14 +253,15 @@ test "a limb has anchors on its side and at its tip"
     let tip = trunk.tip()
     assert(tip.position.distance(Vec3(0.0, 2.1, 0.0)) < 0.0001)
     assert(tip.normal.distance(Vec3.up()) < 0.001)
-    # A tube ends at its last point, and its tip faces the way from its start to its end.
+    # A tube ends at its last point.
     let bent = s.tube([Vec3(0.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0), Vec3(1.0, 1.0, 0.0)], 0.2, 0.1)
     assert(bent.origin() == Vec3(0.0, 0.0, 0.0))
     assert(bent.end() == Vec3(1.0, 1.0, 0.0))
     assert(bent.along(1.0) == Vec3(1.0, 1.0, 0.0))
-    assert(Field.of(bent).distance(Vec3(0.0, 1.0, 0.0)) < -0.1)
-    # The radius goes evenly from one end to the other: halfway along, it is halfway between.
-    assert(abs(Field.of(bent).distance(Vec3(0.0, 1.0, 0.15)) - 0.0) < 0.02)
+    # It passes through its middle point, and its radius goes evenly from one end to the other:
+    # halfway along, it is halfway between.
+    assert(bent.query().distance(Vec3(0.0, 1.0, 0.0)) < -0.1)
+    assert(abs(bent.query().distance(Vec3(0.0, 1.0, 0.15))) < 0.005)
     assert(bent.part("arm").end() == Vec3(1.0, 1.0, 0.0))
     assert(bent.move(Vec3(0.0, 1.0, 0.0)).end() == Vec3(1.0, 2.0, 0.0))
 
@@ -198,27 +270,33 @@ test "holes are cut straight into a surface to a depth"
     let block = s.box(Vec3(2.0, 2.0, 1.0))
     let front = block.front()
     let drilled = block.drill(front.shift(0.5, 0.0), 0.2, 0.3)
-    let field = Field.of(drilled)
+    let asked = drilled.query()
     # Open inside the hole, solid beside it and behind its floor.
-    assert(field.distance(Vec3(0.5, 0.0, 0.4)) > 0.05)
-    assert(field.distance(Vec3(0.5, 0.0, 0.1)) < -0.05)
-    assert(field.distance(Vec3(0.0, 0.0, 0.4)) < -0.05)
+    assert(not asked.inside(Vec3(0.5, 0.0, 0.4)))
+    assert(asked.distance(Vec3(0.5, 0.0, 0.4)) > 0.05)
+    assert(asked.inside(Vec3(0.5, 0.0, 0.1)))
+    assert(asked.distance(Vec3(0.5, 0.0, 0.1)) < -0.05)
+    assert(asked.distance(Vec3(0.0, 0.0, 0.4)) < -0.05)
     let floor = front.shift(0.5, 0.0).sunk(0.3)
-    assert(abs(field.distance(floor.position)) < 0.0001)
+    assert(abs(asked.distance(floor.position)) < 0.0001)
     # A recess is as wide and as high as asked, along the surface.
     let panel = block.recess(front, 1.0, 0.4, 0.2)
-    let hollow = Field.of(panel)
+    let hollow = panel.query()
     assert(hollow.distance(Vec3(0.45, 0.15, 0.4)) > 0.03)
     assert(hollow.distance(Vec3(0.55, 0.0, 0.4)) < -0.03)
     assert(hollow.distance(Vec3(0.0, 0.25, 0.4)) < -0.03)
     assert(hollow.distance(Vec3(0.0, 0.0, 0.25)) < -0.03)
 
-test "a solid cut below a height has a flat base there"
+test "a solid cut below a height has a flat base there, and nothing below it"
     var s: Sculpt
     let ball = s.sphere(1.0).cut_below(-0.5)
     assert(abs(ball.bounds().min.y + 0.5) < 0.0001)
     assert(abs(ball.bounds().max.y - 1.0) < 0.0001)
-    assert(abs(Field.of(ball).distance(Vec3(0.3, -0.5, 0.2))) < 0.0001)
+    assert(abs(ball.query().distance(Vec3(0.3, -0.5, 0.2))) < 0.0001)
+    for p in ball.made_mesh().positions: assert(p.y >= -0.5 - 0.00001)
+    # The ball less its cap below -0.5: pi h^2 (3r - h) / 3 with h = 0.5 is cut away.
+    let kept = 4.0 / 3.0 * Pi - Pi * 0.25 * 2.5 / 3.0
+    assert(abs(ball.made_mesh().volume() - kept) < kept * 0.01)
     # A solid wholly above the height is left as it is.
     assert(s.sphere(1.0).cut_below(-2.0).node == s.sphere(1.0).cut_below(-2.0).node - 1)
 
@@ -229,44 +307,41 @@ test "a grounded solid stands on the ground"
     assert(abs(tilted.grounded(0.5).bounds().min.y - 0.5) < 0.0001)
     assert(abs(tilted.grounded().origin().x - 0.3) < 0.00001)
 
-test "each basic solid's furthest point is on its surface, and nothing of it is further"
+test "each basic solid's mesh is closed and holds its true volume"
     var s: Sculpt
     var solids: [..]Solid
+    var volumes: [..]f32
     solids.push(s.sphere(0.4).stretch(Vec3(1.0, 2.0, 0.5)))
+    volumes.push(4.0 / 3.0 * Pi * 0.4 * 0.8 * 0.2)
     solids.push(s.box(Vec3(1.0, 0.6, 1.4), 0.1).turn(Vec3(1.0, 2.0, 3.0), 50.0))
-    solids.push(s.capsule(Vec3(-0.5, -0.2, 0.0), Vec3(0.6, 0.4, 0.3), 0.3, 0.1))
-    solids.push(s.cylinder(0.5, 1.2, 0.1).turn(Vec3(1.0, 0.0, 0.0), 70.0).stretch(Vec3(1.0, 1.0, 1.6)))
+    # A rounded box: its inner box, slabs over its faces, quarter cylinders along its edges and an
+    # eighth of a ball at each corner.
+    let a: f32 = 0.8
+    let b: f32 = 0.4
+    let c: f32 = 1.2
+    let r: f32 = 0.1
+    volumes.push(a * b * c + 2.0 * r * (a * b + b * c + a * c) + Pi * r * r * (a + b + c) + 4.0 / 3.0 * Pi * r * r * r)
+    solids.push(s.capsule(Vec3(-0.5, -0.2, 0.0), Vec3(0.6, 0.4, 0.3), 0.3))
+    let length = Vec3(1.1, 0.6, 0.3).length
+    volumes.push(Pi * 0.09 * length + 4.0 / 3.0 * Pi * 0.027)
+    solids.push(s.cylinder(0.5, 1.2).turn(Vec3(1.0, 0.0, 0.0), 70.0).stretch(Vec3(1.0, 1.0, 1.6)))
+    # Stretched along z by 1.6 after its turn: its volume is 1.6 times as large.
+    volumes.push(Pi * 0.25 * 1.2 * 1.6)
     solids.push(s.cone(0.6, 1.0, 0.2).turn(Vec3(0.0, 0.0, 1.0), 110.0))
+    volumes.push(Pi * 1.0 / 3.0 * (0.36 + 0.12 + 0.04))
     solids.push(s.cone(0.6, 1.0).scale(1.3))
+    volumes.push(Pi * 0.36 / 3.0 * 1.3 * 1.3 * 1.3)
     solids.push(s.torus(0.6, 0.3).turn(Vec3(1.0, 1.0, 0.0), 40.0))
-    var rng = Rng.seeded(21)
-    for which, solid in solids
-        let field = Field.of(solid)
-        assert(field.steps.len == 1)
-        var inside: [..]Vec3
-        for i in 0..20000
-            let p = Vec3(rng.range(-1.3, 1.3), rng.range(-1.3, 1.3), rng.range(-1.3, 1.3))
-            if field.distance(p) <= 0.0: inside.push(p)
-        assert(inside.len > 100)
-        for i in 0..200
-            let direction = rng.unit_vector()
-            let found = field.steps[0].leaf_furthest(direction)
-            assert(abs(field.distance(found)) < 0.0001)
-            for p in inside: assert(p.dot(direction) <= found.dot(direction) + 0.0001)
-        inside.free()
-
-test "a blended solid reaches a little past its basic solids, and the search finds how far"
-    var s: Sculpt
-    # Two balls side by side, melted: the blend bulges up between them, above both tops.
-    let pair = s.sphere(0.5).move(Vec3(-0.2, 0.0, 0.0)).union(s.sphere(0.5).move(Vec3(0.2, 0.0, 0.0)), blend: 0.4)
-    var field = Field.of(pair)
-    let top = field.furthest(Vec3.up())
-    assert(top.y > 0.5005)
-    assert(top.y < 0.6)
-    assert(abs(field.distance(top)) < 0.0001)
-    for i in 0..2000
-        let x = -1.0 + 2.0 * i as f32 / 2000.0
-        assert(field.distance(Vec3(x, top.y + 0.0005, 0.0)) > 0.0)
+    volumes.push(2.0 * Pi * Pi * 0.6 * 0.15 * 0.15)
+    for i, solid in solids
+        let mesh = solid.made_mesh()
+        assert(mesh.loose_edges() == 0)
+        let volume = mesh.volume()
+        if abs(volume - volumes[i]) > volumes[i] * 0.02: print("solid {i}: volume {volume}, want {volumes[i]}")
+        assert(abs(volume - volumes[i]) < volumes[i] * 0.02)
+    solids.free()
+    volumes.free()
+    s.free_all()
 
 test "the top of a tilted round solid is its highest point"
     var s: Sculpt
@@ -274,10 +349,10 @@ test "the top of a tilted round solid is its highest point"
     let body = s.ellipsoid(Vec3(1.0, 1.0, 2.4)).turn(Vec3(1.0, 0.0, 0.0), -8.0)
     let top = body.top()
     assert(top.position.z > 0.08)
-    assert(top.normal.distance(Vec3.up()) < 0.01)
+    assert(top.normal.distance(Vec3.up()) < 0.03)
     assert(abs(top.position.y - body.bounds().max.y) < 0.0001)
     # Up along a surface that faces mostly up is away from the front, tilted or not.
-    assert(top.upward().distance(Vec3(0.0, 0.0, -1.0)) < 0.01)
+    assert(top.upward().distance(Vec3(0.0, 0.0, -1.0)) < 0.03)
     let behind = top.shift(0.0, 0.25)
     assert(behind.position.z < top.position.z - 0.2)
     let nearly_up = body.surface(Vec3(0.0, 1.0, 0.1))
@@ -295,7 +370,7 @@ test "a solid leans about the point it stands on"
     assert(straight.axis().distance(Vec3.up()) < 0.0001)
     assert(abs(tipped.axis().z - sin(20.0 * Pi / 180.0)) < 0.0001)
     assert(tipped.axis().x < 0.0001 and tipped.axis().y > 0.9)
-    assert(abs(Field.of(tipped).distance(foot)) < 0.0001)
+    assert(abs(tipped.query().distance(foot)) < 0.0001)
     let aside = hat.on(head.top(), lean: 20.0, toward: Vec3(1.0, 0.0, 0.0))
     assert(abs(aside.axis().x - sin(20.0 * Pi / 180.0)) < 0.0001)
 
@@ -306,15 +381,12 @@ test "a patch of a solid's skin follows the surface and takes a part of its own"
     let way = Vec3(1.0, 0.3, 0.0).normalized
     let spot = skin.patch(skin.surface(way), 0.4, 0.3).part("spots", Color(0.5, 0.3, 0.1, 1.0))
     let model = skin + spot
-    let field = Field.of(model)
     # On the patch the surface is the spots', raised a little above the ball; beside it the body's.
-    let (patch_value, at_patch) = field.mix(way * 1.008)
-    assert(at_patch.heaviest == 1)
-    assert(field.distance(way * 1.0) < -0.004)
-    assert(field.distance(way * 1.02) > 0.0)
-    let (body_value, at_body) = field.mix(Vec3(-1.0, 0.0, 0.0))
-    assert(at_body.heaviest == 0)
-    assert(abs(body_value) < 0.0001)
+    assert(part_near(model, way * 1.008) == 1)
+    assert(model.query().inside(way * 1.004))
+    assert(not model.query().inside(way * 1.02))
+    assert(part_near(model, Vec3(-1.0, 0.0, 0.0)) == 0)
+    assert(abs(model.query().distance(Vec3(-1.0, 0.0, 0.0))) < 0.0001)
     # The patch is as wide as asked along the surface, and curved with it.
     var report = model.check()
     assert(report.ok())
@@ -324,20 +396,27 @@ test "a patch of a solid's skin follows the surface and takes a part of its own"
     report.free_all()
     # A solid made bare takes the part it is given next.
     let renamed = s.sphere(0.5).part("inner").bare().part("outer")
-    let (renamed_value, parts) = Field.of(renamed).mix(Vec3(0.5, 0.0, 0.0))
-    assert(s.parts[parts.heaviest].name == "outer")
+    assert(s.parts[part_near(renamed, Vec3(0.5, 0.0, 0.0))].name == "outer")
 
 test "side and tip follow a tube's bends"
     var s: Sculpt
     # An L: up one, then along +x one. The straight line from end to end runs outside the tube.
     let stem = s.tube([Vec3(0.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0), Vec3(1.0, 1.0, 0.0)], 0.05)
     assert(stem.along(0.75).distance(Vec3(0.5, 1.0, 0.0)) < 0.0001)
+    assert(stem.query().distance(Vec3(0.5, 0.5, 0.0)) > 0.3)
+    # The tube rounds its bend into a smooth curve through its points, which bows out over each
+    # run: a side anchor is where the surface faces the way asked, above the point along the path.
     let top = stem.side(0.75, Vec3(0.0, 1.0, 0.0))
-    assert(top.position.distance(Vec3(0.5, 1.05, 0.0)) < 0.002)
+    assert(abs(top.position.x - 0.5) < 0.0001 and abs(top.position.z) < 0.0001)
+    assert(top.position.y > 1.04 and top.position.y < 1.12)
+    assert(abs(stem.query().distance(top.position)) < 0.0001)
     assert(top.normal.y > 0.99)
     let low = stem.side(0.25, Vec3(1.0, 0.0, 0.0))
-    assert(low.position.distance(Vec3(0.05, 0.5, 0.0)) < 0.002)
+    assert(abs(low.position.y - 0.5) < 0.0001 and abs(low.position.z) < 0.0001)
+    assert(low.position.x > -0.02 and low.position.x < 0.06)
+    assert(low.normal.x > 0.99)
     assert(stem.tip().normal.x > 0.99)
+    assert(stem.tip().position.distance(Vec3(1.05, 1.0, 0.0)) < 0.001)
     # Moved and turned, the path goes with it.
     let moved = stem.move(Vec3(0.0, 0.0, 2.0))
-    assert(moved.side(0.75, Vec3(0.0, 1.0, 0.0)).position.distance(Vec3(0.5, 1.05, 2.0)) < 0.002)
+    assert(moved.side(0.75, Vec3(0.0, 1.0, 0.0)).position.distance(top.position + Vec3(0.0, 0.0, 2.0)) < 0.0001)
