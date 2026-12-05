@@ -255,6 +255,8 @@ fn main()
 
 `use game/sculpted` draws a model in a lib/game window's 3D scene: `scene.sculpted(shape)` sends
 it at four levels of detail and `scene.draw_sculpted(&model, place)` draws the coarsest that looks
-the same on screen. `shape.collider()` answers collisions from the same triangles.
+the same on screen. `shape.collider()` answers collisions from the same triangles. A part whose
+color has alpha below 1 (`rgba(200, 230, 255, 90)`) draws see-through, glass over the liquid in a
+bottle, and `draw_sculpted(&model, place, rgba(...))` with alpha below 1 fades the whole model.
 `scene.live_sculpted(model_fn, name: "rock")` makes a model again whenever its code changes under
 `--hot`. `snailc guide game` and `docs/sculpt.md` ("In a game") have the rest.

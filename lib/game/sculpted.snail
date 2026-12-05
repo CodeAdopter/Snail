@@ -30,8 +30,8 @@ use sculpt
 use game/sculpted_live
 
 # How a sculpted mesh draws, as a material takes it, is a look of 26 numbers: 0 and 1 are the
-# look's roughness and metalness, 2 is 1 for a see-through material (`draw_look` with a color whose
-# alpha is below 1), 3 to 5 the light it gives off in linear light; 6 to 25 are its
+# look's roughness and metalness, 2 is 1 for a see-through material (a part's color, or a draw's,
+# whose alpha is below 1), 3 to 5 the light it gives off in linear light; 6 to 25 are its
 # shader's pattern block (shaders/sculpted.hlsl): the pattern's kind and the size of its features,
 # its color in linear light, and the three rows that take a point of the mesh's space into the
 # space the part was named in.
@@ -46,6 +46,7 @@ struct SculptedMaterial
     look: [SculptedLookSize]f32
     material: int
     block: *f32         # the pattern's block the material sends, 20 numbers
+    twin: int = -1      # the same look see-through, once a draw tinted see-through asks for it
 
 # The materials made so far, each look once in each scene.
 var sculpted_materials: [..]SculptedMaterial
@@ -61,6 +62,7 @@ private fn look_key(look: Look, color: Color, to_part: Mat4 = Mat4.identity()) -
     let glow = max(look.glow, 0.0)
     var key: [SculptedLookSize]f32
     key[0] = clamp(look.rough, 0.04, 1.0)
+    if color.a < 1.0: key[2] = 1.0
     key[1] = clamp(look.metal, 0.0, 1.0)
     key[3] = linear_light(color.r) * glow
     key[4] = linear_light(color.g) * glow
@@ -106,6 +108,21 @@ private fn look_material(scene: *Scene3D, key: [SculptedLookSize]f32) -> int
     made.block = block as *void
     made.block_bytes = 80
     sculpted_materials.push(SculptedMaterial(scene: scene, look: key, material: material, block: block))
+    return material
+
+# Returns `material`, one of the scene's sculpted materials, or when `color`'s alpha is below 1 the
+# same look see-through, made the first time it is asked for, so a tinted draw can fade a model.
+private fn tinted(scene: *Scene3D, material: int, color: Color) -> int
+    if color.a >= 1.0: return material
+    for i in 0..sculpted_materials.len
+        if sculpted_materials[i].scene != scene or sculpted_materials[i].material != material: continue
+        if sculpted_materials[i].look[2] > 0.5: return material
+        if sculpted_materials[i].twin < 0
+            var key = sculpted_materials[i].look
+            key[2] = 1.0
+            let twin = look_material(scene, key)
+            sculpted_materials[i].twin = twin
+        return sculpted_materials[i].twin
     return material
 
 # One rigid piece of a sculpted model sent to a scene, the whole model when it has no joints: its
@@ -496,9 +513,7 @@ extend Scene3D
     # own meshes to match its sculpted ones (Renderer.draw_with). It takes the sun's shadow once
     # `sun` turns it on; a color whose alpha is below 1 gives the look's see-through material.
     fn material_for(look: Look, color: Color = Color(0.8, 0.8, 0.8, 1.0)) -> int
-        var key = look_key(look, color)
-        if color.a < 1.0: key[2] = 1.0
-        return look_material(self, key)
+        return look_material(self, look_key(look, color))
 
     # Draws the game's own `mesh` this frame as a sculpted part of `look` draws: placed by `place`,
     # tinted `color`, shining, glowing or patterned as the look says, in the sun's shadow once `sun`
@@ -578,10 +593,10 @@ extend Scene3D
                 piece.source.vertices[v].position = bent.positions[v]
                 piece.source.vertices[v].normal = bent.normals[v]
             piece.moving.refresh()
-            renderer.draw_with(piece.material, piece.number, Mat4.identity(), color)
+            renderer.draw_with(tinted(self, piece.material, color), piece.number, Mat4.identity(), color)
         return level
 
     # Draws level `level` of `body`, each of its meshes with its look's material, placed by `world`.
     fn draw_level(body: *SculptedBody, level: int, world: Mat4, color: Color)
         for piece in body.first[level]..body.first[level + 1]
-            renderer.draw_with(body.materials[piece], body.meshes[piece], world, color)
+            renderer.draw_with(tinted(self, body.materials[piece], color), body.meshes[piece], world, color)

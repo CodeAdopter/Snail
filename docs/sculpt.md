@@ -360,6 +360,9 @@ fn main()
   `scene.draw` do. `scene.draw_look(mesh, place, color, look)` draws a game's own mesh in any
   look, shining, glowing or patterned as a part of that look draws, see-through when the color's
   alpha is below 1; `scene.material_for(look, color)` is its material, for `renderer.draw_with`.
+  A part whose color has alpha below 1 (`rgba`) draws see-through the same way, after everything
+  solid and without hiding what is drawn after it, and so does a whole model drawn with a color
+  whose alpha is below 1 (`scene.draw_sculpted(&model, place, Color(1.0, 1.0, 1.0, 0.4))`).
   A glow shows a halo when the game turns bloom on (`scene.renderer.bloom_levels = 5`).
 - A model with joints is made a body at a time (`solid.bodies()`), each rigid, and
   `scene.draw_sculpted(&model, place, pose: &pose)` places each body by the same `Pose` the
