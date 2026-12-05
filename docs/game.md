@@ -71,7 +71,7 @@ fn main()
         # Clicking an enemy removes it; one that reaches the player ends the game.
         var i = enemies.len - 1
         while i >= 0
-            if win.clicked(MouseLeft) and enemies[i].pos.distance(win.mouse) < 20.0
+            if win.mouse_pressed(MouseLeft) and enemies[i].pos.distance(win.mouse) < 20.0
                 enemies.swap_remove(i)
                 score += 1
             elif enemies[i].pos.distance(player) < 30.0
@@ -108,14 +108,21 @@ fn main()
 | `win.down(W)`, `win.pressed(Space)`, `win.released(Enter)` | A key held, gone down this frame, or come up this frame |
 | `win.move` | Steering from W, A, S, D, the arrows, the d-pad and the left stick, no longer than 1 |
 | `win.mouse`, `win.mouse_world` | The mouse on the screen, and where it points in the world |
-| `win.clicked(MouseLeft)`, `win.mouse_held(MouseRight)` | Mouse buttons |
+| `win.mouse_pressed(MouseLeft)`, `win.mouse_held(MouseLeft)`, `win.mouse_released(MouseLeft)` | A mouse button gone down this frame, held, or come up this frame: pick up, drag, drop |
+| `win.mouse_clicked(MouseLeft)` | A click: the button came up this frame with under 5 pixels of movement since it went down, so the end of a drag is not one |
+| `win.clicked(MouseLeft)` | The same as `win.mouse_pressed`: true in the frame the button goes down, as shooting on a press wants; not `mouse_clicked` |
 | `win.input.wheel` | Wheel turns this frame |
 | `win.input.pad_held(South)`, `win.input.pad_pressed(Start)`, `win.input.pad_axis(RightX)`, `win.input.stick` | The first gamepad plugged in |
 
 Keys are named by their place on the keyboard: `A` to `Z`, `Num0` to `Num9`, `Space`, `Enter`,
 `Escape`, `Tab`, `Backspace`, `Left`, `Right`, `Up`, `Down`, `LeftShift`, `LeftCtrl`, `F1` to
-`F12` and the rest in `lib/game/keys.snail`. Gamepad buttons are named by position: `South` is A
-on an Xbox pad and Cross on a PlayStation pad.
+`F12` and the rest in `lib/game/keys.snail`. Mouse buttons are `MouseLeft`, `MouseMiddle` and
+`MouseRight`. Gamepad buttons are named by position: `South` is A on an Xbox pad and Cross on a
+PlayStation pad.
+
+A drag and drop picks a thing up when `win.mouse_pressed(MouseLeft)` is true over it, moves it to
+`win.mouse` while `win.mouse_held(MouseLeft)`, and puts it down when `win.mouse_released(MouseLeft)`.
+A button that acts on a click, and not at the end of a drag over it, asks `win.mouse_clicked`.
 
 ## Drawing
 

@@ -67,7 +67,7 @@ fn main()
                 over = false
             continue
         player += win.move * 320.0 * win.dt
-        if win.clicked(MouseLeft)
+        if win.mouse_pressed(MouseLeft)
             let aim = (win.mouse_world - player).normalized
             shots.push(Shot(player, aim * 700.0))
         if spawn.tick(win.dt)
@@ -117,6 +117,10 @@ loop, never inside it.
 - **Shapes are in the world, text is on the screen.** `win.camera` and `win.zoom` move shapes and
   sprites, not `win.text`. Use `win.mouse_world` to aim at world positions, `win.mouse` for the
   screen, and `win.text_at(pos, ...)` for text that follows a thing.
+- **A press is not a click.** `win.mouse_pressed(MouseLeft)`, and `win.clicked`, which means the
+  same, are true in the frame the button goes down: shoot on them. `win.mouse_clicked` is true in
+  the frame it comes up without having dragged. Drag and drop: pick up on `mouse_pressed`, follow
+  `win.mouse` while `mouse_held`, drop on `mouse_released`.
 - **Removing while looping.** Mark items, then `list.retain(|x| x.alive)`; or walk backward with
   an index and `swap_remove(i)`. Do not remove inside a `for` over the same list.
 - **Interpolated text is fine in calls**: `win.text(16.0, 16.0, "hp {hp}")` each frame costs no
@@ -137,7 +141,9 @@ loop, never inside it.
 | `win.to_screen(p)`, `win.to_world(p)` | Between world and screen positions |
 | `win.move` | Steering from W A S D, the arrows, the d-pad and the left stick, length at most 1 |
 | `win.down(Space)`, `win.pressed(R)`, `win.released(Enter)` | A key held, just pressed, just released |
-| `win.clicked(MouseLeft)`, `win.mouse_held(MouseRight)` | Mouse buttons (`MouseLeft`, `MouseMiddle`, `MouseRight`) |
+| `win.mouse_pressed(MouseLeft)`, `win.mouse_held(MouseRight)`, `win.mouse_released(MouseLeft)` | A mouse button just gone down, held, just come up (`MouseLeft`, `MouseMiddle`, `MouseRight`) |
+| `win.mouse_clicked(MouseLeft)` | A click: came up this frame with under 5 pixels of movement since it went down |
+| `win.clicked(MouseLeft)` | The same as `win.mouse_pressed`, a press: not `mouse_clicked` |
 | `win.mouse`, `win.mouse_world`, `win.input.wheel` | The mouse on the screen and in the world, wheel turns |
 | `win.input.pad_held(South)`, `win.input.pad_pressed(Start)`, `win.input.pad_axis(RightX)`, `win.input.stick` | The first gamepad |
 | `win.quit_on_escape`, `win.fullscreen_on_f11`, `win.toggle_fullscreen()` | Window behavior |
