@@ -94,7 +94,8 @@ fn main()
   body, a limb into a torso) and join the rest with `+`.
 - **`smooth(size)` rounds every edge by `size`**, as a ball rolled along it: a box smoothed by
   0.05 keeps its flat faces with round edges, a cut's rims round off too, and by half its width a
-  box is a pebble. It makes many more triangles, so smooth the solid that needs it, not the model.
+  box is a pebble. It costs a remesh, so smooth the solid that needs it, not the model; and
+  `.simplify()` thins any solid of very many triangles (a roughened rock) to the tolerance.
 - **Curves are made of flat facets**, as many as keep each within `s.tolerance` (a millimeter,
   0.001) of the true curve: a big ball gets more than a thin post, and no part is ever too thin
   to show. A model far from a person's size (a 1 mm gem, a 500 m castle) sets `s.tolerance` to a

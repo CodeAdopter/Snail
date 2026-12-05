@@ -1,0 +1,234 @@
+# Simplifying: a mesh made of fewer triangles wherever that keeps it within a distance of the
+# surface it was, as a flat face needs two triangles however finely it was made. Each point keeps
+# the planes of the triangles round it as a quadric (Garland and Heckbert, 1997), whose sum of
+# squared distances bounds how far a point placed there strays from all of them; an edge is joined
+# into one of its ends while that stays within the distance asked. Seams between parts and open
+# edges stay where they are, joined only along themselves.
+
+use math/scalar
+use base/maps
+use sculpt/mesh
+use sculpt/welded
+
+# The quadric of a set of planes: for a point p, p'Ap + 2b'p + c is the sum of the squares of its
+# distances from them.
+private struct Quadric
+    xx: f64
+    xy: f64
+    xz: f64
+    yy: f64
+    yz: f64
+    zz: f64
+    x: f64
+    y: f64
+    z: f64
+    c: f64
+
+    # Adds the plane through `p` facing `n` (unit).
+    fn add_plane(n: Vec3, p: Vec3)
+        let a = n.x as f64
+        let b = n.y as f64
+        let e = n.z as f64
+        let d = -(a * p.x as f64 + b * p.y as f64 + e * p.z as f64)
+        xx += a * a
+        xy += a * b
+        xz += a * e
+        yy += b * b
+        yz += b * e
+        zz += e * e
+        x += a * d
+        y += b * d
+        z += e * d
+        c += d * d
+
+    fn add(o: Quadric)
+        xx += o.xx
+        xy += o.xy
+        xz += o.xz
+        yy += o.yy
+        yz += o.yz
+        zz += o.zz
+        x += o.x
+        y += o.y
+        z += o.z
+        c += o.c
+
+    # Returns the sum of the squared distances of `p` from the planes.
+    fn error(p: Vec3) -> f64
+        let px = p.x as f64
+        let py = p.y as f64
+        let pz = p.z as f64
+        return px * (xx * px + xy * py + xz * pz) + py * (xy * px + yy * py + yz * pz) + pz * (xz * px + yz * py + zz * pz) +
+            2.0 * (x * px + y * py + z * pz) + c
+
+# An edge that may be joined: `from` into `into`, at `cost`.
+private struct Joining
+    from: u32
+    into: u32
+    cost: f64
+
+# Returns the normal of the triangle `a`, `b`, `c`, not made unit.
+private fn turned(a: Vec3, b: Vec3, c: Vec3) -> Vec3
+    return (b - a).cross(c - a)
+
+# Simplifies `w` so no point strays further than `within` from the planes of the triangles it was
+# made of; triangles of different part spaces, and open edges, keep their seams.
+fn simplify(w: *WeldedMesh, within: f32)
+    let limit = (within as f64) * (within as f64)
+    var quadrics: [..]Quadric
+    defer quadrics.free()
+    quadrics.resize(w.points.len)
+    for t in 0..w.triangle_count()
+        let a = w.points[w.triangles[t * 3]]
+        let n = turned(a, w.points[w.triangles[t * 3 + 1]], w.points[w.triangles[t * 3 + 2]])
+        if n.length <= 1.0e-20: continue
+        let unit = n.normalized
+        for k in 0..3: quadrics[w.triangles[t * 3 + k]].add_plane(unit, a)
+    for pass in 0..30
+        if simplify_pass(w, &quadrics, limit) == 0: break
+
+# One pass of joining edges, each neighborhood at most once. Returns how many it joined.
+private fn simplify_pass(w: *WeldedMesh, quadrics: *[..]Quadric, limit: f64) -> int
+    let count = w.triangle_count()
+    if count < 8: return 0
+    let point_count = w.points.len as int
+    var starts: [..]int
+    defer starts.free()
+    starts.resize(point_count + 1)
+    for i in 0..w.triangles.len: starts[w.triangles[i] as int + 1] += 1
+    for v in 0..point_count: starts[v + 1] += starts[v]
+    var filled: [..]int
+    defer filled.free()
+    filled.resize(point_count)
+    var around: [..]int
+    defer around.free()
+    around.resize(w.triangles.len)
+    for i in 0..w.triangles.len
+        let v = w.triangles[i] as int
+        around[starts[v] + filled[v]] = (i / 3) as int
+        filled[v] += 1
+    # Each edge's triangles: a seam lies between two of different spaces, or along one alone.
+    var first: Map[u64, int]
+    defer first.free()
+    var seam_edges: Map[u64, bool]
+    defer seam_edges.free()
+    var uses: Map[u64, int]
+    defer uses.free()
+    for t in 0..count
+        for k in 0..3
+            let key = welded_edge(w.triangles[t * 3 + k], w.triangles[t * 3 + (k + 1) % 3])
+            let (n, added) = uses.put(key)
+            *n += 1
+            if added: first.set(key, t)
+            elif w.faces[first.get(key)] != w.faces[t]: seam_edges.set(key, true)
+    var on_seam: [..]int
+    defer on_seam.free()
+    on_seam.resize(point_count)
+    for (key, n) in uses.items()
+        if n == 2 and not seam_edges.contains(key): continue
+        seam_edges.set(key, true)
+        on_seam[(key >> 32) as int] += 1
+        on_seam[(key & 0xFFFFFFFF) as int] += 1
+    var joinings: [..]Joining
+    defer joinings.free()
+    for (key, n) in uses.items()
+        let a = (key >> 32) as u32
+        let b = (key & 0xFFFFFFFF) as u32
+        let seam = seam_edges.contains(key)
+        for dir in 0..2
+            let from = dir == 0 ? a : b
+            let into = dir == 0 ? b : a
+            if w.is_fixed(from): continue
+            # A point on a seam goes only along it, and only if it is not where seams meet.
+            if on_seam[from] > 0 and (not seam or on_seam[from] != 2): continue
+            var q = quadrics[from]
+            q.add(quadrics[into])
+            let cost = q.error(w.points[into])
+            if cost <= limit: joinings.push(Joining(from, into, cost))
+    if joinings.len == 0: return 0
+    joinings.sort(|x, y| x.cost < y.cost)
+    var dirty: [..]bool
+    defer dirty.free()
+    dirty.resize(point_count)
+    var dead: [..]bool
+    defer dead.free()
+    dead.resize(count)
+    var near_from: [..]u32
+    defer near_from.free()
+    var near_into: [..]u32
+    defer near_into.free()
+    var joined = 0
+    for j in joinings
+        let a = j.into
+        let b = j.from
+        if dirty[a] or dirty[b]: continue
+        near_from.clear()
+        near_into.clear()
+        var shared = 0
+        var opposite: [2]u32 = [0xFFFFFFFF, 0xFFFFFFFF]
+        var fine = true
+        for k in starts[a]..starts[a + 1]
+            let t = around[k]
+            if dead[t]: continue
+            for c in 0..3
+                let v = w.triangles[t * 3 + c]
+                if v != a: near_into.push(v)
+        for k in starts[b]..starts[b + 1]
+            let t = around[k]
+            if dead[t]: continue
+            var has_a = false
+            for c in 0..3
+                if w.triangles[t * 3 + c] == a: has_a = true
+            if has_a
+                for c in 0..3
+                    let v = w.triangles[t * 3 + c]
+                    if v != a and v != b and shared < 2: opposite[shared] = v
+                shared += 1
+                continue
+            var before: [3]Vec3 = undefined
+            var after: [3]Vec3 = undefined
+            for c in 0..3
+                let v = w.triangles[t * 3 + c]
+                before[c] = w.points[v]
+                after[c] = v == b ? w.points[a] : w.points[v]
+                if v != b: near_from.push(v)
+            let old_n = turned(before[0], before[1], before[2])
+            let new_n = turned(after[0], after[1], after[2])
+            if new_n.length <= 1.0e-20 or old_n.length <= 1.0e-20 or new_n.normalized.dot(old_n.normalized) < 0.2: fine = false
+        if not fine or shared < 1 or shared > 2: continue
+        for v in near_from
+            if v != opposite[0] and v != opposite[1] and v in near_into: fine = false
+        if not fine: continue
+        for k in starts[b]..starts[b + 1]
+            let t = around[k]
+            if dead[t]: continue
+            var has_a = false
+            for c in 0..3
+                if w.triangles[t * 3 + c] == a: has_a = true
+            if has_a
+                dead[t] = true
+                continue
+            for c in 0..3
+                if w.triangles[t * 3 + c] == b: w.triangles[t * 3 + c] = a
+        quadrics[a].add(quadrics[b])
+        joined += 1
+        dirty[a] = true
+        dirty[b] = true
+        for v in near_from: dirty[v] = true
+        for v in near_into: dirty[v] = true
+    # The triangles that went.
+    let kept_normals = w.corner_normals.len > 0
+    var kept = 0
+    for t in 0..count
+        if dead[t]: continue
+        for c in 0..3
+            w.triangles[kept * 3 + c] = w.triangles[t * 3 + c]
+            if kept_normals: w.corner_normals[kept * 3 + c] = w.corner_normals[t * 3 + c]
+        w.faces[kept] = w.faces[t]
+        w.leaves[kept] = w.leaves[t]
+        kept += 1
+    w.triangles.resize(kept * 3)
+    w.faces.resize(kept)
+    w.leaves.resize(kept)
+    if kept_normals: w.corner_normals.resize(kept * 3)
+    return joined
