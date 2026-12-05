@@ -52,8 +52,9 @@ snailc build -c release            # writes compiler/build/snailc.exe (compiler/
 snailc run tools/test              # runs every regression test against it
 ```
 
-`tools/test` accepts `--snailc <exe>` to test another compiler and `--baseline <exe>` to require
-byte-identical generated C; see `tests/README.md`.
+`tools/test` accepts `--snailc <exe>` to test another compiler, `--baseline <exe>` to require
+byte-identical generated C, and `--suite <name>` to run one suite; it runs its suites side by side
+and prints the slowest tests at the end. See `tests/README.md`.
 
 ## Verifying changes
 

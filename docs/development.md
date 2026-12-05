@@ -28,8 +28,9 @@ The state of work on `main` that is not in a release yet. Released versions list
 
 ### Tests
 
-- `hot_replay/` and `hot_checkpoint/` in `tools/test` depend on timing and can fail on a busy
-  machine; run alone, they pass.
+- `hot_replay/`, `hot_checkpoint/` and `hot_busy/` in `tools/test` depend on timing: the runner
+  gives the hot suite the machine to itself, but other work on the machine can still fail them;
+  run alone, they pass.
 
 ## Not done yet
 

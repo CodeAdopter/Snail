@@ -6,7 +6,14 @@ Run every test from the repository root with the Snail test runner (`tools/test`
 snailc run tools/test                              # tests compiler/build/snailc.exe
 snailc run tools/test -- --snailc path\to\snailc.exe
 snailc run tools/test -- --baseline old.exe        # also require byte-identical generated C
+snailc run tools/test -- --suite cases             # one suite only
+snailc run tools/test -- --serial                  # the suites one after another
 ```
+
+The suites run side by side, each in a runner process of its own, and their output comes in order;
+the `hot` suite, whose tests measure how quickly a running program takes a change, runs after them
+with the machine to itself. The run ends with how long it took, each suite's time and the 20
+slowest tests: about 80 s on a 24-core machine, against 180 s with `--serial`.
 
 `--baseline` emits C for every test program with both compilers and fails on any difference; add
 other programs to the comparison with `--program file.snail`. Use it for changes that must not

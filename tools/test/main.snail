@@ -1,14 +1,20 @@
 # Snail's regression test runner.
 #
-#   snailc run tools/test -- [--snailc <exe>] [--baseline <exe> [--program <file>]...]
+#   snailc run tools/test -- [--snailc <exe>] [--serial] [--suite <name>] [--baseline <exe>
+#                            [--program <file>]...]
 #
 #   --snailc <exe>      the compiler under test (default: compiler/build/snailc.exe, or
 #                       compiler/build/snailc on Linux)
+#   --serial            run the suites one after another in this process, as before they ran side
+#                       by side
+#   --suite <name>      run only the suite `name` (cases, programs, builds, hot, ...)
 #   --baseline <exe>    also require every test program's generated C to match this compiler's
 #   --program <file>    another program to compare with --baseline (repeatable)
 #
-# Prints one line per test, then how long the run, each suite and the slowest tests took, and exits
-# 0 only when every test passed.
+# The suites run side by side, each in a runner process of its own, and their output is printed in
+# order; the hot suite, whose tests measure how quickly a running program takes a change, runs after
+# them with the machine to itself. Prints one line per test, then how long the run, each suite and
+# the slowest tests took, and exits 0 only when every test passed.
 
 use base/mem
 use base/text
@@ -32,8 +38,16 @@ use checks
 use fixes
 use crashes
 
+# A suite of tests: its name and the function that runs it. One `alone` runs after the others,
+# with the machine to itself.
+struct Suite
+    name: str
+    run: fn()
+    alone: bool
+
 # Runs every suite, prints a line per test, and exits 1 if any test failed.
 fn main()
+    h.started = now_ms()
     let root = find_root()
     if root.len == 0
         write_stderr("tools/test: cannot find the repository root (a folder holding tests/ and compiler/)\n")
@@ -44,6 +58,8 @@ fn main()
 
     var reference = ""
     var extra: [..]str
+    var only = ""
+    var serial = false
     var i = 1
     while i < arg_count()
         let argument = arg(i)
@@ -51,6 +67,12 @@ fn main()
         if argument == "--snailc" and has_value
             h.snailc = full_path(arg(i + 1))
             i += 2
+        elif argument == "--suite" and has_value
+            only = arg(i + 1)
+            i += 2
+        elif argument == "--serial"
+            serial = true
+            i += 1
         elif argument == "--baseline" and has_value
             reference = full_path(arg(i + 1))
             i += 2
@@ -64,21 +86,31 @@ fn main()
         write_stderr(cat3("tools/test: no compiler at ", h.snailc, "; build one or pass --snailc\n"))
         exit(2)
 
-    timed("cases", run_cases)
-    timed("programs", run_program_suites)
-    timed("builds", run_build_suites)
-    timed("gpu", run_gpu_suites)
-    timed("engine", run_engine_suite)
-    timed("cuda", run_cuda_suite)
-    timed("reports", run_report_suites)
-    timed("snailc test", run_test_command_suite)
-    timed("check", run_check_suite)
-    timed("fix", run_fix_suite)
-    timed("crash", run_crash_suite)
-    timed("editor", run_editor_suites)
-    timed("start", run_start_suite)
-    timed("examples", run_example_suites)
-    timed("skills", run_skill_suites)
+    let suites = [Suite("cases", run_cases, false), Suite("programs", run_program_suites, false),
+        Suite("builds", run_build_suites, false), Suite("gpu", run_gpu_suites, false), Suite("engine", run_engine_suite, false),
+        Suite("cuda", run_cuda_suite, false), Suite("reports", run_report_suites, false),
+        Suite("snailc-test", run_test_command_suite, false), Suite("check", run_check_suite, false),
+        Suite("fix", run_fix_suite, false), Suite("crash", run_crash_suite, false), Suite("editor", run_editor_suites, false),
+        Suite("start", run_start_suite, false), Suite("examples", run_example_suites, false),
+        Suite("skills", run_skill_suites, false), Suite("hot", run_hot_suites, true)]
+    if only.len > 0
+        # A runner of one suite, as the side-by-side run starts: its results follow its output.
+        var known = false
+        for suite in suites
+            if suite.name == only
+                known = true
+                timed(suite.name, suite.run)
+        if not known
+            write_stderr(cat3("tools/test: no suite is named '", only, "'\n"))
+            exit(2)
+        print_report()
+        exit(h.failed.len == 0 ? 0 : 1)
+    if serial
+        for suite in suites: timed(suite.name, suite.run)
+    else
+        run_side_by_side(suites[0..suites.len])
+        for suite in suites
+            if suite.alone: timed(suite.name, suite.run)
     if reference.len > 0
         let start = now_ms()
         h.mark = start
@@ -105,3 +137,20 @@ fn find_root() -> str
             return ""
         dir = parent
     return ""
+
+# Runs the suites that need not run alone side by side, each in a runner process of its own given
+# this one's compiler, prints their output in order and takes in their results.
+fn run_side_by_side(suites: []Suite)
+    var commands: [..]str
+    var names: [..]str
+    for suite in suites
+        if suite.alone: continue
+        commands.push(command_line(self_path(), ["--suite", suite.name, "--snailc", h.snailc]))
+        names.push(suite.name)
+    let results = run_all(commands.ptr[0..commands.len])
+    for k in 0..results.len
+        let result = &results[k]
+        let reported = take_report(lf(result.out))
+        if result.err.len > 0: write(lf(result.err))
+        if not reported
+            record(cat3("suite ", names[k], " (its runner stopped)"), exit_problem(*result))
