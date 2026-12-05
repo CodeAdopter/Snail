@@ -37,6 +37,6 @@ the reference.
 - `snailc run tools/test` runs every example. A program that prints the same thing on every run
   keeps that output beside it, as `name.out` or `expected.out` in its folder, and must print it
   exactly. A server, a folder with an `app.toml`, is only checked, since it runs until stopped. A
-  game prints nothing and runs for 600 frames without a screen, and must end without an error.
+  game prints nothing and runs for 300 frames without a screen, and must end without an error.
 - A game goes in `games/`, as a folder whose `snail.toml` mounts `game`. `snailc init --example`
   offers every game there, and an installed `snailc` carries them in `share/snail/examples`.

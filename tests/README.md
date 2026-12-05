@@ -10,10 +10,12 @@ snailc run tools/test -- --suite cases             # one suite only
 snailc run tools/test -- --serial                  # the suites one after another
 ```
 
-The suites run side by side, each in a runner process of its own, and their output comes in order;
-the `hot` suite, whose tests measure how quickly a running program takes a change, runs after them
-with the machine to itself. The run ends with how long it took, each suite's time and the 20
-slowest tests: about 80 s on a 24-core machine, against 180 s with `--serial`.
+The suites run side by side, cut into parts that each run in a runner process of its own, and
+their output comes in order. The `hot` suite, whose tests measure how quickly a running program
+takes a change, and the engine tests that measure time as it passes (`engine-timed`) run after
+them with the machine to themselves. The run ends with how long it took, each suite's time and the
+20 slowest tests: about 35 s on a 24-core machine once the test programs' builds are cached (50 s
+after the compiler changes), against 180 s with `--serial`.
 
 `--baseline` emits C for every test program with both compilers and fails on any difference; add
 other programs to the comparison with `--program file.snail`. Use it for changes that must not

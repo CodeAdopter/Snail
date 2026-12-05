@@ -8,6 +8,7 @@
 #   --serial            run the suites one after another in this process, as before they ran side
 #                       by side
 #   --suite <name>      run only the suite `name` (cases, programs, builds, hot, ...)
+#   --part <k> <n>      with --suite, run only part k of n of it: every n-th test from the k-th
 #   --baseline <exe>    also require every test program's generated C to match this compiler's
 #   --program <file>    another program to compare with --baseline (repeatable)
 #
@@ -38,11 +39,12 @@ use checks
 use fixes
 use crashes
 
-# A suite of tests: its name and the function that runs it. One `alone` runs after the others,
-# with the machine to itself.
+# A suite of tests: its name, the function that runs it, and how many parts it is cut into to run
+# side by side. One `alone` runs after the others, with the machine to itself.
 struct Suite
     name: str
     run: fn()
+    parts: int
     alone: bool
 
 # Runs every suite, prints a line per test, and exits 1 if any test failed.
@@ -70,6 +72,10 @@ fn main()
         elif argument == "--suite" and has_value
             only = arg(i + 1)
             i += 2
+        elif argument == "--part" and i + 2 < arg_count()
+            h.part = parse_int(arg(i + 1)) as int
+            h.parts = parse_int(arg(i + 2)) as int
+            i += 3
         elif argument == "--serial"
             serial = true
             i += 1
@@ -86,13 +92,16 @@ fn main()
         write_stderr(cat3("tools/test: no compiler at ", h.snailc, "; build one or pass --snailc\n"))
         exit(2)
 
-    let suites = [Suite("cases", run_cases, false), Suite("programs", run_program_suites, false),
-        Suite("builds", run_build_suites, false), Suite("gpu", run_gpu_suites, false), Suite("engine", run_engine_suite, false),
-        Suite("cuda", run_cuda_suite, false), Suite("reports", run_report_suites, false),
-        Suite("snailc-test", run_test_command_suite, false), Suite("check", run_check_suite, false),
-        Suite("fix", run_fix_suite, false), Suite("crash", run_crash_suite, false), Suite("editor", run_editor_suites, false),
-        Suite("start", run_start_suite, false), Suite("examples", run_example_suites, false),
-        Suite("skills", run_skill_suites, false), Suite("hot", run_hot_suites, true)]
+    # About as many runners side by side as the machine has cores: more only slows each down.
+    let suites = [Suite("cases", run_cases, 4, false), Suite("programs", run_program_suites, 4, false),
+        Suite("builds", run_build_suites, 2, false), Suite("gpu", run_gpu_suites, 1, false),
+        Suite("engine", run_engine_suite, 6, false), Suite("cuda", run_cuda_suite, 1, false),
+        Suite("reports", run_report_suites, 1, false), Suite("snailc-test", run_test_command_suite, 3, false),
+        Suite("check", run_check_suite, 1, false), Suite("fix", run_fix_suite, 1, false),
+        Suite("crash", run_crash_suite, 1, false), Suite("editor", run_editor_suites, 1, false),
+        Suite("start", run_start_suite, 2, false), Suite("examples", run_example_suites, 4, false),
+        Suite("skills", run_skill_suites, 5, false), Suite("hot", run_hot_suites, 8, true),
+        Suite("engine-timed", run_timed_engine_suite, 1, true)]
     if only.len > 0
         # A runner of one suite, as the side-by-side run starts: its results follow its output.
         var known = false
@@ -108,9 +117,8 @@ fn main()
     if serial
         for suite in suites: timed(suite.name, suite.run)
     else
-        run_side_by_side(suites[0..suites.len])
-        for suite in suites
-            if suite.alone: timed(suite.name, suite.run)
+        run_side_by_side(suites[0..suites.len], false)
+        run_side_by_side(suites[0..suites.len], true)
     if reference.len > 0
         let start = now_ms()
         h.mark = start
@@ -138,19 +146,27 @@ fn find_root() -> str
         dir = parent
     return ""
 
-# Runs the suites that need not run alone side by side, each in a runner process of its own given
-# this one's compiler, prints their output in order and takes in their results.
-fn run_side_by_side(suites: []Suite)
+# Runs the parts of the suites whose `alone` is `alone` side by side, each in a runner process of
+# its own given this one's compiler, prints their output in order and takes in their results. The
+# suites that must run alone are run so after the others, side by side with each other's parts.
+fn run_side_by_side(suites: []Suite, alone: bool)
     var commands: [..]str
     var names: [..]str
     for suite in suites
-        if suite.alone: continue
-        commands.push(command_line(self_path(), ["--suite", suite.name, "--snailc", h.snailc]))
-        names.push(suite.name)
+        if suite.alone != alone: continue
+        let parts = max(suite.parts, 1)
+        for k in 0..parts
+            commands.push(command_line(self_path(), ["--suite", suite.name, "--part", int_text(k), int_text(parts),
+                "--snailc", h.snailc]))
+            names.push(suite.name)
+    let started = now_ms()
     let results = run_all(commands.ptr[0..commands.len])
+    let took = now_ms() - started
     for k in 0..results.len
         let result = &results[k]
         let reported = take_report(lf(result.out))
         if result.err.len > 0: write(lf(result.err))
         if not reported
             record(cat3("suite ", names[k], " (its runner stopped)"), exit_problem(*result))
+    print("-- {alone ? "the suites run alone" : "the suites run side by side"}: {commands.len} runners, " +
+        "{took / 1000.0:.1} s")
