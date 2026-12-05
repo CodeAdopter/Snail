@@ -104,21 +104,24 @@ fn blend_meshes(a: *SolidMesh, b: *SolidMesh, kind: BlendKind, blend: f32, toler
     var w = weld_mesh(&out)
     defer w.free_all()
     w.fixed.resize(w.points.len)
-    let grown = Vec3.splat(blend)
+    # Points out to twice the blend move too, where the blended surface is the original: the
+    # triangles round the band are made even with it, without long slivers reaching into it.
+    let reach = blend * 2.0
+    let grown = Vec3.splat(reach)
     let near_a = Aabb(whole_a.bounds().min - grown, whole_a.bounds().max + grown)
     let near_b = Aabb(whole_b.bounds().min - grown, whole_b.bounds().max + grown)
     var any = false
     for i in 0..w.points.len
         let p = w.points[i]
         var inside = near_a.contains(p) and near_b.contains(p)
-        if inside: inside = asked_a.nearest(p).distance < blend and asked_b.nearest(p).distance < blend
+        if inside: inside = asked_a.nearest(p).distance < reach and asked_b.nearest(p).distance < reach
         w.fixed[i] = not inside
         if inside: any = true
     if not any: return out
     var onto = RemeshOnto(a: &asked_a, b: &asked_b, kind: kind, blend: blend, tolerance: tolerance * 0.2)
     # Edges short enough that a round about half the blend across strays from true by `tolerance`.
     let length = clamp(sqrt(4.0 * blend * max(tolerance, 1.0e-9)), blend / 16.0, blend / 3.0)
-    remesh(&w, length, 4, &onto, keep_edges: false)
+    remesh(&w, length, 4, &onto)
     split_at_seam(&w, &asked_a, &asked_b, &whole_a, &whole_b, a_count, &onto)
     # The band faces the way the blended surface does; the rest keeps the normals it was made with.
     var smooth_at: [..]bool
@@ -206,10 +209,14 @@ private fn split_at_seam(w: *WeldedMesh, asked_a: *MeshQuery, asked_b: *MeshQuer
             let (slot, added) = crossings.put(welded_edge(c, other))
             if added
                 let along = side[c] / (side[c] - side[other])
-                let at = w.points[c] + (w.points[other] - w.points[c]) * clamp(along, 0.0, 1.0)
-                *slot = w.add_point(onto.project(at))
-                side.push(0.0)
-                known.push(true)
+                # A line passing right by a corner goes through it, not a hair from it.
+                if along <= 0.001: *slot = c
+                elif along >= 0.999: *slot = other
+                else
+                    let at = w.points[c] + (w.points[other] - w.points[c]) * along
+                    *slot = w.add_point(onto.project(at))
+                    side.push(0.0)
+                    known.push(true)
             cut[e] = *slot
         let p = cut[0]
         let q = cut[1]
@@ -221,13 +228,19 @@ private fn split_at_seam(w: *WeldedMesh, asked_a: *MeshQuery, asked_b: *MeshQuer
         if side[c] > 0.0
             lone_face = space_near(whole_b, asked_b.nearest(lone_middle), true, a_count)
             rest_face = space_near(whole_a, asked_a.nearest(rest_middle), false, a_count)
-        for i in 0..9
-            triangles.push(pieces[i])
-            if kept_normals: normals.push(Vec3(0.0, 1.0, 0.0))
-        faces.push(lone_face)
-        faces.push(rest_face)
-        faces.push(rest_face)
-        for i in 0..3: leaves.push(w.leaves[f])
+        let piece_faces: [3]i32 = [lone_face, rest_face, rest_face]
+        for piece in 0..3
+            let x = pieces[piece * 3]
+            let y = pieces[piece * 3 + 1]
+            let z = pieces[piece * 3 + 2]
+            if x == y or y == z or x == z: continue
+            triangles.push(x)
+            triangles.push(y)
+            triangles.push(z)
+            if kept_normals
+                for k in 0..3: normals.push(Vec3(0.0, 1.0, 0.0))
+            faces.push(piece_faces[piece])
+            leaves.push(w.leaves[f])
     w.triangles.free()
     w.faces.free()
     w.leaves.free()

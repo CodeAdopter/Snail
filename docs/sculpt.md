@@ -568,7 +568,7 @@ clay, to judge its form alone.
   other, without a bridge between them.
 - Solids that touch at a tangent, a curve just grazing a face, can leave a few small cracks in a
   cut or a blend: let them cross or keep them apart.
-- Where two cuts cross inside a solid, `smooth`'s rounds can show small specks.
+- Where two cuts cross inside a solid, `smooth`'s rounds and blended cuts can show small specks.
 - A loft through outlines other than ellipses, and an inset or extrusion of one face.
 - Levels of detail come from making the model again at coarser tolerances, not from simplifying
   the finest one.

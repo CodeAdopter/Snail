@@ -29,11 +29,11 @@ struct RemeshOnto
     blend: f32
     tolerance: f32 = 0.0001
 
-    # Returns true if a point made at `p` may move: with `b`, only within `blend` of both meshes,
-    # where the blend changes the surface.
+    # Returns true if a point made at `p` may move: with `b`, only within twice `blend` of both
+    # meshes, round where the blend changes the surface.
     fn moves(p: Vec3) -> bool
         if b == null: return true
-        return a.nearest(p).distance < blend and b.nearest(p).distance < blend
+        return a.nearest(p).distance < blend * 2.0 and b.nearest(p).distance < blend * 2.0
 
     # Returns how far `p` is outside the surface (below 0 inside), and the way that distance
     # grows fastest there.
@@ -76,6 +76,7 @@ struct RemeshOnto
 
     # Returns the way the surface faces at `p`, a point on it.
     fn normal(p: Vec3) -> Vec3
+        if b == null: return a.normal_near(p)
         let (value, way) = field(p)
         return way.length > 0.0 ? way.normalized : Vec3(0.0, 1.0, 0.0)
 
@@ -131,8 +132,13 @@ private struct RemeshWork
         fine.push(fine_of)
         return i
 
-    # Returns the point of line `l` nearest to `p`.
+    # Returns the point of line `l` nearest to `p`, moved onto a blend's surface where it changes.
     fn onto_line(l: int, p: Vec3) -> Vec3
+        let on = along_line(l, p)
+        return onto.b == null ? on : onto.project(on)
+
+    # Returns the point of line `l` nearest to `p`.
+    fn along_line(l: int, p: Vec3) -> Vec3
         var best = p
         var nearest: f32 = 1.0e30
         for s in line_starts[l]..line_starts[l + 1]
@@ -252,6 +258,46 @@ private fn remesh_all(w: *WeldedMesh, length: f32, rounds: int, onto: *RemeshOnt
         split_long(&work, true)
         for ref f in work.fine: f *= 0.5
     if levels > 0: relax(&work)
+    if onto.b == null: refresh_normals(w, onto.a)
+
+# Sets each corner's normal of `w` to the normal of the surface `q` asks about where the corner now
+# is, as its points moved along the surface. A point all of whose corners face one way takes the
+# surface's normal there; a point on a sharp edge looks a little into each of its triangles, so each
+# side keeps the normal of its own face.
+private fn refresh_normals(w: *WeldedMesh, q: *MeshQuery)
+    if w.corner_normals.len != w.triangles.len: return
+    let count = w.triangle_count()
+    var first: [..]Vec3
+    defer first.free()
+    first.resize(w.points.len)
+    var seen: [..]bool
+    defer seen.free()
+    seen.resize(w.points.len)
+    var sharp: [..]bool
+    defer sharp.free()
+    sharp.resize(w.points.len)
+    for i in 0..w.triangles.len
+        let v = w.triangles[i]
+        let n = w.corner_normals[i]
+        if not seen[v]
+            seen[v] = true
+            first[v] = n
+        elif first[v].dot(n) < 0.9998: sharp[v] = true
+    var smooth: [..]Vec3
+    defer smooth.free()
+    smooth.resize(w.points.len)
+    for v in 0..w.points.len
+        if seen[v] and not sharp[v]: smooth[v] = q.normal_near(w.points[v])
+    for t in 0..count
+        let middle = (w.points[w.triangles[t * 3]] + w.points[w.triangles[t * 3 + 1]] + w.points[w.triangles[t * 3 + 2]]) / 3.0
+        for k in 0..3
+            let v = w.triangles[t * 3 + k]
+            if not sharp[v]
+                w.corner_normals[t * 3 + k] = smooth[v]
+                continue
+            let inside = w.points[v] + (middle - w.points[v]) * 0.05
+            let near = q.nearest(inside)
+            if near.triangle >= 0: w.corner_normals[t * 3 + k] = q.normal_at(near.triangle, near.u, near.v)
 
 # Returns the normal of the triangle `a`, `b`, `c`, not made unit.
 private fn across(a: Vec3, b: Vec3, c: Vec3) -> Vec3
@@ -296,6 +342,8 @@ private fn find_sharp(work: *RemeshWork, length: f32)
         let n1 = across(w.points[w.triangles[t1 * 3]], w.points[w.triangles[t1 * 3 + 1]], w.points[w.triangles[t1 * 3 + 2]])
         let n2 = across(w.points[w.triangles[t2 * 3]], w.points[w.triangles[t2 * 3 + 1]], w.points[w.triangles[t2 * 3 + 2]])
         if n1.length <= 1.0e-20 or n2.length <= 1.0e-20: continue
+        # A blend keeps the sharp edges of each solid, not the crease where two of them meet.
+        if work.onto.b != null and w.leaves[t1] != w.leaves[t2]: continue
         if n1.normalized.dot(n2.normalized) < 0.766: sharp_keys.push(key)
     # How tightly the surface curves: how far the normals its triangles' corners were made with turn
     # along each edge, against the edge's length.
@@ -808,7 +856,10 @@ private fn relax(work: *RemeshWork)
                 if counts[i] == 0: continue
                 let toward = sums[i] / counts[i] as f32 - p
                 let n = normals[i]
-                w.points[i] = work.onto.project(p + toward - n * toward.dot(n))
+                let moved = work.onto.project(p + toward - n * toward.dot(n))
+                # A point beside a sharp edge would snap across it onto the other face: it stays.
+                if work.onto.normal(moved).dot(work.onto.normal(p)) < 0.6: continue
+                w.points[i] = moved
             1
                 if line_counts[i] != 2 or work.line[i] < 0: continue
                 let middle = line_sums[i] * 0.5
