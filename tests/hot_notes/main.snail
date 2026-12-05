@@ -1,0 +1,91 @@
+# The program of the hot notes test (tools/test/builds.snail), run by snailc run --hot with its own
+# source as its argument. It changes its own source three times: a line added to a function above
+# main, which moves main's lines and is taken the fast way; a new function above main, which a full
+# compile takes; and the starting value of one of main's vars. Only the last changes a var's
+# declaration, so only it brings the note that the var keeps its value.
+#
+# The texts it replaces and puts in are joined as it runs, so that its own code never holds them.
+
+use base/mem
+use base/text
+use base/sys
+use base/paths
+
+# Returns the step the program is at. It takes a value known only as it runs, or its calls would be
+# folded into main.
+fn step(turn: int) -> int
+    return turn * 0 + 1
+
+fn main()
+    let source = arg(1)
+    let (folder, hot) = env_var("SNAIL_HOT")
+    if not hot: exit(3)
+    var carry = 5
+    var turn = 0
+    var done = 0
+    var notes_before = ""
+    let start = now_ms()
+    while now_ms() - start < 60000.0
+        hot_point()
+        turn += 1
+        sleep_ms(5)
+        if done == 0 and session_has(folder, "patch-1.txt")
+            change(source, [cat2("    return turn * 0 + ", "1"), cat2("    let moved = 1\n    return turn * 0 + moved + ", "1")])
+            done = 1
+        elif done == 1 and step(turn) == 2 and taken(folder, 1)
+            change(source, [cat2("fn ma", "in()\n"), cat2("fn bonus() -> int\n    return 1\n\nfn ma", "in()\n"),
+                cat2("moved + ", "1"), cat2("moved + bonus() + ", "1")])
+            done = 2
+        elif done == 2 and step(turn) == 3 and taken(folder, 2)
+            notes_before = var_notes(folder)
+            change(source, [cat2("var carry = ", "5"), cat2("var carry = ", "6")])
+            done = 3
+        elif done == 3 and taken(folder, 3)
+            print("notes after lines moved: '{notes_before}'")
+            print("notes after a declaration changed: '{var_notes(folder)}', carry {carry}")
+            return
+    print("the test did not finish at step {done}")
+    exit(1)
+
+# Replaces each pair of texts in `pairs`, the old one then the new one, in the file at `path`, in
+# one write.
+fn change(path: str, pairs: []str)
+    let (data, ok) = read_file(path)
+    if not ok: exit(3)
+    var text = data as str
+    var i = 0
+    while i + 1 < pairs.len
+        text = replace_text(text, pairs[i], pairs[i + 1])
+        i += 2
+    write_text(path, text)
+
+# Returns the text of the file `name` in the session's folder `folder`, or "".
+fn session_file(folder: str, name: str) -> str
+    let (data, ok) = read_file(combine(folder, name))
+    return ok ? data as str : ""
+
+# Returns true if the file `name` is in the session's folder `folder`. The file is read, as
+# file_exists can answer from a listing of its folder made before the session wrote the file.
+fn session_has(folder: str, name: str) -> bool
+    let (_, there) = read_file(combine(folder, name))
+    return there
+
+# Returns true if the session has taken save `save` and is idle after it: its log has the save and
+# a patch after it, and its state, read after the log, is idle, which it is only after the save's
+# notes.
+fn taken(folder: str, save: int) -> bool
+    let log = session_file(folder, "log.txt")
+    let at = index_of_text(log, "\tChange\tsave {save}: main.snail\t")
+    if at < 0 or index_of_text(log[at..log.len], "\tPatched\t") < 0: return false
+    return starts_with(session_file(folder, "state.txt"), "idle")
+
+# Returns the vars that the session's notes say keep their values, which spaces separate.
+fn var_notes(folder: str) -> str
+    var names = ""
+    for line in session_file(folder, "log.txt").split('\n')
+        let at = index_of_text(line, " keeps its value; its new declaration")
+        let tab = index_of_text(line, "\tNote\t")
+        if at < 0 or tab < 0: continue
+        let name = line[tab + 6..at]
+        names = names.len > 0 ? cat3(names, " ", name) : name
+    return names
