@@ -219,6 +219,9 @@ robot: 3 parts, 4 solids, 1712 triangles, in 3 pieces
 The two eyes float 0.04 in front of the floors of their sockets, each a piece of its own, and the
 two findings from one line are merged into one.
 
+- A finding names a solid by its part. Where the part has other solids too, it also names the
+  basic solid and gives that solid's line: "this sphere of 'sacks' never shows: it is buried in
+  'crate'", at the line that made the sphere, not the line of the `.part()` the sacks share.
 - **A piece that floats** touches nothing of the model's body, the piece that holds the first
   solid the program made. The finding names its part, the part whose surface is nearest to it,
   the distance between them, and the move that closes the gap: the nearest points of the two,
