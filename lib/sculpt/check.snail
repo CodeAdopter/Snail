@@ -174,6 +174,7 @@ private struct CheckWork
     whole: SolidMesh
     surfaces: [..]Surface
     near: f32           # surfaces closer than this touch
+    shared: [..]bool    # for each part, whether its triangles come from more than one basic solid
 
     # Makes surface `i`'s own mesh and query, once.
     fn ready(i: int)
@@ -244,11 +245,27 @@ private struct CheckWork
     # Returns true if surface `i`'s part has other basic solids than its own, so that naming the
     # part does not tell which solid is meant.
     fn shared_part(i: int) -> bool
-        let s = &surfaces[i]
-        if s.part < 0 or s.leaf < 0: return false
-        for ref other in surfaces
-            if other.part == s.part and other.leaf >= 0 and other.leaf != s.leaf: return true
-        return false
+        return part_has_others(surfaces[i].part, surfaces[i].leaf)
+
+    # Returns true if part `part` has other basic solids than `leaf` in the model.
+    fn part_has_others(part: int, leaf: int) -> bool
+        return part >= 0 and leaf >= 0 and part < shared.len and shared[part]
+
+    # Works out which parts' triangles come from more than one basic solid.
+    fn find_shared()
+        var first: [..]int
+        defer first.free()
+        for p in 0..sculpt.parts.len
+            first.push(-1)
+            shared.push(false)
+        for t in 0..whole.triangle_count()
+            let f = whole.faces[t]
+            let leaf = whole.leaves[t]
+            if f < 0 or leaf < 0: continue
+            let part = whole.spaces[f].part
+            if part < 0 or part >= first.len: continue
+            if first[part] < 0: first[part] = leaf
+            elif first[part] != leaf: shared[part] = true
 
     # Returns what surface `i` is called in a message: its part, or else its basic solid with the
     # line that made it; both where its part has other solids too.
@@ -305,6 +322,7 @@ extend Solid
                 *kept = work.whole.copy()
                 sculpt.made[node] = kept
         let whole = &work.whole
+        work.find_shared()
         report.parts = sculpt.parts.len as int
         report.triangles = whole.triangle_count()
         report.box = whole.bounds()
@@ -459,8 +477,15 @@ extend Solid
                 var subject_text = subject
                 subject_text.free()
                 var other: [..]u8
+                let near_leaf = to_triangle >= 0 ? body_mesh.leaves[to_triangle] : -1
+                var near_part = -1
                 if to_triangle >= 0 and body_mesh.faces[to_triangle] >= 0
-                    other += "'{sculpt.parts[body_mesh.spaces[body_mesh.faces[to_triangle]].part].name}'"
+                    near_part = body_mesh.spaces[body_mesh.faces[to_triangle]].part
+                if near_part >= 0 and work.part_has_others(near_part, near_leaf)
+                    let solid = &sculpt.nodes[near_leaf]
+                    other += "the {kind_name(solid.kind)} of '{sculpt.parts[near_part].name}' at {solid.source}"
+                elif near_part >= 0
+                    other += "'{sculpt.parts[near_part].name}'"
                 elif to_triangle >= 0 and body_mesh.leaves[to_triangle] >= 0
                     let leaf = body_mesh.leaves[to_triangle]
                     other += "the {kind_name(sculpt.nodes[leaf].kind)} at {sculpt.nodes[leaf].source}"
@@ -633,6 +658,7 @@ extend Solid
             report.volume = size.x * size.y * size.z * inside_count as f32 / (steps * steps * steps) as f32
         for ref surface in work.surfaces: surface.free_all()
         work.surfaces.free()
+        work.shared.free()
         work.whole.free_all()
         return report
 
