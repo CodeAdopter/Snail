@@ -1,0 +1,112 @@
+# Exact signs for cutting one mesh with another. Every point is snapped to a grid of whole
+# numbers (a sixteen-millionth of the cut's size, about a tenth of a micrometre for a model a metre
+# across), so whether a point lies in front of a plane, or a line passes left of an edge, is the sign
+# of a sum of products of whole numbers, worked out to the last bit in two 64-bit halves. A cut
+# decided by such signs splits each triangle on both sides of an edge at the same point, so it
+# leaves no cracks.
+#
+# A point exactly on a plane is broken by a tie rule that grows the cutter by a vanishing amount
+# about its middle (simulation of simplicity, Edelsbrunner and Mücke, 1990): a face lying flush
+# with a cutter's face counts as inside the cutter, so a cut flush with a face goes through it.
+
+use math/scalar
+use math/geometry
+
+# A point on the grid.
+struct GridPoint
+    x: i64
+    y: i64
+    z: i64
+
+    fn minus(o: GridPoint) -> GridPoint
+        return GridPoint(x - o.x, y - o.y, z - o.z)
+
+    # Returns the cross product, each part exact for points within 2^25 of each other.
+    fn crossed(o: GridPoint) -> GridPoint
+        return GridPoint(y * o.z - z * o.y, z * o.x - x * o.z, x * o.y - y * o.x)
+
+# Returns the sign of a.x * b.x + a.y * b.y + a.z * b.z, exactly, for parts of `a` below 2^27 and of
+# `b` below 2^54: each product is split into a high and a low half, summed apart, then joined.
+fn exact_dot_sign(a: GridPoint, b: GridPoint) -> int
+    let bh_x = b.x >> 26
+    let bh_y = b.y >> 26
+    let bh_z = b.z >> 26
+    let bl_x = b.x - (bh_x << 26)
+    let bl_y = b.y - (bh_y << 26)
+    let bl_z = b.z - (bh_z << 26)
+    var high = a.x * bh_x + a.y * bh_y + a.z * bh_z
+    var low = a.x * bl_x + a.y * bl_y + a.z * bl_z
+    let carry = low >> 26
+    low -= carry << 26
+    high += carry
+    if high > 0: return 1
+    if high < 0: return -1
+    return low > 0 ? 1 : low < 0 ? -1 : 0
+
+# Returns the sign of the determinant of the rows `u`, `v` and `w`, each below 2^25.
+fn exact_det_sign(u: GridPoint, v: GridPoint, w: GridPoint) -> int
+    return exact_dot_sign(u, v.crossed(w))
+
+# The grid every surface of a cut is snapped to.
+struct CutGrid
+    step: f64           # the world length of one grid step
+    low: Vec3           # the world point at grid 0
+
+    # Returns `p` snapped to the grid.
+    fn snap(p: Vec3) -> GridPoint
+        return GridPoint(round(((p.x - low.x) as f64) / step) as i64, round(((p.y - low.y) as f64) / step) as i64,
+            round(((p.z - low.z) as f64) / step) as i64)
+
+# The tie rule between two surfaces of a cut: the cutter, the surface whose triangle or edge breaks
+# the tie, grows by a vanishing amount about `middle` (shrinks when `grow` is -1). `middle` lies
+# inside the cutter and off every plane through grid lines.
+struct CutTie
+    middle: GridPoint
+    grow: int
+
+    # Returns the side of the plane of the cutter's triangle `b0`, `b1`, `b2` (counterclockwise seen
+    # from outside) the point `p` of the surface being cut is on: 1 in front (outside), -1 behind.
+    fn side_of_cutter(p: GridPoint, b0: GridPoint, b1: GridPoint, b2: GridPoint) -> int
+        let n = b1.minus(b0).crossed(b2.minus(b0))
+        let o = exact_dot_sign(p.minus(b0), n)
+        if o != 0: return o
+        # The cutter grown about its middle: its plane moves out along its normal.
+        let t = exact_dot_sign(b0.minus(middle), n)
+        if t != 0: return -grow * t
+        return 1
+
+    # Returns the side of the plane of the cut surface's triangle `a0`, `a1`, `a2` the cutter's point
+    # `q` is on: 1 in front, -1 behind.
+    fn side_of_cut(q: GridPoint, a0: GridPoint, a1: GridPoint, a2: GridPoint) -> int
+        let n = a1.minus(a0).crossed(a2.minus(a0))
+        let o = exact_dot_sign(q.minus(a0), n)
+        if o != 0: return o
+        let t = exact_dot_sign(q.minus(middle), n)
+        if t != 0: return grow * t
+        return 1
+
+    # Returns which way the line from `p` to `q`, an edge of the cut surface, passes the cutter's
+    # edge from `r` to `s`: the sign of the determinant of q - p, r - p and s - p. Its last tie gives
+    # the same sign both ways round, so callers give an edge always in one order and turn the sign
+    # for the other.
+    fn cut_edge_by_cutter_edge(p: GridPoint, q: GridPoint, r: GridPoint, s: GridPoint) -> int
+        let u = q.minus(p)
+        let o = exact_det_sign(u, r.minus(p), s.minus(p))
+        if o != 0: return o
+        # r and s move out from the middle: the first change is grow * det(u, p - middle, s - r),
+        # then det(u, r - middle, s - middle).
+        let t = exact_det_sign(u, p.minus(middle), s.minus(r))
+        if t != 0: return grow * t
+        let t2 = exact_det_sign(u, r.minus(middle), s.minus(middle))
+        if t2 != 0: return t2
+        return 1
+
+    # Returns which way the line from `p` to `q`, an edge of the cutter, passes the cut surface's
+    # edge from `r` to `s`.
+    fn cutter_edge_by_cut_edge(p: GridPoint, q: GridPoint, r: GridPoint, s: GridPoint) -> int
+        let u = q.minus(p)
+        let o = exact_det_sign(u, r.minus(p), s.minus(p))
+        if o != 0: return o
+        let t = exact_det_sign(u, p.minus(middle), s.minus(r))
+        if t != 0: return -grow * t
+        return 1

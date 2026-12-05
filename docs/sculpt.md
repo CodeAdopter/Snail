@@ -529,14 +529,21 @@ clay, to judge its form alone.
   at 45 degrees. A tube and a ribbon run straight between their points and round each bend; a
   loft follows a Catmull-Rom curve through its points, cut where it turns or swells; each carries
   its frame along without twisting.
-- **Cuts.** `-` and `&` sort each mesh's polygons into a tree of planes (a BSP tree) and cut each
-  mesh by the other's tree, in double precision, as Laidlaw, Trumbore and Hughes did in 1986 and
-  csg.js does. Only the triangles near the cutter take part: a window in a wall costs the faces
-  round the window. A solid made of overlapping solids joined with `+` is cut one closed surface
-  at a time, which gives the same as cutting the union, since (A + B) - C is (A - C) + (B - C).
-  Cutting by planes leaves corners on the middle of a neighbor's edge (T-junctions); each such
-  edge is then split at the corners on it, so a cut solid is as closed as the solids it was cut
-  from, and `smooth`, `roughen` and `grow` move its points without opening cracks.
+- **Cuts.** `-`, `&` and blends test each edge of one surface against each triangle of the other
+  it comes near, once, by exact signs: every point is snapped to a grid a sixteen-millionth of the
+  cut's size, coordinates a rounding apart are made one first (so a turned cylinder's cap lies in
+  the plane of a box's face), and each sign is a sum of products of whole numbers worked out to
+  the last bit. A point exactly on a plane is broken by a tie rule that grows the cutter by a
+  vanishing amount (simulation of simplicity), so a cut flush with a face goes through it. Where an
+  edge passes through a triangle a point is made for that edge, so both triangles beside it are cut
+  at the same point, and each triangle is cut along the lines it crosses into pieces from the
+  points it has, with no new ones. Each patch of pieces is then kept or dropped by its winding
+  numbers: how many times over the points in front of it lie inside each solid, from the planes it
+  borders, or from rays. So a cut solid is as closed as the solids it was cut from, the walls of a
+  hollow cut open as a hollow, and a cutter of solids joined with `+` cuts as their union; a
+  solid in `a` joined with `+` is cut on its own, since (A + B) - C is (A - C) + (B - C), and a
+  cutter's solids cut in turn, since A - (B + C) is A - B - C. Triangles outside the box round
+  the other solid are kept as they are.
 - **Questions.** Anchors, checks, sheets, colliders and picking ask the triangles through a tree
   of boxes (a bounding volume hierarchy): where a ray first meets them (Moller and Trumbore's
   test), the nearest point (Ericson's), and whether a point is inside, by the signed count of
@@ -556,7 +563,7 @@ clay, to judge its form alone.
   its normal by fractal noise; `grow` moves each point so every face round it moves by the same
   distance.
 - **Blends.** `blend:` joins (or cuts) the two solids for real, without the walls of either inside
-  the other, and mends the seams. The points within `blend` of both surfaces are then remeshed,
+  the other. The points within `blend` of both surfaces are then remeshed,
   the rest held where they are, and moved onto where the smooth minimum of the signed distances to
   the two solids is zero (Quilez's polynomial smooth minimum; the smooth maximum for a cut or what
   they share), lit by the way that surface faces.
@@ -567,9 +574,11 @@ clay, to judge its form alone.
 
 - A blend joins two solids that touch or overlap; two that stay apart only swell toward each
   other, without a bridge between them.
-- Solids that touch at a tangent, a curve just grazing a face, can leave a few small cracks in a
-  cut or a blend: let them cross or keep them apart.
-- Where two cuts cross inside a solid, `smooth`'s rounds and blended cuts can show small specks.
+- Solids joined with `+` that touch along a whole line, as a cylinder laid exactly along a box's
+  edge, are not yet joined into one cleanly when what they share or both joined is asked for; a cut
+  by them works, as it cuts by each in turn.
+- A blend of a long cut (flutes the length of a pillar) remeshes the whole band finely: hundreds
+  of thousands of triangles and seconds to make. A plain cut then `smooth` costs a tenth.
 - A loft through outlines other than ellipses, and an inset or extrusion of one face.
 - That two parts touch or stay apart is measured by `gap`, not yet checked.
 - A model that bends at its joints in a game has its patterns at its vertices: close up, its

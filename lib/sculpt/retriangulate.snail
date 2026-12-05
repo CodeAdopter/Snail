@@ -1,0 +1,346 @@
+# Cutting one flat triangle into triangles along the lines a cut leaves in it. Its outline, with
+# the points the cut found on its edges, is split along each chain of cut lines that runs from edge
+# to edge, and a chain that closes on itself inside it cuts out a hole and an island; each piece is
+# then cut into triangles by clipping ears. Only the points given are used, so a triangle and its
+# neighbors split their shared edge at the same points.
+
+use math/scalar
+
+# A point in the plane of the triangle, in double precision.
+struct Flat
+    x: f64
+    y: f64
+
+# A ring of point numbers, counterclockwise.
+private struct Ring
+    ids: [..]int
+
+# Returns twice the signed area of the triangle `a`, `b`, `c`: above 0 when counterclockwise.
+private fn turn(a: Flat, b: Flat, c: Flat) -> f64
+    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+
+# Returns twice the signed area of the ring `ids`.
+private fn ring_area(at: []Flat, ids: []int) -> f64
+    var sum: f64 = 0.0
+    for i in 0..ids.len
+        let a = at[ids[i]]
+        let b = at[ids[(i + 1) % ids.len]]
+        sum += a.x * b.y - b.x * a.y
+    return sum
+
+# Returns true if `p` lies inside the ring `ids`, by the number of its edges a ray to +x crosses.
+private fn ring_holds(at: []Flat, ids: []int, p: Flat) -> bool
+    var inside = false
+    for i in 0..ids.len
+        let a = at[ids[i]]
+        let b = at[ids[(i + 1) % ids.len]]
+        if (a.y > p.y) != (b.y > p.y)
+            let x = a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x)
+            if x > p.x: inside = not inside
+    return inside
+
+# Returns the place of `id` in `ids`, or -1.
+private fn place_of(ids: []int, id: int) -> int
+    for i, x in ids
+        if x == id: return i as int
+    return -1
+
+# Returns true if the segments `a`-`b` and `c`-`d` cross, not counting a shared end.
+private fn segments_cross(a: Flat, b: Flat, c: Flat, d: Flat) -> bool
+    let d1 = turn(a, b, c)
+    let d2 = turn(a, b, d)
+    let d3 = turn(c, d, a)
+    let d4 = turn(c, d, b)
+    return ((d1 > 0.0 and d2 < 0.0) or (d1 < 0.0 and d2 > 0.0)) and ((d3 > 0.0 and d4 < 0.0) or (d3 < 0.0 and d4 > 0.0))
+
+# Cuts the outline `outline` (counterclockwise point numbers into `at`) along the cut lines
+# `lines`, pairs of point numbers, into triangles added to `out` three numbers each, each turning
+# as the outline does, with the piece of the outline each lies in added to `rings`. Returns how
+# many lines could not be followed (0 when the lines form chains from outline to outline and
+# closed loops, as a cut's lines do).
+fn cut_outline(at: []Flat, outline: []int, lines: [](int, int), out: *[..]int, rings_of: *[..]int) -> int
+    var rings: [..]Ring
+    var first: Ring
+    for id in outline: first.ids.push(id)
+    rings.push(first)
+    # Each point's neighbors along the lines: two inside the outline, one on it.
+    var ends: [..]int
+    defer ends.free()
+    ends.resize(at.len * 2)
+    for ref e in ends: e = -1
+    var lost = 0
+    for (p, q) in lines
+        if p == q: continue
+        if not link(&ends, p, q): lost += 1
+        if not link(&ends, q, p): lost += 1
+    var on_outline: [..]bool
+    defer on_outline.free()
+    on_outline.resize(at.len)
+    for id in outline: on_outline[id] = true
+    var walked: [..]bool
+    defer walked.free()
+    walked.resize(at.len)
+    var chain: [..]int
+    defer chain.free()
+    # Chains from the outline to the outline, each splitting the ring that holds both its ends.
+    for start in outline
+        if walked[start] or ends[start * 2] < 0: continue
+        chain.clear()
+        chain.push(start)
+        walked[start] = true
+        var previous = start
+        var at_point = ends[start * 2]
+        while at_point >= 0 and not on_outline[at_point] and not walked[at_point]
+            walked[at_point] = true
+            chain.push(at_point)
+            let next = ends[at_point * 2] == previous ? ends[at_point * 2 + 1] : ends[at_point * 2]
+            previous = at_point
+            at_point = next
+        if at_point < 0 or not on_outline[at_point] or at_point == start
+            lost += 1
+            continue
+        walked[at_point] = true
+        chain.push(at_point)
+        split_ring(&rings, chain[0..chain.len])
+    # Loops inside: each makes an island and a hole in the ring that holds it.
+    for loop_start in 0..at.len
+        if walked[loop_start] or on_outline[loop_start] or ends[loop_start * 2] < 0: continue
+        chain.clear()
+        var previous = -1
+        var at_point = loop_start as int
+        while at_point >= 0 and not walked[at_point]
+            walked[at_point] = true
+            chain.push(at_point)
+            let next = ends[at_point * 2] == previous ? ends[at_point * 2 + 1] : ends[at_point * 2]
+            previous = at_point
+            at_point = next
+        if at_point != loop_start or chain.len < 3
+            lost += 1
+            continue
+        cut_hole(&rings, at, chain[0..chain.len])
+    for r, ref ring in rings
+        let before = out.len
+        clip_ears(at, &ring.ids, out)
+        for i in 0..(out.len - before) / 3: rings_of.push(r as int)
+        ring.ids.free()
+    rings.free()
+    return lost
+
+# Notes `to` as a neighbor of `from` along the lines; returns false if `from` has two already.
+private fn link(ends: *[..]int, from: int, to: int) -> bool
+    if ends[from * 2] < 0: ends[from * 2] = to
+    elif ends[from * 2 + 1] < 0: ends[from * 2 + 1] = to
+    else: return false
+    return true
+
+# Splits the ring of `rings` that holds both ends of `chain` into the two rings on either side of it.
+private fn split_ring(rings: *[..]Ring, chain: []int)
+    let start = chain[0]
+    let end = chain[chain.len - 1]
+    for r in 0..rings.len
+        let ids = &rings[r].ids
+        let i = place_of(ids[0..ids.len], start)
+        let k = place_of(ids[0..ids.len], end)
+        if i < 0 or k < 0: continue
+        var one: Ring
+        var other: Ring
+        # Along the ring from start to end, then back along the chain.
+        var j = i
+        while j != k
+            one.ids.push(ids[j])
+            j = (j + 1) % ids.len as int
+        one.ids.push(end)
+        var c = chain.len as int - 2
+        while c >= 1
+            one.ids.push(chain[c])
+            c -= 1
+        # Along the ring from end to start, then forward along the chain.
+        j = k
+        while j != i
+            other.ids.push(ids[j])
+            j = (j + 1) % ids.len as int
+        other.ids.push(start)
+        for c2 in 1..chain.len - 1: other.ids.push(chain[c2])
+        ids.free()
+        rings[r] = one
+        rings.push(other)
+        return
+
+# Makes the closed chain `circle`, which lies inside one of `rings`, an island of its own and a hole
+# in that ring, joined to the ring's outside by a bridge so it stays one ring.
+private fn cut_hole(rings: *[..]Ring, at: []Flat, circle: []int)
+    var holder = -1
+    var smallest: f64 = 1.0e300
+    let p = at[circle[0]]
+    for r in 0..rings.len
+        let ids = rings[r].ids[0..rings[r].ids.len]
+        if not ring_holds(at, ids, p): continue
+        let area = abs(ring_area(at, ids))
+        if area < smallest
+            smallest = area
+            holder = r as int
+    if holder < 0: holder = 0
+    var island: Ring
+    let clockwise = ring_area(at, circle) < 0.0
+    for i in 0..circle.len: island.ids.push(clockwise ? circle[circle.len - 1 - i] : circle[i])
+    # The hole turns the other way; it is entered from its rightmost point.
+    var hole: [..]int
+    defer hole.free()
+    for i in 0..island.ids.len: hole.push(island.ids[island.ids.len - 1 - i])
+    var right = 0
+    for i, id in hole
+        if at[id].x > at[hole[right]].x: right = i as int
+    let h = hole[right]
+    let ids = &rings[holder].ids
+    # The ring's corner nearest the hole's rightmost point that it can see.
+    var best = -1
+    var best_far: f64 = 1.0e300
+    for i, o in ids
+        let dx = at[o].x - at[h].x
+        let dy = at[o].y - at[h].y
+        let far = dx * dx + dy * dy
+        if far >= best_far: continue
+        var clear = true
+        for e in 0..ids.len
+            let a = ids[e]
+            let b = ids[(e + 1) % ids.len]
+            if a == o or b == o: continue
+            if segments_cross(at[h], at[o], at[a], at[b]): clear = false
+        for e in 0..hole.len
+            let a = hole[e]
+            let b = hole[(e + 1) % hole.len]
+            if a == h or b == h: continue
+            if segments_cross(at[h], at[o], at[a], at[b]): clear = false
+        if clear or best < 0
+            best = i as int
+            best_far = clear ? far : 1.0e299
+    var joined: Ring
+    for i in 0..ids.len
+        joined.ids.push(ids[i])
+        if i != best: continue
+        for k in 0..hole.len: joined.ids.push(hole[(right + k) % hole.len])
+        joined.ids.push(h)
+        joined.ids.push(ids[i])
+    ids.free()
+    rings[holder] = joined
+    rings.push(island)
+
+# Cuts the ring `ids` into triangles added to `out`, clipping one ear at a time, walking round the
+# ring. A corner at the same place as the next goes first, as a triangle with no area: where a
+# cut's tie rule told apart points that coincide, a chain holds such pairs. Otherwise a corner that
+# turns left with no corner inside its triangle goes; only corners that turn right can be inside
+# one, so only they are tried, unless the ring touches itself where corners coincide, when every
+# corner is tried and no edge may cross the ear's new side. When none can go, the flattest corner
+# goes, so the ring is always used up without a wide triangle laid over the rest. The ring is
+# emptied.
+private fn clip_ears(at: []Flat, ids: *[..]int, out: *[..]int)
+    let n = ids.len as int
+    if n < 3
+        ids.clear()
+        return
+    var prev: [..]int
+    defer prev.free()
+    var next: [..]int
+    defer next.free()
+    var alive: [..]bool
+    defer alive.free()
+    var reflex: [..]bool
+    defer reflex.free()
+    for i in 0..n
+        prev.push((i + n - 1) % n)
+        next.push((i + 1) % n)
+        alive.push(true)
+        reflex.push(false)
+    # Whether two corners share a place, by sorting them.
+    var order: [..]int
+    defer order.free()
+    for i in 0..n: order.push(i as int)
+    order.sort(|a, b| at[ids[a]].x < at[ids[b]].x or (at[ids[a]].x == at[ids[b]].x and at[ids[a]].y < at[ids[b]].y))
+    var touching = false
+    for i in 1..n
+        let a = at[ids[order[i - 1]]]
+        let b = at[ids[order[i]]]
+        if a.x == b.x and a.y == b.y: touching = true
+    var reflexes: [..]int
+    defer reflexes.free()
+    for i in 0..n
+        reflex[i] = turn(at[ids[prev[i]]], at[ids[i]], at[ids[next[i]]]) <= 0.0
+        if reflex[i]: reflexes.push(i as int)
+    var count = n
+    var cur = 0
+    var stalled = 0
+    while count > 3
+        let p = prev[cur]
+        let q = next[cur]
+        let a = ids[p]
+        let b = ids[cur]
+        let c = ids[q]
+        var clip = false
+        if at[b].x == at[c].x and at[b].y == at[c].y
+            clip = true
+        elif turn(at[a], at[b], at[c]) > 0.0
+            clip = true
+            if touching
+                var j = q
+                while j != p and clip
+                    let v = ids[j]
+                    let w = ids[next[j]]
+                    let pv = at[v]
+                    let same = (pv.x == at[a].x and pv.y == at[a].y) or (pv.x == at[b].x and pv.y == at[b].y) or
+                        (pv.x == at[c].x and pv.y == at[c].y)
+                    if j != q and not same and turn(at[a], at[b], pv) >= 0.0 and turn(at[b], at[c], pv) >= 0.0 and
+                            turn(at[c], at[a], pv) >= 0.0
+                        clip = false
+                    if v != a and v != c and w != a and w != c and segments_cross(at[a], at[c], pv, at[w]): clip = false
+                    j = next[j]
+            else
+                for r in reflexes
+                    if not alive[r] or not reflex[r] or r == p or r == cur or r == q: continue
+                    let pv = at[ids[r]]
+                    if (pv.x == at[a].x and pv.y == at[a].y) or (pv.x == at[c].x and pv.y == at[c].y): continue
+                    if turn(at[a], at[b], pv) >= 0.0 and turn(at[b], at[c], pv) >= 0.0 and turn(at[c], at[a], pv) >= 0.0
+                        clip = false
+                        break
+        if not clip
+            stalled += 1
+            cur = q
+            if stalled <= count: continue
+            # No ear: the flattest corner goes.
+            var best = cur
+            var best_turn: f64 = 1.0e300
+            var j = cur
+            for step in 0..count
+                let area = abs(turn(at[ids[prev[j]]], at[ids[j]], at[ids[next[j]]]))
+                if area < best_turn
+                    best_turn = area
+                    best = j
+                j = next[j]
+            cur = best
+        let p2 = prev[cur]
+        let q2 = next[cur]
+        let a2 = ids[p2]
+        let b2 = ids[cur]
+        let c2 = ids[q2]
+        if a2 != b2 and b2 != c2 and a2 != c2
+            out.push(a2)
+            out.push(b2)
+            out.push(c2)
+        alive[cur] = false
+        next[p2] = q2
+        prev[q2] = p2
+        count -= 1
+        stalled = 0
+        for side in [p2, q2]
+            let was = reflex[side]
+            reflex[side] = turn(at[ids[prev[side]]], at[ids[side]], at[ids[next[side]]]) <= 0.0
+            if reflex[side] and not was: reflexes.push(side)
+        cur = p2
+    if count == 3
+        let a = ids[prev[cur]]
+        let b = ids[cur]
+        let c = ids[next[cur]]
+        if a != b and b != c and a != c
+            out.push(a)
+            out.push(b)
+            out.push(c)
+    ids.clear()

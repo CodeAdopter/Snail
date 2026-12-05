@@ -1,0 +1,525 @@
+# Where closed surfaces cross, and the pieces their triangles are cut into there. Each edge of one
+# surface is tested against each triangle of another it comes near, once, by exact signs
+# (sculpt/exact), and where it passes through the triangle a point is made: that point belongs to
+# the edge, so both triangles beside the edge are later cut at it. Two triangles that cross meet
+# in a line between two such points; each triangle is then cut along its lines into pieces
+# (sculpt/retriangulate), and the surfaces stay closed, their seams shared point for point.
+
+use math/scalar
+use math/geometry
+use base/maps
+use sculpt/mesh
+use sculpt/exact
+use sculpt/retriangulate
+
+# A point in double precision.
+struct Spot
+    x: f64
+    y: f64
+    z: f64
+
+    fn minus(o: Spot) -> Spot
+        return Spot(x - o.x, y - o.y, z - o.z)
+
+    fn plus(o: Spot) -> Spot
+        return Spot(x + o.x, y + o.y, z + o.z)
+
+    fn times(k: f64) -> Spot
+        return Spot(x * k, y * k, z * k)
+
+    fn dot(o: Spot) -> f64
+        return x * o.x + y * o.y + z * o.z
+
+    fn cross(o: Spot) -> Spot
+        return Spot(y * o.z - z * o.y, z * o.x - x * o.z, x * o.y - y * o.x)
+
+    fn vec() -> Vec3
+        return Vec3(x as f32, y as f32, z as f32)
+
+fn spot_of(v: Vec3) -> Spot
+    return Spot(v.x as f64, v.y as f64, v.z as f64)
+
+# A closed surface taking part in a cut: the solid it belongs to (0 the one cut, 1 the cutter), its
+# triangles, its box, the middle the tie rule grows it about, and which way it turns: 1 when it
+# faces out, -1 for the wall of a hollow, facing in. A surface of lower rank breaks ties against
+# one of higher rank, so the cutter's surfaces come first.
+struct CutSurface
+    solid: int
+    rank: int
+    first: int
+    count: int
+    turning: int
+    low: Vec3
+    high: Vec3
+    middle: GridPoint
+    mesh: *SolidMesh    # the surface as given, for the rays that ask what holds a piece
+
+# A point where an edge crosses a triangle: its edge, the triangle, how far along the edge from its
+# lower-numbered end, and the next such point on the same edge. Points that coincide are put in
+# order along the edge by `drift`, as the tie rule would set them apart.
+struct CrossPoint
+    edge: int
+    triangle: int
+    along: f64
+    drift: f64          # how fast `along` moves as the tie rule grows the cutter
+    next: i64
+
+# Where two triangles of different surfaces cross: a line between two points. `cut` is the
+# triangle of the surface of higher rank, `cutter` the other.
+struct CutLine
+    p: u32
+    q: u32
+    cut: int
+    cutter: int
+
+# A crossing point on an edge, by how far along the edge it is: in grid steps first, then by how
+# the tie rule moves it, for points that coincide.
+private struct EdgeSpot
+    steps: i64
+    drift: f64
+    along: f64
+    point: u32
+
+# A triangle of the result before it is kept or dropped: its corners, the triangle it came from,
+# and which of the pieces the triangle's lines cut it into it lies in.
+struct CutPiece
+    a: u32
+    b: u32
+    c: u32
+    triangle: int
+    ring: int
+
+# Everything a cut works on.
+struct CutWork
+    grid: CutGrid
+    surfaces: [..]CutSurface
+    input_points: int
+    snapped: [..]GridPoint      # each given point on the grid
+    original: [..]Vec3          # each given point as given
+    spots: [..]Spot             # every point, given ones first, then the crossings
+    corners: [..]u32            # three a triangle
+    corner_normals: [..]Vec3    # three a triangle
+    faces: [..]i32
+    leaves: [..]i32
+    surface_of: [..]int
+    edges: [..]int              # each triangle's three edges, from its first corner on
+    edge_ends: [..]u32          # two an edge, the lower-numbered point first
+    edge_index: Map[u64, int]
+    edge_first: [..]i64
+    crossings: [..]CrossPoint   # point input_points + i is crossing i
+    tested: Map[u64, i64]
+    lines: [..]CutLine
+    line_heads: [..]i64         # each triangle's first line slot
+    line_next: [..]i64          # two slots a line, one for each of its triangles
+    line_of: Map[u64, int]      # the line between two points
+    pieces: [..]CutPiece
+    lost: int                   # crossings that did not pair up, and lines a split could not follow
+
+    fn free_all()
+        surfaces.free()
+        snapped.free()
+        original.free()
+        spots.free()
+        corners.free()
+        corner_normals.free()
+        faces.free()
+        leaves.free()
+        surface_of.free()
+        edges.free()
+        edge_ends.free()
+        edge_index.free()
+        edge_first.free()
+        crossings.free()
+        tested.free()
+        lines.free()
+        line_heads.free()
+        line_next.free()
+        line_of.free()
+        pieces.free()
+
+    fn triangle_count() -> int
+        return (corners.len / 3) as int
+
+    # Adds the closed surface `mesh`, part of solid `solid`, whose ties it breaks by `rank`: those
+    # of its triangles `take` marks (all when empty), the rest being known to cross nothing. Its
+    # vertices at one place are one point; triangles that join collapse are left out.
+    fn add_surface(mesh: *SolidMesh, solid: int, rank: int, take: []bool = [])
+        var welded = mesh.weld_map()
+        defer welded.free()
+        var point_of: [..]i64
+        defer point_of.free()
+        point_of.resize(mesh.positions.len)
+        for ref slot in point_of: slot = -1
+        for i in 0..mesh.positions.len
+            let first = welded[i] as int
+            if point_of[first] < 0
+                point_of[first] = original.len
+                original.push(mesh.positions[first])
+            point_of[i] = point_of[first]
+        var surface = CutSurface(solid: solid, rank: rank, first: triangle_count(), turning: 1, mesh: mesh)
+        let box = mesh.bounds()
+        surface.low = box.min
+        surface.high = box.max
+        let index = surfaces.len as int
+        for t in 0..mesh.triangle_count()
+            if take.len > 0 and not take[t]: continue
+            let a = point_of[mesh.indices[t * 3]] as u32
+            let b = point_of[mesh.indices[t * 3 + 1]] as u32
+            let c = point_of[mesh.indices[t * 3 + 2]] as u32
+            if a == b or b == c or a == c: continue
+            corners.push(a)
+            corners.push(b)
+            corners.push(c)
+            for k in 0..3: corner_normals.push(mesh.normals[mesh.indices[t * 3 + k]])
+            faces.push(mesh.faces[t])
+            leaves.push(mesh.leaves[t])
+            surface_of.push(index)
+        surface.count = triangle_count() - surface.first
+        surface.turning = mesh.volume() < 0.0 ? -1 : 1
+        surfaces.push(surface)
+
+    # Snaps every point to a grid over them all, numbers each surface's edges, and sets each
+    # surface's middle. Call once every surface is added.
+    fn prepare()
+        input_points = original.len as int
+        var box = Aabb.empty()
+        for p in original: box = box.grow(p)
+        let span = max((box.max - box.min).length as f64, 1.0e-9)
+        grid = CutGrid(step: span / 16777216.0, low: box.min)
+        # Coordinates a rounding apart are made one, so faces meant to lie in one plane do, as a turned
+        # cylinder's cap and a box's face: tilted by a rounding, they would cross where the tie rule
+        # cannot help, at places their crossing lines cannot be found well.
+        var settled: [..]Vec3
+        defer settled.free()
+        for p in original: settled.push(p)
+        settle_axis(&settled, 0, (span * 0.0000002) as f32)
+        settle_axis(&settled, 1, (span * 0.0000002) as f32)
+        settle_axis(&settled, 2, (span * 0.0000002) as f32)
+        # Every place a cut works out comes from the grid, as its exact signs do, so the two agree.
+        for p in settled
+            let g = grid.snap(p)
+            snapped.push(g)
+            spots.push(Spot(grid.low.x as f64 + g.x as f64 * grid.step, grid.low.y as f64 + g.y as f64 * grid.step,
+                grid.low.z as f64 + g.z as f64 * grid.step))
+        for ref surface in surfaces
+            # Off any plane through grid lines a solid's faces lie on, so its ties break.
+            let middle = grid.snap((surface.low + surface.high) * 0.5)
+            surface.middle = GridPoint(middle.x + 1, middle.y + 3, middle.z + 7)
+        for t in 0..triangle_count()
+            for k in 0..3
+                let a = corners[t * 3 + k]
+                let b = corners[t * 3 + (k + 1) % 3]
+                let low = min(a, b)
+                let high = max(a, b)
+                let (slot, added) = edge_index.put(((low as u64) << 32) | high as u64)
+                if added
+                    *slot = (edge_ends.len / 2) as int
+                    edge_ends.push(low)
+                    edge_ends.push(high)
+                    edge_first.push(-1)
+                edges.push(*slot)
+        line_heads.resize(triangle_count())
+        for ref head in line_heads: head = -1
+
+    # Finds where every two surfaces of different solids cross, and with `within_solids` those of
+    # one solid too, making the crossing points and lines.
+    fn find_lines(within_solids: bool)
+        for i in 0..surfaces.len
+            for j in i + 1..surfaces.len
+                let x = &surfaces[i]
+                let y = &surfaces[j]
+                if x.solid == y.solid and not within_solids: continue
+                if not boxes_meet(x.low, x.high, y.low, y.high): continue
+                cross_surfaces(i as int, j as int)
+
+    # Tests the triangles of surfaces `i` and `j` that come near each other's box, pair by pair.
+    fn cross_surfaces(i: int, j: int)
+        let x = surfaces[i]
+        let y = surfaces[j]
+        let low = x.low.max(y.low)
+        let high = x.high.min(y.high)
+        let reach = Vec3.splat((high - low).length * 0.0001 + 0.000001)
+        let near_low = low - reach
+        let near_high = high + reach
+        # The triangles of `y` in the region both boxes share, in a grid of cells.
+        var near_y: [..]int
+        defer near_y.free()
+        for t in y.first..y.first + y.count
+            let (a, b) = triangle_box(t)
+            if boxes_meet(a, b, near_low, near_high): near_y.push(t as int)
+        if near_y.len == 0: return
+        let cells = clamp(round(pow(near_y.len as f32, 1.0 / 3.0)) as int, 1, 48)
+        let size = (near_high - near_low) * (1.0 / cells as f32)
+        var heads: [..]i64
+        defer heads.free()
+        heads.resize(cells * cells * cells)
+        for ref head in heads: head = -1
+        var next: [..]i64
+        defer next.free()
+        var held: [..]int
+        defer held.free()
+        for t in near_y
+            let (a, b) = triangle_box(t)
+            let (c0, c1) = cell_range(a, b, near_low, size, cells)
+            for cz in c0.z..=c1.z
+                for cy in c0.y..=c1.y
+                    for cx in c0.x..=c1.x
+                        let cell = (cz * cells + cy) * cells + cx
+                        next.push(heads[cell])
+                        held.push(t)
+                        heads[cell] = (held.len - 1) as i64
+        var stamp: [..]int
+        defer stamp.free()
+        stamp.resize(y.count)
+        for t in x.first..x.first + x.count
+            let (a, b) = triangle_box(t)
+            if not boxes_meet(a, b, near_low, near_high): continue
+            let (c0, c1) = cell_range(a, b, near_low, size, cells)
+            for cz in c0.z..=c1.z
+                for cy in c0.y..=c1.y
+                    for cx in c0.x..=c1.x
+                        var at = heads[(cz * cells + cy) * cells + cx]
+                        while at >= 0
+                            let u = held[at]
+                            at = next[at]
+                            if stamp[u - y.first] == t + 1: continue
+                            stamp[u - y.first] = t as int + 1
+                            let (ua, ub) = triangle_box(u)
+                            if boxes_meet(a, b, ua, ub): cross_pair(t as int, u)
+
+    # Returns the box around triangle `t`, a little grown.
+    fn triangle_box(t: int) -> (Vec3, Vec3)
+        let a = original[corners[t * 3]]
+        let b = original[corners[t * 3 + 1]]
+        let c = original[corners[t * 3 + 2]]
+        let pad = Vec3.splat(grid.step as f32 * 4.0)
+        return (a.min(b).min(c) - pad, a.max(b).max(c) + pad)
+
+    # Finds where triangles `t` and `u`, of different surfaces, cross: the points where an edge of
+    # one passes through the other, and the line between them.
+    fn cross_pair(t: int, u: int)
+        # The surface of lower rank is the cutter: its ties grow it.
+        var cut = t
+        var cutter = u
+        if surfaces[surface_of[t]].rank < surfaces[surface_of[u]].rank
+            cut = u
+            cutter = t
+        let tie = CutTie(middle: surfaces[surface_of[cutter]].middle, grow: 1)
+        let c0 = snapped[corners[cutter * 3]]
+        let c1 = snapped[corners[cutter * 3 + 1]]
+        let c2 = snapped[corners[cutter * 3 + 2]]
+        let a0 = snapped[corners[cut * 3]]
+        let a1 = snapped[corners[cut * 3 + 1]]
+        let a2 = snapped[corners[cut * 3 + 2]]
+        let s0 = tie.side_of_cutter(a0, c0, c1, c2)
+        if s0 == tie.side_of_cutter(a1, c0, c1, c2) and s0 == tie.side_of_cutter(a2, c0, c1, c2): return
+        let r0 = tie.side_of_cut(c0, a0, a1, a2)
+        if r0 == tie.side_of_cut(c1, a0, a1, a2) and r0 == tie.side_of_cut(c2, a0, a1, a2): return
+        var found: [6]u32 = undefined
+        var count = 0
+        for k in 0..3
+            let point = crossing(edges[cut * 3 + k], cutter, true, tie)
+            if point >= 0
+                found[count] = point as u32
+                count += 1
+        for k in 0..3
+            let point = crossing(edges[cutter * 3 + k], cut, false, tie)
+            if point >= 0
+                found[count] = point as u32
+                count += 1
+        if count == 0: return
+        if count != 2 or found[0] == found[1]
+            lost += 1
+            return
+        let line = lines.len as int
+        lines.push(CutLine(found[0], found[1], cut, cutter))
+        line_next.push(line_heads[cut])
+        line_heads[cut] = (line * 2) as i64
+        line_next.push(line_heads[cutter])
+        line_heads[cutter] = (line * 2 + 1) as i64
+        line_of.set(pair_key(found[0], found[1]), line)
+
+    # Returns the point where edge `e` passes through triangle `t`, made the first time it is asked
+    # for, or -1 when it does not: `of_cut` when the edge is the cut surface's and `t` the cutter's.
+    fn crossing(e: int, t: int, of_cut: bool, tie: CutTie) -> i64
+        let key = (e as u64) * (triangle_count() as u64) + t as u64
+        let (slot, added) = tested.put(key)
+        if not added: return *slot
+        *slot = -1
+        let p = edge_ends[e * 2]
+        let q = edge_ends[e * 2 + 1]
+        let gp = snapped[p]
+        let gq = snapped[q]
+        let c = [corners[t * 3], corners[t * 3 + 1], corners[t * 3 + 2]]
+        let g0 = snapped[c[0]]
+        let g1 = snapped[c[1]]
+        let g2 = snapped[c[2]]
+        let sp = of_cut ? tie.side_of_cutter(gp, g0, g1, g2) : tie.side_of_cut(gp, g0, g1, g2)
+        let sq = of_cut ? tie.side_of_cutter(gq, g0, g1, g2) : tie.side_of_cut(gq, g0, g1, g2)
+        if sp == sq: return -1
+        var way = 0
+        for k in 0..3
+            let from = c[k]
+            let to = c[(k + 1) % 3]
+            let r = snapped[min(from, to)]
+            let s = snapped[max(from, to)]
+            var sign = of_cut ? tie.cut_edge_by_cutter_edge(gp, gq, r, s) : tie.cutter_edge_by_cut_edge(gp, gq, r, s)
+            if from > to: sign = -sign
+            if way == 0: way = sign
+            elif sign != way: return -1
+        # Through the triangle: the point is where the edge meets its plane, from the distances of
+        # its ends to the plane on the grid, the normal's parts exact.
+        let normal = g1.minus(g0).crossed(g2.minus(g0))
+        let n = Spot(normal.x as f64, normal.y as f64, normal.z as f64)
+        let to_p = gp.minus(g0)
+        let to_q = gq.minus(g0)
+        let dp = n.dot(Spot(to_p.x as f64, to_p.y as f64, to_p.z as f64))
+        let dq = n.dot(Spot(to_q.x as f64, to_q.y as f64, to_q.z as f64))
+        var along = dp - dq != 0.0 ? dp / (dp - dq) : 0.5
+        if (sp > 0) == (dp < 0.0) or dp == 0.0: along = 0.0
+        if (sq > 0) == (dq < 0.0) or dq == 0.0: along = 1.0
+        along = clamp(along, 0.0, 1.0)
+        let point = spots.len as i64
+        spots.push(spots[p].plus(spots[q].minus(spots[p]).times(along)))
+        # Growing the cutter about its middle moves its plane out by n . (corner - middle), which moves
+        # the crossing along a cut edge back by that over D = n . (p - q), and along a cutter's edge,
+        # whose ends move out instead, forward by the same.
+        let to_middle = g0.minus(tie.middle)
+        let shift = n.dot(Spot(to_middle.x as f64, to_middle.y as f64, to_middle.z as f64))
+        let drift = dp - dq != 0.0 ? (of_cut ? -shift : shift) / (dp - dq) : 0.0
+        crossings.push(CrossPoint(edge: e, triangle: t, along: along, drift: drift, next: edge_first[e]))
+        edge_first[e] = (crossings.len - 1) as i64
+        *slot = point
+        return point
+
+    # Cuts every triangle crossed by a line, or with a crossing point on an edge, into pieces along
+    # its lines, and makes every other triangle one piece.
+    fn split_all()
+        var outline: [..]int
+        defer outline.free()
+        var at: [..]Flat
+        defer at.free()
+        var local: Map[u32, int]
+        defer local.free()
+        var ids: [..]u32
+        defer ids.free()
+        var pairs: [..](int, int)
+        defer pairs.free()
+        var made: [..]int
+        defer made.free()
+        var rings_of: [..]int
+        defer rings_of.free()
+        var on_edge: [..]EdgeSpot
+        defer on_edge.free()
+        for t in 0..triangle_count()
+            var touched = line_heads[t] >= 0
+            for k in 0..3
+                if edge_first[edges[t * 3 + k]] >= 0: touched = true
+            if not touched
+                pieces.push(CutPiece(corners[t * 3], corners[t * 3 + 1], corners[t * 3 + 2], t as int, 0))
+                continue
+            outline.clear()
+            at.clear()
+            local.clear()
+            ids.clear()
+            pairs.clear()
+            made.clear()
+            rings_of.clear()
+            let o = spots[corners[t * 3]]
+            let normal = spots[corners[t * 3 + 1]].minus(o).cross(spots[corners[t * 3 + 2]].minus(o))
+            for k in 0..3
+                let from = corners[t * 3 + k]
+                outline.push(local_point(&local, &ids, &at, from, normal))
+                let e = edges[t * 3 + k]
+                on_edge.clear()
+                let length = spots[edge_ends[e * 2 + 1]].minus(spots[edge_ends[e * 2]])
+                let in_steps = sqrt(length.dot(length)) / grid.step
+                var c = edge_first[e]
+                while c >= 0
+                    let crossing = crossings[c]
+                    on_edge.push(EdgeSpot(round(crossing.along * in_steps) as i64, crossing.drift, crossing.along,
+                        (input_points + c) as u32))
+                    c = crossings[c].next
+                on_edge.sort(|x, y| x.steps < y.steps or (x.steps == y.steps and (x.drift < y.drift or
+                    (x.drift == y.drift and x.along < y.along))))
+                let forward = from == edge_ends[e * 2]
+                for i in 0..on_edge.len
+                    let spot = on_edge[forward ? i : on_edge.len - 1 - i]
+                    outline.push(local_point(&local, &ids, &at, spot.point, normal))
+            var slot = line_heads[t]
+            while slot >= 0
+                let line = lines[slot / 2]
+                let p = local_point(&local, &ids, &at, line.p, normal)
+                let q = local_point(&local, &ids, &at, line.q, normal)
+                pairs.push((p, q))
+                slot = line_next[slot]
+            lost += cut_outline(at[0..at.len], outline[0..outline.len], pairs[0..pairs.len], &made, &rings_of)
+            var i = 0
+            while i + 2 < made.len
+                pieces.push(CutPiece(ids[made[i]], ids[made[i + 1]], ids[made[i + 2]], t as int, rings_of[i / 3]))
+                i += 3
+
+    # Returns the number in this triangle's own list of point `id`, added with its place flattened
+    # onto the plane facing `normal`, seen from its front.
+    fn local_point(local: *Map[u32, int], ids: *[..]u32, at: *[..]Flat, id: u32, normal: Spot) -> int
+        let (slot, added) = local.put(id)
+        if not added: return *slot
+        *slot = ids.len as int
+        ids.push(id)
+        let p = spots[id]
+        let ax = abs(normal.x)
+        let ay = abs(normal.y)
+        let az = abs(normal.z)
+        if az >= ax and az >= ay: at.push(normal.z >= 0.0 ? Flat(p.x, p.y) : Flat(p.y, p.x))
+        elif ax >= ay: at.push(normal.x >= 0.0 ? Flat(p.y, p.z) : Flat(p.z, p.y))
+        else: at.push(normal.y >= 0.0 ? Flat(p.z, p.x) : Flat(p.x, p.z))
+        return *slot
+
+# A coordinate of a point, for sorting them along one axis.
+private struct AxisValue
+    value: f32
+    point: int
+
+# Gives the coordinates along `axis` of `points` that lie within `near` of the lowest of their run
+# that one lowest value.
+private fn settle_axis(points: *[..]Vec3, axis: int, near: f32)
+    var values: [..]AxisValue
+    defer values.free()
+    for i, p in points: values.push(AxisValue(axis == 0 ? p.x : axis == 1 ? p.y : p.z, i as int))
+    values.sort(|a, b| a.value < b.value)
+    var i = 0
+    while i < values.len
+        let low = values[i].value
+        var j = i
+        while j < values.len and values[j].value - low <= near
+            let p = &points[values[j].point]
+            if axis == 0: p.x = low
+            elif axis == 1: p.y = low
+            else: p.z = low
+            j += 1
+        i = j
+
+# Returns the key of the line or edge between points `a` and `b`, the same both ways.
+fn pair_key(a: u32, b: u32) -> u64
+    return a < b ? ((a as u64) << 32) | b as u64 : ((b as u64) << 32) | a as u64
+
+# Returns true if the boxes from `a0` to `a1` and from `b0` to `b1` meet.
+fn boxes_meet(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3) -> bool
+    return a0.x <= b1.x and a1.x >= b0.x and a0.y <= b1.y and a1.y >= b0.y and a0.z <= b1.z and a1.z >= b0.z
+
+# A cell of a grid of cells.
+private struct Cell
+    x: int
+    y: int
+    z: int
+
+# Returns the first and last cells of a grid `cells` on a side, from `low` with cells `size`
+# large, that the box from `a` to `b` reaches.
+private fn cell_range(a: Vec3, b: Vec3, low: Vec3, size: Vec3, cells: int) -> (Cell, Cell)
+    let first = Cell(clamp(floor((a.x - low.x) / max(size.x, 1.0e-30)) as int, 0, cells - 1),
+        clamp(floor((a.y - low.y) / max(size.y, 1.0e-30)) as int, 0, cells - 1),
+        clamp(floor((a.z - low.z) / max(size.z, 1.0e-30)) as int, 0, cells - 1))
+    let last = Cell(clamp(floor((b.x - low.x) / max(size.x, 1.0e-30)) as int, 0, cells - 1),
+        clamp(floor((b.y - low.y) / max(size.y, 1.0e-30)) as int, 0, cells - 1),
+        clamp(floor((b.z - low.z) / max(size.z, 1.0e-30)) as int, 0, cells - 1))
+    return (first, last)
