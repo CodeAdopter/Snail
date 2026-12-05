@@ -1,0 +1,103 @@
+# Models with joints kept on disk between runs: each rigid body's mesh with its place, pivot,
+# parent, bend and joint's name, so a game starts without cutting the model at its joints again
+# (sculpt/cache keeps whole models).
+
+use base/sys
+use sculpt/solid
+use sculpt/mesh
+use sculpt/make
+use sculpt/cache
+
+private const BodiesMagic: u32 = 0x42534E53
+
+extend Solid
+    # Returns `bodies(0.0, true, true)`, as a game draws a model with joints: read from disk when
+    # kept there from an earlier run, and kept after it is made. A model with scatters is made each
+    # time.
+    fn bodies_kept() -> SolidBodies
+        var path = cache_path(sculpt, node, 0xB0D1E5)
+        defer path.free()
+        var bodies: SolidBodies
+        if path.len > 0 and load_bodies(str(path), &bodies, sculpt)
+            for ref mesh in bodies.meshes: paint(&mesh, sculpt)
+            return bodies
+        bodies = self.bodies(0.0, true, true)
+        if path.len > 0: keep_bodies(str(path), &bodies)
+        return bodies
+
+# Writes `bodies`, a model cut at its joints, to the file at `path`: each body's mesh, place, pivot,
+# parent, bend and joint's name. A model with scatters is not kept, as they name nodes.
+fn keep_bodies(path: str, bodies: *SolidBodies)
+    if bodies.scatters.len > 0: return
+    var out: [..]u8
+    defer out.free()
+    var head: [3]u32 = [BodiesMagic, CacheFormat as u32, bodies.meshes.len as u32]
+    put(&out, &head[0] as *u8, 12)
+    for i in 0..bodies.meshes.len
+        var place = bodies.places[i]
+        put(&out, &place as *u8, 64)
+        var pivot = bodies.pivots[i]
+        put(&out, &pivot as *u8, 12)
+        var parent = bodies.parents[i] as i32
+        put(&out, &parent as *u8, 4)
+        var bend = bodies.bends[i]
+        put(&out, &bend as *u8, 4)
+        let name = bodies.joints[i]
+        var length = name.len as u32
+        put(&out, &length as *u8, 4)
+        if name.len > 0: put(&out, name.ptr, name.len)
+        put_mesh(&out, &bodies.meshes[i])
+    write_kept(path, out[0..out.len])
+
+# Reads the bodies kept at `path` into `bodies`, which must be empty, their joints' names those of
+# `sculpt`. Returns false, leaving `bodies` empty, when they cannot be read or name a joint `sculpt`
+# does not have.
+fn load_bodies(path: str, bodies: *SolidBodies, sculpt: *Sculpt) -> bool
+    let data = read_file(path) or return false
+    if data.len < 12: return false
+    var head: [3]u32 = undefined
+    copy(&head[0] as *u8, data.ptr, 12)
+    if head[0] != BodiesMagic or head[1] != CacheFormat as u32: return false
+    var at: i64 = 12
+    for b in 0..head[2] as int
+        if at + 88 > data.len
+            bodies.free_all()
+            return false
+        var place: Mat4 = undefined
+        copy(&place as *u8, data.ptr + at, 64)
+        var pivot: Vec3 = undefined
+        copy(&pivot as *u8, data.ptr + at + 64, 12)
+        var parent: i32 = 0
+        copy(&parent as *u8, data.ptr + at + 76, 4)
+        var bend: f32 = 0.0
+        copy(&bend as *u8, data.ptr + at + 80, 4)
+        var length: u32 = 0
+        copy(&length as *u8, data.ptr + at + 84, 4)
+        at += 88
+        if at + length as i64 > data.len
+            bodies.free_all()
+            return false
+        let wanted = data[at..at + length as i64] as str
+        at += length as i64
+        var name = ""
+        var found = length == 0
+        for joint in sculpt.joints
+            if joint == wanted
+                name = joint
+                found = true
+        var mesh: SolidMesh
+        if not found or not get_mesh(data, &at, &mesh)
+            mesh.free_all()
+            bodies.free_all()
+            return false
+        mesh.plain = true
+        bodies.meshes.push(mesh)
+        bodies.places.push(place)
+        bodies.pivots.push(pivot)
+        bodies.joints.push(name)
+        bodies.parents.push(parent as int)
+        bodies.bends.push(bend)
+    if at != data.len
+        bodies.free_all()
+        return false
+    return true

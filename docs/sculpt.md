@@ -335,8 +335,8 @@ fn main()
   mesh-making files, built into the program. A game started again reads them instead of making
   its models (the 0.1.10 fresh session's eight-model game: 2.2 s cold, 0.27 s warm), and under
   `--hot` only a changed model is made again. Colors are painted from the parts as they are now.
-  `SNAIL_SCULPT_CACHE=0` in the environment turns it off; deleting the folder empties it. Models
-  with joints are made each time, for now.
+  `SNAIL_SCULPT_CACHE=0` in the environment turns it off; deleting the folder empties it. A model
+  with joints is kept body by body; one with scatters is made each time.
 - `scene.live_sculpted(model_fn, name: "rock", levels = 4)` returns a `LiveSculpted`: the model,
   its meshes and, once `collider()` asks for it, its collider, made again whenever a change comes
   in under `snailc run --hot`, so a model saved shows in the running game at once, as in the

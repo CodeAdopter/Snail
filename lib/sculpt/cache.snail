@@ -12,7 +12,7 @@ use sculpt/solid
 use sculpt/mesh
 
 # The layout of a kept file, raised when it changes.
-private const CacheFormat: u64 = 1
+const CacheFormat: u64 = 1
 private const CacheMagic: u32 = 0x43534E53
 
 private var making_fingerprint: u64 = 0
@@ -80,8 +80,9 @@ private fn node_hash(sculpt: *Sculpt, index: int) -> u64
         for v in 0..spec.variants: h = mix(h, node_hash(sculpt, sculpt.scattered[spec.first + v]))
     return h
 
-# Returns the path of the kept file for node `node` of `sculpt`, or "" when the cache is off.
-fn cache_path(sculpt: *Sculpt, node: int) -> [..]u8
+# Returns the path of the kept file for node `node` of `sculpt`, or "" when the cache is off;
+# `tag` tells apart files of one node kept for different uses.
+fn cache_path(sculpt: *Sculpt, node: int, tag: u64 = 0) -> [..]u8
     var path: [..]u8
     if cache_state == 0
         cache_state = 2
@@ -96,7 +97,7 @@ fn cache_path(sculpt: *Sculpt, node: int) -> [..]u8
             if dir_exists(str(cache_folder)): cache_state = 1
     if cache_state != 1: return path
     var key = mix(making_hash(), node_hash(sculpt, node))
-    key = mix_f(key, sculpt.tolerance)
+    key = mix(mix_f(key, sculpt.tolerance), tag)
     path += str(cache_folder)
     path += "/"
     let digits = "0123456789abcdef"
@@ -105,83 +106,104 @@ fn cache_path(sculpt: *Sculpt, node: int) -> [..]u8
     return path
 
 # Puts `count` bytes at `p` on the end of `out`.
-private fn put(out: *[..]u8, p: *u8, count: i64)
+fn put(out: *[..]u8, p: *u8, count: i64)
     let at = out.len
     out.resize(at + count)
     copy(&out[at], p, count)
 
-# Writes `m`'s triangles, normals, part spaces and basic solids to the file at `path`, quietly
-# doing nothing if it cannot.
-fn keep_mesh(path: str, m: *SolidMesh)
-    var out: [..]u8
-    defer out.free()
-    var head: [5]u32 = [CacheMagic, CacheFormat as u32, m.positions.len as u32, m.indices.len as u32, m.spaces.len as u32]
-    put(&out, &head[0] as *u8, 20)
+# Puts `m`'s triangles, normals, part spaces and basic solids on the end of `out`.
+fn put_mesh(out: *[..]u8, m: *SolidMesh)
+    var counts: [3]u32 = [m.positions.len as u32, m.indices.len as u32, m.spaces.len as u32]
+    put(out, &counts[0] as *u8, 12)
     var within = m.within
-    put(&out, &within as *u8, 4)
+    put(out, &within as *u8, 4)
     if m.positions.len > 0
-        put(&out, m.positions.ptr as *u8, m.positions.len * 12)
-        put(&out, m.normals.ptr as *u8, m.normals.len * 12)
+        put(out, m.positions.ptr as *u8, m.positions.len * 12)
+        put(out, m.normals.ptr as *u8, m.normals.len * 12)
     if m.indices.len > 0
-        put(&out, m.indices.ptr as *u8, m.indices.len * 4)
-        put(&out, m.faces.ptr as *u8, m.faces.len * 4)
-        put(&out, m.leaves.ptr as *u8, m.leaves.len * 4)
+        put(out, m.indices.ptr as *u8, m.indices.len * 4)
+        put(out, m.faces.ptr as *u8, m.faces.len * 4)
+        put(out, m.leaves.ptr as *u8, m.leaves.len * 4)
     for ref space in m.spaces
         var part = space.part as i32
-        put(&out, &part as *u8, 4)
+        put(out, &part as *u8, 4)
         var to_part = space.to_part
-        put(&out, &to_part as *u8, 64)
-    # Written beside and moved into place, so a reader never finds half a file.
+        put(out, &to_part as *u8, 64)
+
+# Writes `out` to the file at `path`, beside it first and then moved into place, so a reader never
+# finds half a file; quietly does nothing if it cannot.
+fn write_kept(path: str, out: []u8)
     var partial: [..]u8
     defer partial.free()
     partial += path
     partial += ".part"
-    if write_file(str(partial), out[0..out.len]): let _ = move_file(str(partial), path)
+    if write_file(str(partial), out): let _ = move_file(str(partial), path)
+
+# Writes `m`'s triangles, normals, part spaces and basic solids to the file at `path`.
+fn keep_mesh(path: str, m: *SolidMesh)
+    var out: [..]u8
+    defer out.free()
+    var head: [2]u32 = [CacheMagic, CacheFormat as u32]
+    put(&out, &head[0] as *u8, 8)
+    put_mesh(&out, m)
+    write_kept(path, out[0..out.len])
+
+# Reads a mesh `put_mesh` wrote from `data` at `at`, which moves past it, into `m`, which must be
+# empty. Returns false, leaving `m` empty, when the bytes do not hold one.
+fn get_mesh(data: []u8, at: *i64, m: *SolidMesh) -> bool
+    if at[0] + 16 > data.len: return false
+    var counts: [3]u32 = undefined
+    copy(&counts[0] as *u8, data.ptr + at[0], 12)
+    let vertices = counts[0] as i64
+    let corners = counts[1] as i64
+    let spaces = counts[2] as i64
+    let triangles = corners / 3
+    if corners % 3 != 0 or at[0] + 16 + vertices * 24 + corners * 4 + triangles * 8 + spaces * 68 > data.len: return false
+    copy(&m.within as *u8, data.ptr + at[0] + 12, 4)
+    var p = at[0] + 16
+    m.positions.resize(vertices)
+    m.normals.resize(vertices)
+    m.colors.resize(vertices)
+    if vertices > 0
+        copy(m.positions.ptr as *u8, data.ptr + p, vertices * 12)
+        p += vertices * 12
+        copy(m.normals.ptr as *u8, data.ptr + p, vertices * 12)
+        p += vertices * 12
+    m.indices.resize(corners)
+    m.faces.resize(triangles)
+    m.leaves.resize(triangles)
+    if corners > 0
+        copy(m.indices.ptr as *u8, data.ptr + p, corners * 4)
+        p += corners * 4
+        copy(m.faces.ptr as *u8, data.ptr + p, triangles * 4)
+        p += triangles * 4
+        copy(m.leaves.ptr as *u8, data.ptr + p, triangles * 4)
+        p += triangles * 4
+    for s in 0..spaces
+        var part: i32 = 0
+        copy(&part as *u8, data.ptr + p, 4)
+        var to_part: Mat4 = undefined
+        copy(&to_part as *u8, data.ptr + p + 4, 64)
+        m.spaces.push(PartSpace(part as int, to_part))
+        p += 68
+    for i in 0..corners
+        if m.indices[i] as i64 >= vertices
+            m.clear()
+            return false
+    at[0] = p
+    return true
 
 # Reads the kept file at `path` into `m`, which must be empty. Returns false, leaving `m` empty,
 # when there is no such file or it is not one this program wrote.
 fn load_mesh(path: str, m: *SolidMesh) -> bool
     let data = read_file(path) or return false
-    if data.len < 24: return false
-    var head: [5]u32 = undefined
-    copy(&head[0] as *u8, data.ptr, 20)
+    if data.len < 8: return false
+    var head: [2]u32 = undefined
+    copy(&head[0] as *u8, data.ptr, 8)
     if head[0] != CacheMagic or head[1] != CacheFormat as u32: return false
-    let vertices = head[2] as i64
-    let corners = head[3] as i64
-    let spaces = head[4] as i64
-    let triangles = corners / 3
-    let need = 24 + vertices * 24 + corners * 4 + triangles * 8 + spaces * 68
-    if data.len != need or corners % 3 != 0: return false
-    var at: i64 = 20
-    copy(&m.within as *u8, data.ptr + at, 4)
-    at += 4
-    m.positions.resize(vertices)
-    m.normals.resize(vertices)
-    m.colors.resize(vertices)
-    if vertices > 0
-        copy(m.positions.ptr as *u8, data.ptr + at, vertices * 12)
-        at += vertices * 12
-        copy(m.normals.ptr as *u8, data.ptr + at, vertices * 12)
-        at += vertices * 12
-    m.indices.resize(corners)
-    m.faces.resize(triangles)
-    m.leaves.resize(triangles)
-    if corners > 0
-        copy(m.indices.ptr as *u8, data.ptr + at, corners * 4)
-        at += corners * 4
-        copy(m.faces.ptr as *u8, data.ptr + at, triangles * 4)
-        at += triangles * 4
-        copy(m.leaves.ptr as *u8, data.ptr + at, triangles * 4)
-        at += triangles * 4
-    for s in 0..spaces
-        var part: i32 = 0
-        copy(&part as *u8, data.ptr + at, 4)
-        var to_part: Mat4 = undefined
-        copy(&to_part as *u8, data.ptr + at + 4, 64)
-        m.spaces.push(PartSpace(part as int, to_part))
-        at += 68
-    for i in 0..corners
-        if m.indices[i] as i64 >= vertices
-            m.clear()
-            return false
+    var at: i64 = 8
+    if not get_mesh(data, &at, m): return false
+    if at != data.len
+        m.clear()
+        return false
     return true
