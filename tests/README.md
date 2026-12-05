@@ -29,6 +29,7 @@ alter the generated code.
 | `cases/NAME.snail` starting `# error N: TEXT` | `snailc check` fails with an error at line `N` containing `TEXT`. |
 | `hello.snail` | A tour of the language. |
 | `examples/` | The programs that teach the language, from `easy` to `features`: each prints exactly its `NAME.out` or `expected.out` (see `examples/README.md`). |
+| `quiet/` | A program the tests start sees `SDL_AUDIO_DRIVER=dummy`, which tools/test sets so no test plays sound. |
 | `main_args/` | `fn main(args: []str)` gets the arguments after the program's name, quoted and non-ASCII ones as UTF-8. |
 | `library/` | Libraries: `library.toml`, C headers, embedded files and versions. |
 | `embed/` | `embed()` and `embed_dir()`. |
