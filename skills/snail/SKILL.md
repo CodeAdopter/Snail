@@ -236,7 +236,8 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   `where cond`. `match` on integers, enums and str, with `a, b:`, ranges `'a'..='z':` and
   `else:`. As a statement its arms are statements or indented blocks (`North: y -= 1`) and may
   leave members out; as an expression it must name every member of the enum or have an `else`.
-  One statement may follow a colon: `if done: break`.
+  One statement may follow a colon: `if done: break`. There is no `pass`: leave out an arm or
+  `else` that does nothing, and write `continue` for an empty loop body.
 - **Clean-up.** `defer stmt` runs when the block is left however it is left. `with r = open(x)`
   calls `r.end()` at the end of its block. `init` blocks run once at startup, to fill tables.
 - **Tests.** A top-level `test "what it checks"` block, beside the code, fails on a failed `assert`,
