@@ -240,8 +240,9 @@ fn main()
 - Keep the three lines of `main` as they are: the frame loop must be in `main` for hot changes.
   `show` takes the function that builds the model; it calls it only when the code changes.
 - A part's look goes with its name: `.part("shell", rgb(40, 120, 60), look: spots(rgb(20, 30,
-  20), 0.08).shine(0.15))`; `metal()`, `glow(1.5)`, `stripes(color, width)`, `speckles(color,
-  size)`, `staves(color, count)` (a barrel's), `rings`, `waves`, `grain` and the rest are in
+  20), 0.08).shine(0.15))`; `metal()`, `glow(1.5)`, `stripes(color, width, line)` (`line` 0.1
+  for thin lines), `bricks(mortar, width, height)`, `speckles(color, size)`, `staves(color,
+  count)` (a barrel's), `rings`, `waves`, `grain` and the rest are in
   `docs/sculpt.md`. Sheets show the patterns, so you can review them without a window. A pattern
   goes with what is done to the solid after `.part(...)`: stripes run across the part's y, so
   turn the look (`stripes(c, 0.06).turned(Vec3(0.0, 0.0, 1.0), 90.0)` runs up and down, as

@@ -10,8 +10,8 @@
 #include "engine/shaders/three_standard.hlsli"
 #include "patterns.hlsli"
 
-// The pattern of the part a mesh draws: its kind (sculpt/look's Pattern, 0 for none) and the size of
-// its features, its color in linear light, and the three rows that take a point of the mesh's own
+// The pattern of the part a mesh draws: its kind (sculpt/look's Pattern, 0 for none), the size of
+// its features, its spread and its line (pattern_amount), its color in linear light, and the three rows that take a point of the mesh's own
 // space into the space the part was named in, each followed by its offset.
 cbuffer SculptedPattern : register(b2, space3)
 {
@@ -75,7 +75,7 @@ float4 sculpted_ps(SculptedOut s) : SV_Target0
     {
         float3 at = float3(dot(to_part0.xyz, s.local) + to_part0.w, dot(to_part1.xyz, s.local) + to_part1.w,
             dot(to_part2.xyz, s.local) + to_part2.w);
-        diffuse.rgb = lerp(diffuse.rgb, pattern_color.rgb, pattern_amount(kind, at, pattern_kind.y, pattern_kind.z));
+        diffuse.rgb = lerp(diffuse.rgb, pattern_color.rgb, pattern_amount(kind, at, pattern_kind.y, pattern_kind.z, pattern_kind.w));
     }
     float3 n = normalize(i.normal);
     float roughness = material[1].x;

@@ -531,6 +531,8 @@ fn main()
 | `matte()`, `glossy()`, `metal(rough = 0.3)`, `glow(amount = 1.0)` | Dull; shiny; a metal, which mirrors its surroundings in its own color; light of its own |
 | `stripes(color, width)`, `spots(color, size)`, `checks(color, size)`, `speckles(color, size)` | Bands across y; scattered round spots; a checkerboard; fine mottling, as of stone, soil or skin |
 | `staves(color, count)`, `rings(color, width)` | Thin lines up and down, `count` of them round the y axis: a barrel's staves, a melon's ribs; bands round the y axis, `width` apart outward: a log's end, a target. Both are centered on the y axis of the space the part was named in, so name the part before moving the solid |
+| `stripes(color, width, line)` | Bands across y whose share of each band and gap together is `line` (0.5 unless given): 0.1 makes thin lines, as between a door's planks |
+| `bricks(mortar, width, height, line = height / 8)` | A brick wall: mortar lines `line` wide round bricks of the part's color, `width` long and `height` high, each course set over by half a brick. The courses run along x and z alike, so they wrap round a box's corners; a level face takes one course's color, so give a roof or a top its own part |
 | `waves(color, width, height)`, `grain(color, width)` | Bands across y rolling up and down by `height`, each wave four widths long: a mackerel's back, water; wood grain, bands that wander slowly along x |
 | `look.turned(axis, degrees)` | The look's pattern turned in the part's space: `stripes(dark, 0.06).turned(Vec3(0.0, 0.0, 1.0), 90.0)` runs up and down, as a door's planks |
 | `look.shine(rough)`, `look.glowing(amount)` | The look with that roughness, or that glow |

@@ -78,13 +78,18 @@ float band_of(float y)
 }
 
 // How much of a part's pattern color shows at `at`: 0 to 1. Kinds: 1 stripes, 2 spots, 3 checks,
-// 4 speckles, 5 staves, 6 rings, 7 waves, 8 grain (sculpt/look's Pattern); `spread` is how far
-// waves roll and grain wanders.
-float pattern_amount(uint kind, float3 at, float size, float spread)
+// 4 speckles, 5 staves, 6 rings, 7 waves, 8 grain, 9 bricks (sculpt/look's Pattern); `spread` is
+// how far waves roll and grain wanders, and a brick's length; `lines` is the share of stripes that
+// is band, and the width of bricks' mortar.
+float pattern_amount(uint kind, float3 at, float size, float spread, float lines)
 {
     float3 x = at / size;
     if (kind == 1)
-        return band_of(x.y);
+    {
+        float band = abs(frac(x.y * 0.5) - 0.5) * 2.0;
+        float edge = 1.0 - lines;
+        return smoothstep(edge - 0.04, edge + 0.04, band);
+    }
     if (kind == 2)
     {
         float3 cell = floor(x);
@@ -123,6 +128,17 @@ float pattern_amount(uint kind, float3 at, float size, float spread)
         float wander = (value_noise(float3(x.x * 0.15, x.y * 0.6, x.z * 0.15)) - 0.5) * 2.0 * spread / size;
         float band = abs(frac((x.y + wander) * 0.5) - 0.5) * 2.0;
         return smoothstep(0.35, 0.65, band) * 0.85;
+    }
+    if (kind == 9)
+    {
+        float brick = spread > 0.0 ? spread : size * 2.0;
+        float course = floor(at.y / size);
+        float shift = abs(frac(course * 0.5)) * 2.0 * 0.5;
+        float u = frac((at.x + at.z) / brick + shift) * brick;
+        float v = (at.y / size - course) * size;
+        float gap = min(min(u, brick - u), min(v, size - v));
+        float soft = size * 0.02;
+        return 1.0 - smoothstep(lines * 0.5 - soft, lines * 0.5 + soft, gap);
     }
     return 0.0;
 }
