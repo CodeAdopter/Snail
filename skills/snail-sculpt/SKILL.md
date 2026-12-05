@@ -75,9 +75,11 @@ fn main()
   its x axis across it (to the right for someone facing it) and its z axis down it, as `recess`
   cuts. So `s.box(Vec3(w, d, h)).on(wall_anchor)` is a panel `w` wide and `h` high, and fits
   `wall.recess(wall_anchor, w, h, d)` exactly. On a top, a solid keeps the axes it was made with.
+  A turn made before `on` is kept, in the anchor's frame: `cap.turn(x, -20).on(head.top())` sits
+  tipped back, and a four-sided cone turned 45 degrees about y stays square to its post.
   `.on(anchor, sink: 0.05)` sets it into the surface, `lift:` raises it, `roll: 30.0` turns it
-  about the surface's direction and `lean: 12.0` tips it forward about the point it stands on (a
-  hat). A limb that should grow out of a body starts inside it: `s.capsule(hip.sink(0.05), foot,
+  about the surface's direction and `lean: 12.0` tips its top toward `toward` (+z, forward, unless
+  given) about the point it stands on (a hat). A limb that should grow out of a body starts inside it: `s.capsule(hip.sink(0.05), foot,
   0.1)`. To put a solid's middle on a point without turning it, use `.at(anchor.position)`.
 - **`sink` and `lift` give a point, `sunk` and `lifted` an anchor.** `anchor.sink(0.05)` is a
   `Vec3` for a capsule's end; `anchor.sunk(0.05)` is the anchor moved in, to stand something on.
