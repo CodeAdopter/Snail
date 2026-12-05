@@ -1398,7 +1398,13 @@ __declspec(dllimport) unsigned short *__stdcall GetCommandLineW(void);
 __declspec(dllimport) int __stdcall WideCharToMultiByte(unsigned int page, unsigned long flags,
     const unsigned short *wide, int chars, char *text, int bytes, const char *fallback, int *used);
 #endif
-int __cdecl _configure_wide_argv(int mode); // corecrt_startup.h; mode 1 is _crt_argv_unexpanded_arguments
+// From corecrt_startup.h, where mode 1 is _crt_argv_unexpanded_arguments. With the C runtime as a
+// DLL (_DLL), as a hot build links it, the C runtime's headers declare it dllimport, and a
+// declaration without it warns when a header included before or after the runtime declares it too.
+#ifdef _DLL
+__declspec(dllimport)
+#endif
+int __cdecl _configure_wide_argv(int mode);
 
 static char **sn_utf8_argv(int *argc, char **argv)
 {
