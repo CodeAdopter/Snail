@@ -127,7 +127,7 @@ moved.
 | `a.cut_below(height = 0.0)` | Everything below `height` cut away: a flat base |
 | `a.smooth(size = 0.0)` | Every edge and corner rounded as a ball of radius `size` rolled along it would round it: inside the solid round an outer edge, outside it in an inner corner. Faces the ball reaches everywhere stay as they were, flat or curved, so a box smoothed by 0.05 is a box with round edges, by half its width a pebble, and a cut's rims round off as cleanly as a box's edges. Where the solid is thinner than about twice `size` the round is smaller, so a thin wall is rounded, not lost; nothing is rounded over more than half the thinnest side of each closed surface in it, and 0 rounds over a tenth of it. Its triangles are made as small as the rounds need, then thinned wherever that stays within half the tolerance: a 1 m box smoothed by 0.05 has 2,652, flat faces and straight rounds in long strips |
 | `a.simplify(within = 0.0)` | Made of as few triangles as keep it within `within` of the surface it was, the workspace's tolerance when 0: a flat face takes two triangles however finely it was made, curves keep what they need, sharp edges and the seams between parts stay. For a solid of very many triangles (a roughened rock, a dense scatter) a game draws many of |
-| `a.roughen(height, size, seed = 1)` | The surface pushed in and out by noise up to `height`, in lumps about `size` across: a boulder from a ball, a rough wall, bark. Its faces are cut finer first where the lumps need it |
+| `a.roughen(height, size, seed = 1)` | The surface pushed in and out by noise up to `height`, in lumps about `size` across: a boulder from a ball, a rough wall, bark. Its triangles are first made even, their edges a third of the lumps' size (a 27 cm stone with 6 cm lumps takes some 1,800), sharp edges kept |
 | `a.faceted()` | Every face lit flat, so its facets show: a cut gem, a low-poly rock |
 | `a.lowpoly(pieces = 8)` | Every circle in the solid cut into `pieces` straight pieces, whatever its size: 6 to 12 give the low-poly look of a game whose rocks, trees and barrels show their facets (with `faceted`), and a cheap far copy |
 | `a.part(name: str, color: Color, look: Look = Look())` | The solid as a named, colored part. Solids given the same name are one part. Where a named solid is named again, its own name holds |
@@ -577,8 +577,9 @@ clay, to judge its form alone.
   points slide along, at four times the wanted length and then cut finer twice. Then each point a
   ball rolled inside (or outside) the surface cannot reach moves onto the ball, found by Newton
   steps on the distance to the surface as it was, and the result is simplified to half the
-  tolerance. `roughen` cuts the faces to a third of the lumps' size, then moves each point along
-  its normal by fractal noise; `grow` moves each point so every face round it moves by the same
+  tolerance. `roughen` remeshes the same way to edges a third of the lumps' size, however finely
+  or coarsely the solid was made (at most some 200,000 triangles), then moves each point along its
+  normal by fractal noise; `grow` moves each point so every face round it moves by the same
   distance.
 - **Blends.** `blend:` joins (or cuts) the two solids for real, without the walls of either inside
   the other. The points within `blend` of both surfaces are then remeshed,

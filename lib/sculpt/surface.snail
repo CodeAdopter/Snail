@@ -5,7 +5,6 @@
 
 use math/scalar
 use math/noise
-use base/maps
 use sculpt/mesh
 use sculpt/query
 use sculpt/csg
@@ -115,39 +114,6 @@ fn facet_mesh(m: *SolidMesh)
     for ref space in m.spaces: flat.spaces.push(space)
     m.free_all()
     *m = flat
-
-# Cuts every triangle of `w` into four at its edges' middles, moving nothing.
-private fn split_all(w: *WeldedMesh)
-    var middles: Map[u64, u32]
-    defer middles.free()
-    var new_triangles: [..]u32
-    var new_faces: [..]i32
-    var new_leaves: [..]i32
-    for t in 0..w.triangle_count()
-        var mids: [3]u32 = undefined
-        for k in 0..3
-            let a = w.triangles[t * 3 + k]
-            let b = w.triangles[t * 3 + (k + 1) % 3]
-            let (slot, added) = middles.put(welded_edge(a, b))
-            if added
-                *slot = w.points.len as u32
-                w.points.push((w.points[a] + w.points[b]) * 0.5)
-            mids[k] = *slot
-        let a = w.triangles[t * 3]
-        let b = w.triangles[t * 3 + 1]
-        let c = w.triangles[t * 3 + 2]
-        let corners: [12]u32 = [a, mids[0], mids[2], mids[0], b, mids[1], mids[2], mids[1], c, mids[0], mids[1], mids[2]]
-        for corner in corners: new_triangles.push(corner)
-        for k in 0..4
-            new_faces.push(w.faces[t])
-            new_leaves.push(w.leaves[t])
-    w.triangles.free()
-    w.faces.free()
-    w.leaves.free()
-    w.corner_normals.clear()
-    w.triangles = new_triangles
-    w.faces = new_faces
-    w.leaves = new_leaves
 
 # Rounds every edge and corner of `m` as a ball of radius `size` rolled along it would: inside the
 # solid round an outer edge, outside it in an inner corner. `size` is a tenth of a surface's
@@ -284,21 +250,20 @@ fn simplify_mesh(m: *SolidMesh, within: f32)
     w.into_kept(m, [], [])
 
 # Pushes the surface of `m` in and out along its normals by noise up to `height`, in lumps about
-# `size` across, picked by `seed`; its triangles are first cut until they are small beside the
-# lumps.
-fn roughen_mesh(m: *SolidMesh, height: f32, size: f32, seed: u32)
+# `size` across, picked by `seed`. Its triangles are first made even, their edges a third of the
+# lumps' size (at most some 200,000 triangles), its sharp edges kept, its points kept within
+# `tolerance` of the surface. `simplify` afterwards makes it of fewer where the lumps are low.
+fn roughen_mesh(m: *SolidMesh, height: f32, size: f32, seed: u32, tolerance: f32)
+    if m.triangle_count() == 0: return
+    let area = m.area()
+    let length = max(max(size, 0.000001) / 3.0, sqrt(area / (0.433 * 200000.0)))
+    let estimate = area / (0.433 * length * length)
     var w = weld_mesh(m)
     defer w.free_all()
-    let target = max(size * 0.3, 0.000001)
-    for round in 0..6
-        var longest: f32 = 0.0
-        for t in 0..w.triangle_count()
-            for k in 0..3
-                let a = w.points[w.triangles[t * 3 + k]]
-                let b = w.points[w.triangles[t * 3 + (k + 1) % 3]]
-                longest = max(longest, a.distance(b))
-        if longest <= target or w.triangle_count() > 200000: break
-        split_all(&w)
+    var asked = query_of(m)
+    var onto = RemeshOnto(a: &asked, tolerance: tolerance * 0.1)
+    remesh(&w, length, 4, &onto, levels: estimate > 60000.0 ? 1 : 0)
+    asked.free_all()
     var normals = w.normals()
     defer normals.free()
     let scale = 1.0 / max(size, 0.000001)
