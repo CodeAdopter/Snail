@@ -298,6 +298,19 @@ private struct CheckWork
         name += "a piece of the model"
         return sculpt.nodes[sculpt.nodes.len - 1].source, name
 
+# Returns true if the solid that Part node `index` names is a cut, a shared piece or a blend, under
+# any moves, grows, shells and smoothing: a solid whose surface is pieces of others.
+private fn names_a_cut(sculpt: *Sculpt, index: int) -> bool
+    var at = sculpt.nodes[index].left
+    while at >= 0
+        let n = sculpt.nodes[at]
+        match n.kind
+            Place, Grow, Shell, Smooth, Facet, Rough, Simplify, Pieces: at = n.left
+            Subtract, Intersect: return true
+            Union: return n.amount > 0.0
+            else: return false
+    return false
+
 extend Solid
     # Checks the model: its measures, a line for each part, and its problems: pieces that float
     # free of the body, solids buried where they never show, and cuts that cut nothing. With
@@ -308,9 +321,12 @@ extend Solid
         var work = CheckWork(sculpt: sculpt)
         var cuts: [..]CutNote
         defer cuts.free()
+        var names: [..]NameNote
+        defer names.free()
         var making = making_of(sculpt, 0.0, pose, hide)
         defer making.free_all()
         making.cuts = &cuts
+        making.names = &names
         work.whole.within = making.tolerance
         making.make(node, Mat4.identity(), -1, Mat4.identity(), false, false, &work.whole)
         # Kept for the sheet, collider and anchors that ask next, unless posed or partly hidden.
@@ -621,6 +637,30 @@ extend Solid
             for k in 0..3: part_boxes[p] = part_boxes[p].grow(whole.positions[whole.indices[t * 3 + k]])
         for ref surface in work.surfaces
             if surface.part >= 0: part_surfaces[surface.part] += 1
+        # Names given before hold (Solid.part): a part named on a cut, a shared piece or a blend
+        # of solids named before keeps their names on their pieces, as hoops cut from a barrel's
+        # named staves stay staves outside; and a part named on solids all named before takes
+        # nothing.
+        var explained: [..]bool
+        defer explained.free()
+        explained.resize(sculpt.parts.len)
+        for note in names
+            let named = sculpt.nodes[note.node].part
+            if note.total <= 0.0 or note.other < 0 or named < 0 or named >= sculpt.parts.len: continue
+            let other = &sculpt.parts[note.other]
+            var finding: Finding
+            finding.source = sculpt.nodes[note.node].source
+            if note.named <= 0.0
+                explained[named] = true
+                finding.text += "'{sculpt.parts[named].name}' names none of its solid: each piece keeps the name "
+                finding.text += "given before, as '{other.name}' at {other.source}; .bare() before .part() names it all"
+            elif (note.total - note.named) >= note.total * 0.1 and names_a_cut(sculpt, note.node)
+                let share = (note.total - note.named) / note.total * 100.0
+                finding.text += "'{sculpt.parts[named].name}' keeps the name '{other.name}' given before, at "
+                finding.text += "{other.source}, on {share:.0}% of its solid; .bare() before .part() names it all"
+            else: continue
+            report.findings.push(finding)
+        merge_repeats(&report.findings)
         for i, ref part in sculpt.parts
             var left_out = false
             for name in hide
@@ -628,7 +668,7 @@ extend Solid
             let shows = part_boxes[i].min.x <= part_boxes[i].max.x
             report.measures.push(PartMeasure(name: part.name, box: part_boxes[i], shows: shows, left_out: left_out,
                 solids: part_surfaces[i], look: part.look))
-            if not shows and not left_out
+            if not shows and not left_out and not explained[i]
                 var finding: Finding
                 finding.source = part.source
                 finding.text += "'{part.name}' never shows: it is cut away or hidden"

@@ -231,6 +231,10 @@ two findings from one line are merged into one.
   a `shell` faces inward and is part of the solid around it, not buried.
 - **A cut that cuts nothing** does not reach what it cuts.
 - **A part that never shows** has none of its triangles left.
+- **A name given before that holds**: a part named on a cut, a shared piece or a blend of solids
+  named before keeps their names on a tenth or more of it (`(body & band).part("hoops")` with the
+  body named "staves"), or a part named on solids all named before takes none of it. `.bare()`
+  before `.part()` names it all.
 - **A surface left open** has edges that border one triangle only: cracks or holes, where a join
   or cut of solids that touch along a whole line went wrong. The finding gives how many and a
   point near one. Solids joined with `+` that lie flush share edges among more triangles, which is

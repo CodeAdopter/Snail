@@ -131,6 +131,10 @@ fn main()
   or of any solid along its own y axis (a cone's narrow end, however it was turned).
 - **Solids given the same name are one part.** Name each thing once, or give copies the same
   name on purpose.
+- **A name given before holds.** `.part()` names only what has no name yet, so a cut or shared
+  piece of a named solid keeps that name on its pieces: `(body & band).part("hoops")` stays
+  "staves" outside, where the body was named. Write `(body & band).bare().part("hoops")`. The
+  check says so ("'hoops' keeps the name 'staves' given before").
 - **Call `.grounded()` on the finished model**, not on its pieces, when it must stand on y = 0.
 - **A `Solid` is a value.** Every call returns a new solid; `body.move(up)` alone changes
   nothing. A `var all: Solid` is nothing, and `all = all + piece` in a loop builds on it.
