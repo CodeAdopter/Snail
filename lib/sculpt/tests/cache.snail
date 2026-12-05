@@ -1,0 +1,69 @@
+# Tests of the made meshes kept on disk between runs (sculpt/cache): a model made once is read back
+# as it was, a changed measure or tolerance makes it again, and moving the code that builds it
+# keeps it.
+
+use base/sys
+use sculpt
+
+# A worn block, built here or by `worn_block_again`, from another line.
+fn worn_block(s: *Sculpt, hole: f32) -> Solid
+    let block = s.box(Vec3(0.8, 0.8, 0.8)).part("stone", rgb(130, 160, 200))
+    return block - s.cylinder(hole, 2.0)
+
+fn worn_block_again(s: *Sculpt) -> Solid
+    let block = s.box(Vec3(0.8, 0.8, 0.8)).part("stone", rgb(130, 160, 200))
+    return block - s.cylinder(0.18, 2.0)
+
+test "a made mesh is kept on disk and read back as it was"
+    var s: Sculpt
+    s.tolerance = 0.003
+    let first = worn_block(&s, 0.18)
+    var path = cache_path(&s, first.node)
+    defer path.free()
+    assert(path.len > 0)
+    let _ = delete_file(str(path))
+    let made = first.made_mesh()
+    assert(file_exists(str(path)))
+    # A new workspace with the same model reads the file instead of making it.
+    var t: Sculpt
+    t.tolerance = 0.003
+    let again = worn_block(&t, 0.18)
+    var loaded: SolidMesh
+    defer loaded.free_all()
+    assert(load_mesh(str(path), &loaded))
+    let read = again.made_mesh()
+    assert(read.triangle_count() == made.triangle_count())
+    assert(read.positions.len == made.positions.len)
+    for i in 0..made.positions.len: assert(read.positions[i] == made.positions[i])
+    for i in 0..made.indices.len: assert(read.indices[i] == made.indices[i])
+    assert(read.spaces.len == made.spaces.len and s.parts[read.spaces[0].part].name == "stone")
+    # Its colors are painted from the parts as they are now.
+    assert(read.colors[0].r > 0.4 and read.colors[0].b > 0.7)
+
+test "a changed measure or tolerance makes a model again; moved code does not"
+    var s: Sculpt
+    s.tolerance = 0.003
+    var a = cache_path(&s, worn_block(&s, 0.18).node)
+    defer a.free()
+    var b = cache_path(&s, worn_block(&s, 0.19).node)
+    defer b.free()
+    var c = cache_path(&s, worn_block_again(&s).node)
+    defer c.free()
+    assert(str(a) != str(b))
+    assert(str(a) == str(c))
+    var t: Sculpt
+    t.tolerance = 0.002
+    var d = cache_path(&t, worn_block(&t, 0.18).node)
+    defer d.free()
+    assert(str(a) != str(d))
+    # A file that is not one of ours is not read.
+    var junk = SolidMesh()
+    defer junk.free_all()
+    var odd: [..]u8
+    defer odd.free()
+    odd += str(a)
+    odd += ".odd"
+    assert(write_text(str(odd), "not a mesh"))
+    assert(not load_mesh(str(odd), &junk))
+    assert(junk.triangle_count() == 0)
+    let _ = delete_file(str(odd))

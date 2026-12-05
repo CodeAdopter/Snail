@@ -329,6 +329,14 @@ fn main()
   copy at each of a list of places, each at the level its own size needs: grass tufts or fence
   posts in one call. `model.bodies[0]`'s `triangles` and `within` give each level's triangles and
   tolerance. `scene.solid(shape, tolerance)` is one mesh, as fine as it was made.
+- A model's triangles, once made, are kept on disk in `sculpt-cache` beside the program, named by
+  a hash of everything that shapes them: every measure of every solid (not the lines of code that
+  made them), the outlines and paths they use, the tolerance, and the source of lib/sculpt's
+  mesh-making files, built into the program. A game started again reads them instead of making
+  its models (the 0.1.10 fresh session's eight-model game: 2.2 s cold, 0.27 s warm), and under
+  `--hot` only a changed model is made again. Colors are painted from the parts as they are now.
+  `SNAIL_SCULPT_CACHE=0` in the environment turns it off; deleting the folder empties it. Models
+  with joints are made each time, for now.
 - `scene.live_sculpted(model_fn, name: "rock", levels = 4)` returns a `LiveSculpted`: the model,
   its meshes and, once `collider()` asks for it, its collider, made again whenever a change comes
   in under `snailc run --hot`, so a model saved shows in the running game at once, as in the

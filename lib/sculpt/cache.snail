@@ -1,0 +1,187 @@
+# Made meshes kept on disk between runs, so a game starts without making its models again. A
+# model's file is named by a hash of everything that shapes its triangles: its nodes with every
+# measure (not the lines of code that made them, so moving code keeps the file), the outlines,
+# paths and scatters they use, the workspace's tolerance, and the source of the files that make
+# meshes, built into the program, so a change to how meshes are made lets go of every kept one.
+# The files lie in `sculpt-cache` beside the program; SNAIL_SCULPT_CACHE=0 in the environment
+# turns the cache off. Colors are not kept: they are painted from the parts as they are now.
+
+use base/sys
+use base/map
+use sculpt/solid
+use sculpt/mesh
+
+# The layout of a kept file, raised when it changes.
+private const CacheFormat: u64 = 1
+private const CacheMagic: u32 = 0x43534E53
+
+private var making_fingerprint: u64 = 0
+private var cache_folder: [..]u8
+private var cache_state = 0     # 0 not yet asked, 1 on, 2 off
+
+# Returns a hash of the source of the files that make meshes, worked out once.
+private fn making_hash() -> u64
+    if making_fingerprint != 0: return making_fingerprint
+    var h: u64 = CacheFormat
+    let sources = [embed("make.snail"), embed("shapes.snail"), embed("loft.snail"), embed("csg.snail"),
+        embed("crossing.snail"), embed("exact.snail"), embed("retriangulate.snail"), embed("surface.snail"),
+        embed("remesh.snail"), embed("blend.snail"), embed("simplify.snail"), embed("welded.snail"),
+        embed("scatter.snail"), embed("mesh.snail"), embed("solid.snail"), embed("query.snail")]
+    for data in sources: h = mix(h, hash_bytes(data.ptr, data.len))
+    making_fingerprint = h | 1
+    return making_fingerprint
+
+# Returns `h` with `v` stirred in.
+private fn mix(h: u64, v: u64) -> u64
+    var x = (h ^ v) * 0xFF51AFD7ED558CCD
+    x ^= x >> 29
+    return x * 0xC4CEB9FE1A85EC53
+
+private fn mix_f(h: u64, f: f32) -> u64
+    return mix(h, f.bits as u64)
+
+private fn mix_v(h: u64, v: Vec3) -> u64
+    return mix_f(mix_f(mix_f(h, v.x), v.y), v.z)
+
+private fn mix_m(h: u64, m: Mat4) -> u64
+    var x = h
+    for c in [m.c0, m.c1, m.c2, m.c3]: x = mix_f(mix_f(mix_f(mix_f(x, c.x), c.y), c.z), c.w)
+    return x
+
+# Returns the hash of node `index` of `sculpt` and every node under it.
+private fn node_hash(sculpt: *Sculpt, index: int) -> u64
+    if index < 0: return 0x5EED
+    let n = sculpt.nodes[index]
+    var h = mix(0x51C0, n.kind as u64)
+    h = mix(h, node_hash(sculpt, n.left))
+    h = mix(h, node_hash(sculpt, n.right))
+    h = mix_v(h, n.size)
+    h = mix_f(mix_f(h, n.round), n.amount)
+    h = mix(h, n.count as u64)
+    h = mix_m(mix_m(h, n.place), n.frame)
+    h = mix(h, (n.part + 1) as u64)
+    h = mix_v(mix(h, n.tipped as u64), n.tip)
+    h = mix_v(h, n.across)
+    h = mix(mix(mix(h, n.shape_len as u64), n.shape_end_len as u64), n.curved as u64)
+    if n.outline >= 0
+        var length = n.outline_len + n.shape_len + n.shape_end_len
+        if n.shape_end_len > 0: length += n.outline_len
+        h = mix(h, length as u64)
+        for i in n.outline..n.outline + length: h = mix_f(mix_f(h, sculpt.points[i].x), sculpt.points[i].y)
+    if n.path >= 0
+        h = mix(h, n.path_len as u64)
+        for i in n.path..n.path + n.path_len: h = mix_v(h, sculpt.paths[i])
+    if n.scatter >= 0
+        let spec = sculpt.scatters[n.scatter]
+        h = mix_v(mix(h, spec.variants as u64), spec.spacing)
+        for c in spec.counts: h = mix(h, c as u64)
+        h = mix_f(mix_f(mix_f(h, spec.jitter), spec.smallest), spec.largest)
+        h = mix(mix(h, spec.turn as u64), spec.seed as u64)
+        for v in 0..spec.variants: h = mix(h, node_hash(sculpt, sculpt.scattered[spec.first + v]))
+    return h
+
+# Returns the path of the kept file for node `node` of `sculpt`, or "" when the cache is off.
+fn cache_path(sculpt: *Sculpt, node: int) -> [..]u8
+    var path: [..]u8
+    if cache_state == 0
+        cache_state = 2
+        let off = env_var("SNAIL_SCULPT_CACHE") ?? ""
+        let program = self_path()
+        if off != "0" and program.len > 0
+            var cut = program.len as int
+            while cut > 0 and program[cut - 1] != '/' and program[cut - 1] != '\\': cut -= 1
+            cache_folder += program[0..cut]
+            cache_folder += "sculpt-cache"
+            make_dir(str(cache_folder))
+            if dir_exists(str(cache_folder)): cache_state = 1
+    if cache_state != 1: return path
+    var key = mix(making_hash(), node_hash(sculpt, node))
+    key = mix_f(key, sculpt.tolerance)
+    path += str(cache_folder)
+    path += "/"
+    let digits = "0123456789abcdef"
+    for i in 0..16: path.push(digits[((key >> (60 - i * 4)) & 15) as int])
+    path += ".mesh"
+    return path
+
+# Puts `count` bytes at `p` on the end of `out`.
+private fn put(out: *[..]u8, p: *u8, count: i64)
+    let at = out.len
+    out.resize(at + count)
+    copy(&out[at], p, count)
+
+# Writes `m`'s triangles, normals, part spaces and basic solids to the file at `path`, quietly
+# doing nothing if it cannot.
+fn keep_mesh(path: str, m: *SolidMesh)
+    var out: [..]u8
+    defer out.free()
+    var head: [5]u32 = [CacheMagic, CacheFormat as u32, m.positions.len as u32, m.indices.len as u32, m.spaces.len as u32]
+    put(&out, &head[0] as *u8, 20)
+    var within = m.within
+    put(&out, &within as *u8, 4)
+    if m.positions.len > 0
+        put(&out, m.positions.ptr as *u8, m.positions.len * 12)
+        put(&out, m.normals.ptr as *u8, m.normals.len * 12)
+    if m.indices.len > 0
+        put(&out, m.indices.ptr as *u8, m.indices.len * 4)
+        put(&out, m.faces.ptr as *u8, m.faces.len * 4)
+        put(&out, m.leaves.ptr as *u8, m.leaves.len * 4)
+    for ref space in m.spaces
+        var part = space.part as i32
+        put(&out, &part as *u8, 4)
+        var to_part = space.to_part
+        put(&out, &to_part as *u8, 64)
+    # Written beside and moved into place, so a reader never finds half a file.
+    var partial: [..]u8
+    defer partial.free()
+    partial += path
+    partial += ".part"
+    if write_file(str(partial), out[0..out.len]): let _ = move_file(str(partial), path)
+
+# Reads the kept file at `path` into `m`, which must be empty. Returns false, leaving `m` empty,
+# when there is no such file or it is not one this program wrote.
+fn load_mesh(path: str, m: *SolidMesh) -> bool
+    let data = read_file(path) or return false
+    if data.len < 24: return false
+    var head: [5]u32 = undefined
+    copy(&head[0] as *u8, data.ptr, 20)
+    if head[0] != CacheMagic or head[1] != CacheFormat as u32: return false
+    let vertices = head[2] as i64
+    let corners = head[3] as i64
+    let spaces = head[4] as i64
+    let triangles = corners / 3
+    let need = 24 + vertices * 24 + corners * 4 + triangles * 8 + spaces * 68
+    if data.len != need or corners % 3 != 0: return false
+    var at: i64 = 20
+    copy(&m.within as *u8, data.ptr + at, 4)
+    at += 4
+    m.positions.resize(vertices)
+    m.normals.resize(vertices)
+    m.colors.resize(vertices)
+    if vertices > 0
+        copy(m.positions.ptr as *u8, data.ptr + at, vertices * 12)
+        at += vertices * 12
+        copy(m.normals.ptr as *u8, data.ptr + at, vertices * 12)
+        at += vertices * 12
+    m.indices.resize(corners)
+    m.faces.resize(triangles)
+    m.leaves.resize(triangles)
+    if corners > 0
+        copy(m.indices.ptr as *u8, data.ptr + at, corners * 4)
+        at += corners * 4
+        copy(m.faces.ptr as *u8, data.ptr + at, triangles * 4)
+        at += triangles * 4
+        copy(m.leaves.ptr as *u8, data.ptr + at, triangles * 4)
+        at += triangles * 4
+    for s in 0..spaces
+        var part: i32 = 0
+        copy(&part as *u8, data.ptr + at, 4)
+        var to_part: Mat4 = undefined
+        copy(&to_part as *u8, data.ptr + at + 4, 64)
+        m.spaces.push(PartSpace(part as int, to_part))
+        at += 68
+    for i in 0..corners
+        if m.indices[i] as i64 >= vertices
+            m.clear()
+            return false
+    return true
