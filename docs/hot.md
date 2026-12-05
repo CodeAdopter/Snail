@@ -20,8 +20,10 @@ code changes, as [tooling.md](tooling.md) shows from the outside. The parts:
   frames. In any other build it does nothing. **`hot_changes()`** counts the changes taken so far
   (patches, resets, checkpoints brought back), so work only a code change can change waits until
   the count moves.
-- **The session** (`driver/hot_session.snail`) watches every file the build read. On a save it
-  has the change compiled and compares each function's C with what the program runs
+- **The session** (`driver/hot_session.snail`) watches every file the build read, and every file
+  that a compile of a change reads, such as a new file that a new `use` names, from the moment that
+  compile read it. A file no longer used stays watched, and a save of it changes nothing. On a save
+  it has the change compiled and compares each function's C with what the program runs
   (`driver/hot_patch.snail`, `driver/hot_index.snail`). The functions that changed become one
   object file, which the program loads at its next hot point. The new declarations and data they
   need go in with them: new functions, types, globals and strings, and the library functions used
@@ -68,9 +70,12 @@ code changes, as [tooling.md](tooling.md) shows from the outside. The parts:
   whose values cannot move for certain comes in with a reset too.
 - **Commands for an agent** (`driver/hot_command.snail`). `snailc hot wait` waits until the session
   has taken every change saved so far and prints what it said about the last one, with the
-  compile's errors and a crash that followed within a few frames; it exits 1 after an error or a
-  crash. `snailc hot shot` saves a picture of the next frame and prints its path, so an agent can
-  look at what its change did. `snailc hot reset`, `snailc hot resume` and `snailc hot status` do
+  compile's errors and a crash that followed within a few frames, and what came after it, such as a
+  reset; it exits 1 after an error or a crash, or when the session has ended. `snailc hot shot`
+  saves a picture of the next frame and prints its path, so an agent can look at what its change
+  did. `snailc hot status` prints a line on the session first, `Session  mygame: running as process
+  4242, watching 31 files` (or paused after a crash, compiling a change, or ended with the
+  program's exit code), then what `hot wait` prints. `snailc hot reset` and `snailc hot resume` do
   what they say. They talk to the session through files in its folder (`driver/hot_files.snail`).
   Each save is numbered, and `hot wait` names it with its files first (`Change  save 7:
   models.snail`), so an agent that saved several times knows which save it hears of.
@@ -78,8 +83,10 @@ code changes, as [tooling.md](tooling.md) shows from the outside. The parts:
   prints values of the running program: the runtime finds each global or local of `main` by its
   Snail name in the build's table of roots, follows the path through fields, list items and
   pointers by the types the build describes for moving values, and writes it as Snail prints it,
-  at the program's next hot point or while it is paused. A pointer that dangles prints as one
-  rather than ending the program.
+  floats included (the build's data file lends the runtime `print`'s float writer), at the
+  program's next hot point or while it is paused. A pointer that dangles prints as one rather than
+  ending the program. A path reads fields, not methods: a name that is not a field is answered
+  with the struct's fields.
 - **A frame that takes long.** While `main` has not come back to a hot point for a second, as a
   first frame that loads a game's big models in a debug build may, the watchdog writes the
   frame, how long it has run and where `main` is to the session's `busy.txt`; on Windows it holds

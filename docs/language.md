@@ -569,6 +569,10 @@ gives a value:
 `let h = match kind` with arms `Pine: 16.0` and `Birch, Cedar: 13.0`. Only the chosen arm is
 evaluated, and an `else` is required unless every enum member is named.
 
+As a statement, a `match` need not name every member: a value that no arm names runs nothing.
+Snail has no `pass`, so an arm or `else` with nothing to do is left out; an empty loop body is
+`continue`, and an empty function body is `return`.
+
 A `match` on a `str` names texts known at compile time, string literals or string constants, and
 tests them in turn: `match command` with arms `"quit", "q": running = false` and `else: help()`.
 

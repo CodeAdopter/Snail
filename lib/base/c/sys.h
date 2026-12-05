@@ -1,7 +1,7 @@
 // Operating-system interface of lib/base: whole-file I/O, folder listings, paths, file times, the
 // environment, child processes with captured output, the wall clock, secure random bytes, a
-// non-local exit for failed checks, a sampling profiler and hardware SHA-256. lib/base's files
-// bind to it with `extern fn`.
+// non-local exit for failed checks, a sampling profiler, hardware SHA-256 and the hooks that add
+// to the runtime's crash reports. lib/base's files bind to it with `extern fn`.
 //
 // The platform code is in sys_windows.h (Win32) and sys_posix.h (Linux), which define the same
 // functions with the same behavior. _WIN32 selects one when clang compiles the generated C, so
@@ -178,3 +178,75 @@ static __attribute__((noinline)) int snc_try(void (*fn)(void *), void *env)
 // snc_throw is valid only while snc_trying() is nonzero.
 static int snc_trying(void) { return snc_depth > 0; }
 static void snc_throw(void) { snc_restore(&snc_jumps[snc_depth - 1]); }
+
+// ---- Crash reports -----------------------------------------------------------------------------
+// The runtime's crash report (runtime/snail.h, Crash reports) calls the hooks SN_CRASH_NOTE and
+// SN_CRASH_PATH, defined below, to name what the program was doing, as base/sys's `crash_place`
+// says, and to put the report in the folder that `set_crash_folder` names. They run in the crash
+// handler, so they read only what was set before the crash and keep their buffers on the stack.
+
+// A `str`: the runtime's type is declared after this header.
+typedef struct snc_text { const char *ptr; long long len; } snc_text;
+
+// base/sys's CrashPlace, field for field.
+typedef struct snc_crash_place { snc_text doing, file, name; int line; } snc_crash_place;
+
+static const snc_crash_place *snc_crash_watched;
+static char snc_crash_folder_path[1024];
+static int snc_crash_keep;
+
+// Remembers the program's `crash_place`, which a crash reads as it is then.
+static void snc_crash_watch(const void *place) { snc_crash_watched = (const snc_crash_place *)place; }
+
+// Sends crash reports to the folder `path` (UTF-8), keeping the newest `keep` there. An empty or
+// over-long path puts them back beside the executable.
+static void snc_crash_folder(const char *path, int len, int keep)
+{
+    snc_crash_folder_path[0] = 0;
+    if (len <= 0 || len >= (int)sizeof snc_crash_folder_path) return;
+    memcpy(snc_crash_folder_path, path, (size_t)len);
+    snc_crash_folder_path[len] = 0;
+    snc_crash_keep = keep < 1 ? 1 : keep;
+}
+
+// Returns the length of a text of `crash_place` to print: at most 400 bytes, so a field that was
+// half written when the crash came cannot run the line away.
+static int snc_crash_length(snc_text text)
+{
+    return !text.ptr || text.len <= 0 ? 0 : text.len > 400 ? 400 : (int)text.len;
+}
+
+// SN_CRASH_NOTE: writes "while checking main.snail:12 in update" from `crash_place` to `out` and
+// returns its length, or 0 if the program is doing nothing it named.
+static int snc_crash_note(char *out, int size)
+{
+    const snc_crash_place *place = snc_crash_watched;
+    if (!place || size < 64) return 0;
+    int doing = snc_crash_length(place->doing), file = snc_crash_length(place->file);
+    int name = snc_crash_length(place->name);
+    if (!doing) return 0;
+    int n = snprintf(out, (size_t)size, "while %.*s", doing, place->doing.ptr);
+    if (file && n < size && place->line > 0)
+        n += snprintf(out + n, (size_t)(size - n), " %.*s:%d", file, place->file.ptr, place->line);
+    else if (file && n < size)
+        n += snprintf(out + n, (size_t)(size - n), " %.*s", file, place->file.ptr);
+    if (name && n < size)
+        n += snprintf(out + n, (size_t)(size - n), " in %.*s", name, place->name.ptr);
+    return n < size ? n : size - 1;
+}
+
+// SN_CRASH_PATH: writes the path of the report named `name`, without its extension, in the folder
+// of `set_crash_folder` and returns 1, after making the folder and deleting its oldest reports so
+// that `keep` remain with the new one. Returns 0 for the place beside the executable: no folder was
+// named, or it cannot be made.
+static int snc_crash_path(char *out, int size, const char *name)
+{
+    if (!snc_crash_folder_path[0] || size < 64) return 0;
+    if (!snc_crash_dir(snc_crash_folder_path, snc_crash_keep, out, size - 64)) return 0;
+    size_t n = strlen(out);
+    snprintf(out + n, (size_t)size - n, "%c%s", snc_os() == 0 ? '\\' : '/', name);
+    return 1;
+}
+
+#define SN_CRASH_NOTE snc_crash_note
+#define SN_CRASH_PATH snc_crash_path

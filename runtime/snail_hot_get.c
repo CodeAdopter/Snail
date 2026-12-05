@@ -14,6 +14,12 @@
 #include <unistd.h>
 #endif
 
+// Writes `d` into `buf`, 32 bytes or more, as print writes a float: the shortest text that reads
+// back as the same value, as an f32 if `single` is set (sn_float_text in runtime/snail.h). The
+// build's sn_data.c defines it (compiler/src/emit/hot_types.snail), as this file is compiled
+// without the runtime's header.
+const char *sn_hot_base_float_text(char *buf, double d, int single);
+
 // The most a value is written out to: items of a list or array, levels of structs inside structs,
 // and characters of the whole answer.
 #define SN_HOT_GET_ITEMS 8
@@ -188,15 +194,8 @@ static void sn_hot_get_value(sn_hot_get_out *o, const unsigned char *p, const sn
             v = f;
         }
         else memcpy(&v, p, 8);
-        // The fewest digits that read back as the same value.
         char number[64];
-        for (int digits = 1; digits <= 17; digits++)
-        {
-            snprintf(number, sizeof number, "%.*g", digits, v);
-            double back = strtod(number, 0);
-            if (t->size == 4 ? (float)back == (float)v : back == v) break;
-        }
-        sn_hot_get_add(o, "%s%s", number, strpbrk(number, ".eni") ? "" : ".0");
+        sn_hot_get_add(o, "%s", sn_hot_base_float_text(number, v, t->size == 4));
         return;
     }
     case SN_HOT_ENUM:
@@ -327,7 +326,9 @@ static int sn_hot_get_follow(sn_hot_get_out *o, const char *path, const unsigned
             {
                 char name[256];
                 sn_hot_get_plain_name((*t)->name, name, sizeof name);
-                sn_hot_get_add(o, "error %s has no field %.*s; its fields are", name, (int)n, path);
+                // A method that takes no arguments reads like a field elsewhere in Snail.
+                sn_hot_get_add(o, "error %s has no field %.*s; hot get reads fields, not methods, and %s's fields are",
+                    name, (int)n, path, name);
                 for (int i = 0; i < (*t)->count; i++) sn_hot_get_add(o, "%s %s", i ? "," : "", (*t)->fields[i].name);
                 return 0;
             }

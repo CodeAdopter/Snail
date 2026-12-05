@@ -26,6 +26,7 @@ alter the generated code.
 | `tune/` | Tune builds and their errors. |
 | `debug/` | Debug-build bounds and alignment checks report the Snail line. |
 | `crashes/` | Crash reports: a null pointer and a division by zero placed at their Snail lines, callers included, under `snailc run` and by `snailc crash`. |
+| `crash_place/` | `base/sys`'s `crash_place` named in the report under its headline, and `set_crash_folder` making a folder that keeps only the newest reports. |
 | `panic_hook/` | `@on_panic` runs once after a panic, a failed assert and a crash, in debug and release builds, and a panic inside it ends the program at once. |
 | `checks/` | `--check`: a use after free, a read past an `alloc` block, a signed overflow and (on Linux) a data race, each stopped at its Snail line in debug and release builds. |
 | `testing/` | `snailc test`: the report of tests that pass, fail an assert, panic and crash, the title filter and a release build. The runner also runs `snailc test` on `lib/base`, `lib/web` and `lib/sculpt`, the tests in each library's `tests/` folder. |
@@ -45,7 +46,7 @@ alter the generated code.
 
 `tools/test` also runs every application in `examples/` (see `examples/README.md`), against its
 saved output where it has one, and `snailc init` in a temporary folder, whose new project must
-run.
+run. It also asks every command for its usage with `--help` and `-h`.
 
 Some suites run in temporary folders: universal builds with embedded files, and profile-guided
 builds whose training run reads standard input.

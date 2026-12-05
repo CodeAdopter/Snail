@@ -28,10 +28,15 @@ project files, libraries and build configurations.
 | `snailc api <library> [name]` | Every public declaration of a library with its signature and comment; a name narrows it to the files and declarations that hold it. |
 | `snailc bind <header.h> --prefix P_ [-I dir] [-o out.snail]` | Generate extern declarations for a C library. |
 | `snailc version` | Print the compiler's version and platform. |
+| `snailc help [command]` | Print every command, the settings of `snail.toml` and the build configurations, or one command's usage and the options it takes. |
+
+`--help` or `-h` after any command prints that command's usage, as `snailc help <command>` does,
+and exits 0 without running it.
 
 The *target* is a `.snail` file, or a folder holding a `snail.toml`. Without a target, `snailc`
 uses the `snail.toml` in the current folder or the nearest folder above it. For `run`, options
-for `snailc` come before the program's own arguments; `--` ends them.
+for `snailc` come before the program's own arguments; `--` ends them. So `--help` after a `run` or
+`serve` target is the program's argument.
 
 A `.snail` file inside the folder of the nearest project's main file is one of that project's
 files: it is built with the project's `libs`, `include`, `libpath`, `link`, `copy` and `dxc`, and
@@ -210,7 +215,8 @@ READ of size 4 at 0x1251c26a0484 thread T0
 ### Changing a running program
 
 `snailc run --hot` starts the program and keeps it running while you change its code. Each time a
-file it was built from is saved, the session compiles the change in the background. The
+file it was built from is saved, or a new file a change started to `use`, the session compiles the
+change in the background. The
 functions whose code changed go into the running program at its next frame, with the new
 functions, types and globals they use. Nothing else changes: its window, its state and where you
 were in it all stay. A change to function bodies alone compiles in about 0.1 s however large the
@@ -260,8 +266,8 @@ named as for `run`, or of the current project:
 | `snailc hot save [name]` | Save the program's whole state as a checkpoint, `1` unless named, at the end of its frame. |
 | `snailc hot restore [name]` | Put a checkpoint back, for the newest code to go on from; a struct that changed since comes back in its new layout. What `@keep` marks stays as it is. |
 | `snailc hot loop [name \| off]` | Start every change at a checkpoint: one saved now, or the one named, put back now. A lib/engine game then plays the input since the checkpoint again. `off` ends it. |
-| `snailc hot status` | Print the session's lines about the last change again, and `Busy` with the frame, how long it has run and the functions it is in, while a frame takes a second or more. |
-| `snailc hot get <name>...` | Print values of the running program by name, between frames: a global or a local of `main`, and a path into it, such as `score`, `pos.x`, `drops.len` or `drops[0].pos`, one `name = value` line each. A struct prints with its fields, a list with its first items. |
+| `snailc hot status` | Print whether the session's program runs, is paused after a crash or has ended, its process id and the files watched, then the session's lines about the last save and since, and `Busy` with the frame, how long it has run and the functions it is in, while a frame takes a second or more. |
+| `snailc hot get <name>...` | Print values of the running program by name, between frames: a global or a local of `main`, and a path into it, such as `score`, `pos.x`, `drops.len` or `drops[0].pos`, one `name = value` line each. A struct prints with its fields, a list with its first items. A path reads fields, not methods. |
 | `snailc hot shot [file.png]` | Save a picture of the program's next frame and print its path; a program with lib/game's or lib/engine's frame loop answers it. Without a file, the picture goes in the session's folder. |
 | `snailc hot send <message>` | Send the program a message, which its code takes with `hot_message()` and answers with `hot_reply()`, and print the answer. A frame that takes long, as a first frame that builds a game's models in a debug build does, is waited for up to a minute, and the session says it is `Busy` and where; `shot` and `get` wait the same way. |
 
@@ -373,6 +379,30 @@ executable and debug information the report names, which must be those of the bu
 Debug builds keep line tables for this. A release build keeps them with `--debug-info` (or
 `debug_info = true` in `snail.toml`); without it a report shows only offsets. A hot build handles
 crashes itself (see [hot.md](hot.md)), and so do the sanitizers of `--check`.
+
+A program that mounts `lib/base` can say in its reports what it was doing. `base/sys`'s
+`crash_place` is read as it is when the crash comes, so keeping it up to date costs only the
+stores, and the report names it under the headline:
+
+```snail
+crash_place = CrashPlace("loading", path, "", 0)    # what, the file, the function, the line
+```
+
+```
+crash: access violation reading address 0x0 (exception 0xC0000005)
+while loading levels\cave.txt
+```
+
+`set_crash_folder(folder, keep: 10)` puts the program's reports, and their minidumps, in a folder
+of its own instead of beside the executable, and deletes the oldest there so that only the newest
+`keep` remain. `snailc run` then cannot find the report by itself; `snailc crash <report>` places
+it.
+
+`snailc` does both for its own crashes. Its report names the phase and the place it was working
+on (`while checking C:\game\main.snail:243 in main`, or emitting a function, or parsing a file),
+and goes to `%LOCALAPPDATA%\snailc\crashes` (`~/.cache/snailc/crashes` on Linux), which keeps the
+newest 10, rather than to the `bin` folder it is installed in. A report there is worth sending with
+the program that crashed it.
 
 A program may name one function to run its last words, such as saving the game:
 

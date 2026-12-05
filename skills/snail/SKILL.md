@@ -236,7 +236,8 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   `where cond`. `match` on integers, enums and str, with `a, b:`, ranges `'a'..='z':` and
   `else:`. As a statement its arms are statements or indented blocks (`North: y -= 1`) and may
   leave members out; as an expression it must name every member of the enum or have an `else`.
-  One statement may follow a colon: `if done: break`.
+  One statement may follow a colon: `if done: break`. There is no `pass`: leave out an arm or
+  `else` that does nothing, and write `continue` for an empty loop body.
 - **Clean-up.** `defer stmt` runs when the block is left however it is left. `with r = open(x)`
   calls `r.end()` at the end of its block. `init` blocks run once at startup, to fill tables.
 - **Tests.** A top-level `test "what it checks"` block, beside the code, fails on a failed `assert`,
@@ -397,4 +398,7 @@ line too: `panic: main.snail:9:14: out of lives` from `panic(...)`, and in a deb
 division by zero) under `snailc run` or `snailc test` ends with its stack at Snail lines:
 `Crashed  at enemy.snail:5 in hurt`, then `from ...` lines for the callers. `@on_panic` on a free
 function taking nothing runs it once at a panic or crash, to save or flush before the program
-ends. Notes about padding or zeroing are hints, not errors.
+ends. If snailc itself crashes, its report says where it was, as in `while checking
+main.snail:243 in main`: change what is on that line, and send the report, which it keeps in
+`%LOCALAPPDATA%\snailc\crashes` (`~/.cache/snailc/crashes` on Linux). Notes about padding or
+zeroing are hints, not errors.

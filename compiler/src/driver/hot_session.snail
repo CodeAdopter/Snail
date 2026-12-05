@@ -1,7 +1,8 @@
 # `snailc run --hot`: the program runs while its code changes. The session starts the hot build
-# with SNAIL_HOT naming its folder, and watches every file the build read. On a save it compiles the
-# change (driver/hot_patch.snail) and lists the object file of the functions that changed in the
-# folder's patches.txt. Then it waits for the program to take the patch at its next hot point
+# with SNAIL_HOT naming its folder, and watches every file the build read, and every file a later
+# compile of a change reads, such as one that a new `use` names. On a save it compiles the change
+# (driver/hot_patch.snail) and lists the object file of the functions that changed in the folder's
+# patches.txt. Then it waits for the program to take the patch at its next hot point
 # (runtime/snail_hot.c).
 #
 # A compile server, a snailc that compiled the program and waits (driver/hot_serve.snail), takes a
@@ -21,13 +22,15 @@
 #   patches.txt   a line a request: its number, its flags and its object file, or "-" for none
 #   applied.txt   the program's answer for each request, "0 ready" when it starts taking them, and
 #                 a line "crash <what>" for each crash
-#   patch-<n>.*   each patch's C, object file and what it holds
+#   patch-<n>.*   each patch's C, object file and what it holds, and, until the session reads it,
+#                 the list of files its compile read
 #   pch.txt       when the C headers the program includes changed, the base path of the newer
 #                 shared header (.h) and its precompiled form (.pch) patches compile against
 # and the files `snailc hot` reads and writes (driver/hot_files.snail).
 
 use base/mem
 use base/text
+use base/maps
 use base/sys
 use base/paths
 use base/process
@@ -58,6 +61,20 @@ fn watched_files(manifest: str) -> [..]WatchedFile
         if fields.len != 4: continue
         let info = file_stat(fields[3]) ?? FileStamp()
         files.push(WatchedFile(fields[3], info.size, info.ticks))
+    return files
+
+# Returns the files that a compile of a change read (driver/hot_serve.snail), as they were when it
+# read them. A file that was missing is listed as `file_stat` finds a missing one.
+fn files_read(list: str) -> [..]WatchedFile
+    var files: [..]WatchedFile
+    let data = read_file(list) or return files
+    for line in text_lines(data as str)
+        if line.len < 2 or line[0] != 'F': continue
+        let fields = manifest_fields(line)
+        if fields.len != 4: continue
+        let size = parse_int(fields[1])
+        if size < 0: files.push(WatchedFile(fields[3], 0, 0))
+        else: files.push(WatchedFile(fields[3], size, parse_int(fields[2])))
     return files
 
 # Returns true if any watched file changed since it was last looked at. Each file is looked at
@@ -95,6 +112,7 @@ struct HotSession
     passed: [..]str
     program: Started
     files: [..]WatchedFile
+    watched: Set[str]   # the paths of `files`
     listed: Text        # patches.txt's lines
     next: int           # the number the next request takes
     running: bool
@@ -131,15 +149,16 @@ struct HotSession
         applied_size = 0
         paused = false
         files = watched_files(manifest)
-        var watched: Text
+        watched.clear()
+        watched.map.ignore_case = paths_ignore_case()
         for file in files
             watched.add(file.path)
-            watched.ch('\n')
-        write_text(combine(folder, "watched.txt"), watched.view())
-        watched.free_all()
+        write_watched()
         program = start_program(exe, run_args)
         running = program.handle != 0
         if not running: write_stderr(cat3("snailc: cannot start ", shown_path(exe), "\n"))
+        write_text(combine(folder, "session.txt"), cat([shown, "\n", int_text(program.pid()), "\n",
+            int_text(process_id()), "\n"]))
         set_state(cat3("idle ", int_text(change), cat2(" ", int_text(newest_ticks(&files)))))
         # The server compiles the program as it was built, to wait for its first change.
         saved.clear()
@@ -148,6 +167,30 @@ struct HotSession
         if loop_name.len > 0
             loop_name = ""
             say("Loop", "the program started again in a new process, without its checkpoints", -1.0)
+
+    # Writes the paths of the watched files to watched.txt, which `snailc hot wait` reads.
+    fn write_watched()
+        var list: Text
+        for file in files
+            list.add(file.path)
+            list.ch('\n')
+        write_text(combine(folder, "watched.txt"), list.view())
+        list.free_all()
+
+    # Watches the files that the compile at `base` read and the session does not watch yet, such as
+    # one that a new `use` names. Each keeps the size and time it had when the compile read it, so a
+    # save made since is taken as a change. A file no longer used stays watched: a save of it is
+    # compiled and changes nothing. The list is deleted once read, as each full compile writes one
+    # as long as the program's files.
+    fn watch_read(base: str)
+        let list = cat2(base, ".read")
+        var added = false
+        for file in files_read(list)
+            if not watched.add(file.path): continue
+            files.push(file)
+            added = true
+        delete_file(list)
+        if added: write_watched()
 
     # Prints a status line and keeps it in the log, under the change being taken.
     fn say(step: str, text: str, elapsed_ms: f64)
@@ -391,7 +434,11 @@ struct HotSession
                     let rest = keep(text[mark + end + 1..text.len])
                     server_text.clear()
                     server_text.add(rest)
-                    if server_state == ServerBusy: server_state = ServerReady
+                    # A server answering for its own compile of the whole program read every file
+                    # the program uses now.
+                    if server_state == ServerBusy
+                        watch_read(server_base)
+                        server_state = ServerReady
                     return answer, said
             let ready = server.output.waiting()
             if ready == 0 and not wait: return "", ""
@@ -400,6 +447,9 @@ struct HotSession
             elif ready == 0: read_count = server.output.read(buffer[0..1])
             if read_count <= 0
                 let code = server.wait()
+                # A compile that ended in errors lists the files it read too, so a fix to a file a
+                # new `use` names is taken.
+                if server_state == ServerBusy: watch_read(server_base)
                 server_state = ServerNone
                 let said = keep(server_text.view())
                 server_text.clear()
@@ -726,5 +776,7 @@ fn hot_session(entry: str, exe: str, dir: str, manifest: str, shown: str, run_ar
         write_text(combine(session.folder, name), "")
     set_env_var("SNAIL_HOT", session.folder)
     session.begin(manifest)
-    if not session.running: return 1
-    return session.run()
+    var code = 1
+    if session.running: code = session.run()
+    session.set_state(cat4("ended ", int_text(session.change), " ", int_text(code)))
+    return code

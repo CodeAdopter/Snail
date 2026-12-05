@@ -1,0 +1,88 @@
+# The program of the hot watch test (tools/test/builds.snail), run by snailc run --hot with its own
+# folder as its argument. It writes extra.snail, a file the build never read, and has helper.snail
+# use it. The session must then watch extra.snail, so a later change to it comes in as well. Last,
+# helper.snail stops using extra.snail, and a save of extra.snail then leaves the program as it is.
+
+use base/text
+use base/sys
+use base/paths
+use helper
+
+fn main()
+    let helper_path = combine(arg(1), "helper.snail")
+    let extra_path = combine(arg(1), "extra.snail")
+    let (folder, hot) = env_var("SNAIL_HOT")
+    if not hot: exit(3)
+    var turn = 0
+    wait_for_file(combine(folder, "patch-1.txt"))
+
+    # A new file, and a use of it.
+    write_text(extra_path, "# Written by the hot watch test.\n\nfn extra_value(turn: int) -> int\n    return turn * 0 + 10\n")
+    change(helper_path, ["# value() takes", "use extra\n\n# value() takes", "return turn * 0 + 1", "return extra_value(turn)"])
+    if not wait_for(&turn, 10): exit(1)
+    let watched = session_file(folder, "watched.txt")
+    print("the new file is watched {contains_text(watched, "extra.snail")}")
+
+    # A change to the new file alone.
+    change(extra_path, ["turn * 0 + 10", "turn * 0 + 11"])
+    if not wait_for(&turn, 11): exit(1)
+    print("its change came in")
+
+    # The file is no longer used, and a save of it changes nothing.
+    change(helper_path, ["use extra\n\n", "", "return extra_value(turn)", "return turn * 0 + 12"])
+    if not wait_for(&turn, 12): exit(1)
+    change(extra_path, ["turn * 0 + 11", "turn * 0 + 13"])
+    let said = wait_for_log_after(folder, "\tChange\tsave 4: extra.snail\t", ["\tUnchanged\t", "\tError\t", "\tPatched\t"])
+    print("a save of a file no longer used: {said}, value {value(turn)}")
+
+# Replaces each pair of texts in `pairs`, the old one then the new one, in the file at `path`.
+fn change(path: str, pairs: []str)
+    let (data, ok) = read_file(path)
+    if not ok: exit(3)
+    var text = data as str
+    var i = 0
+    while i + 1 < pairs.len
+        text = replace_text(text, pairs[i], pairs[i + 1])
+        i += 2
+    write_text(path, text)
+
+# Returns the text of the file `name` in the session's folder `folder`, or "".
+fn session_file(folder: str, name: str) -> str
+    let (data, ok) = read_file(combine(folder, name))
+    return ok ? data as str : ""
+
+# Runs frames until the file at path exists, for at most 20 seconds. The file is read, as
+# file_exists can answer from a listing of its folder made before the session wrote the file.
+fn wait_for_file(path: str)
+    let start = now_ms()
+    while now_ms() - start < 20000.0
+        let (_, there) = read_file(path)
+        if there: return
+        hot_point()
+        sleep_ms(5)
+
+# Runs frames until value() gives want, for at most 20 seconds.
+fn wait_for(turn: *int, want: int) -> bool
+    let start = now_ms()
+    while now_ms() - start < 20000.0
+        hot_point()
+        if value(*turn) == want: return true
+        *turn += 1
+        sleep_ms(5)
+    print("value never became {want}; it is {value(*turn)}")
+    return false
+
+# Runs frames until the session's log has the line part `mark` and, after it, one of `steps`, for
+# at most 20 seconds. Returns the step found, without its tabs, or "nothing".
+fn wait_for_log_after(folder: str, mark: str, steps: []str) -> str
+    let start = now_ms()
+    while now_ms() - start < 20000.0
+        hot_point()
+        let log = session_file(folder, "log.txt")
+        let at = index_of_text(log, mark)
+        if at >= 0
+            let rest = log[at + mark.len..log.len]
+            for step in steps
+                if index_of_text(rest, step) >= 0: return step[1..step.len - 1]
+        sleep_ms(5)
+    return "nothing"

@@ -19,9 +19,12 @@ fn run_build_suites()
     hot_resume()
     hot_steps()
     hot_fast()
+    hot_watch()
+    hot_notes()
     hot_checkpoint()
     hot_replay()
     hot_crash()
+    hot_status()
     hot_busy()
     hot_get()
     hot_window()
@@ -203,6 +206,32 @@ fn hot_fast()
     record("hot_fast/", result.code != 0 ? cat3(exit_problem(result), "\n", all) : check_contains(all,
         ["patches fast fast full fast"]))
 
+# Checks that a file a change starts to use is watched from then on: tests/hot_watch writes a new
+# file and uses it, then changes it alone, which must come in. A save of a file the program no
+# longer uses changes nothing.
+fn hot_watch()
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+    for source_file in ["main.snail", "helper.snail", "snail.toml"]
+        copy_file(test_path(cat2("hot_watch/", source_file)), combine(dir, source_file))
+    let result = snailc(["run", "--hot", dir, dir])
+    let all = cat2(result.out, result.err)
+    record("hot_watch/", result.code != 0 ? cat3(exit_problem(result), "\n", all) : check_contains(all,
+        ["the new file is watched true", "its change came in", "a save of a file no longer used: Unchanged, value 12"]))
+
+# Checks that the note that a var of main keeps its value comes only when its declaration changed:
+# tests/hot_notes moves main's lines, the fast way and with a full compile, then changes a var's
+# starting value.
+fn hot_notes()
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+    for source_file in ["main.snail", "snail.toml"]
+        copy_file(test_path(cat2("hot_notes/", source_file)), combine(dir, source_file))
+    let result = snailc(["run", "--hot", dir, combine(dir, "main.snail")])
+    let all = cat2(result.out, result.err)
+    record("hot_notes/", result.code != 0 ? cat3(exit_problem(result), "\n", all) : check_contains(all,
+        ["notes after lines moved: ''", "notes after a declaration changed: 'carry', carry 5"]))
+
 # Checks that a checkpoint comes back after the state changed and a patch gave its struct a new
 # field. tests/hot_checkpoint saves one, frees and grows what it saved, changes its own layout and
 # asks for the checkpoint back, which comes in the new layout.
@@ -261,8 +290,25 @@ fn hot_crash()
     record("hot_crash/", check_contains(all, ["Paused  a panic", "Resumed", "resumed turns=true items=7",
         "started over turns=1 items=1"]))
     let status = snailc(["hot", "status", main])
-    let shown = status.code != 0 ? cat2(exit_problem(status), status.err) : check_contains(status.err, ["Reset"])
+    let shown = status.code != 0 ? cat2(exit_problem(status), status.err) : check_contains(status.err,
+        ["Session  main: ended; the program exited with code 0, watching ", "Reset"])
     record("hot status", shown)
+
+# Checks that `snailc hot status` says what a running session is doing, and that it and `snailc hot
+# wait` tell of the last save after a request that said nothing. tests/hot_status saves a change,
+# reads a value through the session, and runs both itself with the compiler under test.
+fn hot_status()
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+    for source_file in ["main.snail", "helper.snail", "snail.toml"]
+        copy_file(test_path(cat2("hot_status/", source_file)), combine(dir, source_file))
+    set_env_var("SNAIL_TEST_SNAILC", h.snailc)
+    let result = snailc(["run", "--hot", dir, combine(dir, "main.snail")])
+    set_env_var("SNAIL_TEST_SNAILC", "")
+    let all = cat2(result.out, result.err)
+    record("hot_status/", result.code != 0 ? cat3(exit_problem(result), "\n", all) : check_contains(all,
+        ["status ok true, names the program true", "status names the save true", "status names the patch true",
+        "wait ok true, names the save true"]))
 
 # Checks that a message sent while a frame takes long, as a first frame that builds a game's models
 # does, is answered once the frame ends, and that the session says the program is busy and where,
@@ -282,8 +328,9 @@ fn hot_busy()
     record("hot_busy/", result.code != 0 ? cat3(exit_problem(result), "\n", all) : check_contains(all, expected[0..5]))
 
 # Checks that values of the running program are read by name, as `snailc hot get` reads them:
-# locals of main, a global, a field, a list's length and an item's fields, a string, an enum, and
-# names, fields and items that are not there. tests/hot_get asks for them through the session.
+# locals of main, a global, a field, a list's length and an item's fields, a string, an enum, floats
+# as print writes them, and names, fields and items that are not there. tests/hot_get asks for them
+# through the session.
 fn hot_get()
     let dir = new_temp_dir()
     defer remove_tree(dir)
@@ -294,13 +341,16 @@ fn hot_get()
     record("hot_get/", result.code != 0 ? cat3(exit_problem(result), "\n", all) : check_contains(all, ["1 ok score = 6",
         "pos = Spot(x: 1.5, y: -2.0)", "pos.x = 1.5", "drops.len = 2", "drops[1].name = \"second\"",
         "drops[1].at = Spot(x: 2.0, y: 0.5)", "best = 12", "mood = Angry", "over = false", "title = \"Dew\\tdrop\"",
-        "missing: error no global or local of main is named missing", "pos.w: error Spot has no field w; its fields are x, y",
+        "mouse = Spot(x: 320.0, y: 0.1)", "width = 1280.0", "missing: error no global or local of main is named missing",
+        "pos.w: error Spot has no field w; hot get reads fields, not methods, and Spot's fields are x, y",
         "drops[5]: error index 5 is out of range for a length of 2"]))
 
 # Checks that a message reaches lib/game's frame loop, which saves a picture of the frame for
 # `snailc hot shot`, that the game answers a message of its own while the window answers one the
 # game left with an error, and that a reset keeps the window open. tests/hot_window asks for them
-# and finds the same window after the reset, drawing without a screen (SNAIL_GAME_FRAMES).
+# and finds the same window after the reset, drawing without a screen (SNAIL_GAME_FRAMES). Its hot
+# build, whose C runtime is a DLL and whose SDL headers come before the runtime's, prints no
+# warning.
 fn hot_window()
     if not on_windows(): return
     let dir = new_temp_dir()
@@ -311,6 +361,9 @@ fn hot_window()
     let result = snailc(["run", "--hot", dir, combine(dir, "main.snail")])
     set_env_var("SNAIL_GAME_FRAMES", "")
     let all = cat2(result.out, result.err)
+    if result.code == 0 and contains_text(all, "warning:")
+        record("hot_window/", cat2("the hot build warned:\n", all))
+        return
     record("hot_window/", result.code != 0 ? cat3(exit_problem(result), "\n", all) : check_contains(all,
         ["shot saved true", "wave: error the game did not answer \"wave 3\": a lib/game window takes shot",
             "level: ok loaded level 2", "Reset", "started over same window true resets 1"]))

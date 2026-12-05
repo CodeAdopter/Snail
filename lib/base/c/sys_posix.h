@@ -770,6 +770,13 @@ static void snc_stop(long long process)
     while (waitpid((pid_t)process, &status, 0) < 0 && errno == EINTR) {}
 }
 
+// Returns the id of the process that a handle from snc_start names, which is its id.
+static int snc_process_id(long long process) { return (int)process; }
+
+// Returns true if the process with the id `id` is running, or has ended without its parent
+// waiting for it yet.
+static int snc_process_running(int id) { return id > 0 && (kill((pid_t)id, 0) == 0 || errno == EPERM); }
+
 // Releases buffers from snc_read_file, snc_list_dir and snc_run. They come from malloc, not from
 // Snail's allocator, so Snail's free must not be used on them.
 static void snc_free(void *p) { free(p); }
@@ -1059,4 +1066,83 @@ static int snc_self_path(char *out, int cap)
 {
     ssize_t n = readlink("/proc/self/exe", out, (size_t)cap);
     return n <= 0 || n >= cap ? -1 : (int)n;
+}
+
+// ---- Crash report folder -----------------------------------------------------------------------
+// These run in the runtime's crash handler, a signal handler (sys.h, Crash reports), so they call
+// only functions that are safe there: no opendir, which allocates, but getdents64 on an open
+// folder.
+
+// A record of getdents64 (struct linux_dirent64).
+typedef struct snc_dirent64 {
+    unsigned long long inode;
+    long long offset;
+    unsigned short size;
+    unsigned char type;
+    char name[];
+} snc_dirent64;
+
+// Returns true if `name` is a crash report's file name, crash-*.txt.
+static int snc_crash_report_name(const char *name)
+{
+    size_t length = strlen(name);
+    return length > 10 && memcmp(name, "crash-", 6) == 0 && memcmp(name + length - 4, ".txt", 4) == 0;
+}
+
+// Deletes the oldest crash-*.txt reports in the folder `dir`, and the .dmp file beside each, until
+// fewer than `keep` reports are left. Report names hold their date and time, so the name that sorts
+// first is the oldest. Stops if one cannot be deleted.
+static void snc_crash_prune(const char *dir, int keep)
+{
+    char buffer[4096], oldest[256], path[1400];
+    size_t dir_length = strlen(dir);
+    if (dir_length + 260 > sizeof path) return;
+    for (int round = 0; round < 1000; round++)
+    {
+        int fd = open(dir, O_RDONLY | O_DIRECTORY);
+        if (fd < 0) return;
+        int count = 0;
+        oldest[0] = 0;
+        long got;
+        while ((got = syscall(SYS_getdents64, fd, buffer, sizeof buffer)) > 0)
+            for (long at = 0; at < got;)
+            {
+                snc_dirent64 *entry = (snc_dirent64 *)(buffer + at);
+                at += entry->size;
+                if (!snc_crash_report_name(entry->name) || strlen(entry->name) >= sizeof oldest) continue;
+                count++;
+                if (!oldest[0] || strcmp(entry->name, oldest) < 0) strcpy(oldest, entry->name);
+            }
+        close(fd);
+        if (count < keep) return;
+        memcpy(path, dir, dir_length);
+        path[dir_length] = '/';
+        strcpy(path + dir_length + 1, oldest);
+        if (unlink(path) != 0) return;
+        strcpy(path + strlen(path) - 3, "dmp");
+        unlink(path);
+    }
+}
+
+// Makes the folder `dir` and the folders above it that are missing, deletes its oldest reports
+// until fewer than `keep` are left, and writes its path to `out`. Returns 0 if the folder cannot be
+// made or its path does not fit.
+static int snc_crash_dir(const char *dir, int keep, char *out, int cap)
+{
+    int n = (int)strlen(dir);
+    if (n == 0 || n >= cap) return 0;
+    memcpy(out, dir, (size_t)n + 1);
+    while (n > 1 && out[n - 1] == '/')
+        out[--n] = 0;
+    for (int i = 1; i <= n; i++)
+        if (i == n || out[i] == '/')
+        {
+            out[i] = 0;
+            mkdir(out, 0777);
+            out[i] = i == n ? 0 : '/';
+        }
+    struct stat info;
+    if (stat(out, &info) != 0 || !S_ISDIR(info.st_mode)) return 0;
+    snc_crash_prune(out, keep);
+    return 1;
 }

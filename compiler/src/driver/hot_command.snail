@@ -19,7 +19,9 @@
 #   snailc hot loop [name|off]
 #                             starts each change at a checkpoint: one saved now, or the one named,
 #                             put back now; off ends the loop
-#   snailc hot status         prints what the session said about the last change, and its state
+#   snailc hot status         prints the session's state: whether its program runs, is paused or
+#                             has ended, its process id and the files watched; then what the
+#                             session said about the last save and since, as wait does
 #
 # Each takes the program as run does: a .snail file, a project folder, or the project of the
 # current folder. The session's files are described in driver/hot_files.snail.
@@ -98,8 +100,8 @@ fn hot_state(folder: str) -> [..]str
     return words((read_file(combine(folder, "state.txt")) or []) as str)
 
 # Waits up to a minute until the session has taken the newest save of a watched file, then prints
-# what it said, as `hot_status` does. Returns 1 after an error, a crash or a minute without an
-# answer.
+# what it said (`change_lines`). Returns 1 after an error, a crash, a minute without an answer, or
+# when the session has ended.
 fn hot_wait(folder: str) -> int
     # The newest save among the files the session watches is the one to wait for.
     var newest: i64 = 0
@@ -112,6 +114,9 @@ fn hot_wait(folder: str) -> int
         let state = hot_state(folder)
         if state.len >= 3 and state[0] == "idle" and parse_int(state[2]) >= newest: break
         if state.len >= 2 and state[0] == "paused": break
+        if state.len >= 2 and state[0] == "ended" or not session_running(folder)
+            session_line(folder)
+            return 1
         if now_ms() > until
             write_stderr("snailc hot: the session has not taken the change within a minute; is it running?\n")
             return 1
@@ -119,20 +124,83 @@ fn hot_wait(folder: str) -> int
     # New code that crashes mostly does so within a few frames of coming in; a later crash shows in
     # snailc hot status.
     sleep_ms(300)
-    return hot_status(folder)
+    return change_lines(folder)
 
-# Prints the session's lines about its last change. Returns 1 if they hold an error or a crash,
-# else 0.
+# Prints the session's state on a line of its own, then its lines about the last save and since
+# (`change_lines`). Returns 1 if those hold an error or a crash, else 0, also once the session has
+# ended.
 fn hot_status(folder: str) -> int
+    session_line(folder)
+    return change_lines(folder)
+
+# What the session's session.txt says: the program's name, its process id and the session's.
+struct SessionInfo
+    program: str
+    pid: i64
+    session_pid: i64
+
+# Returns what the session.txt in the session folder `folder` says. The ids are 0 if it has none.
+fn session_info(folder: str) -> SessionInfo
+    var info: SessionInfo
+    let lines = text_lines((read_file(combine(folder, "session.txt")) or []) as str)
+    if lines.len >= 3
+        info.program = lines[0]
+        info.pid = parse_int(lines[1])
+        info.session_pid = parse_int(lines[2])
+    return info
+
+# Returns true if the session's process is running, or if its session.txt does not say which it is.
+fn session_running(folder: str) -> bool
+    let info = session_info(folder)
+    return info.session_pid <= 0 or process_running(info.session_pid as int)
+
+# Prints a line on the session as a whole: its program, whether it runs, compiles a change, is
+# paused after a crash or has ended, the program's process id, and the files it watches.
+fn session_line(folder: str)
     let state = hot_state(folder)
-    if state.len < 2: return 0
-    let change = state[1]
-    var failed = false
-    var paused = false
+    let info = session_info(folder)
+    let what = state.len > 0 ? state[0] : ""
+    let process = info.pid > 0 ? cat2(" as process ", int_text(info.pid)) : ""
+    var how = cat2("running", process)
+    if what == "ended"
+        how = cat2("ended; the program exited with code ", state.len >= 3 ? state[2] : "?")
+    elif not session_running(folder)
+        how = "not running; the session was stopped before its program ended"
+    elif what == "busy"
+        how = cat3("running", process, ", compiling a change")
+    elif what == "paused"
+        how = cat2("paused after a crash", process)
+    let watched = text_lines((read_file(combine(folder, "watched.txt")) or []) as str).len
+    var saved = false
     let log = read_file(combine(folder, "log.txt")) or []
     for line in text_lines(log as str)
         let fields = tab_fields(line)
-        if fields.len < 4 or fields[0] != change: continue
+        if fields.len >= 4 and fields[1] == "Change": saved = true
+    let name = info.program.len > 0 ? info.program : "the program"
+    var text = cat5(name, ": ", how, ", watching ", cat2(int_text(watched), watched == 1 ? " file" : " files"))
+    if not saved: text = cat2(text, "; no save taken yet")
+    status("Session", text, -1.0)
+
+# Prints the session's lines from its last save on: the save and its files, what came of it, such as
+# Patched, Kept, Notes or the compile's errors, and what came after, such as a reset, a crash or a
+# frame that takes long. Before the first save it prints the lines of the last request, if any.
+# Returns 1 if the lines hold an error, or a crash the program has not gone on after, else 0.
+fn change_lines(folder: str) -> int
+    let state = hot_state(folder)
+    if state.len < 2: return 0
+    let log = read_file(combine(folder, "log.txt")) or []
+    let lines = text_lines(log as str)
+    # A request after the save, such as get, takes a number of its own, which must not hide what
+    # the save brought.
+    var first = parse_int(state[1])
+    for line in lines
+        let fields = tab_fields(line)
+        if fields.len >= 4 and fields[1] == "Change": first = parse_int(fields[0])
+    var failed = false
+    var paused = false
+    for line in lines
+        let fields = tab_fields(line)
+        if fields.len < 4 or parse_int(fields[0]) < first: continue
         if fields[1].len == 0
             write_stderr(cat2(fields[2], "\n"))
             failed = true
