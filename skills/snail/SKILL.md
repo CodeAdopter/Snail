@@ -200,8 +200,10 @@ Each of these is a compile error or a wrong value that costs a build cycle.
 
 ## The rest of the language
 
-- **Values.** `let` is immutable, `var` mutable, `const` folded at compile time. Everything starts
-  zeroed; `var buf: [4096]u8 = undefined` skips that. Literals: `0xFF`, `0b1010`, `1_000`, `'a'`
+- **Values.** `let` is immutable, `var` mutable, `const` folded at compile time. A `const` takes
+  literals, struct literals and calls that fold to a number; a color from `rgb(...)` is a call
+  that returns a struct, so at the top level it is `var Wood = rgb(165, 112, 62)` (there is no
+  top-level `let`), or `const Wood = Color(0.65, 0.44, 0.24, 1.0)`. Everything starts zeroed; `var buf: [4096]u8 = undefined` skips that. Literals: `0xFF`, `0b1010`, `1_000`, `'a'`
   (a `u8` code), `"text"`.
 - **Types.** `i8 i16 int i64 u8 u16 u32 u64 bool f32 f64 str cstr`. `[N]T` arrays copy by value;
   `[E]T` has one item per member of enum `E` (`[Spire: 9.0, else: 1.0]`). `[]T` slices
