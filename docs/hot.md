@@ -54,7 +54,10 @@ code changes, as [tooling.md](tooling.md) shows from the outside. The parts:
   the same loop. The locals it finds keep their values, and new ones run their declarations. Code
   before the loop does not run again, and neither does a `var`'s changed declaration, so its value
   stays. A `let` written differently in Snail is a new local and runs again. The session notes
-  what waits for a reset.
+  what waits for a reset, including a function whose code changed that the code before the loop
+  called, itself or through others: what it made there stays until a reset. The build notes those
+  functions in its index with a hash of their C without its #line directives, so lines moving
+  alone bring no note.
 - **Crashes pause** (`runtime/snail_hot.c`). A panic, an access violation, a division by zero or
   a stack overflow in `main`'s code goes back to the C main instead of ending the program, which
   waits there with its window and its state, its messages still handled. The session prints

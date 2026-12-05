@@ -19,6 +19,37 @@ fn instance_c(inst: *Instance) -> str
 fn c_hash(text: str) -> str
     return cat3(int_text(text.len), ":", int_text(hash_bytes(text.ptr, text.len) as i64))
 
+# Returns the hash of a function's C as `c_hash` does, without its #line directives: what it does,
+# whatever lines of its file it lies on.
+fn code_hash(inst: *Instance) -> str
+    let text = instance_c(inst)
+    var kept: Text
+    defer kept.free_all()
+    var start: i64 = 0
+    while start < text.len
+        var end = start
+        while end < text.len and text[end] != '\n': end += 1
+        if not starts_with(text[start..end], "#line"): kept.add(text[start..min(end + 1, text.len)])
+        start = end + 1
+    return c_hash(kept.view())
+
+# Returns the functions the code before main's first loop calls, itself or through others.
+fn setup_reach() -> Set[*Instance]
+    var reached: Set[*Instance]
+    var queue: [..]*Instance
+    defer queue.free()
+    for callee in em.hot_setup_calls
+        if reached.add(callee): queue.push(callee)
+    var next = 0
+    while next < queue.len
+        let callees = em.calls.get_or(queue[next], null)
+        next += 1
+        if callees == null: continue
+        for callee in callees.list
+            if reached.add(callee): queue.push(callee)
+    queue.free()
+    return reached
+
 # Returns the path of the index that a hot build writes in the build folder `dir`.
 fn build_index_path(dir: str) -> str
     return combine(dir, "hot-index.txt")
@@ -28,7 +59,9 @@ fn build_index_path(dir: str) -> str
 # - the lines of `sn_init` that compute globals' starting values, named "gi:" and the global's C
 #   name;
 # - the declarations of main's vars, named "var:" and their storage, and main's code before its
-#   loop, named "setup:main" (emit/hot_main.snail).
+#   loop, named "setup:main" (emit/hot_main.snail);
+# - the functions that code calls, named "code:" and their C names, hashed without their #line
+#   directives, so a patch can tell a change to one from lines moving.
 fn write_hot_index(path: str)
     var out: Text
     for inst in em.instance_list
@@ -42,6 +75,10 @@ fn write_hot_index(path: str)
         out.add(cat4(hot_var.declared, "\tvar:", hot_var.storage, "\n"))
     if em.hot_main_resumes
         out.add(cat2(em.hot_setup, "\tsetup:main\n"))
+        var reached = setup_reach()
+        for inst in em.instance_list
+            if reached.has(inst): out.add(cat4(code_hash(inst), "\tcode:", inst.cname, "\n"))
+        reached.free()
     write_text(path, out.view())
     out.free_all()
 

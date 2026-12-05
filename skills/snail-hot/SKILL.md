@@ -161,8 +161,11 @@ fn main()
   from its next frame for three seconds, such as a `while` that never ends, is paused the same way:
   `a loop that does not end in update`.
 - **Waits for a reset**, with a note: statements before `main`'s loop other than declarations
-  (they ran already), a `var`'s new starting value, a global's new starting value, and a new
-  `init` block. `snailc hot reset` runs them.
+  (they ran already), a `var`'s new starting value, a global's new starting value, a new `init`
+  block, and what a changed function made when `main` called it before its loop, such as a list of
+  models kept in a `let` ("main called street_props before its loop, so what that made there
+  stays as it was until a reset"). `snailc hot reset` runs them. Make what should follow edits
+  live in the loop, or as a live model, instead.
 - **A reset** starts the program over in the same process: every global and `main` variable goes
   back to its starting value and `main` runs from the top. lib/game's window and lib/engine's
   window, GPU device and sound stay open, so the game draws in the same window at once. A global
