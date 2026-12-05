@@ -603,9 +603,10 @@ clay, to judge its form alone.
 
 - A blend joins two solids that touch or overlap; two that stay apart only swell toward each
   other, without a bridge between them.
-- Solids joined with `+` that touch along a whole line, as a cylinder laid exactly along a box's
-  edge, are not yet joined into one cleanly when what they share or both joined is asked for; a cut
-  by them works, as it cuts by each in turn.
+- Solids that touch along a whole line, as a roller resting on a box, meet in edges that four
+  faces share when joined into one. A blend of them grows the second by a twentieth of the blend
+  first, so the two cross and the round closes; where they meet, as where any blend reaches a big
+  flat face, its shading can streak.
 - A blend of a long cut (flutes the length of a pillar) remeshes the whole band finely: hundreds
   of thousands of triangles and seconds to make. A plain cut then `smooth` costs a tenth.
 - An inset or extrusion of one face.
