@@ -99,7 +99,8 @@ code changes, as [tooling.md](tooling.md) shows from the outside. The parts:
   lib/game's `Window.frame` and lib/engine's `App.frame` take `shot <file.png>`, which is how
   `snailc hot shot` works. Both play input too: `press Space` presses a key for one frame, `hold
   Right 30` holds one for 30 frames, and `click 400 300` clicks there, so an agent can play what it
-  built. lib/game's window plays the whole mouse, in drawing coordinates, with the left button
+  built. Keys sent quickly one after another play in turn, each coming up before the next goes
+  down, so ten quick `press F2` are ten presses. lib/game's window plays the whole mouse, in drawing coordinates, with the left button
   unless `Right` or `Middle` ends the message: `mouse 400 300` moves the pointer, `down` and `up`
   press and release a button where it is, `click 400 300` moves there and presses and releases a
   frame apart, so the game sees a click, `drag 100 600 500 300 20` holds the button while the

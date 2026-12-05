@@ -33,7 +33,8 @@ It works on Windows and Linux. The language is in `snailc guide`, games in `snai
    prints an Error, which is harmless: the game keeps its last good code.
 5. `snailc hot shot` saves a picture of the game's next frame and prints its path: look at it to
    see what the change did. `snailc hot shot path.png` saves it there. The game can be played too:
-   `snailc hot send "press Space"` or `"hold Right 30"` (frames) for keys, and in a lib/game window
+   `snailc hot send "press Space"` or `"hold Right 30"` (frames) for keys, played in the order sent,
+   one after another, and in a lib/game window
    the mouse, in drawing coordinates: `"mouse 400 300"` points, `"click 400 300"` clicks (down,
    then up a frame later, so `win.mouse_clicked` sees it), `"drag 100 600 500 300 20"` holds the
    button while the pointer moves over 20 frames, `"down"` and `"up"` press and release where the
