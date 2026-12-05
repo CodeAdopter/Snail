@@ -154,7 +154,7 @@ there (`normal`). Models are placed by anchors, so a change to one solid carries
 
 | Call | The anchor |
 |---|---|
-| `a.top()`, `bottom()`, `left()`, `right()`, `front()`, `back()` | The solid's furthest point up, down, to `+x`, `-x`, `+z` and `-z`. Where a whole face is furthest, as on a box, its point in line with the solid's middle |
+| `a.top()`, `bottom()`, `left()`, `right()`, `front()`, `back()` | The solid's furthest point up, down, to `+x`, `-x`, `+z` and `-z`. Where a whole face is furthest, as on a box, its point in line with the solid's middle, and over the hole at the face's level where the face has a hole there (a jar's mouth, a recessed bed), so what stands on it is centered. On a tapered solid the furthest point is an edge: use `cast` for a point on a sloping face |
 | `a.surface(direction: Vec3)` | Where the line from the middle of the solid's box along `direction` leaves the solid |
 | `a.top_at(x, z)`, `a.bottom_at(x, z)` | On top of the solid, or on its underside, straight above the ground point: where a leg meets a body |
 | `a.cast(from: Vec3, toward: Vec3)` | Where a ray first meets the solid |
