@@ -41,7 +41,7 @@ It works on Windows and Linux. The language is in `snailc guide`, games in `snai
    `"set name value"` for a knob.
 6. `snailc hot get score lives pos.x drops.len drops[0]` prints the game's values by name, between
    frames: globals and `main`'s locals, fields, list lengths and items. Use it instead of prints
-   and guessing from shots.
+   and guessing from shots. It reads fields, not methods: `win.input.mouse`, not `win.mouse`.
 7. A frame that takes long, such as a first frame that meshes sculpted models in a debug build,
    delays `shot`, `send` and `get` until it ends (up to a minute); the session prints `Busy  frame 1
    has run 4.2 s, in Scene3D_sculpted > make_sculpted > ...` meanwhile, and `snailc hot status`

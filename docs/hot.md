@@ -80,8 +80,10 @@ code changes, as [tooling.md](tooling.md) shows from the outside. The parts:
   prints values of the running program: the runtime finds each global or local of `main` by its
   Snail name in the build's table of roots, follows the path through fields, list items and
   pointers by the types the build describes for moving values, and writes it as Snail prints it,
-  at the program's next hot point or while it is paused. A pointer that dangles prints as one
-  rather than ending the program.
+  floats included (the build's data file lends the runtime `print`'s float writer), at the
+  program's next hot point or while it is paused. A pointer that dangles prints as one rather than
+  ending the program. A path reads fields, not methods: a name that is not a field is answered
+  with the struct's fields.
 - **A frame that takes long.** While `main` has not come back to a hot point for a second, as a
   first frame that meshes a game's sculpted models in a debug build does, the watchdog writes the
   frame, how long it has run and where `main` is to the session's `busy.txt`; on Windows it holds
