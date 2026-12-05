@@ -63,16 +63,28 @@ float value_noise(float3 x)
         lerp(lerp(n001, n101, u.x), lerp(n011, n111, u.x), u.y), u.z);
 }
 
+// `p` turned by the rotation each octave of speckles samples through, so their cells' grid does
+// not show (lib/sculpt/pattern.snail's octave_turn).
+float3 octave_turn(float3 p)
+{
+    return float3(0.8 * p.y + 0.6 * p.z, -0.8 * p.x + 0.36 * p.y - 0.48 * p.z, -0.6 * p.x - 0.48 * p.y + 0.64 * p.z);
+}
+
+// How much of a stripe's color shows at `y`, in widths.
+float band_of(float y)
+{
+    float band = abs(frac(y * 0.5) - 0.5) * 2.0;
+    return smoothstep(0.46, 0.54, band);
+}
+
 // How much of a part's pattern color shows at `at`: 0 to 1. Kinds: 1 stripes, 2 spots, 3 checks,
-// 4 speckles (sculpt/look's Pattern).
-float pattern_amount(uint kind, float3 at, float size)
+// 4 speckles, 5 staves, 6 rings, 7 waves, 8 grain (sculpt/look's Pattern); `spread` is how far
+// waves roll and grain wanders.
+float pattern_amount(uint kind, float3 at, float size, float spread)
 {
     float3 x = at / size;
     if (kind == 1)
-    {
-        float band = abs(frac(x.y * 0.5) - 0.5) * 2.0;
-        return smoothstep(0.46, 0.54, band);
-    }
+        return band_of(x.y);
     if (kind == 2)
     {
         float3 cell = floor(x);
@@ -92,8 +104,25 @@ float pattern_amount(uint kind, float3 at, float size)
     }
     if (kind == 4)
     {
-        float n = value_noise(x * 2.0) * 0.55 + value_noise(x * 4.1) * 0.3 + value_noise(x * 8.3) * 0.15;
+        float n = value_noise(x * 2.0) * 0.55 + value_noise(octave_turn(x * 4.1)) * 0.3 +
+            value_noise(octave_turn(octave_turn(x * 8.3))) * 0.15;
         return saturate((n - 0.35) * 1.6);
+    }
+    if (kind == 5)
+    {
+        float u = atan2(at.z, at.x) * (0.15915494 * size);
+        float seam = abs(frac(u + 0.5) - 0.5);
+        return 1.0 - smoothstep(0.03, 0.07, seam);
+    }
+    if (kind == 6)
+        return band_of(sqrt(x.x * x.x + x.z * x.z));
+    if (kind == 7)
+        return band_of(x.y + spread / size * sin(x.x * 1.5707963));
+    if (kind == 8)
+    {
+        float wander = (value_noise(float3(x.x * 0.15, x.y * 0.6, x.z * 0.15)) - 0.5) * 2.0 * spread / size;
+        float band = abs(frac((x.y + wander) * 0.5) - 0.5) * 2.0;
+        return smoothstep(0.35, 0.65, band) * 0.85;
     }
     return 0.0;
 }

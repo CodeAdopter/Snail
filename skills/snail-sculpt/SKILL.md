@@ -228,9 +228,11 @@ fn main()
   `show` takes the function that builds the model; it calls it only when the code changes.
 - A part's look goes with its name: `.part("shell", rgb(40, 120, 60), look: spots(rgb(20, 30,
   20), 0.08).shine(0.15))`; `metal()`, `glow(1.5)`, `stripes(color, width)`, `speckles(color,
-  size)` and the rest are in `docs/sculpt.md`. Sheets show the patterns, so you can review them
-  without a window. A pattern goes with what is done to the solid after `.part(...)`: stripes run
-  across the part's y, so name a plank standing on its edge, then turn it flat, for grain.
+  size)`, `staves(color, count)` (a barrel's), `rings`, `waves`, `grain` and the rest are in
+  `docs/sculpt.md`. Sheets show the patterns, so you can review them without a window. A pattern
+  goes with what is done to the solid after `.part(...)`: stripes run across the part's y, so
+  turn the look (`stripes(c, 0.06).turned(Vec3(0.0, 0.0, 1.0), 90.0)` runs up and down, as
+  planks) or name a plank standing on its edge, then turn it flat.
   `snailc hot send "style clay"` (or `parts`, `lit`) changes how the window draws the whole
   model, and `"level 2"` shows a coarser level of detail, as a game draws it far away.
 - Many copies (a meadow, a forest, a wall) are one `s.scatter([tuft, stone], Vec3(0.3, 1.0,

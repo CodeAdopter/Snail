@@ -514,6 +514,9 @@ fn main()
 | `Look(rough: 0.6, metal: 0.0, glow: 0.0, pattern: Plain, pattern_color, size)` | How rough (0 like glass, 1 like chalk), how metallic, how much light of its own, and a pattern in a second color whose features are `size` long |
 | `matte()`, `glossy()`, `metal(rough = 0.3)`, `glow(amount = 1.0)` | Dull; shiny; a metal, which mirrors its surroundings in its own color; light of its own |
 | `stripes(color, width)`, `spots(color, size)`, `checks(color, size)`, `speckles(color, size)` | Bands across y; scattered round spots; a checkerboard; fine mottling, as of stone, soil or skin |
+| `staves(color, count)`, `rings(color, width)` | Thin lines up and down, `count` of them round the y axis: a barrel's staves, a melon's ribs; bands round the y axis, `width` apart outward: a log's end, a target. Both are centered on the y axis of the space the part was named in, so name the part before moving the solid |
+| `waves(color, width, height)`, `grain(color, width)` | Bands across y rolling up and down by `height`, each wave four widths long: a mackerel's back, water; wood grain, bands that wander slowly along x |
+| `look.turned(axis, degrees)` | The look's pattern turned in the part's space: `stripes(dark, 0.06).turned(Vec3(0.0, 0.0, 1.0), 90.0)` runs up and down, as a door's planks |
 | `look.shine(rough)`, `look.glowing(amount)` | The look with that roughness, or that glow |
 
 A part keeps the look it was first named with. A pattern is laid in the space where the part was

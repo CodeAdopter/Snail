@@ -75,7 +75,7 @@ float4 sculpted_ps(SculptedOut s) : SV_Target0
     {
         float3 at = float3(dot(to_part0.xyz, s.local) + to_part0.w, dot(to_part1.xyz, s.local) + to_part1.w,
             dot(to_part2.xyz, s.local) + to_part2.w);
-        diffuse.rgb = lerp(diffuse.rgb, pattern_color.rgb, pattern_amount(kind, at, pattern_kind.y));
+        diffuse.rgb = lerp(diffuse.rgb, pattern_color.rgb, pattern_amount(kind, at, pattern_kind.y, pattern_kind.z));
     }
     float3 n = normalize(i.normal);
     float roughness = material[1].x;
