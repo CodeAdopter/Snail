@@ -208,7 +208,9 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   (`xs[a..b]`), which write through to what they view even when bound with `let`; `[..]T` lists.
   `*T` pointers dereference on `.`; `&x` and `&xs[i]` give one. `new T` gives a zeroed `*T`,
   `alloc[T](n)` a zeroed block to `free(p)`, `null` is the empty pointer, `p ?? q` picks the first
-  that is not null. Tuples: `(int, str)`, `t.0`, `let (a, b) = f()`. `x as T` converts.
+  that is not null. Tuples: `(int, str)`, `t.0`, `let (a, b) = f()`. `x as T` converts. A list of
+  float literals kept in a `let` is `f64` and its items never convert: `let w: [3]f32 = [...]` for
+  an `[]f32` parameter, or write the literal in the call, where it takes the type wanted.
 - **Optionals.** `fn port_of(s: str) -> int?` returns a value or `null` (none); `[]u8?` is an
   optional slice. Use one with `port_of(s) or 8080`, `?? 8080`, `or return` / `break` /
   `continue`, `or panic("...")`, `== null`, or `let (port, ok) = port_of(s)`. `p or return` works
