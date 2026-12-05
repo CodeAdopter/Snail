@@ -116,6 +116,7 @@ __declspec(dllimport) int __stdcall snc_w_CreateProcessW(const snc_wchar *app, s
 __declspec(dllimport) unsigned long __stdcall snc_w_WaitForSingleObject(void *handle, unsigned long ms) __asm__("WaitForSingleObject");
 __declspec(dllimport) int __stdcall snc_w_GetExitCodeProcess(void *process, unsigned long *code) __asm__("GetExitCodeProcess");
 __declspec(dllimport) int __stdcall snc_w_TerminateProcess(void *process, unsigned int code) __asm__("TerminateProcess");
+__declspec(dllimport) unsigned long __stdcall snc_w_GetProcessId(void *process) __asm__("GetProcessId");
 __declspec(dllimport) void *__stdcall snc_w_GetStdHandle(unsigned long which) __asm__("GetStdHandle");
 __declspec(dllimport) int __stdcall snc_w_GetConsoleMode(void *console, unsigned long *mode) __asm__("GetConsoleMode");
 __declspec(dllimport) int __stdcall snc_w_SetConsoleMode(void *console, unsigned long mode) __asm__("SetConsoleMode");
@@ -794,6 +795,21 @@ static void snc_stop(long long process)
 {
     snc_w_TerminateProcess((void *)process, 1);
     snc_w_WaitForSingleObject((void *)process, 0xFFFFFFFFUL);
+}
+
+// Returns the id of the process that a handle from snc_start names.
+static int snc_process_id(long long process) { return (int)snc_w_GetProcessId((void *)process); }
+
+// Returns true if the process with the id `id` is running. A process that may not be queried, such
+// as another user's, counts as not running.
+static int snc_process_running(int id)
+{
+    void *p = snc_w_OpenProcess(0x1000UL, 0, (unsigned long)id);  // PROCESS_QUERY_LIMITED_INFORMATION
+    if (p == NULL) return 0;
+    unsigned long code = 0;
+    int ok = snc_w_GetExitCodeProcess(p, &code);
+    snc_w_CloseHandle(p);
+    return ok && code == 259;  // STILL_ACTIVE
 }
 
 // Releases buffers from snc_read_file, snc_list_dir and snc_run. They come from malloc, not from

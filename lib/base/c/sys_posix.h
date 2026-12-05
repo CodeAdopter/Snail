@@ -770,6 +770,13 @@ static void snc_stop(long long process)
     while (waitpid((pid_t)process, &status, 0) < 0 && errno == EINTR) {}
 }
 
+// Returns the id of the process that a handle from snc_start names, which is its id.
+static int snc_process_id(long long process) { return (int)process; }
+
+// Returns true if the process with the id `id` is running, or has ended without its parent
+// waiting for it yet.
+static int snc_process_running(int id) { return id > 0 && (kill((pid_t)id, 0) == 0 || errno == EPERM); }
+
 // Releases buffers from snc_read_file, snc_list_dir and snc_run. They come from malloc, not from
 // Snail's allocator, so Snail's free must not be used on them.
 static void snc_free(void *p) { free(p); }

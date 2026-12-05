@@ -47,20 +47,23 @@ It works on Windows and Linux. The language is in `snailc guide`, games in `snai
    has run 4.2 s, in Scene3D_sculpted > make_sculpted > ...` meanwhile, and `snailc hot status`
    shows it too.
 8. `snailc hot reset` starts the program over in the same window, and `snailc hot status` prints
-   the session's last lines again. Each takes the program as `run` does, or the current project.
+   `Session  mygame: running as process 4242, watching 31 files` (or paused, or ended with the
+   program's exit code), then the lines about the last save again. Each takes the program as `run`
+   does, or the current project.
 9. To work on one moment of a game, such as a boss fight, get there and run `snailc hot save`;
    `snailc hot restore` puts that state back whenever you want, under the newest code. `snailc hot
    loop` saves it and then starts every change there, until `snailc hot loop off`; a lib/engine
    game also plays the input since the checkpoint again, so the change is seen in the same play.
 10. The session ends when the program does: when the window is closed or the program's process is
     stopped. The program runs as `main.exe` (named after the main file) in
-    `%LOCALAPPDATA%\snailc\builds\main-hot-<hash>\`. Stop it by its id:
-    `Get-Process main | Select-Object Id, Path`, then `Stop-Process -Id <id>`. On Linux it is `main`
-    in `~/.cache/snailc/builds/main-hot-<hash>/`: `pgrep -af main-hot`, then `kill <id>`.
+    `%LOCALAPPDATA%\snailc\builds\main-hot-<hash>\`. Stop it by its id, which
+    `snailc hot status` prints: `Stop-Process -Id <id>`. On Linux it is `main` in
+    `~/.cache/snailc/builds/main-hot-<hash>/`: `kill <id>`.
 
 | Line | Means |
 |---|---|
-| `Change  save 7: models.snail` | First line of `snailc hot wait` and `status`: the save they tell of, and the files in it |
+| `Session  mygame: running as process 4242, watching 31 files` | First line of `snailc hot status`: whether the program runs, is paused or has ended, and its process id |
+| `Change  save 7: models.snail` | First line of `snailc hot wait`, and of `status` after `Session`: the save they tell of, and the files in it |
 | `Patched  main (main.snail:6), twice (main.snail:2)  92 ms` | The running program has the new code: these functions, and the time from the save |
 | `Kept  world; Shot: new speed, kind gone` | A struct changed, and these variables' values moved to its new layout |
 | `<path>:12:5: error: ...`, then `Error  the program goes on with its last good code` | Fix the error and save again; nothing else changed |

@@ -70,9 +70,12 @@ code changes, as [tooling.md](tooling.md) shows from the outside. The parts:
   whose values cannot move for certain comes in with a reset too.
 - **Commands for an agent** (`driver/hot_command.snail`). `snailc hot wait` waits until the session
   has taken every change saved so far and prints what it said about the last one, with the
-  compile's errors and a crash that followed within a few frames; it exits 1 after an error or a
-  crash. `snailc hot shot` saves a picture of the next frame and prints its path, so an agent can
-  look at what its change did. `snailc hot reset`, `snailc hot resume` and `snailc hot status` do
+  compile's errors and a crash that followed within a few frames, and what came after it, such as a
+  reset; it exits 1 after an error or a crash, or when the session has ended. `snailc hot shot`
+  saves a picture of the next frame and prints its path, so an agent can look at what its change
+  did. `snailc hot status` prints a line on the session first, `Session  mygame: running as process
+  4242, watching 31 files` (or paused after a crash, compiling a change, or ended with the
+  program's exit code), then what `hot wait` prints. `snailc hot reset` and `snailc hot resume` do
   what they say. They talk to the session through files in its folder (`driver/hot_files.snail`).
   Each save is numbered, and `hot wait` names it with its files first (`Change  save 7:
   models.snail`), so an agent that saved several times knows which save it hears of.

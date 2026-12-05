@@ -1,0 +1,76 @@
+# The program of the hot status test (tools/test/builds.snail), run by snailc run --hot with its own
+# source as its argument and SNAIL_TEST_SNAILC naming the compiler under test. It saves a change to
+# helper.snail, then asks the session for a value, as snailc hot get does, which takes a number of
+# its own and prints nothing. snailc hot status must still say what the session and its program are
+# doing and what came of the save, and snailc hot wait what came of the save.
+
+use base/mem
+use base/text
+use base/sys
+use base/paths
+use base/process
+use helper
+
+# A global for the session to read.
+var best = 3
+
+fn main()
+    let (folder, hot) = env_var("SNAIL_HOT")
+    if not hot: exit(3)
+    let snailc = env_var("SNAIL_TEST_SNAILC") or ""
+    if snailc.len == 0: exit(4)
+    let source = arg(1)
+    var turn = 0
+    wait_for_file(combine(folder, "patch-1.txt"))
+    change(combine(directory_name(source), "helper.snail"), "turn * 0 + 1", "turn * 0 + 2")
+    if not wait_for(&turn, 2): exit(1)
+    if not wait_for_text(folder, "log.txt", "\tPatched\t"): exit(1)
+    write_text(combine(folder, "requests.txt"), "1 get best\n")
+    if not wait_for_text(folder, "replies.txt", "1 ok best = 3"): exit(1)
+
+    let (status_ok, status) = capture(snailc, ["hot", "status", source])
+    let running = cat3("Session  main: running as process ", int_text(process_id()), ", watching ")
+    print("status ok {status_ok}, names the program {contains_text(status, running)}")
+    print("status names the save {contains_text(status, "Change  save 1: helper.snail")}")
+    print("status names the patch {contains_text(status, "Patched  value (helper.snail:")}")
+    let (wait_ok, waited) = capture(snailc, ["hot", "wait", source])
+    print("wait ok {wait_ok}, names the save {contains_text(waited, "Change  save 1: helper.snail")}")
+
+fn change(path: str, from: str, to: str)
+    let (data, ok) = read_file(path)
+    if not ok: exit(3)
+    write_text(path, replace_text(data as str, from, to))
+
+# Runs frames until the file at path exists, for at most 20 seconds. The file is read, as
+# file_exists can answer from a listing of its folder made before the session wrote the file.
+fn wait_for_file(path: str)
+    let start = now_ms()
+    while now_ms() - start < 20000.0
+        let (_, there) = read_file(path)
+        if there: return
+        hot_point()
+        sleep_ms(5)
+
+# Runs frames until value() gives want, for at most 20 seconds.
+fn wait_for(turn: *int, want: int) -> bool
+    let start = now_ms()
+    while now_ms() - start < 20000.0
+        hot_point()
+        if value(*turn) == want: return true
+        *turn += 1
+        sleep_ms(5)
+    print("value never became {want}")
+    return false
+
+# Runs frames until the file `name` in the session's folder holds `text`, then until the session is
+# idle, for at most 20 seconds.
+fn wait_for_text(folder: str, name: str, text: str) -> bool
+    let start = now_ms()
+    while now_ms() - start < 20000.0
+        hot_point()
+        let (data, ok) = read_file(combine(folder, name))
+        let (state, read) = read_file(combine(folder, "state.txt"))
+        if ok and contains_text(data as str, text) and read and starts_with(state as str, "idle"): return true
+        sleep_ms(5)
+    print("the session's {name} never held {text}")
+    return false
