@@ -380,6 +380,24 @@ Debug builds keep line tables for this. A release build keeps them with `--debug
 `debug_info = true` in `snail.toml`); without it a report shows only offsets. A hot build handles
 crashes itself (see [hot.md](hot.md)), and so do the sanitizers of `--check`.
 
+A program that mounts `lib/base` can say in its reports what it was doing. `base/sys`'s
+`crash_place` is read as it is when the crash comes, so keeping it up to date costs only the
+stores, and the report names it under the headline:
+
+```snail
+crash_place = CrashPlace("loading", path, "", 0)    # what, the file, the function, the line
+```
+
+```
+crash: access violation reading address 0x0 (exception 0xC0000005)
+while loading levels\cave.txt
+```
+
+`set_crash_folder(folder, keep: 10)` puts the program's reports, and their minidumps, in a folder
+of its own instead of beside the executable, and deletes the oldest there so that only the newest
+`keep` remain. `snailc run` then cannot find the report by itself; `snailc crash <report>` places
+it.
+
 A program may name one function to run its last words, such as saving the game:
 
 ```snail

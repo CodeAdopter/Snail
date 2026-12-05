@@ -1273,3 +1273,98 @@ static int snc_self_path(char *out, int cap)
     unsigned long n = snc_w_GetModuleFileNameW(NULL, buffer, 4096);
     return n == 0 || n >= 4096 ? -1 : snc_narrow(buffer, (int)n, out, cap);
 }
+
+// ---- Crash report folder -----------------------------------------------------------------------
+// These run in the runtime's crash handler (sys.h, Crash reports), so they keep their buffers on
+// the stack instead of the heap, which the crash may have broken.
+
+__declspec(dllimport) unsigned int __stdcall snc_w_GetACP(void) __asm__("GetACP");
+
+// Returns true if the zero-terminated UTF-16 name `a` sorts before `b`. Report names hold their
+// date and time, so this is also the order they were written in.
+static int snc_crash_older(const snc_wchar *a, const snc_wchar *b)
+{
+    while (*a && *a == *b)
+    {
+        a++;
+        b++;
+    }
+    return *a < *b;
+}
+
+// Deletes the oldest crash-*.txt reports in the folder `dir`, `n` UTF-16 units long, and the .dmp
+// minidump beside each, until fewer than `keep` reports are left. Stops if one cannot be deleted.
+static void snc_crash_prune(const snc_wchar *dir, int n, int keep)
+{
+    static const char pattern[] = "\\crash-*.txt";
+    snc_wchar path[1100];
+    if (n + 300 > 1100) return;
+    memcpy(path, dir, (size_t)n * sizeof(snc_wchar));
+    for (int round = 0; round < 1000; round++)
+    {
+        for (int i = 0; i < (int)sizeof pattern; i++)
+            path[n + i] = (snc_wchar)pattern[i];
+        snc_find_data data;
+        void *find = snc_w_FindFirstFileW(path, &data);
+        if (find == (void *)(long long)-1) return;
+        int count = 0;
+        snc_wchar oldest[260];
+        oldest[0] = 0;
+        do
+        {
+            if (data.attributes & 0x10) continue;
+            count++;
+            if (!oldest[0] || snc_crash_older(data.name, oldest)) memcpy(oldest, data.name, sizeof oldest);
+        }
+        while (snc_w_FindNextFileW(find, &data));
+        snc_w_FindClose(find);
+        if (count < keep) return;
+
+        // dir\oldest, then the same name with .dmp for .txt.
+        int length = 0;
+        while (oldest[length] && length < 259) length++;
+        path[n] = '\\';
+        memcpy(path + n + 1, oldest, (size_t)length * sizeof(snc_wchar));
+        int end = n + 1 + length;
+        path[end] = 0;
+        if (!snc_w_DeleteFileW(path)) return;
+        if (length > 4)
+        {
+            path[end - 3] = 'd';
+            path[end - 2] = 'm';
+            path[end - 1] = 'p';
+            snc_w_DeleteFileW(path);
+        }
+    }
+}
+
+// Makes the folder `dir` (UTF-8, zero-terminated) and the folders above it that are missing,
+// deletes its oldest reports until fewer than `keep` are left, and writes its path in the ANSI code
+// page, which the runtime's fopen takes, to `out`. Returns 0 if the folder cannot be made or its
+// path cannot be spelled in that code page.
+static int snc_crash_dir(const char *dir, int keep, char *out, int cap)
+{
+    snc_wchar w[1024];
+    int n = snc_w_MultiByteToWideChar(65001, 0, dir, -1, w, 1024) - 1;
+    if (n <= 0) return 0;
+    while (n > 1 && (w[n - 1] == '\\' || w[n - 1] == '/'))
+        w[--n] = 0;
+    for (int i = 1; i <= n; i++)
+        if (i == n || w[i] == '\\' || w[i] == '/')
+        {
+            snc_wchar separator = w[i];
+            w[i] = 0;
+            snc_w_CreateDirectoryW(w, NULL);
+            w[i] = separator;
+        }
+    unsigned long attributes = snc_w_GetFileAttributesW(w);
+    if (attributes == 0xFFFFFFFFUL || !(attributes & 0x10)) return 0;
+    snc_crash_prune(w, n, keep);
+    // A UTF-8 code page has no default character to report.
+    int lossy = 0;
+    unsigned int page = snc_w_GetACP();
+    int bytes = snc_w_WideCharToMultiByte(page, 0, w, n, out, cap - 1, NULL, page == 65001 ? NULL : &lossy);
+    if (bytes <= 0 || lossy) return 0;
+    out[bytes] = 0;
+    return 1;
+}

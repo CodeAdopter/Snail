@@ -997,6 +997,15 @@ static void sn_unlock(i32 *lock) { __atomic_store_n(lock, 0, __ATOMIC_RELEASE); 
 // snailc test, and snailc crash for a saved report, turn the offsets into Snail files and lines
 // from the build's debug information (compiler/src/driver/crash_reports.snail). A hot build
 // handles its own crashes (runtime/snail_hot.c), and a sanitizer of --check reports them itself.
+//
+// A C header included before the runtime may add to the report by defining two hooks, as
+// lib/base's sys.h does for base/sys's `crash_place` and `set_crash_folder`. They run in the crash
+// handler (on Linux, a signal handler), so they must not depend on the heap.
+// - SN_CRASH_NOTE(out, size) writes a line saying what the program was doing to `out`, without a
+//   line break, and returns its length, or 0 for none. The report holds it after its headline.
+// - SN_CRASH_PATH(out, size, name) writes the path of the report named `name`, without its
+//   extension, to `out` and returns nonzero, or returns 0 for the default place beside the
+//   executable.
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
 #define SN_SANITIZED 1
@@ -1043,7 +1052,8 @@ static void sn_crash_name(char *out, size_t size, long long seconds, long long p
         rest / 60 % 60, rest % 60, process);
 }
 
-// Writes the report's path without its extension: beside the executable, whose path is `exe`.
+// Writes the report's path without its extension: where SN_CRASH_PATH puts it, or else beside the
+// executable, whose path is `exe`.
 static void sn_crash_base(char *out, size_t size, const char *exe)
 {
     const char *end = exe;
@@ -1055,7 +1065,20 @@ static void sn_crash_base(char *out, size_t size, const char *exe)
 #else
     sn_crash_name(name, sizeof name, (long long)time(0), (long long)getpid());
 #endif
+#ifdef SN_CRASH_PATH
+    if (SN_CRASH_PATH(out, (int)size, name)) return;
+#endif
     snprintf(out, size, "%.*s%s", (int)(end - exe), exe, name);
+}
+
+// Adds the line saying what the program was doing, if SN_CRASH_NOTE gives one.
+static void sn_crash_note(void)
+{
+#ifdef SN_CRASH_NOTE
+    char note[1024];
+    int length = SN_CRASH_NOTE(note, (int)sizeof note);
+    if (length > 0) sn_crash_add("%.*s\n", length, note);
+#endif
 }
 #endif
 
@@ -1145,6 +1168,7 @@ static int sn_crash_report(sn_exception_pointers *pointers)
     }
     else
         sn_crash_add("crash: %s (exception 0x%08lX)\n", sn_crash_kind(r->code), r->code);
+    sn_crash_note();
 
     // The walk starts here and passes through the exception dispatch, so the program's frames start
     // at the faulting instruction.
@@ -1298,6 +1322,7 @@ static void sn_crash_signal(int signal_number, siginfo_t *info, void *context)
         sn_crash_add("crash: %s at address %p (signal %d)\n", what, info->si_addr, signal_number);
     else
         sn_crash_add("crash: %s (signal %d)\n", what, signal_number);
+    sn_crash_note();
 #ifdef SN_BACKTRACE
     // The walk starts in this handler and passes through the signal frame; the program's frames
     // start at the faulting instruction.
