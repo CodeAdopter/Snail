@@ -122,7 +122,8 @@ fn main()
   elsewhere use `anchor.shift(right, up)` (slid along the surface: the way to spread things over
   a long body), `top_at(x, z)` and `bottom_at(x, z)` (above a ground point), `cast(from, toward)`
   (where a ray meets the solid), `surface(direction)` (from the solid's middle, which on a long
-  solid crowds toward its middle), or on a limb `side(share, toward)` and `tip()`.
+  solid crowds toward its middle), on a limb `side(share, toward)`, and `tip()`, the end of a limb
+  or of any solid along its own y axis (a cone's narrow end, however it was turned).
 - **Solids given the same name are one part.** Name each thing once, or give copies the same
   name on purpose.
 - **Call `.grounded()` on the finished model**, not on its pieces, when it must stand on y = 0.

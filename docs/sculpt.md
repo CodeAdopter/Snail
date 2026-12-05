@@ -158,7 +158,7 @@ there (`normal`). Models are placed by anchors, so a change to one solid carries
 | `a.top_at(x, z)`, `a.bottom_at(x, z)` | On top of the solid, or on its underside, straight above the ground point: where a leg meets a body |
 | `a.cast(from: Vec3, toward: Vec3)` | Where a ray first meets the solid |
 | `a.side(share, toward: Vec3)` | On the side of a capsule, tube or ribbon, `share` of the way along it, following its bends, facing `toward`: a branch's root on a trunk, a leaf on a bent stem |
-| `a.tip()` | At the very end of a capsule or tube |
+| `a.tip()` | At the very end of a capsule or tube, facing the way it runs; on any other solid where its own y axis leaves it, facing along that axis however it was turned: the narrow end of a cone lying on its side, a pointed cone's point, a cylinder's end |
 | `anchor.shift(right, up)` | The anchor slid along the surface, for someone facing it from outside: `torso.front().shift(0.4, 0.45)` is a chest's upper corner. On a surface that faces mostly up, right is `+x` and up is `-z`, as in a picture taken from above. A sunk or lifted anchor stays as deep or as high where it lands: `front().sunk(0.1).shift(0.2, 0.0)` is on a recess's floor |
 | `anchor.sunk(by)`, `anchor.lifted(by)` | The anchor moved under or off the surface: the floor of a hole that deep |
 | `anchor.across()`, `anchor.upward()` | The directions to the right and up along the surface there, for someone facing it |
