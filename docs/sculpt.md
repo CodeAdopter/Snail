@@ -314,9 +314,10 @@ fn main()
         scene.show()
 ```
 
-- `scene.sculpted(shape, levels = 4)` returns a `SculptedModel`: the model made at `levels`
-  levels of detail, level k from facets that stray up to 4^k times the tolerance (and with fewer
-  pieces round its smallest circles), sent to the GPU. `scene.draw_sculpted(&model, place, color)`
+- `scene.sculpted(shape, levels = 4)` returns a `SculptedModel`: the model at `levels` levels of
+  detail, sent to the GPU. It is made once, at the tolerance, and each coarser level is simplified
+  from it until it strays up to 4^k times the tolerance, so a smoothed or blended model pays for
+  its making once and a far level takes a few hundred triangles. `scene.draw_sculpted(&model, place, color)`
   draws the coarsest level whose facets stray at most half a pixel where the model comes nearest
   the camera, and returns the level it drew, 0 the finest: a model far away costs a few hundred
   triangles, with no distances tuned by hand. `scene.draw_sculpted_all(&model, places)` draws a
@@ -570,8 +571,6 @@ clay, to judge its form alone.
   cut or a blend: let them cross or keep them apart.
 - Where two cuts cross inside a solid, `smooth`'s rounds and blended cuts can show small specks.
 - A loft through outlines other than ellipses, and an inset or extrusion of one face.
-- Levels of detail come from making the model again at coarser tolerances, not from simplifying
-  the finest one.
 - That two parts touch or stay apart is measured by `gap`, not yet checked.
 - A model that bends at its joints in a game has its patterns at its vertices: close up, its
   pattern's edges are ragged.

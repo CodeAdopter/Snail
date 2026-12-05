@@ -1,0 +1,71 @@
+# Tests of simplifying (sculpt/simplify): levels of detail simplified from one made mesh, and seams
+# between parts kept where they ran.
+
+use sculpt
+
+test "levels simplified from a model each keep within their distance, closed, with fewer triangles"
+    var s: Sculpt
+    let crate = s.box(Vec3(1.0, 1.0, 1.0)).part("crate", rgb(200, 150, 90))
+    let holed = (crate - s.cylinder(0.25, 2.0) - s.cylinder(0.2, 2.0).turn(Vec3(1.0, 0.0, 0.0), 90.0)).smooth(0.05)
+    let finest = holed.made_mesh()
+    let withins: [3]f32 = [0.003, 0.015, 0.06]
+    var levels = simplified_levels(finest, withins[0..3])
+    assert(levels.len == 3)
+    var before = finest.triangle_count()
+    for i, ref level in levels
+        assert(level.triangle_count() < before)
+        before = level.triangle_count()
+        assert(level.loose_edges() == 0)
+        assert(level.spaces.len == finest.spaces.len)
+        # Every point of the finest mesh is within the level's distance of its surface.
+        var asked = query_of(&level)
+        var furthest: f32 = 0.0
+        for p in finest.positions: furthest = max(furthest, abs(asked.nearest(p).distance))
+        asked.free_all()
+        assert(furthest <= withins[i])
+    # The coarsest takes a few hundred triangles where the finest took thousands.
+    assert(levels[2].triangle_count() * 10 < finest.triangle_count())
+    for ref level in levels: level.free_all()
+    levels.free()
+
+# Returns a flat square of `n` by `n` cells, 1 across, its triangles inside a circle of radius 0.3
+# of part space 1 and the rest of part space 0: a seam that curves across a flat face, where no
+# plane of a triangle tells where it ran.
+fn painted_square(n: int) -> WeldedMesh
+    var w: WeldedMesh
+    for j in 0..n + 1
+        for i in 0..n + 1: w.points.push(Vec3(i as f32 / n as f32 - 0.5, 0.0, j as f32 / n as f32 - 0.5))
+    for j in 0..n
+        for i in 0..n
+            let a = (j * (n + 1) + i) as u32
+            let b = a + 1
+            let c = a + (n + 1) as u32
+            let d = c + 1
+            for corners in [[a, c, b], [b, c, d]]
+                let middle = (w.points[corners[0]] + w.points[corners[1]] + w.points[corners[2]]) * (1.0 / 3.0)
+                for k in 0..3: w.triangles.push(corners[k])
+                w.faces.push(middle.length < 0.3 ? 1 : 0)
+                w.leaves.push(0)
+    return w
+
+# Returns the area of the triangles of `w` of part space `face`.
+fn face_area(w: *WeldedMesh, face: int) -> f32
+    var sum: f32 = 0.0
+    for t in 0..w.triangle_count()
+        if w.faces[t] != face: continue
+        let a = w.points[w.triangles[t * 3]]
+        sum += (w.points[w.triangles[t * 3 + 1]] - a).cross(w.points[w.triangles[t * 3 + 2]] - a).length * 0.5
+    return sum
+
+test "simplifying keeps a seam that curves across a flat face, and the face's open edges, where they ran"
+    var w = painted_square(40)
+    defer w.free_all()
+    let inner = face_area(&w, 1)
+    let whole = face_area(&w, 0) + inner
+    simplify(&w, 0.005)
+    # The flat face takes far fewer triangles, but the round patch keeps its area: a seam free to
+    # slide along itself would have cut its curve into a few straight lines.
+    assert(w.triangle_count() * 4 < 40 * 40 * 2)
+    assert(abs(face_area(&w, 1) - inner) < inner * 0.04)
+    assert(abs(face_area(&w, 0) + face_area(&w, 1) - whole) < 0.0001)
+    for p in w.points: assert(abs(p.y) < 0.000001 and abs(p.x) <= 0.500001 and abs(p.z) <= 0.500001)

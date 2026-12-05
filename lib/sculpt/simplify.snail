@@ -71,21 +71,78 @@ private struct Joining
 private fn turned(a: Vec3, b: Vec3, c: Vec3) -> Vec3
     return (b - a).cross(c - a)
 
-# Simplifies `w` so no point strays further than `within` from the planes of the triangles it was
-# made of; triangles of different part spaces, and open edges, keep their seams.
-fn simplify(w: *WeldedMesh, within: f32)
-    let limit = (within as f64) * (within as f64)
+# Returns each point's quadric: the planes of the triangles round it, and along a seam between part
+# spaces or an open edge, the plane through the edge square to each of its triangles, so a seam
+# that slides along itself stays within the distance of where it ran.
+private fn quadrics_of(w: *WeldedMesh) -> [..]Quadric
     var quadrics: [..]Quadric
-    defer quadrics.free()
     quadrics.resize(w.points.len)
+    var first: Map[u64, int]
+    defer first.free()
+    var uses: Map[u64, int]
+    defer uses.free()
+    var seams: Map[u64, bool]
+    defer seams.free()
     for t in 0..w.triangle_count()
         let a = w.points[w.triangles[t * 3]]
         let n = turned(a, w.points[w.triangles[t * 3 + 1]], w.points[w.triangles[t * 3 + 2]])
+        if n.length > 1.0e-20
+            let unit = n.normalized
+            for k in 0..3: quadrics[w.triangles[t * 3 + k]].add_plane(unit, a)
+        for k in 0..3
+            let key = welded_edge(w.triangles[t * 3 + k], w.triangles[t * 3 + (k + 1) % 3])
+            let (count, added) = uses.put(key)
+            *count += 1
+            if added: first.set(key, t)
+            elif w.faces[first.get(key)] != w.faces[t]: seams.set(key, true)
+    for t in 0..w.triangle_count()
+        let n = turned(w.points[w.triangles[t * 3]], w.points[w.triangles[t * 3 + 1]], w.points[w.triangles[t * 3 + 2]])
         if n.length <= 1.0e-20: continue
-        let unit = n.normalized
-        for k in 0..3: quadrics[w.triangles[t * 3 + k]].add_plane(unit, a)
+        for k in 0..3
+            let from = w.triangles[t * 3 + k]
+            let to = w.triangles[t * 3 + (k + 1) % 3]
+            let key = welded_edge(from, to)
+            if uses.get(key) == 2 and not seams.contains(key): continue
+            let along = w.points[to] - w.points[from]
+            let square = along.cross(n)
+            if square.length <= 1.0e-20: continue
+            let unit = square.normalized
+            quadrics[from].add_plane(unit, w.points[from])
+            quadrics[to].add_plane(unit, w.points[from])
+    return quadrics
+
+# Joins edges of `w` while every point stays within `within` of the planes in its quadric, pass
+# after pass until none can go.
+private fn simplify_to(w: *WeldedMesh, quadrics: *[..]Quadric, within: f32)
+    let limit = (within as f64) * (within as f64)
     for pass in 0..30
-        if simplify_pass(w, &quadrics, limit) == 0: break
+        if simplify_pass(w, quadrics, limit) == 0: break
+
+# Simplifies `w` so no point strays further than `within` from the planes of the triangles it was
+# made of; triangles of different part spaces, and open edges, keep their seams.
+fn simplify(w: *WeldedMesh, within: f32)
+    var quadrics = quadrics_of(w)
+    defer quadrics.free()
+    simplify_to(w, &quadrics, within)
+
+# Returns `m` simplified to each of the distances `withins`, from the nearest to the furthest: one
+# mesh for each, all measured from `m`'s own triangles, made by one simplifying that goes on from
+# each distance to the next. Levels of detail made this way cost one making of the model however
+# it was smoothed or blended. Each keeps `m`'s part spaces and `within`; its colors are left gray
+# for the caller to paint (sculpt/make's `paint`).
+fn simplified_levels(m: *SolidMesh, withins: []f32) -> [..]SolidMesh
+    var levels: [..]SolidMesh
+    var w = weld_mesh(m)
+    defer w.free_all()
+    var quadrics = quadrics_of(&w)
+    defer quadrics.free()
+    for within in withins
+        simplify_to(&w, &quadrics, within)
+        var level = SolidMesh(within: m.within, plain: m.plain)
+        for ref space in m.spaces: level.spaces.push(space)
+        w.into_kept(&level, [], [])
+        levels.push(level)
+    return levels
 
 # One pass of joining edges, each neighborhood at most once. Returns how many it joined.
 private fn simplify_pass(w: *WeldedMesh, quadrics: *[..]Quadric, limit: f64) -> int

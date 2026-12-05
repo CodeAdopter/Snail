@@ -12,8 +12,8 @@
 #             for i in 0..50: scene.draw_sculpted(&rock, Mat4.translation(Vec3(i as f32 * 3.0, 0.0, 0.0)))
 #             scene.show()
 #
-# `sculpted` makes the model at levels of detail, finest first, each from coarser facets: level k's
-# curves stray up to 4^k times the workspace's tolerance from the true ones. `draw_sculpted` draws
+# `sculpted` makes the model once and simplifies it into levels of detail, finest first: level k's
+# surface strays up to 4^k times the workspace's tolerance from the true one. `draw_sculpted` draws
 # the coarsest level whose facets stray at most half a pixel where the model is on screen, so a
 # model far away costs a few hundred triangles and one close up as many as it needs, with no
 # distances tuned by hand. A model with joints is made a body at a time and drawn posed by the same
@@ -223,17 +223,36 @@ private fn free_levels(body: *SculptedBody)
     body.within.free()
     body.triangles.free()
 
-# Returns the tolerance level `level` of a model made at `base` is made at: each level's facets
-# stray four times as far as the one before.
+# Returns how far level `level` of a model made at `base` strays from the true surface: each level
+# four times as far as the one before.
 fn level_tolerance(base: f32, level: int) -> f32
     var t = base
     for i in 0..level: t *= 4.0
     return t
 
-# Returns the fewest pieces round a circle at level `level`: 8 at the two finest levels and 4 at
-# the coarser ones, so small curves turn square far away. (Circles are cut into a multiple of 4.)
-private fn level_fewest(level: int) -> int
-    return level < 2 ? 8 : 4
+# Returns the levels of detail after `made`, the finest, up to `count` levels in all: level k
+# simplified from `made` (sculpt/simplify) until it strays up to 4^k times as far from the true
+# surface as `made` does, not made again, so a smoothed or blended model pays for its making once.
+# Each is painted as `made` was.
+private fn coarser_levels(made: *SolidMesh, sculpt: *Sculpt, count: int) -> [..]SolidMesh
+    var withins: [..]f32
+    defer withins.free()
+    for level in 1..count: withins.push(level_tolerance(made.within, level) - made.within)
+    var levels = simplified_levels(made, withins[0..withins.len])
+    for i, ref level in levels
+        level.within = level_tolerance(made.within, i as int + 1)
+        paint(&level, sculpt)
+    return levels
+
+# Adds `made` to `body` as its finest level and the levels simplified from it after, `count` in all.
+private fn add_levels(body: *SculptedBody, made: *SolidMesh, sculpt: *Sculpt, count: int)
+    add_level(body, made, sculpt)
+    var coarser = coarser_levels(made, sculpt, count)
+    for ref level in coarser
+        add_level(body, &level, sculpt)
+        level.free_all()
+    coarser.free()
+    end_levels(body)
 
 # Returns the look of each triangle of `mesh`, as indices into `keys`, which gains each look new to
 # it; `plain_patterns` drops the patterns, which the mesh's colors then carry.
@@ -323,17 +342,19 @@ private fn sculpted_skinned(shape: Solid, split: *SolidBodies, levels: int) -> S
     var skinned: SculptedSkinned
     skinned.blend = split.most_bend()
     let sculpt = shape.sculpt
+    var making = making_of(sculpt, 0.0, null, [])
+    making.fewest = 8
+    var finest = SolidMesh(within: making.tolerance)
+    making.make(shape.node, Mat4.identity(), -1, Mat4.identity(), false, false, &finest)
+    making.free_all()
+    paint(&finest, sculpt)
+    let box = finest.bounds()
+    skinned.middle = box.center
+    skinned.radius = (box.max - box.min).length * 0.5
+    var coarser = coarser_levels(&finest, sculpt, levels)
+    defer coarser.free()
     for level in 0..levels
-        var making = making_of(sculpt, level_tolerance(sculpt.tolerance, level), null, [])
-        making.fewest = level_fewest(level)
-        var made = SolidMesh(within: making.tolerance)
-        making.make(shape.node, Mat4.identity(), -1, Mat4.identity(), false, false, &made)
-        making.free_all()
-        paint(&made, sculpt)
-        if level == 0
-            let box = made.bounds()
-            skinned.middle = box.center
-            skinned.radius = (box.max - box.min).length * 0.5
+        var made = level == 0 ? finest : coarser[level - 1]
         skinned.first.push(skinned.pieces.len as int)
         skinned.within.push(made.within)
         skinned.triangles.push(made.triangle_count())
@@ -371,14 +392,8 @@ fn make_sculpted(shape: Solid, levels: int = 4) -> SculptedModel
         model.placed.resize(model.split.meshes.len)
         return model
     model.bodies.resize(model.split.meshes.len)
-    for level in 0..count
-        var split = level == 0 ? model.split : shape.bodies(level_tolerance(sculpt.tolerance, level), true, true, level_fewest(level))
-        for i in 0..split.meshes.len
-            if split.meshes[i].triangle_count() > 0 or model.bodies[i].within.len > 0
-                add_level(&model.bodies[i], &split.meshes[i], sculpt)
-        if level > 0: split.free_all()
-    for ref body in model.bodies
-        if body.within.len > 0: end_levels(&body)
+    for i in 0..model.split.meshes.len
+        if model.split.meshes[i].triangle_count() > 0: add_levels(&model.bodies[i], &model.split.meshes[i], sculpt, count)
     # A scatter's solids are made once each, in a copy's own space, for their copies to draw as
     # instances.
     for found in model.split.scatters
@@ -388,11 +403,9 @@ fn make_sculpted(shape: Solid, levels: int = 4) -> SculptedModel
         scatter.solids.resize(spec.variants)
         for v in 0..spec.variants
             let variant = Solid(sculpt, sculpt.scattered[spec.first + v])
-            for level in 0..count
-                var made = variant.mesh(level_tolerance(sculpt.tolerance, level), plain: true, fewest: level_fewest(level))
-                add_level(&scatter.solids[v], &made, sculpt)
-                made.free_all()
-            end_levels(&scatter.solids[v])
+            var made = variant.mesh(plain: true, fewest: 8)
+            add_levels(&scatter.solids[v], &made, sculpt, count)
+            made.free_all()
         var copies = scatter_copies(spec)
         for copy in copies
             scatter.copies.push(copy.place)
@@ -433,11 +446,11 @@ extend Scene3D
         sculpted.free_all()
         return number
 
-    # Makes the sculpted solid `shape` at `levels` levels of detail, each from facets four times as
-    # coarse as the one before, sends them to the GPU, and returns them for `draw_sculpted`. A model
-    # with joints is made a body at a time, each rigid, for a pose to move, and a scatter's solids
-    # once each, in a copy's own space, for its copies to draw as instances. It is `make_sculpted`,
-    # then `send_sculpted`.
+    # Makes the sculpted solid `shape` at `levels` levels of detail, made once and each coarser
+    # level simplified from it to stray four times as far as the one before, sends them to the
+    # GPU, and returns them for `draw_sculpted`. A model with joints is made a body at a time, each
+    # rigid, for a pose to move, and a scatter's solids once each, in a copy's own space, for its
+    # copies to draw as instances. It is `make_sculpted`, then `send_sculpted`.
     fn sculpted(shape: Solid, levels: int = 4) -> SculptedModel
         var model = make_sculpted(shape, levels)
         send_sculpted(&model)
