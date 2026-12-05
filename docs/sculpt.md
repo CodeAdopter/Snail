@@ -119,9 +119,9 @@ moved.
 | `a.pivot(point: Vec3)` | The same solid with its origin set to `point`: what it turns about from then on, as a door about its hinge |
 | `s.scatter(solids, spacing, counts: [3]int, jitter = 0.3, turn = true, smallest = 1.0, largest = 1.0, seed = 1)` | Copies over a grid of cells `spacing` apart, `counts` along x, y and z around the origin: in each cell one of `solids` picked at random, the point at its origin moved from the cell's middle by up to `jitter` of the cell, turned at random around y when `turn`, scaled between `smallest` and `largest`. A meadow of tufts, a forest, a scree of stones. A game draws each copy as an instance of one of a few meshes |
 | `s.repeat(solid, spacing, counts)` | The same solid over a grid of cells, unmoved: posts, bricks, windows. A `scatter` without the chance |
-| `a.mirror(normal = +x, through = origin)` | The solid with its mirror image across a plane of the workspace: x = 0 unless given |
+| `a.mirror(normal = +x, through = origin)` | The solid with its mirror image across a plane of the workspace: x = 0 unless given. The pair's origin is on the plane beside the solid's, so it scales and turns about the plane |
 | `a.flipped(normal, through)` | The mirror image alone |
-| `a.ring(count, axis = +y, through = origin)` | `count` copies turned evenly around a line of the workspace |
+| `a.ring(count, axis = +y, through = origin)` | `count` copies turned evenly around a line of the workspace. The ring's origin is on that line, level with the solid's, so `petal.ring(6).scale(0.8)` draws the petals in toward the stem |
 | `a.row(count, step: Vec3)` | `count` copies, each `step` from the last |
 | `a.grow(by)` | The surface moved out by `by` (in when below 0); where faces meet at an edge, each face moves by `by`, so a box grown stays a box |
 | `a.shell(thickness)` | The solid hollowed to a wall `thickness` thick inside its surface, which stays where it was; cut it open to see in |
@@ -134,7 +134,8 @@ moved.
 | `a.part(name: str, color: Color, look: Look = Look())` | The solid as a named, colored part. Solids given the same name are one part. Where a named solid is named again, its own name holds |
 | `a.bare()` | The solid without its parts: the part it is given next names all of it |
 
-A combined solid keeps the frame of its first solid.
+A combined solid keeps the frame of its first solid, except a ring and a mirrored pair, whose
+origin is on their axis or plane.
 
 ### How fine
 
