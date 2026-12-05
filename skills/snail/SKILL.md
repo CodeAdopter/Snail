@@ -398,4 +398,7 @@ line too: `panic: main.snail:9:14: out of lives` from `panic(...)`, and in a deb
 division by zero) under `snailc run` or `snailc test` ends with its stack at Snail lines:
 `Crashed  at enemy.snail:5 in hurt`, then `from ...` lines for the callers. `@on_panic` on a free
 function taking nothing runs it once at a panic or crash, to save or flush before the program
-ends. Notes about padding or zeroing are hints, not errors.
+ends. If snailc itself crashes, its report says where it was, as in `while checking
+main.snail:243 in main`: change what is on that line, and send the report, which it keeps in
+`%LOCALAPPDATA%\snailc\crashes` (`~/.cache/snailc/crashes` on Linux). Notes about padding or
+zeroing are hints, not errors.

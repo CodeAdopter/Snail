@@ -398,6 +398,12 @@ of its own instead of beside the executable, and deletes the oldest there so tha
 `keep` remain. `snailc run` then cannot find the report by itself; `snailc crash <report>` places
 it.
 
+`snailc` does both for its own crashes. Its report names the phase and the place it was working
+on (`while checking C:\game\main.snail:243 in main`, or emitting a function, or parsing a file),
+and goes to `%LOCALAPPDATA%\snailc\crashes` (`~/.cache/snailc/crashes` on Linux), which keeps the
+newest 10, rather than to the `bin` folder it is installed in. A report there is worth sending with
+the program that crashed it.
+
 A program may name one function to run its last words, such as saving the game:
 
 ```snail
