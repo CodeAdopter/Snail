@@ -111,6 +111,7 @@ moved.
 | `a.move(by: Vec3)` | Moved; its origin moves with it |
 | `a.at(point: Vec3)` | Moved so its origin is at `point`, not turned |
 | `a.turn(axis: Vec3, degrees)` | Turned about its own origin around a workspace direction, right-handed: counterclockwise seen from the tip of `axis`. `move` carries the origin along, so a moved solid still turns in place |
+| `a.paint(region)` | Its shape as it was, the part of its surface inside `region` painted as `region`'s part: a fish's pale belly, a gull's black wing tips, a band round a pot. The surface is split exactly where `region` crosses it; `region` is not drawn. Name the part on the region: `fish.paint(s.box(...).move(...).part("belly", white))` |
 | `a.turn_about(point: Vec3, axis: Vec3, degrees)` | Turned around `axis` through `point`, a point of the workspace: posts set round a well, a door about a hinge `move` carried elsewhere. Its origin turns with it |
 | `a.aim(direction: Vec3)` | Turned about its origin, the shortest way, so its y axis points along `direction` |
 | `a.scale(factor)`, `a.stretch(factors: Vec3)` | Scaled about its own origin: a ball stretched into an egg, a box into a plank |

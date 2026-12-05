@@ -21,6 +21,7 @@ enum CutKeeps: u8
     Outside     # `a` with `b` cut out of it
     Shared      # what `a` and `b` share
     Union       # `a` and `b` joined into one surface
+    PaintInside # `a` as it is, the part of its surface inside `b` given `b`'s part space
 
 # Returns the separate surfaces of `mesh`, each its own mesh with all of `mesh`'s part spaces:
 # triangles joined across the edges they share. Where more than two triangles meet on one edge, as
@@ -106,7 +107,7 @@ fn cut_mesh(a: *SolidMesh, b: *SolidMesh, keeps: CutKeeps, touched: *bool) -> So
         return out
     # The cutter's solids: one when what the two share is asked for, each a surface and its hollows
     # for a cut.
-    var cutter = keeps == Shared ? merged(b) : b.copy()
+    var cutter = keeps != Outside ? merged(b) : b.copy()
     defer cutter.free_all()
     var cutter_pieces = surfaces_of(&cutter)
     defer free_meshes(&cutter_pieces)
@@ -125,7 +126,11 @@ fn cut_mesh(a: *SolidMesh, b: *SolidMesh, keeps: CutKeeps, touched: *bool) -> So
         for i, owner in groups
             if owner == g: group.push(pieces[i].copy())
         if group.len == 0: continue
-        if keeps == Shared
+        if keeps == PaintInside and (cutter_pieces.len == 0 or not boxes_meet_all(group[0..group.len], cutter_pieces[0..cutter_pieces.len]))
+            for ref piece in group: add_triangles(&out, &piece, 0, false)
+            free_meshes(&group)
+            continue
+        if keeps != Outside
             # Every solid of the cutter at once: they were joined into one.
             cutters.clear()
             for ref piece in cutter_pieces: cutters.push(piece)
@@ -359,6 +364,12 @@ private fn cut_surfaces(cut: []SolidMesh, cutters: []SolidMesh, keeps: CutKeeps,
     var same = same_places(work)
     defer same.free()
     # Keep each piece whose two sides differ in what the result holds, facing out of it.
+    # The part space painting gives: the region's, from its first triangle that has one.
+    var paint_face: i32 = -1
+    if keeps == PaintInside
+        for t in 0..work.triangle_count()
+            if paint_face < 0 and work.surfaces[work.surface_of[t]].solid == 1 and work.faces[t] >= 0
+                paint_face = work.faces[t] + b_base
     var kept: [..]Kept
     defer kept.free()
     for i in 0..count
@@ -372,13 +383,17 @@ private fn cut_surfaces(cut: []SolidMesh, cutters: []SolidMesh, keeps: CutKeeps,
         # The two meet where a piece of one lies inside the other, kept or not.
         if surface.solid == 1 and front[0] > 0: *met = true
         if surface.solid == 0 and cutters.len > 0 and front[1] > 0: *met = true
-        let held_front = holds(keeps, front)
-        let held_back = holds(keeps, back)
+        # Painting keeps the solid's own surface whole, the region's not at all.
+        if keeps == PaintInside and surface.solid == 1: continue
+        let painting = keeps == PaintInside
+        let held_front = painting ? front[0] > 0 : holds(keeps, front)
+        let held_back = painting ? back[0] > 0 : holds(keeps, back)
         if held_front == held_back: continue
         let flipped = held_front
         let face_base = surface.solid == 1 ? b_base : 0
         let f = work.faces[t]
-        let face = f >= 0 ? f + face_base : -1
+        var face = f >= 0 ? f + face_base : -1
+        if painting and front[1] > 0 and paint_face >= 0: face = paint_face
         let corners = flipped ? [same[piece.a], same[piece.c], same[piece.b]] : [same[piece.a], same[piece.b], same[piece.c]]
         if corners[0] == corners[1] or corners[1] == corners[2] or corners[0] == corners[2]: continue
         kept.push(Kept(corners, t, flipped, face, true))
