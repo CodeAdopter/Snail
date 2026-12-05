@@ -224,6 +224,10 @@ two findings from one line are merged into one.
   a `shell` faces inward and is part of the solid around it, not buried.
 - **A cut that cuts nothing** does not reach what it cuts.
 - **A part that never shows** has none of its triangles left.
+- **A surface left open** has edges that border one triangle or more than two: cracks or holes,
+  where a join or cut of solids that touch along a whole line went wrong. The finding gives how
+  many and a point near one. A ribbon of no thickness is one open sheet by its nature, and is left
+  out.
 
 Two surfaces touch where one reaches into the other or comes within `report.cell` of it: twice the
 tolerance, or a five-thousandth of the model's size if that is more. Only the twelve nearest

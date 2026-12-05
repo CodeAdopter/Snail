@@ -12,6 +12,7 @@ use math/scalar
 use math/geometry
 use sculpt/look
 use sculpt/solid
+use base/maps
 use sculpt/mesh
 use sculpt/query
 use sculpt/make
@@ -250,6 +251,14 @@ extend Solid
         making.cuts = &cuts
         work.whole.within = making.tolerance
         making.make(node, Mat4.identity(), -1, Mat4.identity(), false, false, &work.whole)
+        # Kept for the sheet, collider and anchors that ask next, unless posed or partly hidden.
+        if pose == null and hide.len == 0
+            if sculpt.made.len < sculpt.nodes.len: sculpt.made.resize(sculpt.nodes.len)
+            if sculpt.made[node] == null
+                paint(&work.whole, sculpt)
+                let kept = new SolidMesh
+                *kept = work.whole.copy()
+                sculpt.made[node] = kept
         let whole = &work.whole
         report.parts = sculpt.parts.len as int
         report.triangles = whole.triangle_count()
@@ -461,6 +470,39 @@ extend Solid
                 finding.text += "this cut cuts nothing: it does not reach what it cuts"
             else
                 finding.text += "this intersection leaves nothing: the two solids do not meet"
+            report.findings.push(finding)
+        # A surface left open, with edges beside one triangle or more than two: cracks a cut or a
+        # blend tore, or an outline left open. A ribbon of no thickness is one open sheet, and is
+        # left out.
+        var uses: Map[u64, int]
+        defer uses.free()
+        var first_of: Map[u64, int]
+        defer first_of.free()
+        for t in 0..whole.triangle_count()
+            let leaf = whole.leaves[t]
+            if leaf >= 0 and sculpt.nodes[leaf].kind == Ribbon and sculpt.nodes[leaf].size.z <= 0.0: continue
+            for k in 0..3
+                let a = welded[whole.indices[t * 3 + k]] as u64
+                let b = welded[whole.indices[t * 3 + (k + 1) % 3]] as u64
+                if a == b: continue
+                let key = a < b ? (a << 32) | b : (b << 32) | a
+                let (n, added) = uses.put(key)
+                *n += 1
+                if added: first_of.set(key, t as int)
+        var open_edges = 0
+        var open_key: u64 = 0
+        for (key, n) in uses.items()
+            if n == 2: continue
+            if open_edges == 0 or key < open_key: open_key = key
+            open_edges += 1
+        if open_edges > 0
+            let t = first_of.get(open_key)
+            let leaf = whole.leaves[t]
+            var finding: Finding
+            finding.source = leaf >= 0 ? sculpt.nodes[leaf].source : sculpt.nodes[node].source
+            finding.at = (whole.positions[(open_key >> 32) as int] + whole.positions[(open_key & 0xFFFFFFFF) as int]) * 0.5
+            finding.text += "the surface is open: {open_edges} of its edges border one triangle or more than two, "
+            finding.text += "so it has cracks or holes; near ({finding.at.x:.3}, {finding.at.y:.3}, {finding.at.z:.3})"
             report.findings.push(finding)
         merge_repeats(&report.findings)
 

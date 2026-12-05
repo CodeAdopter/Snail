@@ -56,8 +56,8 @@ fn main()
 
 - `report.print_all("lamp")` prints the size of the model, its triangles, a line for each part with
   its box, and every problem at the line of your program that made the solid. Read the parts'
-  lines: a check finds what floats, is buried or cuts nothing, but not a leg twice too thin or two
-  legs melted into one.
+  lines: a check finds what floats, is buried, cuts nothing or is left open (cracks), but not a
+  leg twice too thin or two legs melted into one.
 - The sheet is a PNG, 1536 by 1024: look at it with your image tool after every change. It has
   two views in depth and the front, side, top and back flat over rulers. `model.sheet(focus:
   "shade")` closes in on one part when it is too small to judge, and `copy: 1` on one copy of a
