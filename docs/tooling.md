@@ -28,10 +28,15 @@ project files, libraries and build configurations.
 | `snailc api <library> [name]` | Every public declaration of a library with its signature and comment; a name narrows it to the files and declarations that hold it. |
 | `snailc bind <header.h> --prefix P_ [-I dir] [-o out.snail]` | Generate extern declarations for a C library. |
 | `snailc version` | Print the compiler's version and platform. |
+| `snailc help [command]` | Print every command, the settings of `snail.toml` and the build configurations, or one command's usage and the options it takes. |
+
+`--help` or `-h` after any command prints that command's usage, as `snailc help <command>` does,
+and exits 0 without running it.
 
 The *target* is a `.snail` file, or a folder holding a `snail.toml`. Without a target, `snailc`
 uses the `snail.toml` in the current folder or the nearest folder above it. For `run`, options
-for `snailc` come before the program's own arguments; `--` ends them.
+for `snailc` come before the program's own arguments; `--` ends them. So `--help` after a `run` or
+`serve` target is the program's argument.
 
 A `.snail` file inside the folder of the nearest project's main file is one of that project's
 files: it is built with the project's `libs`, `include`, `libpath`, `link`, `copy` and `dxc`, and
