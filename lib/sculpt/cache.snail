@@ -3,8 +3,10 @@
 # measure (not the lines of code that made them, so moving code keeps the file), the outlines,
 # paths and scatters they use, the workspace's tolerance, and the source of the files that make
 # meshes, built into the program, so a change to how meshes are made lets go of every kept one.
-# The files lie in `sculpt-cache` beside the program; SNAIL_SCULPT_CACHE=0 in the environment
-# turns the cache off. Colors are not kept: they are painted from the parts as they are now.
+# The files lie in the project's `build/sculpt-cache`, shared by its debug, hot and release builds,
+# or beside the program when it is in no project (`cache_folder_for`). SNAIL_SCULPT_CACHE=0 in the
+# environment turns the cache off, and another value names the folder to use. Colors are not kept:
+# they are painted from the parts as they are now.
 
 use base/sys
 use base/map
@@ -80,19 +82,67 @@ private fn node_hash(sculpt: *Sculpt, index: int) -> u64
         for v in 0..spec.variants: h = mix(h, node_hash(sculpt, sculpt.scattered[spec.first + v]))
     return h
 
+# Returns the length of the folder part of `path`, up to its last separator, 0 when it has none.
+private fn folder_length(path: str) -> int
+    var cut = path.len as int
+    while cut > 0 and path[cut - 1] != '/' and path[cut - 1] != '\\': cut -= 1
+    return cut
+
+# Returns the nearest folder at or above the folder `start` that holds a snail.toml, or "" when
+# there is none.
+private fn project_above(start: str) -> [..]u8
+    var dir: [..]u8
+    dir += start
+    while dir.len > 0 and (dir[dir.len - 1] == '/' or dir[dir.len - 1] == '\\'): let _ = dir.pop()
+    while dir.len > 0
+        var probe: [..]u8
+        defer probe.free()
+        probe += str(dir)
+        probe += "/snail.toml"
+        if file_exists(str(probe)): return dir
+        let cut = folder_length(str(dir))
+        if cut == 0: break
+        dir.resize(cut - 1)
+    dir.clear()
+    return dir
+
+# Returns the folder the made meshes are kept in for a program in the folder `program_dir` started
+# in the folder `current`: `build/sculpt-cache` in the project above the program, or else above
+# the current folder (a hot session's program lies outside the project, and starts in it), so
+# every build of a project shares one; `sculpt-cache` beside the program when neither is in one.
+fn cache_folder_for(program_dir: str, current: str) -> [..]u8
+    var folder: [..]u8
+    var project = project_above(program_dir)
+    defer project.free()
+    if project.len == 0
+        project.free()
+        project = project_above(current)
+    if project.len > 0
+        folder += str(project)
+        folder += "/build/sculpt-cache"
+        return folder
+    folder += program_dir
+    if folder.len > 0 and folder[folder.len - 1] != '/' and folder[folder.len - 1] != '\\': folder += "/"
+    folder += "sculpt-cache"
+    return folder
+
 # Returns the path of the kept file for node `node` of `sculpt`, or "" when the cache is off;
 # `tag` tells apart files of one node kept for different uses.
 fn cache_path(sculpt: *Sculpt, node: int, tag: u64 = 0) -> [..]u8
     var path: [..]u8
     if cache_state == 0
         cache_state = 2
-        let off = env_var("SNAIL_SCULPT_CACHE") ?? ""
+        let asked = env_var("SNAIL_SCULPT_CACHE") ?? ""
         let program = self_path()
-        if off != "0" and program.len > 0
-            var cut = program.len as int
-            while cut > 0 and program[cut - 1] != '/' and program[cut - 1] != '\\': cut -= 1
-            cache_folder += program[0..cut]
-            cache_folder += "sculpt-cache"
+        if asked != "0" and program.len > 0
+            if asked.len > 0: cache_folder += asked
+            else
+                var found = cache_folder_for(program[0..folder_length(program)], current_dir())
+                cache_folder += str(found)
+                found.free()
+                # A project's build folder may not be made yet.
+                let cut = folder_length(str(cache_folder))
+                if cut > 0: make_dir(str(cache_folder)[0..cut - 1])
             make_dir(str(cache_folder))
             if dir_exists(str(cache_folder)): cache_state = 1
     if cache_state != 1: return path
@@ -136,7 +186,8 @@ fn write_kept(path: str, out: []u8)
     var partial: [..]u8
     defer partial.free()
     partial += path
-    partial += ".part"
+    # Named by the process, as builds of one project running at once may keep the same model.
+    partial += ".{process_id()}.part"
     if write_file(str(partial), out): let _ = move_file(str(partial), path)
 
 # Writes `m`'s triangles, normals, part spaces and basic solids to the file at `path`.
