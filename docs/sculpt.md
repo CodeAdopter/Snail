@@ -605,8 +605,8 @@ clay, to judge its form alone.
   other, without a bridge between them.
 - Solids that touch along a whole line, as a roller resting on a box, meet in edges that four
   faces share when joined into one. A blend of them grows the second by a twentieth of the blend
-  first, so the two cross and the round closes; where they meet, as where any blend reaches a big
-  flat face, its shading can streak.
+  first, so the two cross and the round closes; the round's ends, where it meets the faces the
+  two share, can be ragged.
 - A blend of a long cut (flutes the length of a pillar) remeshes the whole band finely: hundreds
   of thousands of triangles and seconds to make. A plain cut then `smooth` costs a tenth.
 - An inset or extrusion of one face.
