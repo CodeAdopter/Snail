@@ -210,7 +210,8 @@ READ of size 4 at 0x1251c26a0484 thread T0
 ### Changing a running program
 
 `snailc run --hot` starts the program and keeps it running while you change its code. Each time a
-file it was built from is saved, the session compiles the change in the background. The
+file it was built from is saved, or a new file a change started to `use`, the session compiles the
+change in the background. The
 functions whose code changed go into the running program at its next frame, with the new
 functions, types and globals they use. Nothing else changes: its window, its state and where you
 were in it all stay. A change to function bodies alone compiles in about 0.1 s however large the
