@@ -85,7 +85,8 @@ fn surfaces_of(mesh: *SolidMesh) -> [..]SolidMesh
 # `b`'s. `touched` is set to whether the two meet. Each mesh may hold several surfaces: the walls of
 # a hollow are cut with the surface round them, and solids joined with `+` in `a` keep their
 # overlap, as (A + B) - C is (A - C) + (B - C). A cut takes each solid of `b` in turn, as
-# A - (B + C) is A - B - C; what two share, or both joined, takes `b` joined into one first.
+# A - (B + C) is A - B - C, and so does painting, a batch of solids whose boxes keep apart at a
+# time; what two share, or both joined, takes `b` joined into one first.
 fn cut_mesh(a: *SolidMesh, b: *SolidMesh, keeps: CutKeeps, touched: *bool) -> SolidMesh
     var out = SolidMesh(within: max(a.within, b.within), plain: a.plain)
     for ref space in a.spaces: out.spaces.push(space)
@@ -106,13 +107,16 @@ fn cut_mesh(a: *SolidMesh, b: *SolidMesh, keeps: CutKeeps, touched: *bool) -> So
         if met: *touched = true
         return out
     # The cutter's solids: one when what the two share is asked for, each a surface and its hollows
-    # for a cut.
-    var cutter = keeps != Outside ? merged(b) : b.copy()
+    # for a cut or for painting.
+    var cutter = keeps == Shared ? merged(b) : b.copy()
     defer cutter.free_all()
     var cutter_pieces = surfaces_of(&cutter)
     defer free_meshes(&cutter_pieces)
     var cutter_owners = nest_groups(cutter_pieces[0..cutter_pieces.len])
     defer cutter_owners.free()
+    # Painting takes the region's solids a batch at a time: solids whose boxes keep apart cross
+    # nothing of each other, so their windings never add up, and one cut paints with them all.
+    if keeps == PaintInside: batch_apart(cutter_pieces[0..cutter_pieces.len], &cutter_owners)
     var pieces = surfaces_of(a)
     defer free_meshes(&pieces)
     var groups = nest_groups(pieces[0..pieces.len])
@@ -130,7 +134,7 @@ fn cut_mesh(a: *SolidMesh, b: *SolidMesh, keeps: CutKeeps, touched: *bool) -> So
             for ref piece in group: add_triangles(&out, &piece, 0, false)
             free_meshes(&group)
             continue
-        if keeps != Outside
+        if keeps == Shared
             # Every solid of the cutter at once: they were joined into one.
             cutters.clear()
             for ref piece in cutter_pieces: cutters.push(piece)
@@ -140,7 +144,8 @@ fn cut_mesh(a: *SolidMesh, b: *SolidMesh, keeps: CutKeeps, touched: *bool) -> So
             if met: *touched = true
             free_meshes(&group)
             continue
-        # A cut by each solid of the cutter in turn, its result cut by the next.
+        # A cut by each solid of the cutter in turn (or painting by each batch), its result cut by
+        # the next.
         for h in 0..cutter_pieces.len
             cutters.clear()
             for i, owner in cutter_owners
@@ -158,6 +163,39 @@ fn cut_mesh(a: *SolidMesh, b: *SolidMesh, keeps: CutKeeps, touched: *bool) -> So
         for ref piece in group: add_triangles(&out, &piece, 0, false)
         free_meshes(&group)
     return out
+
+# Puts the solids of `pieces`, each a surface and the hollows `owners` gives it, into batches whose
+# boxes keep apart from each other's, and gives each piece in `owners` the first piece of its batch.
+private fn batch_apart(pieces: []SolidMesh, owners: *[..]int)
+    var boxes: [..]Aabb
+    defer boxes.free()
+    for ref piece in pieces
+        let box = piece.bounds()
+        let pad = Vec3.splat((box.max - box.min).length * 0.001 + 0.000001)
+        boxes.push(Aabb(box.min - pad, box.max + pad))
+    # Each batch's first piece, and the solids in it so far.
+    var firsts: [..]int
+    defer firsts.free()
+    var batch_of: [..]int
+    defer batch_of.free()
+    for i in 0..pieces.len: batch_of.push(-1)
+    for i in 0..pieces.len
+        if owners[i] != i: continue
+        var placed = -1
+        for b in 0..firsts.len
+            var apart = true
+            for j in 0..pieces.len
+                if owners[j] == j and batch_of[j] == b and boxes_meet(boxes[i].min, boxes[i].max, boxes[j].min, boxes[j].max)
+                    apart = false
+                    break
+            if apart
+                placed = b as int
+                break
+        if placed < 0
+            placed = firsts.len as int
+            firsts.push(i as int)
+        batch_of[i] = placed
+    for i in 0..pieces.len: owners[i] = firsts[batch_of[owners[i]]]
 
 # Returns true if the box round the meshes `a` meets the box round the meshes `b`.
 private fn boxes_meet_all(a: []SolidMesh, b: []SolidMesh) -> bool

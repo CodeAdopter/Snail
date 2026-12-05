@@ -93,7 +93,8 @@ fn main()
   `smooth: true` runs outlines, and a `lathe`'s, on curves through their points.
 - **Color part of a surface with `paint`, not a cut**: `fish.paint(s.box(...).move(...)
   .part("belly", white))` paints the fish's surface inside the box as "belly", split exactly, its
-  shape unchanged and the box not drawn: bellies, wing tips, bands, painted doors.
+  shape unchanged and the box not drawn: bellies, wing tips, bands, painted doors. A region may
+  be many solids joined with `+`, overlapping or touching, such as a sign's pixel letters.
 - **Two solids melt into one with `blend:`**: `body.union(head, blend: 0.1)` joins them for real
   and rounds where they meet over about 0.1, leaving the rest as it was; `a.subtract(b, blend:
   0.02)` rounds a hole's rim. It costs a real cut, so blend where a soft join shows (a head on a
