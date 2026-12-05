@@ -97,6 +97,11 @@ fn main()
   .part("belly", white))` paints the fish's surface inside the box as "belly", split exactly, its
   shape unchanged and the box not drawn: bellies, wing tips, bands, painted doors. A region may
   be many solids joined with `+`, overlapping or touching, such as a sign's pixel letters.
+- **Words are `s.text("ELIXIRS", height, thickness)`**: each letter a slab of its outline in a
+  built-in bold sans serif (or a .ttf named by `font:`), counters cut through, a capital `height`
+  tall, laid along +x from the baseline at the origin. Raise them with `+`, or paint them onto a
+  sign with `board.paint(s.text(..., 0.2).move(...).part("gilding", gold))`, the text thicker than
+  the board so both faces take it.
 - **Two solids melt into one with `blend:`**: `body.union(head, blend: 0.1)` joins them for real
   and rounds where they meet over about 0.1, leaving the rest as it was; `a.subtract(b, blend:
   0.02)` rounds a hole's rim. It costs a real cut, so blend where a soft join shows (a head on a

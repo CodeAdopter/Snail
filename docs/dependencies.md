@@ -122,6 +122,12 @@ The engine library is Snail but for these files (see `docs/engine.md`):
   (`OFL-zenkakugothicnew.txt`), embedded for the overlay's text. `ui/font.txt` is the pixel font's
   glyphs drawn as text.
 
+### `lib/sculpt/fonts`
+
+The Latin subset of Zen Kaku Gothic New Bold, under the SIL Open Font License
+(`OFL-zenkakugothicnew.txt`), embedded as the font `Sculpt.text` makes letters of when no other is
+named. It is a copy of the one in `lib/engine/assets/fonts`, so each library stands alone.
+
 ### Test data
 
 `tests/library/shapes/include/cshapes.h` is a C header that the C-interop tests bind to.
