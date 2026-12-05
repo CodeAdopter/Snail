@@ -110,7 +110,8 @@ moved.
 | `a.intersect(b)`, `a & b` | What both share; with `blend:`, the edges where their surfaces meet rounded |
 | `a.move(by: Vec3)` | Moved; its origin moves with it |
 | `a.at(point: Vec3)` | Moved so its origin is at `point`, not turned |
-| `a.turn(axis: Vec3, degrees)` | Turned about its own origin around a workspace direction, right-handed: counterclockwise seen from the tip of `axis` |
+| `a.turn(axis: Vec3, degrees)` | Turned about its own origin around a workspace direction, right-handed: counterclockwise seen from the tip of `axis`. `move` carries the origin along, so a moved solid still turns in place |
+| `a.turn_about(point: Vec3, axis: Vec3, degrees)` | Turned around `axis` through `point`, a point of the workspace: posts set round a well, a door about a hinge `move` carried elsewhere. Its origin turns with it |
 | `a.aim(direction: Vec3)` | Turned about its origin, the shortest way, so its y axis points along `direction` |
 | `a.scale(factor)`, `a.stretch(factors: Vec3)` | Scaled about its own origin: a ball stretched into an egg, a box into a plank |
 | `a.pivot(point: Vec3)` | The same solid with its origin set to `point`: what it turns about from then on, as a door about its hinge |

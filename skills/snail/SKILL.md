@@ -137,6 +137,8 @@ Each of these is a compile error or a wrong value that costs a build cycle.
 - **One namespace, unless `private`.** Every public top-level name of every file and library is
   global, and two declarations of one are an error. Mark a file's helpers `private fn`,
   `private struct`, `private const` and so on: they are seen only in their file and never clash.
+  A game's own `const Frame` or `struct Light` clashes with the engine's once `game/scene3d` is
+  used, so keep a game's constants `private` too.
   `use path/file` only loads a file, once however many files name it, so each file may `use` what
   it needs. Enum members are not global: two enums may both have `South`, written bare where the
   type is clear and `Heading.South` elsewhere.

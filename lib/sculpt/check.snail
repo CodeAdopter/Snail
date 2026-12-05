@@ -140,6 +140,34 @@ private fn root_of(parents: *[..]int, i: int) -> int
     return at
 
 # The work of a check.
+# How many copies of a scatter float besides the nearest, how far, and the finding for the nearest.
+private struct ScatterFloat
+    node: int
+    copies: int
+    nearest: f32
+    furthest: f32
+    told: Finding
+
+# Returns, for each node of `sculpt`, the scatter whose copies it makes, or -1: the basic solids
+# under each solid a scatter picks among.
+private fn scatter_leaves(sculpt: *Sculpt) -> [..]int
+    var of: [..]int
+    of.resize(sculpt.nodes.len)
+    for ref slot in of: slot = -1
+    var stack: [..]int
+    defer stack.free()
+    for index, node in sculpt.nodes
+        if node.kind != Scatter or node.scatter < 0: continue
+        let spec = sculpt.scatters[node.scatter]
+        for v in 0..spec.variants: stack.push(sculpt.scattered[spec.first + v])
+        while stack.len > 0
+            let at = stack.pop()
+            if at < 0 or of[at] == index as int: continue
+            of[at] = index as int
+            stack.push(sculpt.nodes[at].left)
+            stack.push(sculpt.nodes[at].right)
+    return of
+
 private struct CheckWork
     sculpt: *Sculpt
     whole: SolidMesh
@@ -346,7 +374,12 @@ extend Solid
         report.pieces = roots.len as int
         let body_root = count > 0 ? root_of(&piece_parents, body) : -1
 
-        # Each floating piece: how far it is from the body, and the move that closes the gap.
+        # Each floating piece: how far it is from the body, and the move that closes the gap. The
+        # copies of a scatter are told as one finding for the scatter, not one each.
+        var scatter_of_leaf = scatter_leaves(sculpt)
+        defer scatter_of_leaf.free()
+        var groups: [..]ScatterFloat
+        defer groups.free()
         if count > 0 and roots.len > 1
             var in_body: [..]bool
             defer in_body.free()
@@ -420,6 +453,26 @@ extend Solid
                 finding.text += ": it is {best:.3} from {str(other)}; "
                 finding.text += "moving it by ({move.x:.3}, {move.y:.3}, {move.z:.3}) closes the gap"
                 other.free()
+                # A scatter's copy: told once for the scatter, by its nearest copy.
+                let leaf = work.surfaces[first_surface].leaf
+                let scatter = leaf >= 0 and leaf < scatter_of_leaf.len ? scatter_of_leaf[leaf] : -1
+                if scatter >= 0
+                    var known = -1
+                    for g, group in groups
+                        if group.node == scatter: known = g as int
+                    if known < 0
+                        groups.push(ScatterFloat(scatter, 0, best, best, finding))
+                        continue
+                    let group = &groups[known]
+                    group.copies += 1
+                    group.furthest = max(group.furthest, best)
+                    if best < group.nearest
+                        group.nearest = best
+                        group.told.text.free()
+                        group.told = finding
+                    else
+                        finding.text.free()
+                    continue
                 floating.push((best, finding))
             floating.sort(|a, b| a.0 < b.0)
             for i, item in floating
@@ -433,6 +486,12 @@ extend Solid
                 more.source = sculpt.nodes[node].source
                 more.text += "and {floating.len - MeasuredPieces} more pieces float"
                 report.findings.push(more)
+            for ref group in groups
+                var finding = group.told
+                if group.copies > 0
+                    finding.text += " ({group.copies + 1} of the scatter's copies float, {group.nearest:.3} to "
+                    finding.text += "{group.furthest:.3} from the rest of the model)"
+                report.findings.push(finding)
 
         # Surfaces buried inside others, which never show.
         for i in 0..count

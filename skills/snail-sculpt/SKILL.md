@@ -123,7 +123,9 @@ fn main()
 - **A `Solid` is a value.** Every call returns a new solid; `body.move(up)` alone changes
   nothing. A `var all: Solid` is nothing, and `all = all + piece` in a loop builds on it.
 - **Directions are the workspace's**, whatever the solid was turned by: `turn(Vec3.up(), 30.0)`
-  turns about the solid's own origin around the world's y axis, in degrees.
+  turns about the solid's own origin around the world's y axis, in degrees. `move` carries the
+  origin along, so a moved solid still turns in place; `turn_about(point, axis, degrees)` turns
+  it around a point of the world (posts round a well, a door about a far hinge).
 - **A problem in a helper function is reported at the helper's line.** Parts give it a name.
 
 ## The calls

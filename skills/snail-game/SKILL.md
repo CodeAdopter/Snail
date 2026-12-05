@@ -230,6 +230,16 @@ fn main()
 | `scene.camera` | `position`, `look_at(target)`, `fov_y`, `rotation` (a `Quat`) |
 | `scene.renderer` | lib/engine's renderer: materials, fog (`snailc docs engine`); `bloom_levels = 5` makes light above `bloom_threshold` (1) glow, as a `glow(2.0)` look |
 
+Light, as the 0.1.11 fresh session found it:
+- **The default sun shines from `(0.45, 0.8, 0.4)`**, from +z: a camera on the +z side looking toward
+  -z sees lit faces, but one looking toward +z sees the shaded sides and washed-out tops. Point
+  `toward` at the side the camera stands on, a little to one side.
+- **Lit colors come out paler than the color given**: light and the tonemap brighten them, and
+  `scene.renderer.exposure` (1 by default) scales it all; 0.7 or so gives deeper colors. Only
+  `scene.sky` is shown exactly as given.
+- **A sculpt look is `rough: 0.6` unless set**, which shines on big flat faces (a roof, the sea);
+  `matte()` (0.9) or `Look(rough: 0.85)` keeps them calm.
+
 The first `scene3d()` moves the window's drawing onto a Direct3D 12 device, about a quarter second,
 taking loaded images along; a 2D game that never asks for 3D keeps SDL's faster-starting renderer.
 The whole of `lib/engine` (UI canvas, mixer, fixed-step clock, recording and replay) runs on the
