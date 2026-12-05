@@ -244,9 +244,22 @@ the same `Window` through its `App` (engine.md).
 `snailc run --hot` keeps the window open while you change the game: each save comes in at the next
 frame, new struct fields and all, and a crash pauses the game until a fix comes in
 ([tooling.md](tooling.md#changing-a-running-program)). From another terminal, `snailc hot shot`
-saves a picture of the next frame, and `snailc hot send "press Space"`, `"hold Right 30"` or
-`"click 400 300"` plays input the game reads as the player's. `snailc hot reset` starts the game
-over in the same window.
+saves a picture of the next frame, and `snailc hot send` plays input the game reads as the
+player's: `"press Space"` and `"hold Right 30"` (frames) for keys, and for the mouse, in drawing
+coordinates:
+
+| Message | Plays |
+|---|---|
+| `mouse 400 300` | The pointer moves there |
+| `click 400 300`, `click 400 300 Right` | The pointer moves there, the button goes down in the next frame and comes up in the one after, so `win.mouse_clicked` sees a click |
+| `down`, `up Right` | A button goes down, or comes up, where the pointer is |
+| `drag 100 600 500 300 20` | The pointer moves to the first point and the button goes down there, the pointer moves to the second over 20 frames (10 when left out), and the button comes up: a drag and drop |
+| `wheel -2` | The wheel turns two notches toward the player |
+
+A button is `Left` (when none is named), `Right` or `Middle`. Mouse steps play one a frame, in the
+order they came, and a pointer that a message placed stays there until the player moves or clicks
+the real mouse, so a shot taken after it shows what the pointer is over. `snailc hot reset` starts
+the game over in the same window.
 
 ## Testing a game
 
@@ -258,8 +271,9 @@ A game can also play itself without a screen and save what it shows. With
 `SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen")` and `SDL_SetHint(SDL_HINT_AUDIO_DRIVER,
 "dummy")` at the start of `main`, the window opens nowhere, and `win.take_message(...)` takes the
 messages `snailc hot send` sends: `"hold Right 60"` holds a key for 60 frames, `"press Space"`
-presses one, `"click 400 300"` clicks, and `"shot path.png"` saves the frame being drawn once it
-is drawn, wherever in the frame it is asked for.
+presses one, `"click 400 300"` clicks, `"drag 100 600 500 300"` drags, and `"shot path.png"` saves
+the frame being drawn once it is drawn, wherever in the frame it is asked for. `win.replied` holds
+the window's answer to the last message it played, such as an error for a message it could not.
 
 ## Everything else
 

@@ -23,14 +23,26 @@ use sdl3
 use game/keys
 use game/input
 
+# One frame of mouse input that a message plays: the pointer moved to `at`, in drawing coordinates,
+# when `moves` is set, then a button going down or coming up, and wheel turns.
+struct MouseStep
+    moves: bool
+    at: Vec2
+    button: int         # the button's number, or 0 for none
+    down: bool          # the button goes down; otherwise it comes up
+    wheel: f32
+
 # Input that a message from a hot session plays (see Messages, below): a key held for some frames,
-# and a click.
+# and mouse steps, one a frame. A pointer that a step placed stays there until the player moves or
+# clicks the real mouse, so that a picture taken after it shows what the pointer is over.
 struct Play
     key: int            # the key's number, or 0 for none
     frames: int         # the frames left to hold the key for
     held: bool          # the key went down already
-    click: bool         # the left button clicks at `at` in the next frame
-    at: Vec2
+    steps: [..]MouseStep    # the mouse steps still to play, from `next` on
+    next: int
+    pointer: Vec2       # where the last step put the pointer, in drawing coordinates
+    pointing: bool      # the pointer is at `pointer`, not at the real cursor
 
 const SoundStreams = 16     # how many sounds can play at once
 
@@ -74,6 +86,7 @@ struct Window
     # sculpted models (game/sculpted_live) answer `report` and `sheet` through it.
     more_messages: fn(str) -> bool
     message: [..]u8             # such a message, until the game clears it (Messages, below)
+    replied: [..]u8             # the window's own answer to the last message it answered
     shot_wanted: [..]u8         # where to save the frame being drawn, once it is: `shot` taken
     audio: Audio
     running: bool
@@ -124,6 +137,8 @@ struct Window
         # the system can change it too, as a window manager's own fullscreen key does
         if event.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN and event.window.windowID == id: fullscreen = true
         if event.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN and event.window.windowID == id: fullscreen = false
+        # The player moving or clicking the real mouse takes the pointer back from a played one.
+        if event.type == SDL_EVENT_MOUSE_MOTION or event.type == SDL_EVENT_MOUSE_BUTTON_DOWN: played.pointing = false
 
     # Returns the size of the drawing area.
     fn size() -> Vec2
@@ -156,6 +171,14 @@ struct Window
     # Returns the world position the mouse points at.
     fn mouse_world() -> Vec2
         return to_world(mouse())
+
+    # Returns the window position, which input uses, of the drawing position `p`.
+    fn window_position(p: Vec2) -> Vec2
+        if renderer == null: return p
+        var x = p.x
+        var y = p.y
+        SDL_RenderCoordinatesToWindow(renderer, p.x, p.y, &x, &y)
+        return Vec2(x, y)
 
     # Returns true while the key `k` is held down.
     fn down(k: Key) -> bool
@@ -218,12 +241,14 @@ struct Window
             input.handle(&event)
             handle_event(&event)
         if input.quit_requested: running = false
-        # Where the mouse is now, which no event says before it first moves.
-        var mouse_x: f32 = 0.0
-        var mouse_y: f32 = 0.0
-        SDL_GetMouseState(&mouse_x, &mouse_y)
-        input.mouse.x = mouse_x
-        input.mouse.y = mouse_y
+        # Where the mouse is now, which no event says before it first moves. A pointer that a
+        # message placed stays where it is until the player moves or clicks the real mouse.
+        if not played.pointing
+            var mouse_x: f32 = 0.0
+            var mouse_y: f32 = 0.0
+            SDL_GetMouseState(&mouse_x, &mouse_y)
+            input.mouse.x = mouse_x
+            input.mouse.y = mouse_y
         play_input()
         if quit_on_escape and input.pressed(Escape): running = false
         if fullscreen_on_f11 and input.pressed(F11): toggle_fullscreen()
@@ -316,14 +341,27 @@ fn window(title: str, width: int, height: int) -> Window
 # ---- Messages ------------------------------------------------------------------------------------
 
 # Messages that a hot session sends the running game (docs/hot.md), which `frame` takes, so an
-# agent changing the game can see it and play it from outside:
+# agent changing the game can see it and play it from outside. Positions are in drawing
+# coordinates, and a mouse button is Left, Right or Middle, Left when none is named:
 #
 #     snailc hot shot                       a picture of the frame, as a PNG
 #     snailc hot send "press Space"         Space goes down for one frame
 #     snailc hot send "hold Right 30"       Right is held for 30 frames
-#     snailc hot send "click 400 300"       the mouse clicks there, in drawing coordinates
+#     snailc hot send "mouse 400 300"       the pointer moves there
+#     snailc hot send "click 400 300"       a click there: the pointer moves there, the button goes
+#                                           down in the next frame and comes up in the one after
+#     snailc hot send "down Right"          the button goes down where the pointer is, and stays down
+#     snailc hot send "up Right"            the button comes up where the pointer is
+#     snailc hot send "drag 100 600 500 300 20"
+#                                           the pointer moves to the first point, the button goes
+#                                           down, the pointer moves to the second over 20 frames
+#                                           (10 when left out), and the button comes up
+#     snailc hot send "wheel -2"            the wheel turns two notches toward the player
 #
-# The game reads played keys and clicks as it reads the player's: pressed, down and clicked.
+# The game reads played input as it reads the player's: `pressed`, `down`, `mouse`,
+# `mouse_pressed`, `mouse_held`, `mouse_released`, `mouse_clicked` and `input.wheel`. Mouse steps
+# play one a frame, in the order they came. A pointer that a message placed stays there until the
+# player moves or clicks the real mouse, so a picture taken after it shows what the pointer is over.
 #
 # A game with commands of its own sets `takes_messages`. A message the window does not know is then
 # kept in `message` for the game, which answers it with `hot_reply` and clears it:
@@ -346,19 +384,16 @@ extend Window
             for named in Key
                 if "{named}" == name: key = named as int
             if key < 0
-                hot_reply("error there is no key named {name}; keys are named as Key's members, such as Space or A")
+                reply("error there is no key named {name}; keys are named as Key's members, such as Space or A")
                 return
             let frames = word == "press" ? 1 : max(1, parse_int(count) as int)
             played.key = key
             played.frames = frames
             played.held = false
-            hot_reply("{word} {name} for {frames} frame(s)")
+            reply("{word} {name} for {frames} frame(s)")
             return
-        if word == "click"
-            let (x, y) = first_word(rest)
-            played.at = Vec2(parse_float(x) as f32, parse_float(y) as f32)
-            played.click = true
-            hot_reply("click at {played.at.x} {played.at.y}")
+        if word == "mouse" or word == "click" or word == "down" or word == "up" or word == "drag" or word == "wheel"
+            take_mouse_message(word, rest)
             return
         # The hot runtime tells of each checkpoint it saves or puts back; a lib/game window has no
         # recording to play again, so it lets them pass.
@@ -368,19 +403,95 @@ extend Window
             self.message.clear()
             self.message += message
             return
-        hot_reply("error a lib/game window takes shot, press, hold and click, not \"{message}\"")
+        reply("error a lib/game window takes shot, press, hold, mouse, click, down, up, drag and wheel, " +
+            "not \"{message}\"")
+
+    # Plays a mouse message, `word` followed by `rest` (Messages, above), as steps one a frame from
+    # the next frame on, after the steps already waiting. Replies with what it plays, or with an
+    # error that names what the message takes.
+    fn take_mouse_message(word: str, rest: str)
+        var numbers: [5]f32
+        var count = 0
+        var button = MouseLeft
+        var named = false
+        for part in rest.split()
+            if is_number(part)
+                if count < 5: numbers[count] = parse_float(part) as f32
+                count += 1
+                continue
+            let (found, ok) = mouse_button_named(part)
+            if not ok
+                reply("error there is no mouse button named {part}; buttons are Left, Right and Middle")
+                return
+            button = found
+            named = true
+        let fits = match word
+            "mouse", "click": count == 2
+            "down", "up": count == 0
+            "drag": count == 4 or count == 5
+            else: count == 1
+        if not fits or named and (word == "mouse" or word == "wheel")
+            let usage = match word
+                "mouse": "mouse x y, in drawing coordinates"
+                "click": "click x y [Left|Right|Middle], in drawing coordinates"
+                "down": "down [Left|Right|Middle]"
+                "up": "up [Left|Right|Middle]"
+                "drag": "drag x1 y1 x2 y2 [frames] [Left|Right|Middle], in drawing coordinates"
+                else: "wheel n, in notches"
+            let given = rest.len > 0 ? "{word} {rest}" : word
+            reply("error the message is {usage}, not \"{given}\"")
+            return
+
+        let b = button as int
+        let name = mouse_button_name(button)
+        if word == "mouse"
+            let at = Vec2(numbers[0], numbers[1])
+            played.steps.push(MouseStep(moves: true, at: at))
+            reply("mouse at {at.x} {at.y}")
+        elif word == "click"
+            # The pointer gets there a frame before the button goes down, as the player's does, so
+            # a game that turns its view while the button is held does not take the jump as a drag.
+            let at = Vec2(numbers[0], numbers[1])
+            played.steps.push(MouseStep(moves: true, at: at))
+            played.steps.push(MouseStep(button: b, down: true))
+            played.steps.push(MouseStep(button: b))
+            reply("click {name} at {at.x} {at.y}")
+        elif word == "down" or word == "up"
+            played.steps.push(MouseStep(button: b, down: word == "down"))
+            reply("{word} {name}")
+        elif word == "drag"
+            let start = Vec2(numbers[0], numbers[1])
+            let finish = Vec2(numbers[2], numbers[3])
+            let frames = count == 5 ? clamp(numbers[4] as int, 1, 3600) : 10
+            played.steps.push(MouseStep(moves: true, at: start))
+            played.steps.push(MouseStep(button: b, down: true))
+            for i in 1..=frames
+                played.steps.push(MouseStep(moves: true, at: start.lerp(finish, i as f32 / frames as f32)))
+            played.steps.push(MouseStep(button: b))
+            reply("drag {name} from {start.x} {start.y} to {finish.x} {finish.y} over {frames} frame(s)")
+        else
+            played.steps.push(MouseStep(wheel: numbers[0]))
+            reply("wheel {numbers[0]}")
+
+    # Answers the message taken last with `text`, through `hot_reply`, and keeps it in `replied`.
+    fn reply(text: str)
+        replied.clear()
+        replied += text
+        hot_reply(text)
 
     # Saves the frame drawn since the last `frame()` as a PNG at `path`.
     fn save_frame(path: str)
         let picture = SDL_RenderReadPixels(renderer, null)
         if picture == null
-            hot_reply("error cannot read the frame: {str(SDL_GetError())}")
+            reply("error cannot read the frame: {str(SDL_GetError())}")
             return
         let saved = SDL_SavePNG(picture, "{path}")
         SDL_DestroySurface(picture)
-        hot_reply(saved ? "shot {path}" : "error cannot save {path}: {str(SDL_GetError())}")
+        reply(saved ? "shot {path}" : "error cannot save {path}: {str(SDL_GetError())}")
 
-    # Puts the input a message plays into this frame's, after the player's own.
+    # Puts the input a message plays into this frame's, after the player's own: a key, and the next
+    # mouse step. A step's move counts toward the button's drag as the player's motion does, so a
+    # played drag is not a click.
     fn play_input()
         if played.key > 0
             if played.frames > 0
@@ -392,17 +503,70 @@ extend Window
                 input.keys[played.key] = false
                 input.note_up(played.key)
                 played.key = 0
-        if played.click
-            var x = played.at.x
-            var y = played.at.y
-            if renderer != null: SDL_RenderCoordinatesToWindow(renderer, played.at.x, played.at.y, &x, &y)
-            input.mouse.x = x
-            input.mouse.y = y
-            input.mouse.went_down[MouseLeft as int] = true
-            played.click = false
+
+        var step: MouseStep
+        if played.next < played.steps.len
+            step = played.steps[played.next]
+            played.next += 1
+            if played.next == played.steps.len
+                played.steps.clear()
+                played.next = 0
+        let mouse = &input.mouse
+        if step.moves
+            let at = window_position(step.at)
+            mouse.dx += at.x - mouse.x
+            mouse.dy += at.y - mouse.y
+            mouse.moved += abs(at.x - mouse.x) + abs(at.y - mouse.y)
+            played.pointer = step.at
+            played.pointing = true
+        if played.pointing
+            let at = window_position(played.pointer)
+            mouse.x = at.x
+            mouse.y = at.y
+        # As with the player's buttons, a button goes down only if it is up, and up only if down.
+        let b = step.button
+        if b > 0 and step.down and not mouse.buttons[b]
+            mouse.buttons[b] = true
+            mouse.went_down[b] = true
+            mouse.moved = 0.0
+        elif b > 0 and not step.down and mouse.buttons[b]
+            mouse.buttons[b] = false
+            mouse.came_up[b] = true
+            if mouse.moved < 5.0: mouse.clicks[b] = true
+        mouse.wheel += step.wheel
 
 # Returns the text up to the first space, and what follows it.
 fn first_word(text: str) -> (str, str)
     for i in 0..text.len
         if text[i] == ' ': return text[0..i], text[i + 1..text.len]
     return text, ""
+
+# Returns true if `text` is a decimal number, such as `400`, `-2` or `12.5`.
+private fn is_number(text: str) -> bool
+    var digits = 0
+    var dots = 0
+    for i in 0..text.len
+        let c = text[i]
+        if '0' <= c <= '9'
+            digits += 1
+        elif c == '.' and dots == 0
+            dots += 1
+        elif i > 0 or (c != '-' and c != '+')
+            return false
+    return digits > 0
+
+# Returns the mouse button named `name`, as Left, Right, Middle, X1 or X2, or as its member's name,
+# such as MouseLeft. Returns none if no button has that name.
+private fn mouse_button_named(name: str) -> MouseButton?
+    for button in MouseButton
+        if name == mouse_button_name(button) or name == "{button}": return button
+    return null
+
+# Returns the short name of `button`: Left, Right, Middle, X1 or X2.
+private fn mouse_button_name(button: MouseButton) -> str
+    return match button
+        MouseLeft: "Left"
+        MouseMiddle: "Middle"
+        MouseRight: "Right"
+        MouseX1: "X1"
+        MouseX2: "X2"

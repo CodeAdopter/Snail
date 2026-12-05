@@ -92,11 +92,18 @@ code changes, as [tooling.md](tooling.md) shows from the outside. The parts:
   lib/game's `Window.frame` and lib/engine's `App.frame` take `shot <file.png>`, which is how
   `snailc hot shot` works. Both play input too: `press Space` presses a key for one frame, `hold
   Right 30` holds one for 30 frames, and `click 400 300` clicks there, so an agent can play what it
-  built. lib/engine runs any other message as a command of its remote: `pause`, `step 1`, `speed
-  0.5`, and `get` and `set` of a knob, a value the game named to tune while it runs. A lib/game
-  program takes messages of its own, such as a level to load, by setting `win.takes_messages`:
-  the window then keeps a message it does not know in `win.message` for the game to answer, as
-  game/workshop does for a model's sheet, report and notes ([sculpt.md](sculpt.md)).
+  built. lib/game's window plays the whole mouse, in drawing coordinates, with the left button
+  unless `Right` or `Middle` ends the message: `mouse 400 300` moves the pointer, `down` and `up`
+  press and release a button where it is, `click 400 300` moves there and presses and releases a
+  frame apart, so the game sees a click, `drag 100 600 500 300 20` holds the button while the
+  pointer moves over 20 frames, and `wheel -2` turns the wheel. Its steps play one a frame, in the
+  order they came, and a pointer that a message placed stays until the player moves or clicks the
+  real mouse, so a shot after it shows what the pointer is over. lib/engine runs any other message
+  as a command of its remote: `pause`, `step 1`, `speed 0.5`, and `get` and `set` of a knob, a
+  value the game named to tune while it runs. A lib/game program takes messages of its own, such
+  as a level to load, by setting `win.takes_messages`: the window then keeps a message it does not
+  know in `win.message` for the game to answer, as game/workshop does for a model's sheet, report
+  and notes ([sculpt.md](sculpt.md)).
 - **Resources through a reset.** A function marked `@on_reset` runs first in a reset, to close what
   the old state opened, such as a file, a database or a thread, before the program starts over.
 - **Checkpoints** (`runtime/snail_hot_save.c`). `snailc hot save [name]` saves the program's whole

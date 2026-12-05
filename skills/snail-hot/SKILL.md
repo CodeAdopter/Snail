@@ -30,9 +30,15 @@ It works on Windows and Linux. The language is in `snailc guide`, games in `snai
    prints an Error, which is harmless: the game keeps its last good code.
 5. `snailc hot shot` saves a picture of the game's next frame and prints its path: look at it to
    see what the change did. `snailc hot shot path.png` saves it there. The game can be played too:
-   `snailc hot send "press Space"`, `"hold Right 30"` (frames) or `"click 400 300"`; then take a
-   shot to see what happened. A lib/engine game also takes its remote's commands, such as `"pause"`,
-   `"step 1"`, `"speed 0.5"` or `"set name value"` for a knob.
+   `snailc hot send "press Space"` or `"hold Right 30"` (frames) for keys, and in a lib/game window
+   the mouse, in drawing coordinates: `"mouse 400 300"` points, `"click 400 300"` clicks (down,
+   then up a frame later, so `win.mouse_clicked` sees it), `"drag 100 600 500 300 20"` holds the
+   button while the pointer moves over 20 frames, `"down"` and `"up"` press and release where the
+   pointer is, and `"wheel -2"` turns the wheel. Add `Right` or `Middle` for another button:
+   `"click 400 300 Right"`. The pointer stays where a message put it until the real mouse moves, so
+   a shot after it shows what it is over. Then take a shot to see what happened. A lib/engine game
+   also takes its remote's commands, such as `"pause"`, `"step 1"`, `"speed 0.5"` or
+   `"set name value"` for a knob.
 6. `snailc hot get score lives pos.x drops.len drops[0]` prints the game's values by name, between
    frames: globals and `main`'s locals, fields, list lengths and items. Use it instead of prints
    and guessing from shots.
@@ -92,8 +98,9 @@ language, and a copy starts with none of the state the window has built up.
   not every frame. A `var` added to `main` starts when the code arrives, so a probe and its
   counters can come and go while the game runs. Take probes out once they have answered.
 - **Get to the moment that matters.** Play there with `snailc hot send` (`"hold Right 120"`,
-  `"press Space"`, `"click 400 300"`). For one that is slow to reach, such as a hundred enemies,
-  add a debug key (`if win.pressed(F2)`) and run `snailc hot send "press F2"`. Once there,
+  `"press Space"`, `"click 400 300"`, `"drag 100 600 500 300"`). For one that is slow to reach,
+  such as a hundred enemies, add a debug key (`if win.pressed(F2)`) and run
+  `snailc hot send "press F2"`. Once there,
   `snailc hot save`: `snailc hot restore` brings that moment back under the newest code, and
   `snailc hot loop` does it after every change.
 - **Keep what is worth keeping in the project, in Snail**: a debug key, an overlay behind F3, a
@@ -174,9 +181,10 @@ fn main()
   model, can wait until the count moves.
 - `snailc hot send <message>` reaches a program with a loop of its own: `hot_message()` gives the
   message at its next `hot_point()` and `hot_reply(text)` answers it. lib/game's `win.frame()`
-  takes `shot <file.png>`, `press`, `hold` and `click` itself. A lib/game game takes commands of
-  its own through debug keys, or sets `win.takes_messages = true`: the window then keeps any other
-  message in `win.message` (a `[..]u8`) for the game to answer with `hot_reply` and clear.
+  takes `shot <file.png>`, `press`, `hold`, `mouse`, `click`, `down`, `up`, `drag` and `wheel`
+  itself. A lib/game game takes commands of its own through debug keys, or sets
+  `win.takes_messages = true`: the window then keeps any other message in `win.message` (a
+  `[..]u8`) for the game to answer with `hot_reply` and clear.
   lib/engine passes the messages it does not know to its remote: `pause`, `step 1`, `get` and
   `set` of a knob, and any other for the game to take from `app.remote.next`.
 
