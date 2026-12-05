@@ -70,6 +70,9 @@ struct SolidNode
     path: int = -1      # a capsule's, tube's or ribbon's points in the workspace's paths, from its
     path_len: int       # first to its last, as placed: what `along` and `side` follow; a tube's or
                         # ribbon's own node keeps the points it is made through
+    shape_len: int      # a loft's outline, after its sizes in the workspace's points, then its end
+    shape_end_len: int  # outline, then a morph for each point of its spine in the points' x
+    curved: bool        # a lathe's or loft's outlines run on smooth curves through their points
 
 # How a scatter lays out its copies (Sculpt.scatter).
 struct ScatterSpec
@@ -297,14 +300,16 @@ struct Sculpt
     # a bowl, a lamp, a chess piece. Each point is (distance from the axis, height). The outline
     # closes from its last point back to its first, so a solid one starts and ends on the axis, at
     # x = 0, and one that does not is a ring. Corners sharper than 40 degrees stay sharp, gentler
-    # ones are smooth. Its origin is the origin its points are measured from, on the axis.
-    fn lathe(points: []Vec2, source: str = caller()) -> Solid
+    # ones are smooth. Its origin is the origin its points are measured from, on the axis. With
+    # `smooth`, the outline runs on a smooth curve through its points instead of straight between
+    # them, so a few points make a vase's belly; give a point twice to keep a corner there.
+    fn lathe(points: []Vec2, smooth: bool = false, source: str = caller()) -> Solid
         require(points.len >= 3, "a lathe needs an outline of three points or more", source)
         for point in points
             require(point.x >= 0.0, "a lathe's outline lies at x = 0 or more: x is the distance from the axis", source)
         let first = keep_outline(points)
         return add(SolidNode(kind: Lathe, frame: Mat4.identity(), outline: first, outline_len: points.len as int,
-            source: source))
+            curved: smooth, source: source))
 
     # Returns a body swept along a smooth curve through `spine`, its cross-section at each point an
     # ellipse `sizes[i].x` wide and `sizes[i].y` high, square to the curve: a fish, a boat's hull, a
@@ -312,7 +317,17 @@ struct Sculpt
     # points. The sections' height is turned as near to `up` as the curve lets it. An end whose
     # size is `Vec2(0.0, 0.0)` closes to a point; any other end is closed flat. Its origin is the
     # first point and its `end()` the last.
-    fn loft(spine: []Vec3, sizes: []Vec2, up: Vec3 = Vec3(0.0, 1.0, 0.0), source: str = caller()) -> Solid
+    #
+    # `shape` makes the cross-section any closed outline instead, drawn in the square from -0.5 to
+    # 0.5 (x across and y up, as a slab's outline lies in the xy plane for a spine along +z) and
+    # scaled by the sizes as the ellipse is: a U for a hull, a lens for a
+    # blade, a star, an L. Its corners keep sharp edges along the body. `shape_end` turns it into
+    # another outline along the curve, by `morph` (0 for `shape`, 1 for `shape_end`, one for each
+    # point of the spine; evenly along it when left out): a bottle square at its body and round at
+    # its neck. With `smooth`, the outlines run on smooth curves through their points; give a point
+    # twice to keep a corner there.
+    fn loft(spine: []Vec3, sizes: []Vec2, up: Vec3 = Vec3(0.0, 1.0, 0.0), shape: []Vec2 = [], shape_end: []Vec2 = [],
+            morph: []f32 = [], smooth: bool = false, source: str = caller()) -> Solid
         require(spine.len >= 2, "a loft needs two points or more along its spine", source)
         require(sizes.len == spine.len, "a loft needs a size for each point of its spine", source)
         var whole: f32 = 0.0
@@ -320,10 +335,30 @@ struct Sculpt
         require(whole > 0.0, "a loft needs points that are apart", source)
         for size in sizes
             require(size.x >= 0.0 and size.y >= 0.0, "a loft's sizes are widths and heights of zero or more", source)
+        require(shape.len == 0 or shape.len >= 3, "a loft's shape needs three points or more", source)
+        require(shape_end.len == 0 or (shape_end.len >= 3 and shape.len >= 3),
+            "a loft's shape_end needs three points or more, and a shape to turn from", source)
+        require(morph.len == 0 or morph.len == spine.len, "a loft needs a morph for each point of its spine", source)
         let first = keep_outline(sizes)
+        if shape.len > 0
+            let _ = keep_outline(shape)
+            if shape_end.len > 0
+                let _ = keep_outline(shape_end)
+                # Evenly along the spine when no morph is given.
+                var along: [..]f32
+                var whole: f32 = 0.0
+                along.push(0.0)
+                for i in 1..spine.len
+                    whole += spine[i].distance(spine[i - 1])
+                    along.push(whole)
+                for i in 0..spine.len
+                    let m = morph.len > 0 ? clamp(morph[i], 0.0, 1.0) : along[i] / max(whole, 1.0e-9)
+                    points.push(Vec2(m, 0.0))
+                along.free()
         return add(SolidNode(kind: Loft, across: up, frame: Mat4.translation(spine[0]), tip: spine[spine.len - 1],
             tipped: true, path: keep_path(spine), path_len: spine.len as int, outline: first,
-            outline_len: sizes.len as int, source: source))
+            outline_len: sizes.len as int, shape_len: shape.len as int, shape_end_len: shape_end.len as int,
+            curved: smooth, source: source))
 
     # Keeps `points` among the workspace's paths and returns where they start.
     fn keep_path(points: []Vec3) -> int

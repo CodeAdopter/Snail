@@ -87,7 +87,10 @@ fn main()
   `+` and cut only where a hole must show.
 - **A body that swells and narrows (a fish, a torso, a hull) is a `loft`**: `s.loft(spine,
   sizes)` sweeps an ellipse `sizes[i].x` wide and `sizes[i].y` high along a smooth curve through
-  the spine points; an end of size `Vec2(0.0, 0.0)` closes to a point.
+  the spine points; an end of size `Vec2(0.0, 0.0)` closes to a point. `shape:` sweeps any closed
+  outline drawn in the unit square instead (a U hull, a lens blade, a star), corners kept sharp;
+  `shape_end:` and `morph:` turn it into another (a bottle square below, round at the neck).
+  `smooth: true` runs outlines, and a `lathe`'s, on curves through their points.
 - **Two solids melt into one with `blend:`**: `body.union(head, blend: 0.1)` joins them for real
   and rounds where they meet over about 0.1, leaving the rest as it was; `a.subtract(b, blend:
   0.02)` rounds a hole's rim. It costs a real cut, so blend where a soft join shows (a head on a

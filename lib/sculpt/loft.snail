@@ -1,0 +1,273 @@
+# Lofts through outlines of any shape: a body swept along a smooth curve whose cross-section is an
+# outline drawn in a square one unit across, scaled at each point of the curve, and turned from one
+# outline into another along it. A boat's hull is a U swept along a curve and narrowed at its
+# ends, a sword's blade a lens narrowed to a point, a bottle a rounded square that turns round at
+# its neck. Outlines run straight between their points, or through them on a smooth curve.
+
+use math/scalar
+use math/geometry
+use sculpt/mesh
+use sculpt/shapes
+
+# Returns a smooth curve through `points` (Catmull-Rom), closed back to the first point when
+# `closed`. Each run between two points is cut by how much the curve turns there, a piece for every
+# six degrees. A point given twice running keeps a sharp corner there.
+fn curve_through(points: []Vec2, closed: bool) -> [..]Vec2
+    var out: [..]Vec2
+    let n = points.len as int
+    if n < 3
+        for p in points: out.push(p)
+        return out
+    let runs = closed ? n : n - 1
+    for i in 0..runs
+        let p0 = closed ? points[(i + n - 1) % n] : points[max(i - 1, 0)]
+        let p1 = points[i]
+        let p2 = points[(i + 1) % n]
+        let p3 = closed ? points[(i + 2) % n] : points[min(i + 2, n - 1)]
+        out.push(p1)
+        if p1.distance(p2) <= 1.0e-9: continue
+        var turn: f32 = 0.0
+        if p1.distance(p0) > 1.0e-9: turn = max(turn, angle_between((p1 - p0), (p2 - p1)))
+        if p3.distance(p2) > 1.0e-9: turn = max(turn, angle_between((p2 - p1), (p3 - p2)))
+        let pieces = clamp(ceil(turn * (180.0 / Pi) / 6.0) as int, 1, 16)
+        for k in 1..pieces
+            let t = k as f32 / pieces as f32
+            let t2 = t * t
+            let t3 = t2 * t
+            out.push((p1 * 2.0 + (p2 - p0) * t + (p0 * 2.0 - p1 * 5.0 + p2 * 4.0 - p3) * t2 +
+                (p1 * 3.0 - p0 - p2 * 3.0 + p3) * t3) * 0.5)
+    if not closed: out.push(points[n - 1])
+    return without_repeats(out[0..out.len], closed)
+
+# Returns the angle between the ways `a` and `b`, in radians.
+private fn angle_between(a: Vec2, b: Vec2) -> f32
+    return acos(clamp(a.normalized.dot(b.normalized), -1.0, 1.0))
+
+# Returns `points` without a point that repeats the one before it (or, `closed`, the last that
+# repeats the first).
+fn without_repeats(points: []Vec2, closed: bool) -> [..]Vec2
+    var out: [..]Vec2
+    for p in points
+        if out.len > 0 and out[out.len - 1].distance(p) <= 1.0e-9: continue
+        out.push(p)
+    while closed and out.len > 1 and out[out.len - 1].distance(out[0]) <= 1.0e-9: let _ = out.pop()
+    return out
+
+# Returns the closed outline `outline` with `count` points: its own, and more laid along its edges
+# by their length, so two outlines of different points can be matched point for point.
+fn resample_outline(outline: []Vec2, count: int) -> [..]Vec2
+    var out: [..]Vec2
+    let n = outline.len as int
+    var lengths: [..]f32
+    defer lengths.free()
+    var whole: f32 = 0.0
+    for i in 0..n
+        let length = outline[i].distance(outline[(i + 1) % n])
+        lengths.push(length)
+        whole += length
+    let extra = max(count - n, 0)
+    # Each edge's share of the extra points, by its length, the rounding given to the longest.
+    var shares: [..]int
+    defer shares.free()
+    var given = 0
+    for i in 0..n
+        let share = whole > 0.0 ? floor(lengths[i] / whole * extra as f32) as int : 0
+        shares.push(share)
+        given += share
+    while given < extra
+        var longest = 0
+        var most: f32 = -1.0
+        for i in 0..n
+            let room = lengths[i] / (shares[i] + 1) as f32
+            if room > most
+                most = room
+                longest = i as int
+        shares[longest] += 1
+        given += 1
+    for i in 0..n
+        let a = outline[i]
+        let b = outline[(i + 1) % n]
+        out.push(a)
+        for k in 1..=shares[i]: out.push(a + (b - a) * (k as f32 / (shares[i] + 1) as f32))
+    return out
+
+# Returns, for each point of the closed outline `outline`, whether its corner turns more than
+# CreaseDegrees, and so keeps a sharp edge along the loft.
+fn outline_corners(outline: []Vec2) -> [..]bool
+    var corners: [..]bool
+    let n = outline.len as int
+    let smooth = cos(CreaseDegrees * (Pi / 180.0))
+    for i in 0..n
+        let before = outline[i] - outline[(i + n - 1) % n]
+        let after = outline[(i + 1) % n] - outline[i]
+        let sharp = before.length > 1.0e-9 and after.length > 1.0e-9 and before.normalized.dot(after.normalized) < smooth
+        corners.push(sharp)
+    return corners
+
+# Returns the curve through `path` as `smooth_path_sized` makes it, with `sizes` and `morphs` (one
+# for each point of `path`) carried along it.
+fn smooth_path_morphed(path: []Vec3, sizes: []Vec2, morphs: []f32) -> ([..]Vec3, [..]Vec2, [..]f32)
+    var (points, out_sizes) = smooth_path_sized(path, sizes)
+    # The morph follows the curve by how far along it each point lies.
+    var along: [..]f32
+    defer along.free()
+    var whole: f32 = 0.0
+    along.push(0.0)
+    for i in 1..path.len
+        whole += path[i].distance(path[i - 1])
+        along.push(whole)
+    var made: [..]f32
+    var walked: f32 = 0.0
+    var out_morphs: [..]f32
+    for i, p in points
+        if i > 0: walked += p.distance(points[i - 1])
+        made.push(walked)
+    let total = max(walked, 1.0e-9)
+    for d in made
+        let at = d / total * whole
+        var k = 0
+        while k + 2 < along.len and along[k + 1] < at: k += 1
+        let span = max(along[k + 1] - along[k], 1.0e-9)
+        let t = clamp((at - along[k]) / span, 0.0, 1.0)
+        let eased = t * t * (3.0 - 2.0 * t)
+        out_morphs.push(morphs[k] + (morphs[k + 1] - morphs[k]) * eased)
+    made.free()
+    return points, out_sizes, out_morphs
+
+# Adds a body swept along the curve through `spine`, its cross-section at each point the closed
+# outline `shape` (drawn in the square from -0.5 to 0.5, x across and y up, as a slab's outline lies
+# in the xy plane for a curve along +z) scaled to `sizes[i]`,
+# turned toward `shape_end` by `morphs[i]` (0 to 1) when that is given. With `curved`, the outlines
+# run on smooth curves through their points. Corners sharper than CreaseDegrees keep an edge along
+# the body. Its height is turned as near to `up` as the curve lets it; an end whose size is 0
+# closes to a point, any other is closed flat.
+fn make_shaped_loft(m: *SolidMesh, spine: []Vec3, sizes: []Vec2, morphs: []f32, up: Vec3, shape: []Vec2,
+        shape_end: []Vec2, curved: bool, tolerance: f32, fewest: int)
+    var a = curved ? curve_through(shape, true) : without_repeats(shape, true)
+    defer a.free()
+    if outline_area2(a[0..a.len]) < 0.0: reverse_outline(&a)
+    var b: [..]Vec2
+    defer b.free()
+    if shape_end.len >= 3
+        b = curved ? curve_through(shape_end, true) : without_repeats(shape_end, true)
+        if outline_area2(b[0..b.len]) < 0.0: reverse_outline(&b)
+        let count = max(a.len, b.len) as int
+        var a2 = resample_outline(a[0..a.len], count)
+        var b2 = resample_outline(b[0..b.len], count)
+        a.free()
+        b.free()
+        a = a2
+        b = b2
+    let ring = a.len as int
+    if ring < 3: return
+    var corners = outline_corners(a[0..a.len])
+    defer corners.free()
+    if b.len == ring
+        var end_corners = outline_corners(b[0..b.len])
+        for k in 0..ring: corners[k] = corners[k] or end_corners[k]
+        end_corners.free()
+    var (points, widths, blends) = smooth_path_morphed(spine, sizes, morphs)
+    defer points.free()
+    defer widths.free()
+    defer blends.free()
+    # Points too close together are left out, keeping the larger section.
+    var kept: [..]Vec3
+    defer kept.free()
+    var kept_sizes: [..]Vec2
+    defer kept_sizes.free()
+    var kept_morphs: [..]f32
+    defer kept_morphs.free()
+    for i, p in points
+        if kept.len > 0 and kept[kept.len - 1].distance(p) <= 1.0e-6
+            kept_sizes[kept_sizes.len - 1] = kept_sizes[kept_sizes.len - 1].max(widths[i])
+            continue
+        kept.push(p)
+        kept_sizes.push(widths[i])
+        kept_morphs.push(blends[i])
+    if kept.len < 2: return
+    let count = kept.len as int
+    # Each point's way along the curve, and the section's axes, as an ellipse loft turns them.
+    var ways: [..]Vec3
+    defer ways.free()
+    for i in 0..count: ways.push((kept[min(i + 1, count - 1)] - kept[max(i - 1, 0)]).normalized)
+    var highs: [..]Vec3
+    defer highs.free()
+    let lifted = up.length > 0.0 ? up.normalized : Vec3(0.0, 1.0, 0.0)
+    for i in 0..count
+        var high = lifted - ways[i] * lifted.dot(ways[i])
+        if high.length < 0.3
+            if i > 0
+                let turn = Quat.between(ways[i - 1], ways[i])
+                high = turn.rotate(highs[i - 1])
+                high = high - ways[i] * high.dot(ways[i])
+            if high.length < 1.0e-6: high = (abs(ways[i].x) < 0.9 ? Vec3(1.0, 0.0, 0.0) : Vec3(0.0, 1.0, 0.0)).cross(ways[i])
+        highs.push(high.normalized)
+    # Each section's outline in its own plane, then placed.
+    var flat: [..]Vec2
+    defer flat.free()
+    var at: [..]Vec3
+    defer at.free()
+    # x across as a slab's outline lies: for a curve along +z, the outline's x is the world's.
+    for i in 0..count
+        let wide = highs[i].cross(ways[i]).normalized
+        for k in 0..ring
+            var p = a[k]
+            if b.len == ring: p = a[k] + (b[k] - a[k]) * kept_morphs[i]
+            let scaled = Vec2(p.x * kept_sizes[i].x, p.y * kept_sizes[i].y)
+            flat.push(scaled)
+            at.push(kept[i] + wide * scaled.x + highs[i] * scaled.y)
+    # The vertices: one for each point of each section, two at a corner, one for the face on each
+    # side, each facing as the surface does there: round the section times along the curve.
+    var before_corner: [..]u32
+    defer before_corner.free()
+    var after_corner: [..]u32
+    defer after_corner.free()
+    for i in 0..count
+        for k in 0..ring
+            let here = at[i * ring + k]
+            let along = at[min(i + 1, count - 1) * ring + k] - at[max(i - 1, 0) * ring + k]
+            let next = at[i * ring + (k + 1) % ring]
+            let last = at[i * ring + (k + ring - 1) % ring]
+            let tip = kept_sizes[i].x <= 1.0e-7 and kept_sizes[i].y <= 1.0e-7
+            let end_way = i == 0 ? -ways[0] : i == count - 1 ? ways[count - 1] : ways[i]
+            let first = m.positions.len as u32
+            if corners[k]
+                m.add_vertex(here, facing((here - last).cross(along), tip, end_way))
+                m.add_vertex(here, facing((next - here).cross(along), tip, end_way))
+                before_corner.push(first)
+                after_corner.push(first + 1)
+            else
+                m.add_vertex(here, facing((next - last).cross(along), tip, end_way))
+                before_corner.push(first)
+                after_corner.push(first)
+    for i in 0..count - 1
+        for k in 0..ring
+            let next = (k + 1) % ring
+            m.facing_quad(after_corner[i * ring + k], before_corner[i * ring + next], before_corner[(i + 1) * ring + next],
+                after_corner[(i + 1) * ring + k])
+    # The ends: closed flat where the section has a size, filled as a slab's face is.
+    for end in 0..2
+        let i = end == 0 ? 0 : count - 1
+        if kept_sizes[i].x <= 1.0e-7 or kept_sizes[i].y <= 1.0e-7: continue
+        let facing_way = end == 0 ? -ways[0] : ways[count - 1]
+        let base = m.positions.len as u32
+        for k in 0..ring: m.add_vertex(at[i * ring + k], facing_way)
+        var fill = fill_outline(flat[i * ring..(i + 1) * ring])
+        var t = 0
+        while t + 2 < fill.len
+            m.facing_triangle(base + fill[t] as u32, base + fill[t + 1] as u32, base + fill[t + 2] as u32)
+            t += 3
+        fill.free()
+
+# Returns the unit way `n`, or `end_way` at a section shrunk to a point or where `n` has no length.
+private fn facing(n: Vec3, tip: bool, end_way: Vec3) -> Vec3
+    if tip or n.length < 1.0e-12: return end_way
+    return n.normalized
+
+# Turns the outline `outline` to run the other way round.
+private fn reverse_outline(outline: *[..]Vec2)
+    let n = outline.len as int
+    for i in 0..n / 2
+        let held = outline[i]
+        outline[i] = outline[n - 1 - i]
+        outline[n - 1 - i] = held
