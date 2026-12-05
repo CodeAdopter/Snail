@@ -1,0 +1,238 @@
+# Blends: two solids joined, cut or shared with the edge where their surfaces meet rounded over a
+# distance, as clay pressed together melts into one. The two are first joined (or cut) for real,
+# their seams mended; then only the band of the surface near both of them is remeshed, its points
+# moved onto the blended surface: where the smooth minimum of the distances to the two solids is
+# zero (Quilez's polynomial smooth minimum), or the smooth maximum for a cut or what they share.
+# The rest of both solids stays exactly as it was made, sharp edges and all.
+
+use math/scalar
+use math/geometry
+use sculpt/mesh
+use sculpt/query
+use sculpt/csg
+use sculpt/seams
+use sculpt/welded
+use sculpt/remesh
+use base/maps
+
+# Adds the triangles of `piece` to `out`, each part space `f` of it as `out`'s space `remap[f]`.
+private fn add_remapped(out: *SolidMesh, piece: *SolidMesh, remap: []i32)
+    let base = out.positions.len as u32
+    for i in 0..piece.positions.len: out.add_vertex(piece.positions[i], piece.normals[i])
+    for t in 0..piece.triangle_count()
+        out.triangle(piece.indices[t * 3] + base, piece.indices[t * 3 + 1] + base, piece.indices[t * 3 + 2] + base)
+        let f = piece.faces[t]
+        out.faces[out.faces.len - 1] = f >= 0 and f < remap.len ? remap[f] : -1
+        out.leaves[out.leaves.len - 1] = piece.leaves[t]
+
+# Returns `mesh` with the closed surfaces in it that overlap, as solids joined with `+` do, made
+# into one: the part of each inside another is cut away, and the seams where they meet mended.
+fn merged(mesh: *SolidMesh) -> SolidMesh
+    var pieces = surfaces_of(mesh)
+    var out = SolidMesh(within: mesh.within, plain: mesh.plain)
+    for ref space in mesh.spaces: out.spaces.push(space)
+    var same: [..]i32
+    defer same.free()
+    for f in 0..mesh.spaces.len: same.push(f as i32)
+    for i in 0..pieces.len
+        var current = pieces[i].copy()
+        for j in 0..pieces.len
+            if i == j: continue
+            var touched = false
+            var next = cut_mesh(&current, &pieces[j], Apart, &touched)
+            current.free_all()
+            current = next
+        add_remapped(&out, &current, same[0..same.len])
+        current.free_all()
+    if pieces.len > 1: mend_seams(&out, out.bounds())
+    for ref piece in pieces: piece.free_all()
+    pieces.free()
+    return out
+
+# Returns `a` and `b` joined, `a` with `b` cut away, or what the two share, as `kind` asks, with the
+# edges where their surfaces meet rounded over `blend`, made as finely as `tolerance` asks. The
+# result holds `a`'s part spaces, then `b`'s; `touched` is set to whether the two came near.
+fn blend_meshes(a: *SolidMesh, b: *SolidMesh, kind: BlendKind, blend: f32, tolerance: f32, touched: *bool) -> SolidMesh
+    var whole_a = merged(a)
+    defer whole_a.free_all()
+    var whole_b = merged(b)
+    defer whole_b.free_all()
+    var out = SolidMesh(within: max(a.within, b.within), plain: a.plain)
+    for ref space in a.spaces: out.spaces.push(space)
+    for ref space in b.spaces: out.spaces.push(space)
+    let a_count = a.spaces.len as i32
+    let b_count = b.spaces.len as i32
+    # `cut_mesh` gives its first mesh's spaces, then its second's.
+    var as_made: [..]i32
+    defer as_made.free()
+    for f in 0..a_count + b_count: as_made.push(f)
+    *touched = false
+    match kind
+        Join
+            var met = false
+            var part_a = cut_mesh(&whole_a, &whole_b, Apart, &met)
+            var part_b = cut_mesh(&whole_b, &whole_a, Apart, touched)
+            if met: *touched = true
+            add_remapped(&out, &part_a, as_made[0..as_made.len])
+            var swapped: [..]i32
+            for f in 0..b_count: swapped.push(f + a_count)
+            for f in 0..a_count: swapped.push(f)
+            add_remapped(&out, &part_b, swapped[0..swapped.len])
+            swapped.free()
+            part_a.free_all()
+            part_b.free_all()
+            let box_a = whole_a.bounds()
+            let box_b = whole_b.bounds()
+            let overlap = Aabb(box_a.min.max(box_b.min), box_a.max.min(box_b.max))
+            if overlap.min.x <= overlap.max.x and overlap.min.y <= overlap.max.y and overlap.min.z <= overlap.max.z
+                mend_seams(&out, overlap)
+        Carve
+            var cut = cut_mesh(&whole_a, &whole_b, Outside, touched)
+            add_remapped(&out, &cut, as_made[0..as_made.len])
+            cut.free_all()
+        Share
+            var shared = cut_mesh(&whole_a, &whole_b, Shared, touched)
+            add_remapped(&out, &shared, as_made[0..as_made.len])
+            shared.free_all()
+    if out.triangle_count() == 0 or blend <= 0.0: return out
+    # The band to round: the points near both surfaces.
+    var asked_a = query_of(&whole_a)
+    defer asked_a.free_all()
+    var asked_b = query_of(&whole_b)
+    defer asked_b.free_all()
+    if asked_a.is_empty() or asked_b.is_empty(): return out
+    var w = weld_mesh(&out)
+    defer w.free_all()
+    w.fixed.resize(w.points.len)
+    let grown = Vec3.splat(blend)
+    let near_a = Aabb(whole_a.bounds().min - grown, whole_a.bounds().max + grown)
+    let near_b = Aabb(whole_b.bounds().min - grown, whole_b.bounds().max + grown)
+    var any = false
+    for i in 0..w.points.len
+        let p = w.points[i]
+        var inside = near_a.contains(p) and near_b.contains(p)
+        if inside: inside = asked_a.nearest(p).distance < blend and asked_b.nearest(p).distance < blend
+        w.fixed[i] = not inside
+        if inside: any = true
+    if not any: return out
+    var onto = RemeshOnto(a: &asked_a, b: &asked_b, kind: kind, blend: blend, tolerance: tolerance * 0.2)
+    # Edges short enough that a round about half the blend across strays from true by `tolerance`.
+    let length = clamp(sqrt(4.0 * blend * max(tolerance, 1.0e-9)), blend / 16.0, blend / 3.0)
+    remesh(&w, length, 4, &onto, keep_edges: false)
+    split_at_seam(&w, &asked_a, &asked_b, &whole_a, &whole_b, a_count, &onto)
+    # The band faces the way the blended surface does; the rest keeps the normals it was made with.
+    var smooth_at: [..]bool
+    defer smooth_at.free()
+    var normals: [..]Vec3
+    defer normals.free()
+    for i in 0..w.points.len
+        let free_point = not w.fixed[i]
+        smooth_at.push(free_point)
+        normals.push(free_point ? onto.normal(w.points[i]) : Vec3(0.0, 1.0, 0.0))
+    var made = SolidMesh(within: out.within, plain: out.plain)
+    for ref space in out.spaces: made.spaces.push(space)
+    w.into_kept(&made, smooth_at[0..smooth_at.len], normals[0..normals.len])
+    out.free_all()
+    return made
+
+# Returns the part space, among `a_count` of the first mesh's then the second's, of the triangle of
+# `whole` (the first mesh unless `second`) that `near` found.
+private fn space_near(whole: *SolidMesh, near: NearPoint, second: bool, a_count: i32) -> i32
+    if near.triangle < 0: return -1
+    let face = whole.faces[near.triangle]
+    if face < 0: return -1
+    return second ? face + a_count : face
+
+# Cuts the triangles of the band of `w` (those with a point that moved) where they are as near to
+# `whole_a` as to `whole_b`, and gives each piece the part of the solid it is nearer to, so the two
+# parts meet in a clean line along the middle of the round.
+private fn split_at_seam(w: *WeldedMesh, asked_a: *MeshQuery, asked_b: *MeshQuery, whole_a: *SolidMesh, whole_b: *SolidMesh,
+        a_count: i32, onto: *RemeshOnto)
+    let count = w.triangle_count()
+    # How much nearer each point of the band is to `b` than to `a`: below 0 on `a`'s side.
+    var side: [..]f32
+    defer side.free()
+    side.resize(w.points.len)
+    var known: [..]bool
+    defer known.free()
+    known.resize(w.points.len)
+    var in_band: [..]bool
+    defer in_band.free()
+    in_band.resize(count)
+    for f in 0..count
+        for k in 0..3
+            if not w.fixed[w.triangles[f * 3 + k]]: in_band[f] = true
+        if not in_band[f]: continue
+        for k in 0..3
+            let v = w.triangles[f * 3 + k]
+            if known[v]: continue
+            known[v] = true
+            side[v] = asked_a.nearest(w.points[v]).distance - asked_b.nearest(w.points[v]).distance
+    var crossings: Map[u64, u32]
+    defer crossings.free()
+    var triangles: [..]u32
+    var faces: [..]i32
+    var leaves: [..]i32
+    var normals: [..]Vec3
+    let kept_normals = w.corner_normals.len > 0
+    for f in 0..count
+        var corners: [3]u32 = undefined
+        for k in 0..3: corners[k] = w.triangles[f * 3 + k]
+        var lone = -1
+        if in_band[f]
+            let s0 = side[corners[0]] <= 0.0
+            let s1 = side[corners[1]] <= 0.0
+            let s2 = side[corners[2]] <= 0.0
+            if s0 != s1 or s1 != s2: lone = s0 == s1 ? 2 : s0 == s2 ? 1 : 0
+        if lone < 0
+            for k in 0..3
+                triangles.push(corners[k])
+                if kept_normals: normals.push(w.corner_normals[f * 3 + k])
+            if in_band[f]
+                let middle = (w.points[corners[0]] + w.points[corners[1]] + w.points[corners[2]]) / 3.0
+                if side[corners[0]] <= 0.0: faces.push(space_near(whole_a, asked_a.nearest(middle), false, a_count))
+                else: faces.push(space_near(whole_b, asked_b.nearest(middle), true, a_count))
+            else: faces.push(w.faces[f])
+            leaves.push(w.leaves[f])
+            continue
+        # The lone corner `c` is on one side, `a` and `b` after it on the other.
+        let c = corners[lone]
+        let a = corners[(lone + 1) % 3]
+        let b = corners[(lone + 2) % 3]
+        var cut: [2]u32 = undefined
+        let ends: [2]u32 = [a, b]
+        for e in 0..2
+            let other = ends[e]
+            let (slot, added) = crossings.put(welded_edge(c, other))
+            if added
+                let along = side[c] / (side[c] - side[other])
+                let at = w.points[c] + (w.points[other] - w.points[c]) * clamp(along, 0.0, 1.0)
+                *slot = w.add_point(onto.project(at))
+                side.push(0.0)
+                known.push(true)
+            cut[e] = *slot
+        let p = cut[0]
+        let q = cut[1]
+        let pieces: [9]u32 = [c, p, q, p, a, b, p, b, q]
+        let lone_middle = (w.points[c] + w.points[p] + w.points[q]) / 3.0
+        let rest_middle = (w.points[a] + w.points[b] + w.points[p] + w.points[q]) / 4.0
+        var lone_face = space_near(whole_a, asked_a.nearest(lone_middle), false, a_count)
+        var rest_face = space_near(whole_b, asked_b.nearest(rest_middle), true, a_count)
+        if side[c] > 0.0
+            lone_face = space_near(whole_b, asked_b.nearest(lone_middle), true, a_count)
+            rest_face = space_near(whole_a, asked_a.nearest(rest_middle), false, a_count)
+        for i in 0..9
+            triangles.push(pieces[i])
+            if kept_normals: normals.push(Vec3(0.0, 1.0, 0.0))
+        faces.push(lone_face)
+        faces.push(rest_face)
+        faces.push(rest_face)
+        for i in 0..3: leaves.push(w.leaves[f])
+    w.triangles.free()
+    w.faces.free()
+    w.leaves.free()
+    w.corner_normals.free()
+    w.triangles = triangles
+    w.faces = faces
+    w.leaves = leaves
+    w.corner_normals = normals

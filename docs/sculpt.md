@@ -104,8 +104,9 @@ moved.
 | Call | Gives |
 |---|---|
 | `a.union(b)`, `a + b` | Both as one. Their triangles are kept as they are, overlapping where the solids overlap: it draws as one solid and costs nothing |
-| `a.subtract(b)`, `a - b` | `a` with `b` cut out: a hole, a window, a bite. The walls of the cut are of `b`'s part and color when it has one, and of `a`'s where they cut it otherwise |
-| `a.intersect(b)`, `a & b` | What both share |
+| `a.union(b, blend: 0.05)` | Both joined for real and melted into each other where they meet, rounded over about `blend`, as clay pressed together: a head onto a body, a limb into a torso, a handle into a mug, a trunk into the ground. Away from where they meet both stay exactly as they were, sharp edges and all; each keeps its part, the seam between them in the middle of the round |
+| `a.subtract(b)`, `a - b` | `a` with `b` cut out: a hole, a window, a bite. The walls of the cut are of `b`'s part and color when it has one, and of `a`'s where they cut it otherwise. With `blend:`, the rim of the cut is rounded over that distance, as a hole worn smooth |
+| `a.intersect(b)`, `a & b` | What both share; with `blend:`, the edges where their surfaces meet rounded |
 | `a.move(by: Vec3)` | Moved; its origin moves with it |
 | `a.at(point: Vec3)` | Moved so its origin is at `point`, not turned |
 | `a.turn(axis: Vec3, degrees)` | Turned about its own origin around a workspace direction, right-handed: counterclockwise seen from the tip of `axis` |
@@ -546,13 +547,20 @@ clay, to judge its form alone.
   steps on the distance to the surface as it was. `roughen`
   cuts the faces to a third of the lumps' size, then moves each point along its normal by fractal
   noise; `grow` moves each point so every face round it moves by the same distance.
+- **Blends.** `blend:` joins (or cuts) the two solids for real, without the walls of either inside
+  the other, and mends the seams. The points within `blend` of both surfaces are then remeshed,
+  the rest held where they are, and moved onto where the smooth minimum of the signed distances to
+  the two solids is zero (Quilez's polynomial smooth minimum; the smooth maximum for a cut or what
+  they share), lit by the way that surface faces.
 - **A model is data.** A change to a model makes new nodes, not new machine code or shaders, and
   its triangles are made again in milliseconds.
 
 ## Not yet
 
-- Blends: solids that melt into each other, as distance fields gave. `smooth` rounds one closed
-  surface; a soft join between two needs a cut union first.
+- A blend joins two solids that touch or overlap; two that stay apart only swell toward each
+  other, without a bridge between them.
+- Solids that touch at a tangent, a curve just grazing a face, can leave a few small cracks in a
+  cut or a blend: let them cross or keep them apart.
 - `smooth` makes even triangles all over, flat faces too, which a simplification could thin out;
   where two cuts cross inside a solid, its rounds can show small specks.
 - A loft through outlines other than ellipses, and an inset or extrusion of one face.

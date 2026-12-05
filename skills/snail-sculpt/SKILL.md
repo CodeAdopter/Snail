@@ -87,8 +87,11 @@ fn main()
   `+` and cut only where a hole must show.
 - **A body that swells and narrows (a fish, a torso, a hull) is a `loft`**: `s.loft(spine,
   sizes)` sweeps an ellipse `sizes[i].x` wide and `sizes[i].y` high along a smooth curve through
-  the spine points; an end of size `Vec2(0.0, 0.0)` closes to a point. Blends of the old field
-  library are gone: shape organic bodies as lofts, tubes and `smooth`ed solids.
+  the spine points; an end of size `Vec2(0.0, 0.0)` closes to a point.
+- **Two solids melt into one with `blend:`**: `body.union(head, blend: 0.1)` joins them for real
+  and rounds where they meet over about 0.1, leaving the rest as it was; `a.subtract(b, blend:
+  0.02)` rounds a hole's rim. It costs a real cut, so blend where a soft join shows (a head on a
+  body, a limb into a torso) and join the rest with `+`.
 - **`smooth(size)` rounds every edge by `size`**, as a ball rolled along it: a box smoothed by
   0.05 keeps its flat faces with round edges, a cut's rims round off too, and by half its width a
   box is a pebble. It makes many more triangles, so smooth the solid that needs it, not the model.
@@ -144,6 +147,7 @@ fn main()
 
     # Joining and cutting.
     let joined = ball + crate.move(Vec3(0.0, -0.4, 0.0)) + horn.move(Vec3(0.0, 0.8, 0.0))
+    let melted = ball.union(horn.move(Vec3(0.0, 0.6, 0.0)), blend: 0.08)   # rounded where they meet
     let cut = joined - can.turn(Vec3(1.0, 0.0, 0.0), 90.0)
     let shared = ball & crate
     let hollow = egg.shell(0.03).cut_below(0.0)
@@ -180,7 +184,7 @@ fn main()
     let size = crate.size()
     print("{size.x:.2} wide, middle at y {joined.center().y:.2}, limb ends at y {limb.end().y:.1}")
     let all = s.all([cut, shared, hollow, puffed, lid, vase, gable, fish, pebble, boulder, badge, window, pane, dial, knob,
-        hand, leaf, spot, hat, spike, pair, legs, spokes, slots, bumps, ring, blade])
+        hand, leaf, spot, hat, spike, pair, legs, spokes, slots, bumps, ring, blade, melted])
     var mesh = all.mesh()
     print("{mesh.triangle_count() > 0} {elbow.normal.x:.1} {ring.size().y:.1}")
 ```

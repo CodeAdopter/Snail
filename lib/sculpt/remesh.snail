@@ -29,6 +29,12 @@ struct RemeshOnto
     blend: f32
     tolerance: f32 = 0.0001
 
+    # Returns true if a point made at `p` may move: with `b`, only within `blend` of both meshes,
+    # where the blend changes the surface.
+    fn moves(p: Vec3) -> bool
+        if b == null: return true
+        return a.nearest(p).distance < blend and b.nearest(p).distance < blend
+
     # Returns how far `p` is outside the surface (below 0 inside), and the way that distance
     # grows fastest there.
     fn field(p: Vec3) -> (f32, Vec3)
@@ -119,6 +125,7 @@ private struct RemeshWork
     # Adds a point at `p`, of `rank` on `line`, its edges `fine` long, and returns its number.
     fn add_point(p: Vec3, rank_of: u8, line_of: int, fine_of: f32) -> u32
         let i = w.add_point(p)
+        if rank_of == 3 and w.fixed.len > 0: w.fixed[i] = true
         rank.push(rank_of)
         line.push(line_of)
         fine.push(fine_of)
@@ -155,6 +162,79 @@ private struct RemeshWork
 # new points moved onto the surface: as even, in a fraction of the time.
 fn remesh(w: *WeldedMesh, length: f32, rounds: int, onto: *RemeshOnto, keep_edges: bool = true, levels: int = 0)
     if length <= 0.0 or w.triangle_count() == 0: return
+    if w.fixed.len == 0
+        remesh_all(w, length, rounds, onto, keep_edges, levels)
+        drop_unused(w)
+        return
+    # With points fixed, only the triangles round the points that may move are remeshed: they are
+    # taken out, remeshed alone, and put back.
+    var part: WeldedMesh
+    defer part.free_all()
+    var taken: [..]bool
+    defer taken.free()
+    taken.resize(w.triangle_count())
+    var into_part: [..]i64
+    defer into_part.free()
+    into_part.resize(w.points.len)
+    for ref slot in into_part: slot = -1
+    var from_part: [..]u32
+    defer from_part.free()
+    let kept_normals = w.corner_normals.len > 0
+    for t in 0..w.triangle_count()
+        for k in 0..3
+            if not w.fixed[w.triangles[t * 3 + k]]: taken[t] = true
+        if not taken[t]: continue
+        for k in 0..3
+            let v = w.triangles[t * 3 + k] as int
+            if into_part[v] < 0
+                into_part[v] = part.points.len
+                part.points.push(w.points[v])
+                part.fixed.push(w.fixed[v])
+                from_part.push(v as u32)
+            part.triangles.push(into_part[v] as u32)
+            if kept_normals: part.corner_normals.push(w.corner_normals[t * 3 + k])
+        part.faces.push(w.faces[t])
+        part.leaves.push(w.leaves[t])
+    if part.triangle_count() == 0: return
+    remesh_all(&part, length, rounds, onto, keep_edges, levels)
+    # Back into `w`: the points that moved, the points added, and the triangles in place of those
+    # taken out.
+    var back: [..]u32
+    defer back.free()
+    for i in 0..part.points.len
+        if i < from_part.len
+            w.points[from_part[i]] = part.points[i]
+            back.push(from_part[i])
+        else: back.push(w.add_point(part.points[i]))
+    var triangles: [..]u32
+    var faces: [..]i32
+    var leaves: [..]i32
+    var normals: [..]Vec3
+    for t in 0..w.triangle_count()
+        if taken[t]: continue
+        for k in 0..3
+            triangles.push(w.triangles[t * 3 + k])
+            if kept_normals: normals.push(w.corner_normals[t * 3 + k])
+        faces.push(w.faces[t])
+        leaves.push(w.leaves[t])
+    for t in 0..part.triangle_count()
+        for k in 0..3
+            triangles.push(back[part.triangles[t * 3 + k]])
+            if kept_normals: normals.push(part.corner_normals[t * 3 + k])
+        faces.push(part.faces[t])
+        leaves.push(part.leaves[t])
+    w.triangles.free()
+    w.faces.free()
+    w.leaves.free()
+    w.corner_normals.free()
+    w.triangles = triangles
+    w.faces = faces
+    w.leaves = leaves
+    w.corner_normals = normals
+    drop_unused(w)
+
+# Remeshes all of `w`, as `remesh` describes, leaving the points no triangle uses any more.
+private fn remesh_all(w: *WeldedMesh, length: f32, rounds: int, onto: *RemeshOnto, keep_edges: bool, levels: int)
     var work = RemeshWork(w: w, onto: onto, keep_edges: keep_edges)
     defer work.free_all()
     var coarse = length
@@ -172,7 +252,6 @@ fn remesh(w: *WeldedMesh, length: f32, rounds: int, onto: *RemeshOnto, keep_edge
         split_long(&work, true)
         for ref f in work.fine: f *= 0.5
     if levels > 0: relax(&work)
-    drop_unused(w)
 
 # Returns the normal of the triangle `a`, `b`, `c`, not made unit.
 private fn across(a: Vec3, b: Vec3, c: Vec3) -> Vec3
@@ -351,7 +430,7 @@ private fn split_long(work: *RemeshWork, every: bool)
                     work.sharp.set(welded_edge(a, *slot), l)
                     work.sharp.set(welded_edge(*slot, b), l)
                 else
-                    *slot = work.add_point(onto, 0, -1, wanted)
+                    *slot = work.add_point(onto, work.onto.moves(onto) ? 0 : 3, -1, wanted)
         if middles.len == 0: return
         var triangles: [..]u32
         var faces: [..]i32
@@ -492,10 +571,14 @@ private fn collapse_short(work: *RemeshWork) -> int
         if work.rank[a] == 3 and work.rank[b] == 3: continue
         if work.rank[b] == 1 and line < 0 and not tiny: continue
         if work.rank[a] == 2 and work.rank[b] == 2 and line < 0 and not tiny: continue
+        # The checks use the middle as it is; a point joined at it is moved onto the surface after.
         var target = w.points[a]
+        var free_middle = false
         if work.rank[a] == work.rank[b]
             let middle = (w.points[a] + w.points[b]) * 0.5
-            if work.rank[a] == 0: target = work.onto.project(middle)
+            if work.rank[a] == 0
+                target = middle
+                free_middle = true
             elif work.rank[a] == 1: target = line >= 0 ? work.onto_line(line, middle) : w.points[a]
             else: target = middle
         let longest = min(work.fine[a], work.fine[b]) * 4.0 / 3.0
@@ -559,7 +642,7 @@ private fn collapse_short(work: *RemeshWork) -> int
             if l < 0: continue
             work.sharp.remove(welded_edge(b, v))
             work.sharp.set(welded_edge(a, v), l)
-        w.points[a] = target
+        w.points[a] = free_middle ? work.onto.project(target) : target
         work.fine[a] = min(work.fine[a], work.fine[b])
         joined += 1
         dirty[a] = true

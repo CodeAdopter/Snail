@@ -15,6 +15,8 @@ use sculpt/shapes
 use sculpt/csg
 use sculpt/query
 use sculpt/surface
+use sculpt/remesh
+use sculpt/blend
 use sculpt/scatter
 use sculpt/pose
 use sculpt/look
@@ -119,15 +121,27 @@ struct Making
         match node.kind
             Place: make(node.left, place * node.place, part, part_from, bare, in_cut, out)
             Union
-                make(node.left, place, part, part_from, bare, in_cut, out)
-                make(node.right, place, part, part_from, bare, in_cut, out)
+                if node.amount <= 0.0
+                    make(node.left, place, part, part_from, bare, in_cut, out)
+                    make(node.right, place, part, part_from, bare, in_cut, out)
+                    return
+                var a = SolidMesh(within: tolerance)
+                defer a.free_all()
+                var b = SolidMesh(within: tolerance)
+                defer b.free_all()
+                make(node.left, place, part, part_from, bare, true, &a)
+                make(node.right, place, part, part_from, bare, true, &b)
+                var touched = false
+                var joined = blend_meshes(&a, &b, Join, node.amount * most_stretch(place), tolerance, &touched)
+                defer joined.free_all()
+                out.append(&joined, Mat4.identity())
             Part
                 if bare: make(node.left, place, part, part_from, bare, in_cut, out)
                 else: make(node.left, place, node.part, place, bare, in_cut, out)
             Bare: make(node.left, place, part, part_from, true, in_cut, out)
             Joint
-                if in_cut: panic("a joint can only be joined to the rest of the model with + or union, not cut or " +
-                    "intersected, grown, shelled, smoothed or roughened, at {node.source}")
+                if in_cut: panic("a joint can only be joined to the rest of the model with + or union, not cut, " +
+                    "intersected, blended, grown, shelled, smoothed or roughened, at {node.source}")
                 if not splitting
                     var turned = place
                     if pose != null: turned = place * pose.matrix(sculpt.joints[node.joint], node.size)
@@ -154,7 +168,11 @@ struct Making
                 make(node.right, place, part, part_from, bare, true, &b)
                 cutting = was_cutting
                 var touched = false
-                var cut = cut_mesh(&a, &b, node.kind == Subtract ? Outside : Shared, &touched)
+                var cut = SolidMesh(within: tolerance)
+                if node.amount > 0.0
+                    cut = blend_meshes(&a, &b, node.kind == Subtract ? Carve : Share, node.amount * most_stretch(place),
+                        tolerance, &touched)
+                else: cut = cut_mesh(&a, &b, node.kind == Subtract ? Outside : Shared, &touched)
                 defer cut.free_all()
                 if cuts != null: cuts.push(CutNote(index, touched))
                 # The walls of a cut without a part of their own take the part of what they cut.
