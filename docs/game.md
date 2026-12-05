@@ -261,6 +261,28 @@ order they came, and a pointer that a message placed stays there until the playe
 the real mouse, so a shot taken after it shows what the pointer is over. `snailc hot reset` starts
 the game over in the same window.
 
+Any other message, such as `snailc hot send "level 3"`, is the game's: the window keeps it in
+`win.message` for one frame, and the game answers it with `hot_reply` and clears it:
+
+```snail
+use game
+
+fn main()
+    var win = window("Levels", 1280, 720)
+    var level = 1
+    while win.frame()
+        if win.message.len > 0
+            let text = str(win.message)
+            if text.len > 6 and text[0..6] == "level "
+                level = parse_int(text[6..text.len]) as int
+                hot_reply("level {level}")
+                win.message.clear()
+        win.text(16.0, 16.0, "level {level}")
+```
+
+A message the game leaves in `win.message` gets the window's error at the next frame, so a game
+that takes no messages of its own needs no code for them.
+
 ## Testing a game
 
 `SNAIL_GAME_FRAMES=600 snailc run` runs a game for 600 frames without a screen or speakers, then
@@ -273,7 +295,9 @@ A game can also play itself without a screen and save what it shows. With
 messages `snailc hot send` sends: `"hold Right 60"` holds a key for 60 frames, `"press Space"`
 presses one, `"click 400 300"` clicks, `"drag 100 600 500 300"` drags, and `"shot path.png"` saves
 the frame being drawn once it is drawn, wherever in the frame it is asked for. `win.replied` holds
-the window's answer to the last message it played, such as an error for a message it could not.
+the window's answer to the last message it played, such as an error for a message it could not. A
+message of the game's own given in the middle of a frame stays in `win.message` through the next
+frame, the first the game's loop sees from its start.
 
 ## Everything else
 

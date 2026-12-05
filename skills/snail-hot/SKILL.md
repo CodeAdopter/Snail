@@ -182,11 +182,28 @@ fn main()
 - `snailc hot send <message>` reaches a program with a loop of its own: `hot_message()` gives the
   message at its next `hot_point()` and `hot_reply(text)` answers it. lib/game's `win.frame()`
   takes `shot <file.png>`, `press`, `hold`, `mouse`, `click`, `down`, `up`, `drag` and `wheel`
-  itself. A lib/game game takes commands of its own through debug keys, or sets
-  `win.takes_messages = true`: the window then keeps any other message in `win.message` (a
-  `[..]u8`) for the game to answer with `hot_reply` and clear.
-  lib/engine passes the messages it does not know to its remote: `pause`, `step 1`, `get` and
-  `set` of a knob, and any other for the game to take from `app.remote.next`.
+  itself, and keeps any other message in `win.message` (a `[..]u8`) for one frame: a game takes
+  commands of its own by answering it with `hot_reply` and clearing it in that frame, and one it
+  leaves gets the window's error at the next frame. Code that reads `win.message`, as below, works
+  from the save that adds it, with no reset. lib/engine passes the messages it does not know to its
+  remote: `pause`, `step 1`, `get` and `set` of a knob, and any other for the game to take from
+  `app.remote.next`.
+
+```snail
+use game
+
+fn main()
+    var win = window("Levels", 1280, 720)
+    var level = 1
+    while win.frame()
+        if win.message.len > 0                  # snailc hot send "level 3"
+            let text = str(win.message)
+            if text.len > 6 and text[0..6] == "level "
+                level = parse_int(text[6..text.len]) as int
+                hot_reply("level {level}")
+                win.message.clear()
+        win.text(16.0, 16.0, "level {level}")
+```
 
 ```snail
 fn main()

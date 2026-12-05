@@ -81,11 +81,12 @@ struct Window
     fullscreen_on_f11: bool = true
     input: Input
     played: Play                # input a hot session's message plays (Messages, below)
-    takes_messages: bool        # keep the messages the window does not know for the game
+    takes_messages: bool        # not needed: `message` always gets a message the window does not know
     # A library's own messages, asked before the game's: true if it answered the message. The live
     # sculpted models (game/sculpted_live) answer `report` and `sheet` through it.
     more_messages: fn(str) -> bool
-    message: [..]u8             # such a message, until the game clears it (Messages, below)
+    message: [..]u8             # a message the window does not know, for the game (Messages, below)
+    message_at: u64             # `frames` when `message` came
     replied: [..]u8             # the window's own answer to the last message it answered
     shot_wanted: [..]u8         # where to save the frame being drawn, once it is: `shot` taken
     audio: Audio
@@ -223,11 +224,14 @@ struct Window
     # should end. Code changed while the program runs under `snailc run --hot` comes in here,
     # between frames.
     fn frame() -> bool
+        # A message the game's loop has run a whole pass with and did not clear went unanswered. It
+        # is answered before the next message is taken, which `hot_reply` would answer instead.
+        if self.message.len > 0 and message_at < frames: refuse_message()
         hot_point()
         # A message from snailc hot, such as a picture asked for, is answered before the frame
         # shows.
-        let message = hot_message()
-        if message.len > 0: take_message(message)
+        let sent = hot_message()
+        if sent.len > 0: take_message(sent)
         # A picture asked for, by snailc hot or the program, is the frame just drawn.
         if shot_wanted.len > 0
             save_frame(str(shot_wanted))
@@ -363,12 +367,16 @@ fn window(title: str, width: int, height: int) -> Window
 # play one a frame, in the order they came. A pointer that a message placed stays there until the
 # player moves or clicks the real mouse, so a picture taken after it shows what the pointer is over.
 #
-# A game with commands of its own sets `takes_messages`. A message the window does not know is then
-# kept in `message` for the game, which answers it with `hot_reply` and clears it:
+# A message the window does not know, such as a game's own command, is kept in `message` for the
+# game for one frame. The game answers it with `hot_reply` and clears it in the frame it came in:
 #
 #     if win.message.len > 0
 #         hot_reply("loaded {str(win.message)}")
 #         win.message.clear()
+#
+# One still there at the next `frame()` is answered with the window's error instead, so a game that
+# takes no messages of its own needs no code for them. A message given to `take_message` in the
+# middle of a frame, as a test does, waits for the end of the next one.
 
 extend Window
     # Answers a message snailc hot sent while the program runs.
@@ -399,12 +407,17 @@ extend Window
         # recording to play again, so it lets them pass.
         if word == "checkpoint": return
         if more_messages != null and more_messages(message): return
-        if takes_messages
-            self.message.clear()
-            self.message += message
-            return
-        reply("error a lib/game window takes shot, press, hold, mouse, click, down, up, drag and wheel, " +
-            "not \"{message}\"")
+        if self.message.len > 0: refuse_message()
+        self.message += message
+        message_at = frames
+
+    # Answers the message in `message`, which the game did not answer, with an error that says what
+    # the window takes, and clears it.
+    fn refuse_message()
+        reply("error the game did not answer \"{str(self.message)}\": a lib/game window takes shot, press, " +
+            "hold, mouse, click, down, up, drag and wheel, and gives any other message to the game in " +
+            "win.message for one frame, to answer with hot_reply and clear")
+        self.message.clear()
 
     # Plays a mouse message, `word` followed by `rest` (Messages, above), as steps one a frame from
     # the next frame on, after the steps already waiting. Replies with what it plays, or with an

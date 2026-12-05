@@ -100,10 +100,11 @@ code changes, as [tooling.md](tooling.md) shows from the outside. The parts:
   order they came, and a pointer that a message placed stays until the player moves or clicks the
   real mouse, so a shot after it shows what the pointer is over. lib/engine runs any other message
   as a command of its remote: `pause`, `step 1`, `speed 0.5`, and `get` and `set` of a knob, a
-  value the game named to tune while it runs. A lib/game program takes messages of its own, such
-  as a level to load, by setting `win.takes_messages`: the window then keeps a message it does not
-  know in `win.message` for the game to answer, as game/workshop does for a model's sheet, report
-  and notes ([sculpt.md](sculpt.md)).
+  value the game named to tune while it runs. lib/game's window keeps a message it does not know,
+  such as a level to load, in `win.message` for one frame, for the game to answer with
+  `hot_reply` and clear, as game/workshop does for a model's sheet, report and notes
+  ([sculpt.md](sculpt.md)). One the game leaves there gets the window's error at the next frame,
+  so a game starts taking messages of its own with the change that reads them, without a reset.
 - **Resources through a reset.** A function marked `@on_reset` runs first in a reset, to close what
   the old state opened, such as a file, a database or a thread, before the program starts over.
 - **Checkpoints** (`runtime/snail_hot_save.c`). `snailc hot save [name]` saves the program's whole
