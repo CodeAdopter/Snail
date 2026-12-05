@@ -531,6 +531,9 @@ clay, to judge its form alone.
   csg.js does. Only the triangles near the cutter take part: a window in a wall costs the faces
   round the window. A solid made of overlapping solids joined with `+` is cut one closed surface
   at a time, which gives the same as cutting the union, since (A + B) - C is (A - C) + (B - C).
+  Cutting by planes leaves corners on the middle of a neighbor's edge (T-junctions); each such
+  edge is then split at the corners on it, so a cut solid is as closed as the solids it was cut
+  from, and `smooth`, `roughen` and `grow` move its points without opening cracks.
 - **Questions.** Anchors, checks, sheets, colliders and picking ask the triangles through a tree
   of boxes (a bounding volume hierarchy): where a ray first meets them (Moller and Trumbore's
   test), the nearest point (Ericson's), and whether a point is inside, by the signed count of
@@ -544,10 +547,9 @@ clay, to judge its form alone.
 ## Not yet
 
 - Blends: solids that melt into each other, as distance fields gave. `smooth` rounds one closed
-  surface; a soft join between two needs a cut union first, and the cut's seams are not yet
-  joined for smoothing.
-- The cuts leave T-junctions where a cut face meets an uncut one: `loose_edges()` counts them, and
-  `smooth` over a cut solid can open small cracks along them.
+  surface; a soft join between two needs a cut union first.
+- `smooth` follows the triangles it is given, and a cut leaves long thin ones round its edges, so a
+  smoothed cut solid shows ripples there.
 - A loft through outlines other than ellipses, and an inset or extrusion of one face.
 - Levels of detail come from making the model again at coarser tolerances; a scattered or
   smoothed solid with very many triangles is not yet simplified further.

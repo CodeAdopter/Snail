@@ -12,6 +12,7 @@ use math/scalar
 use math/geometry
 use sculpt/mesh
 use sculpt/query
+use sculpt/seams
 
 # What a cut keeps.
 enum CutKeeps: u8
@@ -267,14 +268,21 @@ private struct CutWork
             ids.push(add_polygon(corners_of[0..3], unit, unit.dot(a), face, mesh.leaves[t]))
         return ids
 
-    # Adds the polygons `ids` to `out` as triangles, each fanned from its first corner.
+    # Adds the polygons `ids` to `out` as triangles, each fanned from its first corner, leaving out
+    # the pieces of the fan whose corners lie in a line: `mend_seams` closes the edge they leave.
     fn emit(out: *SolidMesh, ids: []int)
         for id in ids
             let p = polygons[id]
             let base = out.positions.len as u32
             for k in p.first..p.first + p.count
                 out.add_vertex(vec_of(corners[k].at), corners[k].normal)
+            let first = corners[p.first].at
             for k in 1..p.count - 1
+                let b = corners[p.first + k].at
+                let c = corners[p.first + k + 1].at
+                let across = sub(b, first).cross(sub(c, first))
+                let longest = max(sub(b, first).dot(sub(b, first)), sub(c, first).dot(sub(c, first)))
+                if across.dot(across) <= epsilon * epsilon * longest: continue
                 out.triangle(base, base + k as u32, base + k as u32 + 1)
                 out.faces[out.faces.len - 1] = p.face
                 out.leaves[out.leaves.len - 1] = p.leaf
@@ -337,6 +345,7 @@ fn surfaces_of(mesh: *SolidMesh) -> [..]SolidMesh
 # `touched` is set to whether any triangle of `a` came near `b`. Each mesh may hold several closed
 # surfaces that overlap, as solids joined with `+` do: each surface of `a` is cut by each surface
 # of `b` in turn, which gives the same as cutting the union, as (A + B) - C is (A - C) + (B - C).
+# Where the cut split triangles, their seams are mended, so the result is as closed as `a` was.
 fn cut_mesh(a: *SolidMesh, b: *SolidMesh, keeps: CutKeeps, touched: *bool) -> SolidMesh
     var out = SolidMesh(within: max(a.within, b.within), plain: a.plain)
     for ref space in a.spaces: out.spaces.push(space)
@@ -354,12 +363,13 @@ fn cut_mesh(a: *SolidMesh, b: *SolidMesh, keeps: CutKeeps, touched: *bool) -> So
         piece.spaces.clear()
         for ref space in out.spaces: piece.spaces.push(space)
     *touched = false
+    var region = Aabb.empty()
     for ref piece in pieces_a
         if keeps == Outside
             var current = piece.copy()
             for ref cutter in pieces_b
                 var met = false
-                var next = cut_surface(&current, &cutter, Outside, &met)
+                var next = cut_surface(&current, &cutter, Outside, &met, &region)
                 if met: *touched = true
                 current.free_all()
                 current = next
@@ -368,7 +378,7 @@ fn cut_mesh(a: *SolidMesh, b: *SolidMesh, keeps: CutKeeps, touched: *bool) -> So
         else
             for ref cutter in pieces_b
                 var met = false
-                var shared = cut_surface(&piece, &cutter, Shared, &met)
+                var shared = cut_surface(&piece, &cutter, Shared, &met, &region)
                 if met: *touched = true
                 add_triangles(&out, &shared)
                 shared.free_all()
@@ -376,6 +386,7 @@ fn cut_mesh(a: *SolidMesh, b: *SolidMesh, keeps: CutKeeps, touched: *bool) -> So
     pieces_a.free()
     for ref piece in pieces_b: piece.free_all()
     pieces_b.free()
+    if region.min.x <= region.max.x: mend_seams(&out, region)
     return out
 
 # Adds the triangles of `piece`, whose faces already count `out`'s part spaces, to `out`.
@@ -411,8 +422,9 @@ private fn add_surface(out: *SolidMesh, piece: *SolidMesh, flipped: bool)
         out.leaves[out.leaves.len - 1] = piece.leaves[t]
 
 # Returns the closed surface `a` cut by the closed surface `b`, both with the same part spaces,
-# which the result keeps; `touched` says whether `a` came near `b`.
-private fn cut_surface(a: *SolidMesh, b: *SolidMesh, keeps: CutKeeps, touched: *bool) -> SolidMesh
+# which the result keeps; `touched` says whether `a` came near `b`. `region` grows to hold the
+# triangles the cut made.
+private fn cut_surface(a: *SolidMesh, b: *SolidMesh, keeps: CutKeeps, touched: *bool, region: *Aabb) -> SolidMesh
     var out = SolidMesh(within: max(a.within, b.within), plain: a.plain)
     for ref space in a.spaces: out.spaces.push(space)
     let box_a = a.bounds()
@@ -503,5 +515,7 @@ private fn cut_surface(a: *SolidMesh, b: *SolidMesh, keeps: CutKeeps, touched: *
         work.invert(&tree_a)
     var result = work.all_of(&tree_a)
     defer result.free()
+    let first_made = out.positions.len as int
     work.emit(&out, result[0..result.len])
+    for v in first_made..out.positions.len as int: *region = region.grow(out.positions[v])
     return out
