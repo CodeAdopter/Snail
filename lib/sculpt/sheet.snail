@@ -82,10 +82,26 @@ fn ruler_tick(span: f32) -> f32
 private fn lit(color: Color, amount: f32) -> Color
     return Color(color.r * amount, color.g * amount, color.b * amount, 1.0)
 
-# Returns 1 if the ray from `from` along the unit `way` meets no triangle within `reach`, and 0 if
-# one is in its way: whether a point sees the sun.
-private fn sees(asked: *MeshQuery, from: Vec3, way: Vec3, reach: f32) -> f32
-    return asked.ray(from, way, reach).hit ? 0.0 : 1.0
+# Returns how see-through triangle `t` of the sheet's mesh is drawn: 1 less its part's alpha.
+private fn clearness(work: *SheetWork, t: int) -> f32
+    let face = work.mesh.faces[t]
+    if face < 0: return 0.0
+    return 1.0 - clamp(work.sculpt.parts[work.mesh.spaces[face].part].color.a, 0.0, 1.0)
+
+# Returns 1 if the ray from `from` along the unit `way` meets no triangle within `reach` but
+# see-through ones, and 0 if one is in its way: whether a point sees the sun.
+private fn sees(work: *SheetWork, from: Vec3, way: Vec3, reach: f32) -> f32
+    var start = from
+    var left = reach
+    for layer in 0..4
+        let hit = work.asked.ray(start, way, left)
+        if not hit.hit: return 1.0
+        if clearness(work, hit.triangle) <= 0.0: return 0.0
+        let step = hit.distance + reach * 0.0001
+        start = start + way * step
+        left -= step
+        if left <= 0.0: return 1.0
+    return 0.0
 
 # Returns the color of part space `face` of `mesh` at `p`: its part's color with its pattern laid
 # over it, or each part in a color of its own when `by_part`.
@@ -109,69 +125,89 @@ private fn view_axes(view: SheetView) -> (Vec3, Vec3)
 # Draws the pixel (`column`, `row`) of view `index`.
 private fn draw_pixel(work: *SheetWork, index: int, column: int, row: int)
     let view = work.views[index]
-    let asked = work.asked
     let (right, up) = view_axes(view)
     let u = ((column as f32 + 0.5) / SheetPanel as f32 - 0.5) * view.span
     let v = (0.5 - (row as f32 + 0.5) / SheetPanel as f32) * view.span
     let origin = work.center + right * u + up * v + view.eye * work.reach
     let direction = -view.eye
-    let pixel = view.span / SheetPanel as f32
     let x = (index % 3) * SheetPanel + column
     let y = (index / 3) * SheetPanel + row
     let at = y * work.picture.width + x
-    let sun = (view.eye * 0.55 + up * 0.75 - right * 0.4).normalized
-
-    let hit = asked.ray(origin, direction, work.reach * 2.0)
+    let hit = work.asked.ray(origin, direction, work.reach * 2.0)
     if not hit.hit
         work.depths[at] = -1.0
         work.owners[at] = -2
-        var color = Paper
-        if view.flat
-            # The grid: the two coordinates that lie in the picture.
-            let p = origin
-            let across = abs(right.x) > 0.5 ? p.x : p.z
-            let along = abs(up.y) > 0.5 ? p.y : p.z
-            if on_line(across, work.tick, pixel * 0.5) or on_line(along, work.tick, pixel * 0.5): color = FaintLine
-            if abs(across) < pixel * 0.75 or abs(along) < pixel * 0.75: color = ZeroLine
-        elif direction.y < -0.001
-            # The ground, as far as a disc under the model, with the model's shadow on it.
-            let reach = (work.ground - origin.y) / direction.y
-            let p = origin + direction * reach
-            let away = Vec3(p.x - work.center.x, 0.0, p.z - work.center.z).length / (view.span * 0.5)
-            if away < 1.0
-                var floor_color = Color(0.90, 0.90, 0.89, 1.0)
-                if on_line(p.x, work.tick, pixel * 0.6) or on_line(p.z, work.tick, pixel * 0.6)
-                    floor_color = Color(0.80, 0.80, 0.80, 1.0)
-                let shade = 0.55 + 0.45 * sees(asked, p + Vec3(0.0, pixel, 0.0), sun, work.reach * 2.0)
-                let fade = smoothstep(0.75, 1.0, away)
-                color = lit(floor_color, shade).lerp(Paper, fade)
-        work.picture.set(x, y, color)
+        work.picture.set(x, y, backdrop(work, view, origin, direction))
         return
-
-    let p = origin + direction * hit.distance
     work.depths[at] = hit.distance
+    let face = work.mesh.faces[hit.triangle]
+    work.owners[at] = face >= 0 ? work.mesh.spaces[face].part : -1
+    work.picture.set(x, y, shade_hit(work, view, origin, direction, hit, 3))
+
+# Returns what view `view` shows where the ray from `origin` along `direction` meets nothing: the
+# paper, with the grid in a flat view, or the ground under the model with its shadow.
+private fn backdrop(work: *SheetWork, view: SheetView, origin: Vec3, direction: Vec3) -> Color
+    let (right, up) = view_axes(view)
+    let pixel = view.span / SheetPanel as f32
+    var color = Paper
+    if view.flat
+        # The grid: the two coordinates that lie in the picture.
+        let across = abs(right.x) > 0.5 ? origin.x : origin.z
+        let along = abs(up.y) > 0.5 ? origin.y : origin.z
+        if on_line(across, work.tick, pixel * 0.5) or on_line(along, work.tick, pixel * 0.5): color = FaintLine
+        if abs(across) < pixel * 0.75 or abs(along) < pixel * 0.75: color = ZeroLine
+    elif direction.y < -0.001
+        # The ground, as far as a disc under the model, with the model's shadow on it.
+        let sun = (view.eye * 0.55 + up * 0.75 - right * 0.4).normalized
+        let reach = (work.ground - origin.y) / direction.y
+        let p = origin + direction * reach
+        let away = Vec3(p.x - work.center.x, 0.0, p.z - work.center.z).length / (view.span * 0.5)
+        if away < 1.0
+            var floor_color = Color(0.90, 0.90, 0.89, 1.0)
+            if on_line(p.x, work.tick, pixel * 0.6) or on_line(p.z, work.tick, pixel * 0.6)
+                floor_color = Color(0.80, 0.80, 0.80, 1.0)
+            let shade = 0.55 + 0.45 * sees(work, p + Vec3(0.0, pixel, 0.0), sun, work.reach * 2.0)
+            let fade = smoothstep(0.75, 1.0, away)
+            color = lit(floor_color, shade).lerp(Paper, fade)
+    return color
+
+# Returns the color view `view` shows where the ray from `origin` along `direction` meets the
+# surface at `hit`. A see-through part (a color with alpha below 1) lets what is behind it show
+# through as much, down to `layers` more surfaces.
+private fn shade_hit(work: *SheetWork, view: SheetView, origin: Vec3, direction: Vec3, hit: RayHit, layers: int) -> Color
+    let asked = work.asked
+    let (right, up) = view_axes(view)
+    let pixel = view.span / SheetPanel as f32
+    let sun = (view.eye * 0.55 + up * 0.75 - right * 0.4).normalized
+    let p = origin + direction * hit.distance
     var normal = asked.normal_at(hit.triangle, hit.u, hit.v)
     # A sheet seen from behind, as a ribbon's far side, is lit as the side the view sees.
     if asked.face_normal(hit.triangle).dot(direction) > 0.0: normal = -normal
     let face = work.mesh.faces[hit.triangle]
-    work.owners[at] = face >= 0 ? work.mesh.spaces[face].part : -1
     let base = surface_color(work, face, p, view.by_part)
+    var color = Paper
     if view.flat
         # A flat view keeps the part's color, darkened a little where the surface turns away, so
         # the form reads without hiding the rulers' meaning.
         let facing = max(normal.dot(view.eye), 0.0)
-        work.picture.set(x, y, lit(base, 0.62 + 0.38 * facing))
-        return
-    let above = p + normal * (pixel * 1.5)
-    let direct = max(normal.dot(sun), 0.0) * sees(asked, above, sun, work.reach * 2.0)
-    # How open the surface is: two short rays out from it, one up its slope and one across.
-    let side = abs(normal.y) < 0.9 ? normal.cross(Vec3.up()).normalized : Vec3(1.0, 0.0, 0.0)
-    let lift = (normal + Vec3.up() * 0.5).normalized
-    let open = 0.5 * sees(asked, above, lift, work.reach * 0.2) + 0.5 * sees(asked, above, (normal + side * 0.7).normalized,
-        work.reach * 0.2)
-    let sky = 0.5 + 0.5 * normal.y
-    let amount = (0.30 + 0.25 * sky) * (0.45 + 0.55 * open) + 0.62 * direct
-    work.picture.set(x, y, lit(base, amount))
+        color = lit(base, 0.62 + 0.38 * facing)
+    else
+        let above = p + normal * (pixel * 1.5)
+        let direct = max(normal.dot(sun), 0.0) * sees(work, above, sun, work.reach * 2.0)
+        # How open the surface is: two short rays out from it, one up its slope and one across.
+        let side = abs(normal.y) < 0.9 ? normal.cross(Vec3.up()).normalized : Vec3(1.0, 0.0, 0.0)
+        let lift = (normal + Vec3.up() * 0.5).normalized
+        let open = 0.5 * sees(work, above, lift, work.reach * 0.2) + 0.5 * sees(work, above, (normal + side * 0.7).normalized,
+            work.reach * 0.2)
+        let sky = 0.5 + 0.5 * normal.y
+        let amount = (0.30 + 0.25 * sky) * (0.45 + 0.55 * open) + 0.62 * direct
+        color = lit(base, amount)
+    let clear = clearness(work, hit.triangle)
+    if clear <= 0.0 or layers <= 0: return color
+    let beyond = p + direction * (pixel * 0.5)
+    let next = asked.ray(beyond, direction, work.reach * 2.0)
+    let behind = next.hit ? shade_hit(work, view, beyond, direction, next, layers - 1) : backdrop(work, view, beyond, direction)
+    return color.lerp(behind, clear)
 
 # Draws rows of pixels until none is left. Each thread takes the next row not yet drawn.
 private fn draw_rows(work: *SheetWork)

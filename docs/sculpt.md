@@ -265,7 +265,8 @@ the parts' names listed beside those colors. The front, side, top and back are f
 with rulers at one scale, so sizes and positions can be read off. The sheet is drawn on the CPU by
 tracing rays through the model's triangles, on every core, with no window and no GPU: about 70 ms
 for a lighthouse of 17,000 triangles. Patterns are laid pixel by pixel, as a game's shader lays
-them.
+them. A part whose color has alpha below 1 is see-through in every view, as in a game: a jar's
+glass shows the balls in it, and lets the light through to them.
 
 `solid.sheet(focus: "head")` closes every view in on one part, still drawn with the model around
 it, for what is too small to judge on the whole sheet, and `solid.sheet(hide: ["hat"])` leaves
