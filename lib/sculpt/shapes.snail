@@ -474,40 +474,37 @@ fn make_slab(m: *SolidMesh, outline: []Vec2, half: f32, round: f32, tolerance: f
         let d = points[(i + 1) % count] - points[i]
         let n = Vec2(d.y, -d.x)
         edge_normals.push(n.length > 0.0 ? n.normalized : Vec2(1.0, 0.0))
-    # How far in each corner moves for a unit of inset: along the two edges' normals' middle,
-    # longer at a sharp corner, held to three units.
-    var miters: [..]Vec2
-    defer miters.free()
-    for i in 0..count
-        let before = edge_normals[(i + count - 1) % count]
-        let after = edge_normals[i]
-        let mid = before + after
-        let half_cos = mid.length * 0.5
-        miters.push(mid.length > 1.0e-6 ? mid.normalized / max(half_cos, 0.333) : after)
-    var fill = fill_outline(points[0..points.len])
-    defer fill.free()
+    var fill_points: [..]Vec2
+    defer fill_points.free()
     let wall = half - round
     let steps = round > 0.0 ? arc_steps(round, 90.0, tolerance, 4) : 0
     # The rings of points round the outline from the bottom face's rim to the top face's: each
-    # ring is the outline set in by `inset` at height `z`, and turned out by its normals' tilt.
-    var insets: [..]f32
-    defer insets.free()
+    # ring is the outline set in by its depth at height `z`, and turned out by its normals' tilt.
+    var depths: [..]f32
+    defer depths.free()
+    for j in 0..=steps: depths.push(steps == 0 ? 0.0 : round * (1.0 - cos(Pi * 0.5 * j as f32 / steps as f32)))
+    var placed = inset_outline(points[0..points.len], edge_normals[0..edge_normals.len], depths[0..depths.len])
+    defer placed.free()
+    var depth_of: [..]int
+    defer depth_of.free()
     var heights: [..]f32
     defer heights.free()
     var tilts: [..]f32
     defer tilts.free()
     for j in 0..=steps
         let a = steps == 0 ? 0.0 : Pi * 0.5 * (steps - j) as f32 / steps as f32
-        insets.push(round * (1.0 - cos(a)))
+        depth_of.push(steps - j)
         heights.push(-wall - round * sin(a))
         tilts.push(-a)
     for j in 0..=steps
         let a = steps == 0 ? 0.0 : Pi * 0.5 * j as f32 / steps as f32
-        insets.push(round * (1.0 - cos(a)))
+        depth_of.push(j)
         heights.push(wall + round * sin(a))
         tilts.push(a)
-    let rings = insets.len as int
-    # The sides: each edge of the outline its own band, smooth across gentle corners.
+    let rings = heights.len as int
+    # The sides: each edge of the outline its own band, smooth across gentle corners. Where an edge
+    # shrank to nothing as the outline was set in, its band narrows to a point and its empty
+    # triangles are left out.
     for i in 0..count
         let j_next = (i + 1) % count
         let own = edge_normals[i]
@@ -518,27 +515,117 @@ fn make_slab(m: *SolidMesh, outline: []Vec2, half: f32, round: f32, tolerance: f
         let base = m.positions.len as u32
         for r in 0..rings
             let lift = tilts[r]
-            let pa = points[i] - miters[i] * insets[r]
-            let pb = points[j_next] - miters[j_next] * insets[r]
+            let pa = placed[depth_of[r] * count + i]
+            let pb = placed[depth_of[r] * count + j_next]
             m.add_vertex(Vec3(pa.x, pa.y, heights[r]), Vec3(na.x * cos(lift), na.y * cos(lift), sin(lift)))
             m.add_vertex(Vec3(pb.x, pb.y, heights[r]), Vec3(nb.x * cos(lift), nb.y * cos(lift), sin(lift)))
         for r in 0..rings - 1
             let a = base + (r * 2) as u32
             if heights[r + 1] - heights[r] <= 1.0e-9: continue
             m.facing_quad(a, a + 1, a + 3, a + 2)
-    # The two faces, filled from the innermost rings.
+    # The two faces, filled from the outline set in all the way, its joined points taken once.
+    let deepest = steps * count
+    for i in 0..count
+        let p = placed[deepest + i]
+        if fill_points.len == 0 or fill_points[fill_points.len - 1] != p: fill_points.push(p)
+    if fill_points.len > 1 and fill_points[0] == fill_points[fill_points.len - 1]: let _ = fill_points.pop()
+    if fill_points.len < 3: return
+    var fill = fill_outline(fill_points[0..fill_points.len])
+    defer fill.free()
     for face in 0..2
-        let r = face == 0 ? 0 : rings - 1
-        let z = heights[r]
+        let z = face == 0 ? heights[0] : heights[rings - 1]
         let n = Vec3(0.0, 0.0, face == 0 ? -1.0 : 1.0)
         let base = m.positions.len as u32
-        for i in 0..count
-            let p = points[i] - miters[i] * insets[r]
-            m.add_vertex(Vec3(p.x, p.y, z), n)
+        for p in fill_points: m.add_vertex(Vec3(p.x, p.y, z), n)
         var t = 0
         while t < fill.len
             m.facing_triangle(base + fill[t] as u32, base + fill[t + 1] as u32, base + fill[t + 2] as u32)
             t += 3
+
+# A point of an outline being set in: where it is, the way it moves for a unit of depth, and the
+# run of the outline's points joined into it, `first` to `last` round the outline.
+private struct InsetPoint
+    at: Vec2
+    way: Vec2
+    first: int
+    last: int
+    next: int
+    prev: int
+    alive: bool
+
+# Returns the way the point between the edges facing `before` and `after` moves in for a unit of
+# depth: along the middle of their normals, so both edges stay square to where they were, held to
+# ten units at a sharp corner and three at an inner one: an inner corner's point running further
+# could cross the outline's far side.
+private fn inset_way(before: Vec2, after: Vec2) -> Vec2
+    let mid = before + after
+    if mid.length <= 1.0e-6: return -after
+    let inner = before.x * after.y - before.y * after.x < 0.0
+    return -(mid.normalized / max(mid.length * 0.5, inner ? 0.333 : 0.1))
+
+# Returns where each point of `points`, a counterclockwise outline whose edge `i` (from point `i`
+# to the next) faces out along `normals[i]`, lies with the outline set in by each of `depths`,
+# which rise: `count` points for the first depth, then for the next. Each edge moves in square to
+# itself; where one shrinks to nothing its two ends become one point, which goes on between the
+# edges on either side, so the outline set in never folds over itself where it has edges shorter
+# than the depth, as at a sharp tip.
+fn inset_outline(points: []Vec2, normals: []Vec2, depths: []f32) -> [..]Vec2
+    let count = points.len as int
+    var placed: [..]Vec2
+    placed.reserve(count * depths.len)
+    var moving: [..]InsetPoint
+    defer moving.free()
+    for i in 0..count
+        let way = inset_way(normals[(i + count - 1) % count], normals[i])
+        moving.push(InsetPoint(points[i], way, i as int, i as int, ((i + 1) % count) as int, ((i + count - 1) % count) as int, true))
+    var owner: [..]int
+    defer owner.free()
+    for i in 0..count: owner.push(i as int)
+    var alive = count
+    var depth: f32 = 0.0
+    for wanted in depths
+        while depth < wanted
+            # The edge that shrinks to nothing first, if before the depth wanted.
+            var soonest = wanted - depth
+            var shrinking = -1
+            if alive > 3
+                for k in 0..count
+                    if not moving[k].alive: continue
+                    let b = moving[k].next
+                    let d = moving[b].at - moving[k].at
+                    let length = d.length
+                    let closing = (moving[b].way - moving[k].way).dot(length > 0.0 ? d / length : normals[moving[k].last].perp())
+                    if closing >= 0.0: continue
+                    let when = length / -closing
+                    if when < soonest
+                        soonest = when
+                        shrinking = k as int
+            for ref point in moving
+                if point.alive: point.at = point.at + point.way * soonest
+            depth += soonest
+            if shrinking < 0: break
+            # Its two ends become one point, between the edges before and after it.
+            let k = shrinking
+            let b = moving[k].next
+            moving[k].at = (moving[k].at + moving[b].at) * 0.5
+            moving[k].last = moving[b].last
+            moving[k].next = moving[b].next
+            moving[moving[b].next].prev = k
+            moving[b].alive = false
+            loop_over(&owner, moving[k].first, moving[k].last, count, k)
+            alive -= 1
+            moving[k].way = inset_way(normals[(moving[k].first + count - 1) % count], normals[moving[k].last])
+        depth = wanted
+        for i in 0..count: placed.push(moving[owner[i]].at)
+    return placed
+
+# Gives each point from `first` to `last` round an outline of `count` points the owner `to`.
+private fn loop_over(owner: *[..]int, first: int, last: int, count: int, to: int)
+    var i = first
+    while true
+        owner[i] = to
+        if i == last: break
+        i = (i + 1) % count
 
 # Returns the points of the curve through `path` with its bends rounded, as `smooth_path` makes
 # them, each with the size `sizes` gives it there: the sizes follow the same curve between their
