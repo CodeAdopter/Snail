@@ -272,4 +272,6 @@ the same on screen. `shape.collider()` answers collisions from the same triangle
 color has alpha below 1 (`rgba(200, 230, 255, 90)`) draws see-through, glass over the liquid in a
 bottle, and `draw_sculpted(&model, place, rgba(...))` with alpha below 1 fades the whole model.
 `scene.live_sculpted(model_fn, name: "rock")` makes a model again whenever its code changes under
-`--hot`. `snailc guide game` and `docs/sculpt.md` ("In a game") have the rest.
+`--hot`; a lambda that passes literals is fine there, as `scene.live_sculpted(|s| flag(s, 2),
+name: "flag 2")`, since it captures nothing. A flat panel cut with many windows is left in fans of
+thin triangles: `.simplify()` makes it of a quarter as many, looking the same. `snailc guide game` and `docs/sculpt.md` ("In a game") have the rest.
