@@ -1,0 +1,133 @@
+# A mesh with its vertices joined where they share a place, as whatever moves a surface's points
+# works on it: one point for each place, the triangles over the points, and what each triangle and
+# each of its corners carried. A sharp edge's two sides then move as one and the surface stays
+# closed.
+
+use math/scalar
+use base/maps
+use sculpt/mesh
+
+struct WeldedMesh
+    points: [..]Vec3
+    triangles: [..]u32          # three a triangle
+    faces: [..]i32              # each triangle's part space
+    leaves: [..]i32             # each triangle's basic solid
+    corner_normals: [..]Vec3    # three a triangle: the normal each corner had; empty once lost
+    fixed: [..]bool             # each point: true when it must stay where it is; empty for none
+
+    fn free_all()
+        points.free()
+        triangles.free()
+        faces.free()
+        leaves.free()
+        corner_normals.free()
+        fixed.free()
+
+    fn triangle_count() -> int
+        return (triangles.len / 3) as int
+
+    # Returns true if point `i` must stay where it is.
+    fn is_fixed(i: u32) -> bool
+        return fixed.len > 0 and fixed[i]
+
+    # Adds a point that may move, and returns its number.
+    fn add_point(p: Vec3) -> u32
+        points.push(p)
+        if fixed.len > 0: fixed.push(false)
+        return (points.len - 1) as u32
+
+    # Returns each point's normal: the triangles around it, a larger one weighing more.
+    fn normals() -> [..]Vec3
+        var sums: [..]Vec3
+        sums.resize(points.len)
+        for t in 0..triangle_count()
+            let a = triangles[t * 3]
+            let b = triangles[t * 3 + 1]
+            let c = triangles[t * 3 + 2]
+            let n = (points[b] - points[a]).cross(points[c] - points[a])
+            sums[a] = sums[a] + n
+            sums[b] = sums[b] + n
+            sums[c] = sums[c] + n
+        for ref n in sums: n = n.length > 0.0 ? n.normalized : Vec3(0.0, 1.0, 0.0)
+        return sums
+
+    # Puts the triangles into `m` in place of its own, smooth all over: one vertex for each point,
+    # facing as the triangles round it do. `m`'s part spaces stay.
+    fn into_smooth(m: *SolidMesh)
+        var smooth = normals()
+        defer smooth.free()
+        m.positions.clear()
+        m.normals.clear()
+        m.colors.clear()
+        m.indices.clear()
+        m.faces.clear()
+        m.leaves.clear()
+        for i in 0..points.len: m.add_vertex(points[i], smooth[i])
+        for t in 0..triangle_count()
+            m.triangle(triangles[t * 3], triangles[t * 3 + 1], triangles[t * 3 + 2])
+            m.faces[t] = faces[t]
+            m.leaves[t] = leaves[t]
+
+    # Puts the triangles into `m` in place of its own, each corner with the normal it carried, so
+    # sharp edges stay sharp; a point `smooth_at` marks takes `smooth_normals`' normal at every
+    # corner. `m`'s part spaces stay.
+    fn into_kept(m: *SolidMesh, smooth_at: []bool, smooth_normals: []Vec3)
+        m.positions.clear()
+        m.normals.clear()
+        m.colors.clear()
+        m.indices.clear()
+        m.faces.clear()
+        m.leaves.clear()
+        var made: Map[u64, u32]
+        defer made.free()
+        for t in 0..triangle_count()
+            var corners: [3]u32 = undefined
+            for k in 0..3
+                let p = triangles[t * 3 + k]
+                let smooth = p < smooth_at.len and smooth_at[p]
+                let n = smooth ? smooth_normals[p] : corner_normals[t * 3 + k]
+                # One vertex for each point and normal, its normal quantized to a thousandth.
+                var key = (p as u64) << 30
+                if not smooth
+                    key = key ^ (((n.x * 500.0 + 512.0) as u64 & 1023) | (((n.y * 500.0 + 512.0) as u64 & 1023) << 10) |
+                        (((n.z * 500.0 + 512.0) as u64 & 1023) << 20))
+                let (slot, added) = made.put(key)
+                if added
+                    *slot = m.positions.len as u32
+                    m.add_vertex(points[p], n)
+                corners[k] = *slot
+            m.triangle(corners[0], corners[1], corners[2])
+            m.faces[t] = faces[t]
+            m.leaves[t] = leaves[t]
+
+# Returns the key of the edge between points `a` and `b`, the same both ways.
+fn welded_edge(a: u32, b: u32) -> u64
+    return a < b ? ((a as u64) << 32) | b as u64 : ((b as u64) << 32) | a as u64
+
+# Returns the vertices of `m` joined where they share a place, without the triangles that join
+# collapses.
+fn weld_mesh(m: *SolidMesh) -> WeldedMesh
+    var w: WeldedMesh
+    var map = m.weld_map()
+    defer map.free()
+    var compact: [..]i64
+    defer compact.free()
+    compact.resize(m.positions.len)
+    for ref slot in compact: slot = -1
+    for i in 0..m.positions.len
+        let first = map[i] as int
+        if compact[first] < 0
+            compact[first] = w.points.len
+            w.points.push(m.positions[first])
+    for t in 0..m.triangle_count()
+        let a = compact[map[m.indices[t * 3]]] as u32
+        let b = compact[map[m.indices[t * 3 + 1]]] as u32
+        let c = compact[map[m.indices[t * 3 + 2]]] as u32
+        if a == b or b == c or a == c: continue
+        w.triangles.push(a)
+        w.triangles.push(b)
+        w.triangles.push(c)
+        w.faces.push(m.faces[t])
+        w.leaves.push(m.leaves[t])
+        for k in 0..3: w.corner_normals.push(m.normals[m.indices[t * 3 + k]])
+    return w

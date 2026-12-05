@@ -121,7 +121,7 @@ moved.
 | `a.grow(by)` | The surface moved out by `by` (in when below 0); where faces meet at an edge, each face moves by `by`, so a box grown stays a box |
 | `a.shell(thickness)` | The solid hollowed to a wall `thickness` thick inside its surface, which stays where it was; cut it open to see in |
 | `a.cut_below(height = 0.0)` | Everything below `height` cut away: a flat base |
-| `a.smooth(rounds = 2)` | Smoothed by subdivision: each round cuts every face into four and draws the corners in, so a box becomes a pebble and a blocky body a soft one. Each round makes four times the triangles |
+| `a.smooth(size = 0.0)` | Every edge and corner rounded as a ball of radius `size` rolled along it would round it: inside the solid round an outer edge, outside it in an inner corner. Faces the ball reaches everywhere stay as they were, flat or curved, so a box smoothed by 0.05 is a box with round edges, by half its width a pebble, and a cut's rims round off as cleanly as a box's edges. Where the solid is thinner than about twice `size` the round is smaller, so a thin wall is rounded, not lost; nothing is rounded over more than half the thinnest side of each closed surface in it, and 0 rounds over a tenth of it. Its triangles are made even and as small as the rounds need, so a smoothed solid has more of them: a 1 m box smoothed by 0.05 has some 40,000 |
 | `a.roughen(height, size, seed = 1)` | The surface pushed in and out by noise up to `height`, in lumps about `size` across: a boulder from a ball, a rough wall, bark. Its faces are cut finer first where the lumps need it |
 | `a.faceted()` | Every face lit flat, so its facets show: a cut gem, a low-poly rock |
 | `a.lowpoly(pieces = 8)` | Every circle in the solid cut into `pieces` straight pieces, whatever its size: 6 to 12 give the low-poly look of a game whose rocks, trees and barrels show their facets (with `faceted`), and a cheap far copy |
@@ -538,7 +538,12 @@ clay, to judge its form alone.
   of boxes (a bounding volume hierarchy): where a ray first meets them (Moller and Trumbore's
   test), the nearest point (Ericson's), and whether a point is inside, by the signed count of
   faces crossed along three rays, two of which must agree.
-- **Surfaces.** `smooth` is Loop subdivision over the surface with its seams joined; `roughen`
+- **Surfaces.** `smooth` first remeshes each closed surface (as Botsch and Kobbelt did in 2004):
+  long edges are split, short ones joined into a point, edges flipped toward six at each point and
+  points moved toward the middle of their neighbors along the surface, sharp edges kept as lines the
+  points slide along, at four times the wanted length and then cut finer twice. Then each point a
+  ball rolled inside (or outside) the surface cannot reach moves onto the ball, found by Newton
+  steps on the distance to the surface as it was. `roughen`
   cuts the faces to a third of the lumps' size, then moves each point along its normal by fractal
   noise; `grow` moves each point so every face round it moves by the same distance.
 - **A model is data.** A change to a model makes new nodes, not new machine code or shaders, and
@@ -548,8 +553,8 @@ clay, to judge its form alone.
 
 - Blends: solids that melt into each other, as distance fields gave. `smooth` rounds one closed
   surface; a soft join between two needs a cut union first.
-- `smooth` follows the triangles it is given, and a cut leaves long thin ones round its edges, so a
-  smoothed cut solid shows ripples there.
+- `smooth` makes even triangles all over, flat faces too, which a simplification could thin out;
+  where two cuts cross inside a solid, its rounds can show small specks.
 - A loft through outlines other than ellipses, and an inset or extrusion of one face.
 - Levels of detail come from making the model again at coarser tolerances; a scattered or
   smoothed solid with very many triangles is not yet simplified further.

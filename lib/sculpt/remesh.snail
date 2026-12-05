@@ -1,0 +1,754 @@
+# Remeshing: a surface's triangles made even, their edges about one length long, while its shape
+# stays (Botsch and Kobbelt's isotropic remeshing, 2004). Each round splits the long edges, joins
+# the ends of the short ones, flips edges so about six meet at each point, and moves each point
+# toward the middle of its neighbors along the surface, then onto the surface it follows: the
+# mesh it was, or two meshes blended into one (sculpt/blend).
+#
+# Even triangles are what smoothing and blending need: a cut leaves long thin ones fanned round
+# its edges, which smoothing follows into ripples.
+
+use math/scalar
+use math/geometry
+use base/maps
+use sculpt/mesh
+use sculpt/query
+use sculpt/welded
+
+# How two meshes blend into one surface.
+enum BlendKind: u8
+    Join        # both, melted where they meet
+    Carve       # the first with the second cut away, its rim rounded
+    Share       # what both hold, its rim rounded
+
+# The surface a remeshed mesh's points are moved onto: the mesh `a`, or with `b`, the two blended
+# over `blend`.
+struct RemeshOnto
+    a: *MeshQuery
+    b: *MeshQuery
+    kind: BlendKind
+    blend: f32
+    tolerance: f32 = 0.0001
+
+    # Returns how far `p` is outside the surface (below 0 inside), and the way that distance
+    # grows fastest there.
+    fn field(p: Vec3) -> (f32, Vec3)
+        let (da, ga) = signed_near(a, p)
+        if b == null: return da, ga
+        let (db, gb) = signed_near(b, p)
+        # Each kind is a smooth minimum of signed distances, some of them turned inside out
+        # (Quilez's polynomial smooth minimum).
+        var x = da
+        var gx = ga
+        var y = db
+        var gy = gb
+        if kind == Carve
+            x = -da
+            gx = -ga
+        elif kind == Share
+            x = -da
+            gx = -ga
+            y = -db
+            gy = -gb
+        let k = max(blend, 1.0e-9)
+        let h = clamp(0.5 + 0.5 * (y - x) / k, 0.0, 1.0)
+        let value = y * (1.0 - h) + x * h - k * h * (1.0 - h)
+        let way = gy * (1.0 - h) + gx * h
+        if kind == Join: return value, way
+        return -value, -way
+
+    # Returns the point of the surface nearest to `p`, reached in a few Newton steps.
+    fn project(p: Vec3) -> Vec3
+        if b == null: return a.nearest(p).point
+        var at = p
+        for step in 0..8
+            let (value, way) = field(at)
+            if abs(value) <= tolerance: break
+            let length2 = way.length_squared
+            if length2 <= 1.0e-12: break
+            at = at - way * (value / length2)
+        return at
+
+    # Returns the way the surface faces at `p`, a point on it.
+    fn normal(p: Vec3) -> Vec3
+        let (value, way) = field(p)
+        return way.length > 0.0 ? way.normalized : Vec3(0.0, 1.0, 0.0)
+
+# Returns how far `p` is from the surface `q` asks about, below 0 inside it, and the way the surface
+# faces at the nearest point, its vertices' normals blended. Near the surface, where blends are
+# asked, the side the normal points to tells inside from out.
+fn signed_near(q: *MeshQuery, p: Vec3) -> (f32, Vec3)
+    let near = q.nearest(p)
+    if near.triangle < 0: return 1.0e30, Vec3(0.0, 1.0, 0.0)
+    let n = q.normal_at(near.triangle, near.u, near.v)
+    let off = p - near.point
+    return off.dot(n) < 0.0 ? -near.distance : near.distance, n
+
+# An edge short enough to be joined into a point.
+private struct ShortEdge
+    a: u32
+    b: u32
+    length: f32
+
+# A sharp edge of the mesh as it was before remeshing, on line `line`.
+private struct SharpSegment
+    from: Vec3
+    to: Vec3
+    line: int
+
+# What a remesh keeps track of besides the mesh: how each point may move, the sharp edges and the
+# lines they make, and how long the edges should be at each point.
+private struct RemeshWork
+    w: *WeldedMesh
+    onto: *RemeshOnto
+    keep_edges: bool
+    rank: [..]u8            # each point: 0 free, 1 on a sharp line, 2 a corner, 3 fixed
+    line: [..]int           # each point on a sharp line: the line
+    sharp: Map[u64, int]    # each sharp edge: its line
+    segments: [..]SharpSegment  # the sharp edges as they were, sorted by line
+    line_starts: [..]int    # each line's first segment, and after the last one past the end
+    fine: [..]f32           # each point: how long its edges should be
+
+    fn free_all()
+        rank.free()
+        line.free()
+        sharp.free()
+        segments.free()
+        line_starts.free()
+        fine.free()
+
+    # Adds a point at `p`, of `rank` on `line`, its edges `fine` long, and returns its number.
+    fn add_point(p: Vec3, rank_of: u8, line_of: int, fine_of: f32) -> u32
+        let i = w.add_point(p)
+        rank.push(rank_of)
+        line.push(line_of)
+        fine.push(fine_of)
+        return i
+
+    # Returns the point of line `l` nearest to `p`.
+    fn onto_line(l: int, p: Vec3) -> Vec3
+        var best = p
+        var nearest: f32 = 1.0e30
+        for s in line_starts[l]..line_starts[l + 1]
+            let seg = segments[s]
+            let way = seg.to - seg.from
+            let length2 = way.length_squared
+            let t = length2 > 0.0 ? clamp((p - seg.from).dot(way) / length2, 0.0, 1.0) : 0.0
+            let q = seg.from + way * t
+            let d = q.distance(p)
+            if d < nearest
+                nearest = d
+                best = q
+        return best
+
+    # Returns the line of the sharp edge between `a` and `b`, or -1 when it is not sharp.
+    fn sharp_line(a: u32, b: u32) -> int
+        return sharp.get_or(welded_edge(a, b), -1)
+
+# Makes the triangles of `w` even, their edges about `length` long, shorter where the surface curves
+# tightly (about ten round a circle), its points moved onto `onto`. With `keep_edges`, edges sharper
+# than 40 degrees stay where they are: points on them slide along them, and corners where they meet
+# stay put. Points `w.fixed` marks stay where they are, and an edge between two of them is left as
+# it is, so part of a mesh can be remeshed alone.
+#
+# The remeshing itself runs `rounds` rounds at `length` times two to the power of `levels`, where
+# there are fewer triangles to work on, and then each triangle is cut into four `levels` times, its
+# new points moved onto the surface: as even, in a fraction of the time.
+fn remesh(w: *WeldedMesh, length: f32, rounds: int, onto: *RemeshOnto, keep_edges: bool = true, levels: int = 0)
+    if length <= 0.0 or w.triangle_count() == 0: return
+    var work = RemeshWork(w: w, onto: onto, keep_edges: keep_edges)
+    defer work.free_all()
+    var coarse = length
+    for level in 0..levels: coarse *= 2.0
+    find_sharp(&work, coarse)
+    for round in 0..rounds
+        split_long(&work, false)
+        # Each pass joins one short edge in each neighborhood; a fine cut needs several.
+        for pass in 0..10
+            if collapse_short(&work) == 0: break
+        flip_even(&work)
+        relax(&work)
+    for level in 0..levels
+        if w.triangle_count() * 4 > 400000: break
+        split_long(&work, true)
+        for ref f in work.fine: f *= 0.5
+    if levels > 0: relax(&work)
+    drop_unused(w)
+
+# Returns the normal of the triangle `a`, `b`, `c`, not made unit.
+private fn across(a: Vec3, b: Vec3, c: Vec3) -> Vec3
+    return (b - a).cross(c - a)
+
+# Finds the sharp edges of the mesh and the lines they make, ranks its points, and sets how long the
+# edges should be at each: `length`, or less where the surface curves tightly.
+private fn find_sharp(work: *RemeshWork, length: f32)
+    let w = work.w
+    let count = w.triangle_count()
+    let point_count = w.points.len as int
+    work.rank.resize(point_count)
+    work.line.resize(point_count)
+    work.fine.resize(point_count)
+    for i in 0..point_count
+        work.rank[i] = w.is_fixed(i as u32) ? 3 : 0
+        work.line[i] = -1
+        work.fine[i] = length
+    var first: Map[u64, int]
+    defer first.free()
+    var second: Map[u64, int]
+    defer second.free()
+    var uses: Map[u64, int]
+    defer uses.free()
+    for t in 0..count
+        for k in 0..3
+            let key = welded_edge(w.triangles[t * 3 + k], w.triangles[t * 3 + (k + 1) % 3])
+            let (n, added) = uses.put(key)
+            *n += 1
+            if added: first.set(key, t)
+            else: second.set(key, t)
+    # Sharp edges: between faces turned more than 40 degrees from each other.
+    var sharp_keys: [..]u64
+    defer sharp_keys.free()
+    for (key, n) in uses.items()
+        if not work.keep_edges: break
+        if n != 2
+            sharp_keys.push(key)
+            continue
+        let t1 = first.get(key)
+        let t2 = second.get(key)
+        let n1 = across(w.points[w.triangles[t1 * 3]], w.points[w.triangles[t1 * 3 + 1]], w.points[w.triangles[t1 * 3 + 2]])
+        let n2 = across(w.points[w.triangles[t2 * 3]], w.points[w.triangles[t2 * 3 + 1]], w.points[w.triangles[t2 * 3 + 2]])
+        if n1.length <= 1.0e-20 or n2.length <= 1.0e-20: continue
+        if n1.normalized.dot(n2.normalized) < 0.766: sharp_keys.push(key)
+    # How tightly the surface curves: how far the normals its triangles' corners were made with turn
+    # along each edge, against the edge's length.
+    if w.corner_normals.len == w.triangles.len
+        for t in 0..count
+            for k in 0..3
+                let a = w.triangles[t * 3 + k]
+                let b = w.triangles[t * 3 + (k + 1) % 3]
+                let d = w.points[a].distance(w.points[b])
+                if d <= 1.0e-9: continue
+                let turn = acos(clamp(w.corner_normals[t * 3 + k].dot(w.corner_normals[t * 3 + (k + 1) % 3]), -1.0, 1.0))
+                if turn < 0.0001: continue
+                # About ten edges round a circle of that radius.
+                let wanted = 0.6 * d / turn
+                work.fine[a] = min(work.fine[a], wanted)
+                work.fine[b] = min(work.fine[b], wanted)
+    # Edges grow no more than half as fast as the distance from a fine place.
+    for pass in 0..4
+        for t in 0..count
+            for k in 0..3
+                let a = w.triangles[t * 3 + k]
+                let b = w.triangles[t * 3 + (k + 1) % 3]
+                let d = w.points[a].distance(w.points[b])
+                work.fine[a] = min(work.fine[a], work.fine[b] + d * 0.5)
+                work.fine[b] = min(work.fine[b], work.fine[a] + d * 0.5)
+    for ref f in work.fine: f = max(f, length * 0.05)
+    if sharp_keys.len == 0: return
+    # Each point's sharp edges: two make a line through it, any other number a corner.
+    var degree: [..]int
+    defer degree.free()
+    degree.resize(point_count)
+    var first_edge: [..]int
+    defer first_edge.free()
+    first_edge.resize(point_count)
+    var second_edge: [..]int
+    defer second_edge.free()
+    second_edge.resize(point_count)
+    for e, key in sharp_keys
+        for end in [(key >> 32) as int, (key & 0xFFFFFFFF) as int]
+            if degree[end] == 0: first_edge[end] = e as int
+            elif degree[end] == 1: second_edge[end] = e as int
+            degree[end] += 1
+    var parents: [..]int
+    defer parents.free()
+    for e in 0..sharp_keys.len: parents.push(e as int)
+    for i in 0..point_count
+        if degree[i] == 0 or work.rank[i] == 3: continue
+        if degree[i] != 2
+            work.rank[i] = 2
+            continue
+        # A line that turns sharply at a point has a corner there.
+        let e1 = sharp_keys[first_edge[i]]
+        let e2 = sharp_keys[second_edge[i]]
+        let o1 = (e1 >> 32) as int == i ? (e1 & 0xFFFFFFFF) as int : (e1 >> 32) as int
+        let o2 = (e2 >> 32) as int == i ? (e2 & 0xFFFFFFFF) as int : (e2 >> 32) as int
+        let way1 = (w.points[o1] - w.points[i]).normalized
+        let way2 = (w.points[o2] - w.points[i]).normalized
+        if way1.dot(way2) > -0.7
+            work.rank[i] = 2
+            continue
+        work.rank[i] = 1
+        var x = first_edge[i]
+        while parents[x] != x: x = parents[x]
+        var y = second_edge[i]
+        while parents[y] != y: y = parents[y]
+        if x != y: parents[y] = x
+    # Number the lines, and keep their edges as they are now, sorted by line.
+    var numbers: Map[int, int]
+    defer numbers.free()
+    var line_of_edge: [..]int
+    defer line_of_edge.free()
+    for e in 0..sharp_keys.len
+        var r = e as int
+        while parents[r] != r: r = parents[r]
+        let (slot, added) = numbers.put(r)
+        if added: *slot = numbers.len - 1
+        line_of_edge.push(*slot)
+    let line_count = numbers.len
+    var counts: [..]int
+    defer counts.free()
+    counts.resize(line_count)
+    for l in line_of_edge: counts[l] += 1
+    work.line_starts.resize(line_count + 1)
+    for l in 0..line_count: work.line_starts[l + 1] = work.line_starts[l] + counts[l]
+    work.segments.resize(sharp_keys.len)
+    var filled: [..]int
+    defer filled.free()
+    filled.resize(line_count)
+    for e, key in sharp_keys
+        let l = line_of_edge[e]
+        let a = (key >> 32) as int
+        let b = (key & 0xFFFFFFFF) as int
+        work.segments[work.line_starts[l] + filled[l]] = SharpSegment(w.points[a], w.points[b], l)
+        filled[l] += 1
+        work.sharp.set(key, l)
+        if work.rank[a] == 1: work.line[a] = l
+        if work.rank[b] == 1: work.line[b] = l
+
+# Splits every edge longer than four thirds of the length wanted at its ends, not between two fixed
+# points, at its middle moved onto the surface or its sharp line, twice, cutting each triangle into
+# two, three or four. The next rounds split what is still too long, after flips and moves have
+# shaped the triangles better: splitting the long side of a sliver again and again would only crowd
+# points at one place. With `every`, every edge is split once, whatever its length.
+private fn split_long(work: *RemeshWork, every: bool)
+    let w = work.w
+    for pass in 0..(every ? 1 : 2)
+        if w.triangle_count() > 400000: return
+        var middles: Map[u64, u32]
+        defer middles.free()
+        let count = w.triangle_count()
+        for t in 0..count
+            for k in 0..3
+                let a = w.triangles[t * 3 + k]
+                let b = w.triangles[t * 3 + (k + 1) % 3]
+                if work.rank[a] == 3 and work.rank[b] == 3: continue
+                let wanted = min(work.fine[a], work.fine[b])
+                if not every and w.points[a].distance(w.points[b]) <= wanted * 4.0 / 3.0: continue
+                let key = welded_edge(a, b)
+                let (slot, added) = middles.put(key)
+                if not added: continue
+                let middle = (w.points[a] + w.points[b]) * 0.5
+                let l = work.sharp_line(a, b)
+                let onto = l >= 0 ? work.onto_line(l, middle) : work.onto.project(middle)
+                # An edge whose middle lands far from it does not follow the surface (it cuts across
+                # a fold): splitting it again and again would crowd points at one place.
+                if not every and onto.distance(middle) > w.points[a].distance(w.points[b]) * 0.4
+                    middles.remove(key)
+                    continue
+                if l >= 0
+                    *slot = work.add_point(onto, 1, l, wanted)
+                    work.sharp.remove(key)
+                    work.sharp.set(welded_edge(a, *slot), l)
+                    work.sharp.set(welded_edge(*slot, b), l)
+                else
+                    *slot = work.add_point(onto, 0, -1, wanted)
+        if middles.len == 0: return
+        var triangles: [..]u32
+        var faces: [..]i32
+        var leaves: [..]i32
+        var normals: [..]Vec3
+        let kept_normals = w.corner_normals.len > 0
+        for t in 0..count
+            var corners: [3]u32 = undefined
+            var mids: [3]u32 = undefined
+            var corner_n: [3]Vec3 = undefined
+            var mid_n: [3]Vec3 = undefined
+            var marked = 0
+            for k in 0..3
+                corners[k] = w.triangles[t * 3 + k]
+                corner_n[k] = kept_normals ? w.corner_normals[t * 3 + k] : Vec3(0.0, 1.0, 0.0)
+            for k in 0..3
+                mids[k] = middles.get_or(welded_edge(corners[k], corners[(k + 1) % 3]), 0xFFFFFFFF)
+                if mids[k] != 0xFFFFFFFF
+                    marked += 1
+                    let n = corner_n[k] + corner_n[(k + 1) % 3]
+                    mid_n[k] = n.length > 0.0 ? n.normalized : corner_n[k]
+            # The pieces, as corners 0-2 and middles 3-5.
+            var pieces: [12]int = undefined
+            var piece_count = 0
+            if marked == 0
+                pieces[0] = 0
+                pieces[1] = 1
+                pieces[2] = 2
+                piece_count = 1
+            elif marked == 3
+                let all: [12]int = [0, 3, 5, 3, 1, 4, 5, 4, 2, 3, 4, 5]
+                pieces = all
+                piece_count = 4
+            elif marked == 1
+                var k = 0
+                while mids[k] == 0xFFFFFFFF: k += 1
+                let one: [6]int = [k, 3 + k, (k + 2) % 3, 3 + k, (k + 1) % 3, (k + 2) % 3]
+                for i in 0..6: pieces[i] = one[i]
+                piece_count = 2
+            else
+                # The side left whole runs from corner u to corner u + 1.
+                var u = 0
+                while mids[u] != 0xFFFFFFFF: u += 1
+                let a = u
+                let b = (u + 1) % 3
+                let c = (u + 2) % 3
+                let p = 3 + b
+                let q = 3 + c
+                pieces[0] = q
+                pieces[1] = p
+                pieces[2] = c
+                if w.points[corners[a]].distance(w.points[mids[b]]) < w.points[corners[b]].distance(w.points[mids[c]])
+                    let rest: [6]int = [a, b, p, a, p, q]
+                    for i in 0..6: pieces[3 + i] = rest[i]
+                else
+                    let rest: [6]int = [a, b, q, b, p, q]
+                    for i in 0..6: pieces[3 + i] = rest[i]
+                piece_count = 3
+            for i in 0..piece_count * 3
+                let slot = pieces[i]
+                triangles.push(slot < 3 ? corners[slot] : mids[slot - 3])
+                if kept_normals: normals.push(slot < 3 ? corner_n[slot] : mid_n[slot - 3])
+            for i in 0..piece_count
+                faces.push(w.faces[t])
+                leaves.push(w.leaves[t])
+        w.triangles.free()
+        w.faces.free()
+        w.leaves.free()
+        w.corner_normals.free()
+        w.triangles = triangles
+        w.faces = faces
+        w.leaves = leaves
+        w.corner_normals = normals
+
+# Joins the ends of every edge shorter than four fifths of the length wanted at its ends into one
+# point where that leaves the surface a surface: no new edge longer than four thirds of it, no
+# triangle turned over, only the two triangles on the edge lost, and sharp lines kept, as a point on
+# one slides only along it and a corner stays. Returns how many it joined.
+private fn collapse_short(work: *RemeshWork) -> int
+    let w = work.w
+    let count = w.triangle_count()
+    if count < 16: return 0
+    let point_count = w.points.len as int
+    # The triangles round each point.
+    var starts: [..]int
+    defer starts.free()
+    starts.resize(point_count + 1)
+    for i in 0..w.triangles.len: starts[w.triangles[i] as int + 1] += 1
+    for v in 0..point_count: starts[v + 1] += starts[v]
+    var filled: [..]int
+    defer filled.free()
+    filled.resize(point_count)
+    var around: [..]int
+    defer around.free()
+    around.resize(w.triangles.len)
+    for i in 0..w.triangles.len
+        let v = w.triangles[i] as int
+        around[starts[v] + filled[v]] = (i / 3) as int
+        filled[v] += 1
+    var edges: [..]ShortEdge
+    defer edges.free()
+    var seen: Map[u64, bool]
+    defer seen.free()
+    for t in 0..count
+        for k in 0..3
+            let a = w.triangles[t * 3 + k]
+            let b = w.triangles[t * 3 + (k + 1) % 3]
+            if work.rank[a] == 3 and work.rank[b] == 3: continue
+            let length = w.points[a].distance(w.points[b])
+            if length >= min(work.fine[a], work.fine[b]) * 0.8: continue
+            let (was, added) = seen.put(welded_edge(a, b))
+            if added: edges.push(ShortEdge(a, b, length))
+    if edges.len == 0: return 0
+    edges.sort(|x, y| x.length < y.length)
+    var dirty: [..]bool
+    defer dirty.free()
+    dirty.resize(point_count)
+    var dead: [..]bool
+    defer dead.free()
+    dead.resize(count)
+    var near_a: [..]u32
+    defer near_a.free()
+    var near_b: [..]u32
+    defer near_b.free()
+    var joined = 0
+    for edge in edges
+        var a = edge.a
+        var b = edge.b
+        if dirty[a] or dirty[b]: continue
+        # The point that stays is `a`: the one of higher rank.
+        if work.rank[b] > work.rank[a]
+            a = edge.b
+            b = edge.a
+        let line = work.sharp_line(a, b)
+        # A point on a sharp line leaves it only along it, two lines never join, and two corners
+        # join only along a sharp edge; but an edge too short to matter goes whatever its ends.
+        let tiny = edge.length < min(work.fine[a], work.fine[b]) * 0.05
+        if work.rank[a] == 3 and work.rank[b] == 3: continue
+        if work.rank[b] == 1 and line < 0 and not tiny: continue
+        if work.rank[a] == 2 and work.rank[b] == 2 and line < 0 and not tiny: continue
+        var target = w.points[a]
+        if work.rank[a] == work.rank[b]
+            let middle = (w.points[a] + w.points[b]) * 0.5
+            if work.rank[a] == 0: target = work.onto.project(middle)
+            elif work.rank[a] == 1: target = line >= 0 ? work.onto_line(line, middle) : w.points[a]
+            else: target = middle
+        let longest = min(work.fine[a], work.fine[b]) * 4.0 / 3.0
+        near_a.clear()
+        near_b.clear()
+        var shared = 0
+        var opposite: [2]u32 = [0xFFFFFFFF, 0xFFFFFFFF]
+        var fine = true
+        for pass in 0..2
+            let own = pass == 0 ? a : b
+            let other = pass == 0 ? b : a
+            for k in starts[own]..starts[own + 1]
+                let t = around[k]
+                if dead[t]: continue
+                var has_other = false
+                for c in 0..3
+                    if w.triangles[t * 3 + c] == other: has_other = true
+                if has_other
+                    if pass == 0
+                        for c in 0..3
+                            let v = w.triangles[t * 3 + c]
+                            if v != a and v != b and shared < 2: opposite[shared] = v
+                        shared += 1
+                    continue
+                # A triangle round one end only: it must keep facing as it did, and no edge of it
+                # grow too long.
+                var before: [3]Vec3 = undefined
+                var after: [3]Vec3 = undefined
+                for c in 0..3
+                    let v = w.triangles[t * 3 + c]
+                    before[c] = w.points[v]
+                    after[c] = v == own ? target : w.points[v]
+                    if v != own
+                        if pass == 0: near_a.push(v)
+                        else: near_b.push(v)
+                        if target.distance(w.points[v]) > longest: fine = false
+                let old_n = across(before[0], before[1], before[2])
+                let new_n = across(after[0], after[1], after[2])
+                if new_n.length <= 1.0e-12 or old_n.length <= 1.0e-12 or new_n.normalized.dot(old_n.normalized) < 0.5
+                    fine = false
+        if not fine or shared != 2: continue
+        # The ends may share no neighbor but the corners across the edge, or the surface pinches.
+        for v in near_b
+            if v != opposite[0] and v != opposite[1] and v in near_a: fine = false
+        if not fine: continue
+        for k in starts[b]..starts[b + 1]
+            let t = around[k]
+            if dead[t]: continue
+            var has_a = false
+            for c in 0..3
+                if w.triangles[t * 3 + c] == a: has_a = true
+            if has_a
+                dead[t] = true
+                continue
+            for c in 0..3
+                if w.triangles[t * 3 + c] == b: w.triangles[t * 3 + c] = a
+        # The sharp edges at `b` now end at `a`.
+        work.sharp.remove(welded_edge(a, b))
+        for v in near_b
+            let l = work.sharp_line(b, v)
+            if l < 0: continue
+            work.sharp.remove(welded_edge(b, v))
+            work.sharp.set(welded_edge(a, v), l)
+        w.points[a] = target
+        work.fine[a] = min(work.fine[a], work.fine[b])
+        joined += 1
+        dirty[a] = true
+        dirty[b] = true
+        for v in near_a: dirty[v] = true
+        for v in near_b: dirty[v] = true
+    remove_dead(w, dead[0..dead.len])
+    return joined
+
+# Removes the triangles `dead` marks from `w`.
+private fn remove_dead(w: *WeldedMesh, dead: []bool)
+    let kept_normals = w.corner_normals.len > 0
+    var kept = 0
+    for t in 0..dead.len as int
+        if dead[t]: continue
+        for c in 0..3
+            w.triangles[kept * 3 + c] = w.triangles[t * 3 + c]
+            if kept_normals: w.corner_normals[kept * 3 + c] = w.corner_normals[t * 3 + c]
+        w.faces[kept] = w.faces[t]
+        w.leaves[kept] = w.leaves[t]
+        kept += 1
+    w.triangles.resize(kept * 3)
+    w.faces.resize(kept)
+    w.leaves.resize(kept)
+    if kept_normals: w.corner_normals.resize(kept * 3)
+
+# Returns how far `n` edges at a point are from six, squared.
+private fn off_six(n: int) -> int
+    return (n - 6) * (n - 6)
+
+# Flips each edge between two nearly flat triangles of one part space, not a sharp one, where that
+# brings the four points round it nearer six edges each, or where the angles across from it add up
+# to more than half a turn (a sliver's long side) and the four points come no further from six.
+private fn flip_even(work: *RemeshWork)
+    let w = work.w
+    let count = w.triangle_count()
+    var first: Map[u64, int]
+    defer first.free()
+    var second: Map[u64, int]
+    defer second.free()
+    for t in 0..count
+        for k in 0..3
+            let key = welded_edge(w.triangles[t * 3 + k], w.triangles[t * 3 + (k + 1) % 3])
+            let (slot, added) = first.put(key)
+            if added: *slot = t * 3 + k
+            else
+                let (other, fresh) = second.put(key)
+                *other = t * 3 + k
+    var valence: [..]int
+    defer valence.free()
+    valence.resize(w.points.len)
+    for (key, side) in first.items()
+        valence[(key >> 32) as int] += 1
+        valence[(key & 0xFFFFFFFF) as int] += 1
+    var dirty: [..]bool
+    defer dirty.free()
+    dirty.resize(w.points.len)
+    let flat = 0.866
+    let kept_normals = w.corner_normals.len > 0
+    for (key, side1) in first.items()
+        let side2 = second.get_or(key, -1)
+        if side2 < 0 or work.sharp.contains(key): continue
+        let t1 = side1 / 3
+        let k1 = side1 % 3
+        let t2 = side2 / 3
+        let k2 = side2 % 3
+        let a = w.triangles[t1 * 3 + k1]
+        let b = w.triangles[t1 * 3 + (k1 + 1) % 3]
+        let c = w.triangles[t1 * 3 + (k1 + 2) % 3]
+        if w.triangles[t2 * 3 + k2] != b or w.triangles[t2 * 3 + (k2 + 1) % 3] != a: continue
+        let d = w.triangles[t2 * 3 + (k2 + 2) % 3]
+        if c == d or dirty[a] or dirty[b] or dirty[c] or dirty[d]: continue
+        if work.rank[a] == 3 and work.rank[b] == 3: continue
+        if w.faces[t1] != w.faces[t2] or first.contains(welded_edge(c, d)): continue
+        if valence[a] <= 3 or valence[b] <= 3: continue
+        let before = off_six(valence[a]) + off_six(valence[b]) + off_six(valence[c]) + off_six(valence[d])
+        let after = off_six(valence[a] - 1) + off_six(valence[b] - 1) + off_six(valence[c] + 1) + off_six(valence[d] + 1)
+        let pa = w.points[a]
+        let pb = w.points[b]
+        let pc = w.points[c]
+        let pd = w.points[d]
+        if after > before: continue
+        if after == before
+            # Delaunay: the angles at `c` and `d` across the edge.
+            let at_c = acos(clamp((pa - pc).normalized.dot((pb - pc).normalized), -1.0, 1.0))
+            let at_d = acos(clamp((pa - pd).normalized.dot((pb - pd).normalized), -1.0, 1.0))
+            if at_c + at_d <= Pi + 0.01: continue
+        let n1 = across(pa, pb, pc)
+        let n2 = across(pb, pa, pd)
+        let n3 = across(pa, pd, pc)
+        let n4 = across(pd, pb, pc)
+        if n1.length <= 1.0e-12 or n2.length <= 1.0e-12 or n3.length <= 1.0e-12 or n4.length <= 1.0e-12: continue
+        let u1 = n1.normalized
+        let u2 = n2.normalized
+        let u3 = n3.normalized
+        let u4 = n4.normalized
+        if u1.dot(u2) < flat or u3.dot(u1) < flat or u3.dot(u2) < flat or u4.dot(u1) < flat or u4.dot(u2) < flat: continue
+        if kept_normals
+            let na = w.corner_normals[t1 * 3 + k1]
+            let nb = w.corner_normals[t1 * 3 + (k1 + 1) % 3]
+            let nc = w.corner_normals[t1 * 3 + (k1 + 2) % 3]
+            let nd = w.corner_normals[t2 * 3 + (k2 + 2) % 3]
+            w.corner_normals[t1 * 3] = na
+            w.corner_normals[t1 * 3 + 1] = nd
+            w.corner_normals[t1 * 3 + 2] = nc
+            w.corner_normals[t2 * 3] = nd
+            w.corner_normals[t2 * 3 + 1] = nb
+            w.corner_normals[t2 * 3 + 2] = nc
+        w.triangles[t1 * 3] = a
+        w.triangles[t1 * 3 + 1] = d
+        w.triangles[t1 * 3 + 2] = c
+        w.triangles[t2 * 3] = d
+        w.triangles[t2 * 3 + 1] = b
+        w.triangles[t2 * 3 + 2] = c
+        valence[a] -= 1
+        valence[b] -= 1
+        valence[c] += 1
+        valence[d] += 1
+        dirty[a] = true
+        dirty[b] = true
+        dirty[c] = true
+        dirty[d] = true
+
+# Moves each free point toward the middle of its neighbors, along the surface, then onto it, and
+# each point on a sharp line toward the middle of its two neighbors on the line, then onto the line.
+# Corners and fixed points stay.
+private fn relax(work: *RemeshWork)
+    let w = work.w
+    let count = w.triangle_count()
+    var sums: [..]Vec3
+    defer sums.free()
+    sums.resize(w.points.len)
+    var counts: [..]int
+    defer counts.free()
+    counts.resize(w.points.len)
+    for t in 0..count
+        for k in 0..3
+            let a = w.triangles[t * 3 + k]
+            let b = w.triangles[t * 3 + (k + 1) % 3]
+            sums[a] = sums[a] + w.points[b]
+            counts[a] += 1
+            sums[b] = sums[b] + w.points[a]
+            counts[b] += 1
+    var line_sums: [..]Vec3
+    defer line_sums.free()
+    line_sums.resize(w.points.len)
+    var line_counts: [..]int
+    defer line_counts.free()
+    line_counts.resize(w.points.len)
+    for (key, l) in work.sharp.items()
+        let a = (key >> 32) as int
+        let b = (key & 0xFFFFFFFF) as int
+        line_sums[a] = line_sums[a] + w.points[b]
+        line_counts[a] += 1
+        line_sums[b] = line_sums[b] + w.points[a]
+        line_counts[b] += 1
+    var normals = w.normals()
+    defer normals.free()
+    for i in 0..w.points.len
+        let p = w.points[i]
+        match work.rank[i]
+            0
+                if counts[i] == 0: continue
+                let toward = sums[i] / counts[i] as f32 - p
+                let n = normals[i]
+                w.points[i] = work.onto.project(p + toward - n * toward.dot(n))
+            1
+                if line_counts[i] != 2 or work.line[i] < 0: continue
+                let middle = line_sums[i] * 0.5
+                w.points[i] = work.onto_line(work.line[i], p + (middle - p) * 0.5)
+            else: continue
+
+# Drops the points of `w` no triangle uses, numbering the rest anew.
+private fn drop_unused(w: *WeldedMesh)
+    var moved: [..]i64
+    defer moved.free()
+    moved.resize(w.points.len)
+    for ref slot in moved: slot = -1
+    var points: [..]Vec3
+    var fixed: [..]bool
+    for i in 0..w.triangles.len
+        let v = w.triangles[i] as int
+        if moved[v] < 0
+            moved[v] = points.len
+            points.push(w.points[v])
+            if w.fixed.len > 0: fixed.push(w.fixed[v])
+        w.triangles[i] = moved[v] as u32
+    w.points.free()
+    w.fixed.free()
+    w.points = points
+    w.fixed = fixed
+

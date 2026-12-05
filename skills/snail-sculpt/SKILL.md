@@ -89,6 +89,9 @@ fn main()
   sizes)` sweeps an ellipse `sizes[i].x` wide and `sizes[i].y` high along a smooth curve through
   the spine points; an end of size `Vec2(0.0, 0.0)` closes to a point. Blends of the old field
   library are gone: shape organic bodies as lofts, tubes and `smooth`ed solids.
+- **`smooth(size)` rounds every edge by `size`**, as a ball rolled along it: a box smoothed by
+  0.05 keeps its flat faces with round edges, a cut's rims round off too, and by half its width a
+  box is a pebble. It makes many more triangles, so smooth the solid that needs it, not the model.
 - **Curves are made of flat facets**, as many as keep each within `s.tolerance` (a millimeter,
   0.001) of the true curve: a big ball gets more than a thin post, and no part is ever too thin
   to show. A model far from a person's size (a 1 mm gem, a 500 m castle) sets `s.tolerance` to a
@@ -148,7 +151,7 @@ fn main()
     let lid = crate.pivot(crate.back().position).turn(Vec3(1.0, 0.0, 0.0), -30.0)   # turned about its back edge
 
     # Surfaces: smoothed, roughened, faceted, made coarse on purpose.
-    let pebble = s.box(Vec3(0.3, 0.2, 0.25)).smooth(2)
+    let pebble = s.box(Vec3(0.3, 0.2, 0.25)).smooth(0.05)       # edges rounded by 0.05
     let boulder = s.sphere(0.4).lowpoly(10).roughen(0.06, 0.25, seed: 3).faceted()
 
     # Anchors: a point of the surface and the way it faces.
