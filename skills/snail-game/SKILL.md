@@ -31,6 +31,10 @@ fixed number of frames: `SNAIL_GAME_FRAMES=600 snailc run` (PowerShell:
 `Installed Vulkan doesn't implement the VK_EXT_headless_surface extension` is SDL's and harmless.
 No input arrives in this mode and `win.dt` is real time.
 
+When a game runs on a machine where a person is working, start it with `SNAIL_WINDOW_FOCUS=0`
+and `SDL_AUDIO_DRIVER=dummy` in the environment: the window shows without taking their keyboard,
+so their typing stays where it was, and the game makes no sound.
+
 ## A whole game
 
 Move with W A S D, the arrows or a gamepad; click to shoot toward the mouse; R restarts.

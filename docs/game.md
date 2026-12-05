@@ -289,6 +289,10 @@ that takes no messages of its own needs no code for them.
 ends it: a quick check that it starts and runs without an error. `tools/test` runs the games in
 `examples/games` this way.
 
+With `SNAIL_WINDOW_FOCUS=0` in the environment a window shows without taking the keyboard, so a
+person working at the machine while an agent runs a game keeps typing where they were;
+`SDL_AUDIO_DRIVER=dummy` keeps the game silent.
+
 A game can also play itself without a screen and save what it shows. With
 `SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen")` and `SDL_SetHint(SDL_HINT_AUDIO_DRIVER,
 "dummy")` at the start of `main`, the window opens nowhere, and `win.take_message(...)` takes the

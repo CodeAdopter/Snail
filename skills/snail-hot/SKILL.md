@@ -16,7 +16,10 @@ It works on Windows and Linux. The language is in `snailc guide`, games in `snai
 ## Running a session as an agent
 
 1. Start it in the background with its output going to a file, from the project folder:
-   `snailc run --hot > hot.log 2>&1`. Program arguments go after `--`.
+   `snailc run --hot > hot.log 2>&1`. Program arguments go after `--`. When a person may be
+   working at the machine, start it as `SNAIL_WINDOW_FOCUS=0 SDL_AUDIO_DRIVER=dummy snailc run
+   --hot ...`: the window then shows without taking their keyboard, so what they type stays where
+   they were and never reaches the game, and the game makes no sound.
 2. Wait for the `Hot` line, as in `until grep -q '  Hot  ' hot.log; do sleep 0.2; done`. An error
    after `Compiling` and no `Hot` line means the program did not build: fix it and start again.
 3. After each save, run `snailc hot wait`. It waits until the session has taken every change saved
