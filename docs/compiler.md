@@ -105,7 +105,14 @@ share embedded files.
 
 A debug build (`driver/debug_build.snail`) compiles the shared header into a precompiled header,
 compiles the C files at `-O0` in parallel, and links with lld. Bounds checks report the Snail
-line through `#line` directives.
+line through `#line` directives. The precompiled header is in two parts. The C headers and the
+runtime, the first part of the shared header, make most of its cost and seldom change, so they are
+precompiled once and kept in `<local data>/snailc/pch`, shared by every build with the same text
+and flags (`driver/shared_pch.snail`). The program's types and declarations are a precompiled
+header chained on that one. The compiles and the link run clang's compiler and lld directly, with
+the commands clang's driver gives for them once (`clang -###`), kept in `<local data>/snailc/jobs`
+(`driver/direct_jobs.snail`): on Windows the driver takes about 75 ms of each run to find Visual
+Studio and the Windows SDK.
 
 A hot build (`--hot`, Windows) is a debug build whose functions can be replaced while it runs. It
 has a folder of its own, and these differences:

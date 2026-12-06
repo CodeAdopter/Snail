@@ -1,4 +1,5 @@
-# Debug builds' split C: functions cut into files that an edit recompiles one at a time.
+# Debug builds' split C: functions cut into files that an edit recompiles one at a time, and the
+# shared precompiled header of the C headers and runtime (driver/shared_pch.snail).
 
 use base/mem
 use base/text
@@ -61,3 +62,68 @@ fn split_edit()
     let result = run(exe, [])
     record("split edit", result.code != 0 ? exit_problem(result) : check_contains(result.out,
         [cat2("total ", int_text(split_total(3000)))]))
+
+# Writes the program of `shared_header` into `dir`: a main that prints a constant from c/mine.h,
+# which holds `value`.
+fn write_header_program(dir: str, value: int)
+    make_dir(combine(dir, "c"))
+    write_text(combine(dir, "snail.toml"), "main = \"main.snail\"\ninclude = [\"c\"]\n")
+    write_text(combine(dir, "main.snail"), "extern include \"mine.h\"\nextern const MINE_VALUE: int\n\nfn main()\n    print(\"value \{MINE_VALUE}\")\n")
+    write_text(combine3(dir, "c", "mine.h"), "#define MINE_VALUE {value}\n")
+
+# Returns the names of the precompiled generations in the shared header folders under `cache`
+# (<local data>/snailc/pch/<key>/<n>.pch), one "key/n.pch" each, in the order listed.
+fn base_generations(cache: str) -> [..]str
+    var found: [..]str
+    let root = combine3(cache, "snailc", "pch")
+    let (keys, listed) = list_dir(root)
+    if not listed: return found
+    for key in keys
+        if not key.is_dir: continue
+        let (files, ok) = list_dir(combine(root, key.name))
+        if not ok: continue
+        for file in files
+            if ends_with(file.name, ".pch"): found.push(cat3(key.name, "/", file.name))
+    return found
+
+# Checks the shared precompiled header of the C headers and runtime: a first build makes one
+# generation, a build after the program's build folder was deleted reuses it, and a change to a C
+# header it read makes the next generation, which the program is then built with.
+fn shared_header()
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+    let cache = combine(dir, "cache")
+    make_dir(cache)
+    let program = combine(dir, "program")
+    make_dir(program)
+    write_header_program(program, 7)
+    let exe = combine(dir, exe_name("header"))
+    let (old_cache, had_cache) = env_var("LOCALAPPDATA")
+    set_env_var("LOCALAPPDATA", cache)
+    defer set_env_var("LOCALAPPDATA", had_cache ? old_cache : "")
+
+    let first = snailc(["build", program, "-o", exe])
+    let after_first = base_generations(cache)
+    remove_tree(combine3(cache, "snailc", "builds"))
+    let again = snailc(["build", program, "-o", exe])
+    let after_again = base_generations(cache)
+    write_header_program(program, 9)
+    let changed = snailc(["build", program, "-o", exe])
+    let after_change = base_generations(cache)
+    let result = run(exe, [])
+
+    for build in [first, again, changed]
+        if build.code != 0
+            record("shared header", exit_problem(build))
+            return
+    if after_first.len != 1
+        record("shared header", cat2("the first build made generations: ", join_list(", ", &after_first)))
+        return
+    if after_again.len != 1
+        record("shared header", cat2("a build without its build folder made a generation: ",
+            join_list(", ", &after_again)))
+        return
+    if after_change.len != 2
+        record("shared header", cat2("a changed header made no new generation: ", join_list(", ", &after_change)))
+        return
+    record("shared header", result.code != 0 ? exit_problem(result) : check_contains(result.out, ["value 9"]))

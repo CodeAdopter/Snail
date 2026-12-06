@@ -1,0 +1,103 @@
+# The shared half of a split build's precompiled header: the C headers and the runtime.
+#
+# A split build's header, sn_common.h, starts with the program's #include lines and the runtime and
+# goes on with the program's types and declarations. The first half takes almost all of the time
+# to precompile (270 ms of 300 for a 35,000-line game) and changes only with the program's extern
+# includes, the runtime and the flags. So it is precompiled on its own, as sn_base, and kept under
+# <local data>/snailc/pch/<key>, where every build with the same text, flags and clang shares it:
+# a program's first build, a build after its build folder was deleted, and every other program
+# that mounts the same libraries. The program's half is a precompiled header chained on it, which
+# takes about 60 ms, so an edit that adds a function or a field no longer remakes the C headers.
+#
+# The C headers that sn_base reads can change under it, as when the Windows SDK is updated. Each
+# precompiled sn_base is therefore a generation, 1.pch, 2.pch and so on, with a stamp of what it
+# read. A build uses the newest generation whose stamp holds and makes the next one if none does.
+# A generation is never replaced, so a build reading one is never disturbed by a build making
+# another.
+
+use base/mem
+use base/text
+use base/maps
+use base/sys
+use base/paths
+use base/process
+use driver/build_stamps
+use driver/direct_jobs
+
+# Where the split header's types begin: everything before it goes into sn_base.
+const TypesMarker = "\n// ---- types ----\n"
+
+# A precompiled sn_base: its path, and a key that changes whenever it or anything it read does.
+struct BasePch
+    path: str
+    identity: str
+
+# Returns the precompiled sn_base for the header text `text`, compiled by `clang` (whose identity
+# is `identity`) with `flags`, making it if no kept generation holds. Prints clang's errors and
+# returns none if the compile fails.
+fn shared_base_pch(clang: str, identity: str, flags: *[..]str, text: str) -> BasePch?
+    var key_parts: [..]str
+    key_parts.push("base pch 1")
+    key_parts.push(identity)
+    for flag in flags
+        key_parts.push(flag)
+    key_parts.push(text)
+    let key = sha_of(key_parts.ptr[0..key_parts.len])
+    key_parts.free()
+    let folder = combine(combine(combine(local_data_dir(), "snailc"), "pch"), key[0..24])
+    make_dirs_for(folder)
+
+    # The header text is written once and never touched again: a precompiled header records the
+    # write time of the file it was made from and refuses to load if it changed.
+    let h_file = combine(folder, "sn_base.h")
+    if not file_exists(h_file)
+        let part = cat3(h_file, ".", int_text(process_id()))
+        write_text(part, text)
+        if not move_file(part, h_file): delete_file(part)
+
+    var newest = 0
+    let (entries, listed) = list_dir(folder)
+    if listed
+        for entry in entries
+            if ends_with(entry.name, ".pch")
+                newest = max(newest, parse_int(entry.name) as int)
+    var generation = newest
+    while generation > 0
+        let pch = combine(folder, cat2(int_text(generation), ".pch"))
+        let stamp = combine(folder, cat2(int_text(generation), ".key"))
+        if stamp_holds(stamp, key)
+            let stamp_text = (read_file(stamp) or []) as str
+            return BasePch(path: pch, identity: sha_of(["base", pch, stamp_text]))
+        generation -= 1
+
+    # No generation holds: make the next one under a name of this process's own, then move it into
+    # place. A build that made the same generation first wins, and its copy is used instead.
+    let next = int_text(newest + 1)
+    let pch = combine(folder, cat2(next, ".pch"))
+    let stamp = combine(folder, cat2(next, ".key"))
+    let own = cat3(".", int_text(process_id()), ".part")
+    let made = cat2(pch, own)
+    let deps_file = combine(folder, cat2(next, cat2(own, ".d")))
+    var args: [..]str
+    for flag in flags
+        args.push(flag)
+    for piece in ["-x", "c-header", job_place(PlaceInput), "-o", job_place(PlaceOutput), "-MD", "-MF",
+        job_place(PlaceDeps), "-MT", "sn"]
+        args.push(piece)
+    let ok = run_line(clang_job_command(clang, args.ptr[0..args.len], h_file, made, "", deps_file, []))
+    args.free()
+    if not ok
+        delete_file(made)
+        delete_file(deps_file)
+        return null
+    var none: Set[str]
+    var deps = read_deps(deps_file, cat2(folder, "\\"), &none)
+    deps.push(h_file)
+    delete_file(deps_file)
+    if move_file(made, pch)
+        write_stamp(stamp, key, &deps)
+    else
+        delete_file(made)
+        if not stamp_holds(stamp, key): write_stamp(stamp, key, &deps)
+    let stamp_text = (read_file(stamp) or []) as str
+    return BasePch(path: pch, identity: sha_of(["base", pch, stamp_text]))

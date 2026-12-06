@@ -1,0 +1,249 @@
+# Commands that clang's driver would run, run directly: the compiler (clang -cc1) and the linker
+# (lld-link or ld.lld).
+#
+# On Windows the driver spends about 75 ms of each run finding the Visual Studio and Windows SDK
+# folders before it starts the compiler, which itself compiles an empty file against a precompiled
+# header in 26 ms. A split build runs clang once per file, so the driver was most of a part's cost
+# and of an edit's critical path. `clang -###` prints the commands the driver would run for a
+# command line, so a build asks once per command shape, with placeholder files, and keeps the
+# answer, with the placeholders turned into tokens, under <local data>/snailc/jobs. Each compile
+# and link fills in its real files.
+
+use base/mem
+use base/text
+use base/maps
+use base/sys
+use base/paths
+use base/process
+use driver/build_stamps
+
+# The command that clang's driver runs for some arguments: the program and its arguments, which name
+# the files of the command line it was read from by the tokens below.
+struct DriverJob
+    tool: str
+    args: [..]str
+
+# The placeholder files that a command line names its files by, as `job_place` gives their paths.
+const PlaceInput = "snail_in.c"
+const PlaceOutput = "snail_out.o"
+const PlacePch = "snail_pch.pch"
+const PlaceDeps = "snail_deps.d"
+const PlaceObject = "snail_obj.obj"
+
+# The tokens a kept job has in place of the placeholders' paths. The input also appears by its name
+# alone, as clang's -main-file-name.
+const TokenInput = "<snail:input>"
+const TokenInputName = "<snail:input-name>"
+const TokenOutput = "<snail:output>"
+const TokenPch = "<snail:pch>"
+const TokenDeps = "<snail:deps>"
+const TokenObject = "<snail:objects>"
+
+# The folder of placeholder files, one per process, so builds running at once never see each
+# other's.
+var place_folder = ""
+
+# Returns the path of the placeholder `name`, which a command line given to `clang_job_command`
+# names a file by.
+fn job_place(name: str) -> str
+    if place_folder.len == 0
+        place_folder = combine(temp_dir(), cat2("snailc-jobs-", int_text(process_id())))
+    return combine(place_folder, name)
+
+# The jobs read so far in this process, by their key.
+var known_jobs: Map[str, *DriverJob]
+
+# Returns the command line that runs clang with `args`, which name their files by the placeholders
+# of `job_place`, with the real files filled in as `job_command` does: the job clang's driver would
+# run, run directly, if `driver_job` reads one, else clang's driver itself.
+fn clang_job_command(clang: str, args: []str, input: str, output: str, pch: str, deps: str,
+        objects: []str) -> str
+    var (job, found) = driver_job(clang, args)
+    if not found
+        job = DriverJob(tool: clang)
+        for arg in args
+            job.args.push(tokens_for_places(arg))
+    return job_command(&job, input, output, pch, deps, objects)
+
+# Returns the job that clang's driver at `clang` runs for `args`, read with `clang -###` the first
+# time and kept under a key of the clang and the arguments. `args` names its files by the
+# placeholders of `job_place`, which exist, empty, while the driver reads them, since it leaves out
+# inputs that do not exist. Returns none if the driver would run anything but one command. A kept
+# job is read again if a folder it names for headers or libraries no longer exists, as after an
+# update of Visual Studio.
+fn driver_job(clang: str, args: []str) -> DriverJob?
+    var key_parts: [..]str
+    key_parts.push("driver job 1")
+    key_parts.push(tool_identity(clang))
+    for arg in args
+        key_parts.push(tokens_for_places(arg))
+    let key = sha_of(key_parts.ptr[0..key_parts.len])
+    key_parts.free()
+    let known = known_jobs.get_or(key, null)
+    if known != null: return *known
+    let jobs_folder = combine(combine(local_data_dir(), "snailc"), "jobs")
+    let path = combine(jobs_folder, cat2(key[0..24], ".args"))
+    var (kept, found) = read_job(path)
+    if found and job_folders_exist(&kept)
+        remember_job(key, kept)
+        return kept
+
+    make_dirs_for(directory_name(job_place(PlaceInput)))
+    for name in [PlaceInput, PlaceOutput, PlacePch, PlaceDeps, PlaceObject]
+        write_text(job_place(name), "")
+    var asked: [..]str
+    asked.push("-###")
+    for arg in args
+        asked.push(arg)
+    let (ok, output) = capture(clang, asked.ptr[0..asked.len])
+    asked.free()
+    for name in [PlaceInput, PlaceOutput, PlacePch, PlaceDeps, PlaceObject]
+        delete_file(job_place(name))
+    remove_dir(place_folder)
+    if not ok: return null
+    var job_line = ""
+    var jobs = 0
+    for line in output.split('\n')
+        if starts_with(line, " \"")
+            job_line = trim(line)
+            jobs += 1
+    if jobs != 1: return null
+    var job = parse_job_line(job_line)
+    if job.tool.len == 0: return null
+    for ref arg in job.args
+        arg = tokens_for_places(arg)
+    remember_job(key, job)
+
+    # Written whole under a name of its own and then moved into place, so a build running at once
+    # reads either nothing or the whole job.
+    var text: Text
+    text.add(job.tool)
+    text.ch('\n')
+    for arg in job.args
+        text.add(arg)
+        text.ch('\n')
+    make_dirs_for(jobs_folder)
+    let part = cat3(path, ".", int_text(process_id()))
+    write_text(part, text.view())
+    text.free_all()
+    if not move_file(part, path): delete_file(part)
+    return job
+
+# Returns `arg` with each placeholder's path, and the input placeholder's name as an argument of its
+# own, replaced by its token.
+fn tokens_for_places(arg: str) -> str
+    if arg == PlaceInput: return TokenInputName
+    var text = arg
+    if contains_text(text, job_place(PlaceInput)): text = replace_text(text, job_place(PlaceInput), TokenInput)
+    if contains_text(text, job_place(PlaceOutput)): text = replace_text(text, job_place(PlaceOutput), TokenOutput)
+    if contains_text(text, job_place(PlacePch)): text = replace_text(text, job_place(PlacePch), TokenPch)
+    if contains_text(text, job_place(PlaceDeps)): text = replace_text(text, job_place(PlaceDeps), TokenDeps)
+    if contains_text(text, job_place(PlaceObject)): text = replace_text(text, job_place(PlaceObject), TokenObject)
+    return text
+
+# Keeps `job` in `known_jobs` under `key`.
+fn remember_job(key: str, job: DriverJob)
+    let kept = take(sizeof(DriverJob)) as *DriverJob
+    *kept = job
+    known_jobs.set(key, kept)
+
+# Returns the job in a line of `clang -###` output: each word in double quotes, with a backslash
+# before each backslash and quote inside it. Returns a job with an empty tool if the line is not
+# of that form.
+fn parse_job_line(line: str) -> DriverJob
+    var job: DriverJob
+    var word: Text
+    var i: i64 = 0
+    var first = true
+    while i < line.len
+        if line[i] == ' '
+            i += 1
+            continue
+        if line[i] != '"'
+            word.free_all()
+            return DriverJob()
+        i += 1
+        word.clear()
+        while i < line.len and line[i] != '"'
+            if line[i] == '\\' and i + 1 < line.len
+                word.ch(line[i + 1])
+                i += 2
+                continue
+            word.ch(line[i])
+            i += 1
+        i += 1
+        if first
+            job.tool = word.done()
+            first = false
+        else
+            job.args.push(word.done())
+    word.free_all()
+    return job
+
+# Returns the job kept in the file `path`: the program on the first line, an argument on each line
+# after it. Returns none if there is no such file.
+fn read_job(path: str) -> DriverJob?
+    let data = read_file(path) or return null
+    var job: DriverJob
+    var first = true
+    for line in (data as str).split('\n')
+        if first
+            job.tool = line
+            first = false
+        elif line.len > 0
+            job.args.push(line)
+    if job.tool.len == 0: return null
+    return job
+
+# Returns true if every header and library folder that `job` names, as -internal-isystem,
+# -libpath: or -L, still exists.
+fn job_folders_exist(job: *DriverJob) -> bool
+    var next_is_folder = false
+    for arg in job.args
+        if next_is_folder
+            if not dir_exists(arg): return false
+            next_is_folder = false
+            continue
+        if arg == "-internal-isystem" or arg == "-internal-externc-isystem"
+            next_is_folder = true
+        elif starts_with(arg, "-libpath:")
+            if not dir_exists(arg[9..arg.len]): return false
+    return true
+
+# Returns the command line that runs `job` with its tokens replaced: the input by `input` (and its
+# name alone where clang wants that), the output by `output`, the precompiled header by `pch`, the
+# dependency file by `deps`, and the objects token, an argument of its own in a link, by every file
+# in `objects`.
+fn job_command(job: *DriverJob, input: str, output: str, pch: str, deps: str, objects: []str) -> str
+    var args: [..]str
+    for arg in job.args
+        if arg == TokenObject
+            for object in objects
+                args.push(object)
+            continue
+        if arg == TokenInputName
+            args.push(file_name_of(input))
+            continue
+        if index_of(arg, '<') < 0
+            args.push(arg)
+            continue
+        var text = arg
+        if contains_text(text, TokenInput): text = replace_text(text, TokenInput, input)
+        if contains_text(text, TokenOutput): text = replace_text(text, TokenOutput, output)
+        if contains_text(text, TokenPch): text = replace_text(text, TokenPch, pch)
+        if contains_text(text, TokenDeps): text = replace_text(text, TokenDeps, deps)
+        args.push(text)
+    let line = command_line(job.tool, args.ptr[0..args.len])
+    args.free()
+    return line
+
+# Runs the command line `line` with its output captured, then copies its standard output and then
+# its standard error to this process's standard error, as `run_tool` does. Returns true if it exited
+# with code 0.
+fn run_line(line: str) -> bool
+    let result = run_command(line, 1, "", false)
+    if result.out.len > 0
+        write_stderr(result.out)
+    if result.err.len > 0
+        write_stderr(result.err)
+    return result.code == 0

@@ -25,6 +25,9 @@ use emit/embeds
 use emit/split
 use driver/builder
 use driver/manifest
+use driver/direct_jobs
+use driver/phases
+use driver/shared_pch
 
 # Returns the folder where a program's debug or release builds keep what they reuse:
 # <local data>\snailc\builds\<name>-<config>-<path hash>, where <local data> is `local_data_dir()`
@@ -112,6 +115,7 @@ fn arg_list(list: *[..]str) -> []str
 # Prints clang's errors. Returns true if the build succeeded.
 fn build_split(exe: str, dir: str, options: *Options) -> bool
     let clock = now_ms()
+    phase_start()
     make_dirs_for(dir)
     make_dirs_for(directory_name(exe))
     copy_files(options, exe)
@@ -121,26 +125,43 @@ fn build_split(exe: str, dir: str, options: *Options) -> bool
     let flag_text = join_list("\n", &flags)
     let own = cat2(dir, "\\")
 
-    # The precompiled header.
+    # The precompiled header: the C headers and the runtime from the shared sn_base
+    # (driver/shared_pch.snail), and the program's types and declarations chained on it.
     let header = split_files[0]
+    let cut = index_of_text(header.text, TypesMarker)
+    var base_pch = BasePch()
+    if cut > 0
+        base_pch = shared_base_pch(clang, identity, &flags, header.text[0..cut]) or return false
+    let program_text = cut > 0 ? header.text[cut..header.text.len] : header.text
+    # The chained header compiles sn_program.h, the program's half. sn_common.h keeps the whole
+    # header, which a hot session compares the next compile's with (driver/hot_patch.snail).
     let h_file = combine(dir, header.name)
+    let program_file = combine(dir, "sn_program.h")
     let pch = combine(dir, "sn_common.pch")
     let pch_stamp = combine(dir, "sn_common.key")
-    let pch_key = sha_of(["pch", identity, flag_text, header.text])
+    let pch_key = sha_of(["pch 2", identity, flag_text, base_pch.identity, program_text])
     var made_pch = false
     if not file_exists(pch) or not stamp_holds(pch_stamp, pch_key)
         write_text(h_file, header.text)
+        write_text(program_file, program_text)
         var args: [..]str
         for flag in flags
             args.push(flag)
-        for piece in ["-x", "c-header", h_file, "-o", pch, "-MD", "-MF", combine(dir, "sn_common.d"), "-MT", "sn"]
+        if cut > 0
+            args.push("-include-pch")
+            args.push(job_place(PlacePch))
+        for piece in ["-x", "c-header", job_place(PlaceInput), "-o", job_place(PlaceOutput), "-MD", "-MF",
+            job_place(PlaceDeps), "-MT", "sn"]
             args.push(piece)
-        if not run_tool(clang, arg_list(&args)): return false
+        if not run_line(clang_job_command(clang, arg_list(&args), program_file, pch, base_pch.path,
+            combine(dir, "sn_common.d"), []))
+            return false
         var none: Set[str]
         var deps = read_deps(combine(dir, "sn_common.d"), own, &none)
         write_stamp(pch_stamp, pch_key, &deps)
         made_pch = true
     note_stamp(pch_stamp, pch_key)
+    phase_end("build: precompiled header")
     # Every object's key includes the header's whole stamp, so a rebuilt header, or a change to
     # any C header it read, recompiles every object. The objects' own stamps then leave out the
     # files the header's stamp already covers.
@@ -175,16 +196,18 @@ fn build_split(exe: str, dir: str, options: *Options) -> bool
             args.push(item)
         if shares_header
             args.push("-include-pch")
-            args.push(pch)
-        for piece in ["-c", c_file, "-o", obj]
+            args.push(job_place(PlacePch))
+        for piece in ["-c", job_place(PlaceInput), "-o", job_place(PlaceOutput)]
             args.push(piece)
         if reads_files(file.text)
-            for piece in ["-MD", "-MF", cat2(base, ".d"), "-MT", "sn"]
+            for piece in ["-MD", "-MF", job_place(PlaceDeps), "-MT", "sn"]
                 args.push(piece)
-        commands.push(command_line(clang, arg_list(&args)))
+        commands.push(clang_job_command(clang, arg_list(&args), c_file, obj, pch, cat2(base, ".d"), []))
         compiled.push(file_index)
         args.free()
+    phase_end("build: writing the parts")
     let results = run_all(arg_list(&commands))
+    phase_end(cat3("build: compiling ", int_text(commands.len), " parts"))
     var ok = true
     var at_snail_lines = false
     for i, result in results
@@ -205,6 +228,7 @@ fn build_split(exe: str, dir: str, options: *Options) -> bool
     if at_snail_lines: note_generated_c_errors()
     if not ok: return false
     remove_stale_parts(dir)
+    phase_end("build: stamps")
 
     # The link.
     var link = link_flags(options)
@@ -234,14 +258,11 @@ fn build_split(exe: str, dir: str, options: *Options) -> bool
     if not file_exists(exe) or not stamp_holds(link_stamp, link_key)
         var args: [..]str
         if not exe_replaceable(exe): return false
-        args.push("-fuse-ld=lld")
-        args.push("-o")
-        args.push(exe)
-        for item in objects
-            args.push(item)
+        for piece in ["-fuse-ld=lld", "-o", job_place(PlaceOutput), job_place(PlaceObject)]
+            args.push(piece)
         for item in link
             args.push(item)
-        if not run_tool(clang, arg_list(&args)): return false
+        if not run_line(clang_job_command(clang, arg_list(&args), "", exe, "", "", arg_list(&objects))): return false
         # The stamp lists the objects too: an object compiled again from the same text, because a
         # file it embeds changed, keeps its key but must still relink.
         var outputs: [..]str
@@ -252,6 +273,7 @@ fn build_split(exe: str, dir: str, options: *Options) -> bool
             outputs.push(item)
         write_stamp(link_stamp, link_key, &outputs)
         linked = true
+    phase_end("build: link")
     if not copy_check_runtime(options, clang, exe): return false
     var done: Text
     done.add("debug: ")
