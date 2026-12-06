@@ -8,6 +8,7 @@ use base/text
 use base/sys
 use base/paths
 use harness
+use split_builds
 
 # Writes the program of `build_servers` into `dir`: main prints the value helper.snail's function
 # returns (`write_helper`), given the number of arguments, so that it runs when the program does
@@ -85,6 +86,37 @@ fn server_ends_for_replace()
         if over.code != 0: problem = cat2("the build over the copy failed:\n", cat2(over.out, over.err))
         elif process_running(server): problem = "the server of the copy still runs"
     record("build servers end for a new snailc", problem)
+
+# Checks a split release build's compile server: the larger program of the release split test, built
+# in full, starts one, and a change to one function's body is built by it, its one ThinLTO file
+# compiled again, with the program's sum right.
+fn release_server()
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+    let cache = combine(dir, "cache")
+    make_dir(cache)
+    let exe = combine(dir, exe_name("release"))
+    let (old_cache, had_cache) = env_var(cache_variable())
+    set_env_var(cache_variable(), cache)
+    set_env_var("SNAILC_BUILD_SERVER", "1")
+    defer set_env_var(cache_variable(), had_cache ? old_cache : "")
+    defer set_env_var("SNAILC_BUILD_SERVER", "0")
+    defer remove_tree(combine3(cache, "snailc", "builds"))
+    write_split_program(dir, -1, LargeRepeats)
+    let first = snailc(["build", "-c", "release", combine(dir, "main.snail"), "-o", exe])
+    var problem = passed()
+    if first.code != 0: problem = exit_problem(first)
+    elif ready_server(cache) == 0: problem = "a split release build started no server"
+    if is_null(problem)
+        write_split_program(dir, 3000, LargeRepeats)
+        let second = snailc(["build", "-c", "release", combine(dir, "main.snail"), "-o", exe])
+        let said = cat2(second.out, second.err)
+        if second.code != 0: problem = exit_problem(second)
+        elif not contains_text(said, "compile server") or not contains_text(said, "ThinLTO, 1 of ")
+            problem = cat2("the server did not build the change, one file of it:\n", said)
+        else
+            problem = check_contains(run(exe, []).out, [cat2("total ", int_text(split_total(3000)))])
+    record("release build servers", problem)
 
 # Builds `program` into `exe` again with nothing changed, and returns a problem unless the build
 # found nothing changed, as the manifest that a build or a server wrote should let it.

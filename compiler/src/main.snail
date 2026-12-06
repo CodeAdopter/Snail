@@ -56,6 +56,7 @@ use driver/init_command
 use driver/setup_command
 use driver/usage
 use driver/commands
+use driver/build_server
 use driver/status
 
 # Reads the command and its options, finds the entry file, and runs the command: a tool command, a
@@ -382,15 +383,36 @@ fn main()
     var manifest = ""
     var header = ""
     var unchanged = false
+    # The manifest's header leaves out --build-serve, so a compile server serves the builds of the
+    # command line that started it (driver/build_server.snail).
+    var key_args: [..]str
+    for arg in args
+        if arg != "--build-serve": key_args.push(arg)
     if builds
         manifest = manifest_path(options.build_dir, command, exe)
-        header = manifest_header(&args)
+        header = manifest_header(&key_args)
+    # A split release build has compile servers as a debug build does; a program small enough to be
+    # built as one file has none (`WholeBelow`).
+    let can_serve = builds and command != "serve" and release_can_split(options)
+    if options.build_serve and can_serve
+        options.split = true
+        split_least = ReleaseChunkLeast
+        exit(build_serve_command(entry, exe, options.build_dir, options, manifest, header, &args, true))
+    if builds
         unchanged = manifest_holds(manifest, header)
     let shown = build_name(entry, options)
+    let servers = can_serve and build_servers_on()
     if unchanged
         copy_files(options, exe)
         status("Fresh", cat2(shown, ": nothing changed"), now_ms() - clock)
-    else
+    var served = unchanged
+    if not unchanged and servers and manifest_env_holds(manifest, header)
+        let answer = ask_build_server(options.build_dir, header)
+        if answer.taken
+            write_stderr(answer.said)
+            if answer.code != 0: exit(1)
+            served = true
+    if not served
         # With debug information or checks, the C carries #line directives, so debug info,
         # bounds-check panics and sanitizer reports name Snail lines. The line file is the C file
         # that `build_c` writes beside the executable.
@@ -442,6 +464,7 @@ fn main()
             show_at_snail_lines(entry, options)
             exit(1)
         write_due_manifest()
+        if servers and split_release: start_build_server(options.build_dir, header, &key_args)
 
     if command == "build"
         status("Built", shown_path(exe), now_ms() - clock)

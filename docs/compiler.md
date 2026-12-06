@@ -111,7 +111,8 @@ program again, function files included (`split_all_again`), builds it and answer
 code and what the build said, which `write_stderr` collected (`stderr_capture`). Any other change
 it answers "full", and the build compiles itself. After a build it starts the next server, which
 compiles the program from its files and builds it, so what the fast way missed is put right and no
-server holds more than one compile.
+server holds more than one compile. A split release build has servers too, started and asked from
+the release path of `compiler/src/main.snail`.
 
 ### Building
 
