@@ -866,6 +866,18 @@ static void snc_stop(long long process)
 // Returns the id of the process that a handle from snc_start names.
 static int snc_process_id(long long process) { return (int)snc_w_GetProcessId((void *)process); }
 
+// Sets this process's timer resolution to 1 ms with winmm's timeBeginPeriod, which since Windows 10
+// (2004) applies to the calling process alone. winmm is loaded only now, so programs that never ask
+// do not load it.
+static void snc_fine_timer(void)
+{
+    void *winmm = snc_w_LoadLibraryA("winmm.dll");
+    if (!winmm) return;
+    typedef unsigned int (__stdcall *snc_time_begin_period)(unsigned int period);
+    snc_time_begin_period begin = (snc_time_begin_period)snc_w_GetProcAddress(winmm, "timeBeginPeriod");
+    if (begin) begin(1);
+}
+
 // Returns true if the process with the id `id` is running. A process that may not be queried, such
 // as another user's, counts as not running.
 static int snc_process_running(int id)

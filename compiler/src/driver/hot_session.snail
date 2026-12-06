@@ -204,9 +204,14 @@ struct HotSession
         log.add(cat(["", int_text(change), "\t", step, "\t", text, "\t-1\n"]))
         write_text(combine(folder, "log.txt"), log.view())
 
-    # Writes the session's state.txt (driver/hot_files.snail).
+    # Writes the session's state.txt (driver/hot_files.snail). A reader such as snailc hot wait may
+    # hold the file open for a moment, which makes Windows refuse the write, and a state that stayed
+    # stale would keep it waiting for its minute. So the write is tried again for up to a second.
     fn set_state(text: str)
-        write_text(combine(folder, "state.txt"), text)
+        let path = combine(folder, "state.txt")
+        for attempt in 0..1000
+            if write_text(path, text): return
+            sleep_ms(1)
 
     # Writes that the session is idle, unless the program is paused after a crash.
     fn set_idle()
@@ -335,8 +340,12 @@ struct HotSession
         else
             hand_over(result.base, info, clock, false)
             # The whole program is compiled again to check the fast patch, and waits for the next
-            # change.
-            if result.fast: start_server(true)
+            # change. The session is idle first: the program has the change, and what waits for
+            # that, such as snailc hot wait, need not wait for the server to start.
+            if result.fast
+                set_idle()
+                start_server(true)
+                return
         set_idle()
 
     # Returns a new name for a patch's files, which the compile of a change writes.
@@ -660,6 +669,9 @@ struct HotSession
     # Runs the program until it exits, taking each change saved meanwhile, and returns its exit
     # code. A program that ends in a crash is started again.
     fn run() -> int
+        # The session waits on its program and compile server in steps of a few milliseconds, which
+        # Windows would otherwise stretch to its 15.6 ms timer tick, on each change.
+        fine_timer()
         say("Hot", cat2(shown, ": save a change to its code and the running program takes it"), -1.0)
         while true
             # Each look reads every file's size and time, so larger programs are looked at less
@@ -682,7 +694,7 @@ struct HotSession
             take_requests()
             if files_changed(&files, &saved)
                 # A save can take a few writes, and an editor can save several files at once.
-                sleep_ms(15)
+                sleep_ms(5)
                 files_changed(&files, &saved)
                 take_change()
                 continue

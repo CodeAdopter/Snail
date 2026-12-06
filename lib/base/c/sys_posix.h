@@ -773,6 +773,9 @@ static void snc_stop(long long process)
 // Returns the id of the process that a handle from snc_start names, which is its id.
 static int snc_process_id(long long process) { return (int)process; }
 
+// Linux timers wake on time already.
+static void snc_fine_timer(void) {}
+
 // Returns true if the process with the id `id` is running, or has ended without its parent
 // waiting for it yet.
 static int snc_process_running(int id) { return id > 0 && (kill((pid_t)id, 0) == 0 || errno == EPERM); }
