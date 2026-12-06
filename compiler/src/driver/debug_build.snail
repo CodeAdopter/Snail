@@ -147,20 +147,34 @@ fn parts_index(text: str) -> Map[str, str]
     return keys
 
 # Returns the link flags of a split release build: ThinLTO at the build's optimization level, its
-# code generation on every core, and its cache in `dir`/lto-cache.
-fn thin_link_flags(options: *Options, dir: str) -> [..]str
+# code generation on every core, and its cache (`lto_cache`).
+fn thin_link_flags(options: *Options) -> [..]str
     var flags: [..]str
     flags.push("-flto=thin")
     flags.push(cat2("-O", options.opt))
     flags.push(cat2("-march=", options.march))
-    let cache = combine(dir, "lto-cache")
+    let cache = lto_cache()
     if on_windows()
         flags.push("-Wl,/opt:lldltojobs=all")
         flags.push(cat2("-Wl,/lldltocache:", cache))
+        flags.push(cat2("-Wl,/lldltocachepolicy:", LtoCachePolicy))
     else
         flags.push("-Wl,--thinlto-jobs=all")
         flags.push(cat2("-Wl,--thinlto-cache-dir=", cache))
+        flags.push(cat2("-Wl,--thinlto-cache-policy=", LtoCachePolicy))
     return flags
+
+# Returns the folder where lld keeps what ThinLTO made of each file: <local data>/snailc/lto-cache,
+# one for every build of this user. Its entries are named after everything they were made from, so
+# a build that finds one skips optimizing that file again: after its build folder was deleted, in
+# another copy of the program, or back on a version of a file it built before. A clean release
+# build of a 35,000-line game spent 1.3 s of its 2 s there, 21 s of the cores' time.
+fn lto_cache() -> str
+    return combine3(local_data_dir(), "snailc", "lto-cache")
+
+# How lld keeps the ThinLTO cache small: what was not used for two weeks goes, and the oldest
+# entries go once it holds 4 GB.
+const LtoCachePolicy = "prune_after=1209600s:cache_size_bytes=4g"
 
 # Returns the items of `list` as a slice.
 fn arg_list(list: *[..]str) -> []str
@@ -205,8 +219,8 @@ fn release_can_split(options: *Options) -> bool
 # debug build, or a release build if `release` is set. A release build compiles each file at the
 # optimization level and for the CPU the options give, as ThinLTO bitcode, and lld's link optimizes
 # the program as a whole on every core, so a function may still be inlined into another file. The
-# link keeps what ThinLTO made of each file in `dir`/lto-cache, so after an edit it remakes only the
-# files whose code or imports changed. Unless `link` is set, the files are compiled but not linked,
+# link keeps what ThinLTO made of each file in the shared cache (`lto_cache`), so after an edit it
+# remakes only the files whose code or imports changed. Unless `link` is set, the files are compiled but not linked,
 # and nothing is said on success. Prints clang's errors. Returns true if the build succeeded.
 fn build_split_as(exe: str, dir: str, options: *Options, release: bool, link_it: bool) -> bool
     let clock = now_ms()
@@ -378,8 +392,14 @@ fn build_split_as(exe: str, dir: str, options: *Options, release: bool, link_it:
     # one (driver/lazy_pdb.snail).
     let lazy = not release and lazy_pdb(options)
     if release
-        for item in thin_link_flags(options, dir)
+        for item in thin_link_flags(options)
             link.push(item)
+        # The cache a build folder kept before the shared one, of files lld wrote side by side.
+        let old_cache = combine(dir, "lto-cache")
+        if dir_exists(old_cache)
+            for entry in list_dir(old_cache) or []
+                if not entry.is_dir: delete_file(combine(old_cache, entry.name))
+            remove_dir(old_cache)
     elif lazy
         for item in lazy_pdb_flags()
             link.push(item)

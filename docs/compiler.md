@@ -118,8 +118,10 @@ the release path of `compiler/src/main.snail`.
 
 A release build splits its C too and builds it as a debug build does (`build_split_as` in
 `driver/debug_build.snail`), with the release flags: each file compiles to ThinLTO bitcode, and
-lld optimizes and generates the code at the link on every core, keeping its results in the build
-folder's `lto-cache`. The split defines `@inline` functions in the shared header
+lld optimizes and generates the code at the link on every core, keeping its results in a cache
+that every build of the user shares, `<local data>/snailc/lto-cache` (`lto_cache`), kept under 4 GB
+and two weeks; a build that finds a file's entry, as a build after its folder was deleted or of
+another copy of the program does, skips optimizing it again. The split defines `@inline` functions in the shared header
 (`in_split_header`, `emit/functions.snail`), so every file inlines them, and cuts smaller files
 for a release, 96 KB, as each is a module of its own at the link. A program whose function files
 hold less than `WholeBelow` (1 MB) of C is compiled again as one file (`split_function_bytes`,

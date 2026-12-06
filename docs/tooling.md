@@ -162,7 +162,9 @@ Options that only a release build supports (`--pgo`, `--universal`, `--opt`, `--
 
 A release build splits its C as a debug build does and compiles each file on its own core as
 ThinLTO bitcode; lld then optimizes the program at the link, on every core, inlining across files,
-and keeps what it made of each file, so after an edit it remakes only what changed. `@inline`
+and keeps what it made of each file in a cache that all your builds share (`<local
+data>/snailc/lto-cache`, at most 4 GB), so after an edit it remakes only what changed, and a build
+of code it built before, after its build folder was deleted or in another copy, skips that. `@inline`
 functions are defined in the shared header, so every file inlines them. A clean release build of a
 35,000-line game takes about 1.9 s this way, against 13.6 s as one file on one core. ThinLTO
 optimizes each file with what it imports rather than the program as a whole, and Snail Chess
