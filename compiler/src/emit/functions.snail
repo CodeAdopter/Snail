@@ -67,6 +67,15 @@ fn value_name(carg: Value, t: *Ty) -> str
     return carg.bits < 0 ? cat2("m", int_text(0 - carg.bits)) : int_text(carg.bits)
 
 # Emits the C of the instance `inst`: its prototype with its attributes, then its body.
+# Returns true if a split build defines `function` in its shared header rather than in a function
+# file: a function marked @inline, in a split build that is not a debug build. The C compiler then
+# sees its body in every file, as in a build of the C as one file, and inlines it where it is
+# called. ThinLTO alone inlined less across files, and Snail Chess searched 8% slower.
+fn in_split_header(function: *FnSym) -> bool
+    if not em.split or em.debug or function.decl == null: return false
+    if em.device and is_kernel(function): return false
+    return (function.decl as *Decl).has_attr("inline")
+
 fn emit_instance(inst: *Instance)
     em.current = inst
     let function = inst.fn_sym
@@ -96,16 +105,18 @@ fn emit_instance(inst: *Instance)
 
     var attrs: [..]str
     let fn_decl = function.decl
-    # A split build's functions are called from other C files, so they are not static, and
-    # @inline is dropped: a function cannot be inlined into another file, and a split build is a
-    # debug build, which inlines nothing anyway.
+    # A split build's functions are called from other C files, so they are not static. A debug
+    # build drops @inline, as it inlines nothing anyway. A release build keeps it: such a function
+    # is defined in the shared header (`in_split_header`), so every file can inline it.
     if fn_decl != null
         let decl = fn_decl as *Decl
         # A kernel is an entry point of the GPU code, found by its name, so it is not static.
         if em.device and is_kernel(function)
             attrs.push("__attribute__((nvptx_kernel))")
         elif em.split
-            if decl.has_attr("noinline")
+            if in_split_header(function)
+                attrs.push("static inline __attribute__((always_inline))")
+            elif decl.has_attr("noinline")
                 attrs.push("__attribute__((noinline))")
         elif decl.has_attr("inline")
             attrs.push("static inline __attribute__((always_inline))")

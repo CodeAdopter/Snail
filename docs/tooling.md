@@ -57,6 +57,7 @@ output = "build/app.exe"         # where `build` writes the executable (build/ap
 opt = 2                          # clang optimization level for release builds
 march = "native"                 # target CPU for release builds
 universal = false                # see Universal builds
+whole = false                    # release builds compile the C as one file (see Release builds)
 pgo = "bench 1"                  # train a profile-guided build with these arguments
 pgo_input = ["bench", "quit"]    # and/or with these lines on stdin
 tune = false                     # see docs/language.md, Tune builds
@@ -142,8 +143,18 @@ the program immediately. In a 466,000-line program, a clean debug build takes ab
 after editing one function about 1.5 s, and a no-change start about 0.15 s. A release build that
 finds nothing changed is not rebuilt either.
 
-Options that only a release build supports (`--pgo`, `--universal`, `--opt`, `--symbols`) select a
-release build.
+Options that only a release build supports (`--pgo`, `--universal`, `--opt`, `--whole`,
+`--symbols`) select a release build.
+
+A release build splits its C as a debug build does and compiles each file on its own core as
+ThinLTO bitcode; lld then optimizes the program at the link, on every core, inlining across files,
+and keeps what it made of each file, so after an edit it remakes only what changed. `@inline`
+functions are defined in the shared header, so every file inlines them. A clean release build of a
+35,000-line game takes about 1.9 s this way, against 13.6 s as one file on one core. ThinLTO
+optimizes each file with what it imports rather than the program as a whole, and Snail Chess
+searched about 3% slower built so: `--whole` (or `whole = true`) compiles the C as one file
+instead, as profile-guided, universal, tune and checked builds always do, and so do builds with
+`--keep-c`, `--symbols` or `--debug-info`.
 
 ### Build options
 
@@ -170,6 +181,7 @@ These override `snail.toml`.
 | `--pgo "args"` | Profile-guided build: an instrumented build runs with `args` as training, then the program is rebuilt using the profile. |
 | `--no-pgo` | Skip the profile-guided step `snail.toml` asks for. |
 | `--universal` | One executable holding a copy per CPU generation (see below). |
+| `--whole` | Compile a release build's C as one file: whole-program optimization, a few percent faster code, built on one core. |
 | `--tune` | A tune build. |
 | `--keep-c` | Keep the generated C next to the executable. |
 | `--debug` | A debug build with debug information (a PDB on Windows, DWARF on Linux). The C carries `#line` directives, so debuggers and bounds-check panics (`panic: index 4 out of range 0..4 at grid.snail:141`) report Snail lines. |

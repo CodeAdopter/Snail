@@ -1,5 +1,6 @@
-# Debug builds' split C: functions cut into files that an edit recompiles one at a time, and the
-# shared precompiled header of the C headers and runtime (driver/shared_pch.snail).
+# Builds of split C: functions cut into files that an edit recompiles one at a time, the shared
+# precompiled header of the C headers and runtime (driver/shared_pch.snail), and release builds
+# compiled with ThinLTO.
 
 use base/mem
 use base/text
@@ -127,3 +128,40 @@ fn shared_header()
         record("shared header", cat2("a changed header made no new generation: ", join_list(", ", &after_change)))
         return
     record("shared header", result.code != 0 ? exit_problem(result) : check_contains(result.out, ["value 9"]))
+
+# Checks a release build of the program of `split_edit`: split into several ThinLTO files, one of
+# them compiled again after an edit, with the program's sums right each time, and with --whole one
+# file of C, without ThinLTO.
+fn release_split()
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+    let exe = combine(dir, exe_name("release"))
+    write_split_program(dir, -1)
+    let first = snailc(["build", "-c", "release", combine(dir, "main.snail"), "-o", exe])
+    let first_run = run(exe, [])
+    write_split_program(dir, 3000)
+    let second = snailc(["build", "-c", "release", combine(dir, "main.snail"), "-o", exe])
+    let second_run = run(exe, [])
+    let whole = snailc(["build", "-c", "release", "--whole", combine(dir, "main.snail"), "-o", exe])
+    let whole_run = run(exe, [])
+    for build in [first, second, whole]
+        if build.code != 0
+            record("release split", exit_problem(build))
+            return
+    let first_out = cat2(first.out, first.err)
+    let second_out = cat2(second.out, second.err)
+    let whole_out = cat2(whole.out, whole.err)
+    if not contains_text(first_out, "ThinLTO") or not contains_text(second_out, "ThinLTO, 1 of ")
+        record("release split", cat3("not a split ThinLTO build, or the edit recompiled more than one file:\n",
+            first_out, second_out))
+        return
+    if contains_text(whole_out, "ThinLTO")
+        record("release split", cat2("--whole made a split build:\n", whole_out))
+        return
+    for problem in [check_contains(first_run.out, [cat2("total ", int_text(split_total(-1)))]),
+        check_contains(second_run.out, [cat2("total ", int_text(split_total(3000)))]),
+        check_contains(whole_run.out, [cat2("total ", int_text(split_total(3000)))])]
+        if not is_null(problem)
+            record("release split", problem)
+            return
+    record("release split", passed())

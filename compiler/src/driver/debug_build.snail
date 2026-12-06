@@ -1,8 +1,9 @@
-# Incremental debug builds.
+# Incremental debug builds, and release builds of split C.
 #
 # The C is split into many files (emit/split.snail): a shared header compiled once into a
-# precompiled header, and function files compiled at -O0 in parallel, one per core, and linked by
-# lld. Each program and configuration has its own folder, and a step whose inputs are unchanged is
+# precompiled header, and function files compiled in parallel, one per core, and linked by lld:
+# at -O0 for a debug build, and for a release build optimized as ThinLTO bitcode that the link
+# optimizes as a whole (`build_split_as`). Each program and configuration has its own folder, and a step whose inputs are unchanged is
 # skipped:
 #
 #   sn_common.pch   rebuilt when the header text, flags, clang or any C header it read changed
@@ -107,13 +108,48 @@ fn remove_stale_parts(dir: str)
         if stem == "sn_common" or current.has(stem): continue
         delete_file(combine(dir, entry.name))
 
+# Returns the link flags of a split release build: ThinLTO at the build's optimization level, its
+# code generation on every core, and its cache in `dir`/lto-cache.
+fn thin_link_flags(options: *Options, dir: str) -> [..]str
+    var flags: [..]str
+    flags.push("-flto=thin")
+    flags.push(cat2("-O", options.opt))
+    flags.push(cat2("-march=", options.march))
+    let cache = combine(dir, "lto-cache")
+    if on_windows()
+        flags.push("-Wl,/opt:lldltojobs=all")
+        flags.push(cat2("-Wl,/lldltocache:", cache))
+    else
+        flags.push("-Wl,--thinlto-jobs=all")
+        flags.push(cat2("-Wl,--thinlto-cache-dir=", cache))
+    return flags
+
 # Returns the items of `list` as a slice.
 fn arg_list(list: *[..]str) -> []str
     return list.ptr[0..list.len]
 
-# Builds the split C in `split_files` into `exe`, keeping intermediate files and stamps in `dir`.
-# Prints clang's errors. Returns true if the build succeeded.
+# Builds the split C in `split_files` into `exe` as a debug build, keeping intermediate files and
+# stamps in `dir`. Prints clang's errors. Returns true if the build succeeded.
 fn build_split(exe: str, dir: str, options: *Options) -> bool
+    return build_split_as(exe, dir, options, false)
+
+# Returns true if a release build with `options` can compile its C split, as `build_split_as` does
+# for a release. A universal, profile-guided, tune or checked build, one whose C is kept or that
+# carries debug information, and one asked to be whole (--whole), compiles its C as one file
+# (driver/builder.snail). ThinLTO optimizes each file with what it imports, not the program as a
+# whole, and Snail Chess searched about 3% slower built so.
+fn release_can_split(options: *Options) -> bool
+    if options.debug or options.whole or options.universal or options.tune or options.checks_on(): return false
+    if not is_null(options.pgo_args) or options.has_pgo_input: return false
+    return not options.keep_c and not options.symbols and not options.debug_info
+
+# Builds the split C in `split_files` into `exe`, keeping intermediate files and stamps in `dir`: a
+# debug build, or a release build if `release` is set. A release build compiles each file at the
+# optimization level and for the CPU the options give, as ThinLTO bitcode, and lld's link optimizes
+# the program as a whole on every core, so a function may still be inlined into another file. The
+# link keeps what ThinLTO made of each file in `dir`/lto-cache, so after an edit it remakes only the
+# files whose code or imports changed. Prints clang's errors. Returns true if the build succeeded.
+fn build_split_as(exe: str, dir: str, options: *Options, release: bool) -> bool
     let clock = now_ms()
     phase_start()
     make_dirs_for(dir)
@@ -121,7 +157,9 @@ fn build_split(exe: str, dir: str, options: *Options) -> bool
     copy_files(options, exe)
     let clang = find_tool("clang", options.cc)
     let identity = tool_identity(clang)
-    var flags = debug_flags(options)
+    var flags = release ? clang_flags(options) : debug_flags(options)
+    # The precompiled header keeps the __DATE__ that sn_build_date read on the day it was made.
+    if release: flags.push("-Wno-pch-date-time")
     let flag_text = join_list("\n", &flags)
     let own = cat2(dir, "\\")
 
@@ -194,6 +232,7 @@ fn build_split(exe: str, dir: str, options: *Options) -> bool
         var args: [..]str
         for item in flags
             args.push(item)
+        if release: args.push("-flto=thin")
         if shares_header
             args.push("-include-pch")
             args.push(job_place(PlacePch))
@@ -234,7 +273,11 @@ fn build_split(exe: str, dir: str, options: *Options) -> bool
     var link = link_flags(options)
     for item in check_sources(options, dir)
         link.push(item)
-    link.push("-g")
+    if release
+        for item in thin_link_flags(options, dir)
+            link.push(item)
+    else
+        link.push("-g")
     # On Windows a hot build links the DLL C runtime its objects ask for and writes the map of its
     # names beside the executable, where the runtime looks for them; on Linux the runtime reads the
     # executable's own symbol table.
@@ -276,7 +319,7 @@ fn build_split(exe: str, dir: str, options: *Options) -> bool
     phase_end("build: link")
     if not copy_check_runtime(options, clang, exe): return false
     var done: Text
-    done.add("debug: ")
+    done.add(release ? cat5("release: clang -O", options.opt, ", ", options.march, ", ThinLTO, ") : "debug: ")
     if made_pch: done.add("runtime header, ")
     done.add(cat4(int_text(commands.len), " of ", int_text(objects.len), " parts"))
     if linked: done.add(", linked")

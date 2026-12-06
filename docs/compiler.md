@@ -16,8 +16,8 @@ use graph ──► lex and parse ──► check ──► emit C ──► cla
 
 `main.snail` reads the command, the target and the options, and loads the project's `snail.toml`
 and any `library.toml` files (`driver/project.snail`, `driver/options.snail`). Without `-c`,
-`serve`, a release-only option (`--pgo`, `--universal`, `--opt`, `--symbols`) or a tune build
-selects a release build; `run` and `build` otherwise make a debug build.
+`serve`, a release-only option (`--pgo`, `--universal`, `--opt`, `--whole`, `--symbols`) or a tune
+build selects a release build; `run` and `build` otherwise make a debug build.
 
 ### Loading
 
@@ -97,9 +97,16 @@ moves no cut, and each file is named after the hash of its first function.
 
 ### Building
 
-A release build (`driver/builder.snail`) compiles the C as one file with clang (`-O2` by default)
-and links it. `--pgo` builds an instrumented executable, runs it with the training arguments and
-rebuilds with the profile. `--universal` compiles the program once per CPU level, each copy with
+A release build splits its C too and builds it as a debug build does (`build_split_as` in
+`driver/debug_build.snail`), with the release flags: each file compiles to ThinLTO bitcode, and
+lld optimizes and generates the code at the link on every core, keeping its results in the build
+folder's `lto-cache`. The split defines `@inline` functions in the shared header
+(`in_split_header`, `emit/functions.snail`), so every file inlines them, and cuts smaller files
+for a release, 96 KB, as each is a module of its own at the link. A build with `--whole`, `--pgo`,
+`--universal`, `--tune`, `--check`, `--keep-c`, `--symbols` or `--debug-info`
+(`driver/builder.snail`) compiles the C as one file with clang (`-O2` by default) and links it.
+`--pgo` builds an instrumented executable, runs it with the training arguments and rebuilds with
+the profile. `--universal` compiles the program once per CPU level, each copy with
 its `main` renamed `sn_main_<name>`, and adds a dispatcher that picks a copy at startup; the copies
 share embedded files.
 
