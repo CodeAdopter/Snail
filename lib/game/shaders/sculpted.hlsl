@@ -2,10 +2,9 @@
 // sun through shadow map 0 and by the hemisphere, plus what a glossy or metal surface mirrors,
 // which three gets from an environment map and a sculpted look has none of: the sky and the ground
 // along the reflection, stronger where the surface turns away. Without it metal is black away from
-// its highlight. A part's pattern is laid pixel by pixel in the space the part was named in, as the
-// field view lays it (lib/game/shaders/field_view.hlsl), so it is as sharp as the screen, however
-// few triangles the mesh has, and a bumped look tilts the normal by it, so the light shows the
-// pattern in relief.
+// its highlight. A part's pattern is laid pixel by pixel in the space the part was named in, so it
+// is as sharp as the screen, however few triangles the mesh has, and a bumped look tilts the normal
+// by it (patterns.hlsli's bumped_normal), so the light shows the pattern in relief.
 
 #include "engine/shaders/three.hlsli"
 #include "engine/shaders/three_standard.hlsli"
@@ -55,24 +54,6 @@ SculptedOut sculpted_vs(ThreeIn i)
     o.shadow2 = t.shadow2;
     o.local = i.position;
     return o;
-}
-
-// Returns the normal `n` of the surface at `world` tilted as if the surface stood out by `height`
-// there, in the lengths of the part's space, whose point is `at`: Mikkelsen's surface gradient, from
-// how height and place change between neighbouring pixels. The part's lengths are turned into the
-// world's after the change is taken, so a part scaled up after it was named bumps deeper.
-float3 bumped_normal(float3 n, float3 world, float3 at, float height)
-{
-    float3 dpdx = ddx(world);
-    float3 dpdy = ddy(world);
-    float scale = (length(dpdx) + length(dpdy)) / max(length(ddx(at)) + length(ddy(at)), 1e-8);
-    float dhdx = ddx(height) * scale;
-    float dhdy = ddy(height) * scale;
-    float3 r1 = cross(dpdy, n);
-    float3 r2 = cross(n, dpdx);
-    float det = dot(dpdx, r1);
-    float3 grad = sign(det) * (dhdx * r1 + dhdy * r2);
-    return normalize(abs(det) * n - grad);
 }
 
 // Returns the color of a sculpted look: `material[1]` holds its roughness, its metalness and, in

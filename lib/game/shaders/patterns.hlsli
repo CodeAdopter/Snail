@@ -1,7 +1,8 @@
 // The patterns a sculpted part's look lays on its surface (lib/sculpt/look.snail), and the integer
-// hash they and a scatter's cells are drawn from. lib/sculpt/pattern.snail and lib/sculpt/scatter.snail
-// compute the same on the CPU, so a sheet, the field view and a game's meshes agree. Included by
-// field_view.hlsl and sculpted.hlsl.
+// hash they and a scatter's cells are drawn from, and how a bumped look tilts the normal.
+// lib/sculpt/pattern.snail and lib/sculpt/scatter.snail compute the patterns on the CPU, so a sheet
+// and a game's meshes agree. Included by sculpted.hlsl, and by any shader of its own that draws
+// sculpted looks.
 
 #ifndef SNAIL_PATTERNS_HLSLI
 #define SNAIL_PATTERNS_HLSLI
@@ -153,6 +154,26 @@ float pattern_amount(uint kind, float3 at, float size, float spread, float lines
         return min(nearest * nearest * 2.0, 1.0);
     }
     return 0.0;
+}
+
+// Returns the normal `n` of the surface at `world` tilted as if the surface stood out by `height`
+// there, in the lengths of the part's space, whose point is `at`: Mikkelsen's surface gradient, from
+// how height and place change between neighbouring pixels. The part's lengths are turned into the
+// world's after the change is taken, so a part scaled up after it was named bumps deeper. A shader
+// of its own that draws sculpted looks bumps as sculpted.hlsl does: when the pattern block's
+// pattern_color.w is not 0, n = bumped_normal(n, world, at, pattern_color.w * amount).
+float3 bumped_normal(float3 n, float3 world, float3 at, float height)
+{
+    float3 dpdx = ddx(world);
+    float3 dpdy = ddy(world);
+    float scale = (length(dpdx) + length(dpdy)) / max(length(ddx(at)) + length(ddy(at)), 1e-8);
+    float dhdx = ddx(height) * scale;
+    float dhdy = ddy(height) * scale;
+    float3 r1 = cross(dpdy, n);
+    float3 r2 = cross(n, dpdx);
+    float det = dot(dpdx, r1);
+    float3 grad = sign(det) * (dhdx * r1 + dhdy * r2);
+    return normalize(abs(det) * n - grad);
 }
 
 #endif
