@@ -95,6 +95,7 @@ __declspec(dllimport) int __stdcall snc_w_DeleteFileW(const snc_wchar *name) __a
 __declspec(dllimport) int __stdcall snc_w_RemoveDirectoryW(const snc_wchar *name) __asm__("RemoveDirectoryW");
 __declspec(dllimport) int __stdcall snc_w_MoveFileExW(const snc_wchar *from, const snc_wchar *to, unsigned long flags) __asm__("MoveFileExW");
 __declspec(dllimport) int __stdcall snc_w_CopyFileW(const snc_wchar *from, const snc_wchar *to, int fail_if_exists) __asm__("CopyFileW");
+__declspec(dllimport) int __stdcall snc_w_CreateHardLinkW(const snc_wchar *link, const snc_wchar *existing, void *security) __asm__("CreateHardLinkW");
 __declspec(dllimport) void *__stdcall snc_w_FindFirstFileW(const snc_wchar *pattern, snc_find_data *data) __asm__("FindFirstFileW");
 __declspec(dllimport) int __stdcall snc_w_FindNextFileW(void *find, snc_find_data *data) __asm__("FindNextFileW");
 __declspec(dllimport) int __stdcall snc_w_FindClose(void *find) __asm__("FindClose");
@@ -316,6 +317,17 @@ static int snc_copy_file(const char *from, int from_len, const char *to, int to_
     free(a);
     free(b);
     return ok;
+}
+
+// Makes `to` another name of the file `from` (a hard link), on the same volume. 1 on success; 0 if
+// `to` exists, the volumes differ or the file system has no hard links.
+static int snc_link_file(const char *from, int from_len, const char *to, int to_len)
+{
+    snc_wchar *a = snc_wide(from, from_len), *b = snc_wide(to, to_len);
+    int ok = snc_w_CreateHardLinkW(b, a, NULL);
+    free(a);
+    free(b);
+    return ok != 0;
 }
 
 // 1 when the file cannot be opened for exclusive writing (GENERIC_WRITE, no sharing,

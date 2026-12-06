@@ -241,6 +241,17 @@ static int snc_move_file(const char *from, int from_len, const char *to, int to_
 
 // Nonzero when copied; an existing destination is overwritten. As CopyFileW does, the copy gets
 // the source's permissions and last write time, so an unchanged file keeps its stamp.
+// Makes `to` another name of the file `from` (a hard link), on the same file system. 1 on
+// success; 0 if `to` exists, the file systems differ or they have no hard links.
+static int snc_link_file(const char *from, int from_len, const char *to, int to_len)
+{
+    char *a = snc_z(from, from_len), *b = snc_z(to, to_len);
+    int ok = link(a, b) == 0;
+    free(a);
+    free(b);
+    return ok;
+}
+
 static int snc_copy_file(const char *from, int from_len, const char *to, int to_len)
 {
     char *a = snc_z(from, from_len), *b = snc_z(to, to_len);
