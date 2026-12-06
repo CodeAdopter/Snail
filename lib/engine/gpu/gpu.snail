@@ -31,11 +31,40 @@ struct Gpu
     target: *SDL_GPUTexture
     target_width: int
     target_height: int
+    # The device that `start_open` is making on a thread of its own, until `finish_open`.
+    opening: *DeviceOpening
+    opening_thread: u64
 
     # Opens the GPU device, with validation if `debug`, and claims `window_handle` to present to.
     # Ends the program if SDL cannot.
     fn open(window_handle: *SDL_Window, debug: bool)
         open_headless(debug)
+        claim(window_handle)
+
+    # Starts making the GPU device, with validation if `debug`, on a thread of its own, which
+    # `finish_open` waits for. The device takes some 380 ms to make, most of it in the driver, so
+    # `App.open` finds the gamepads and opens the window meanwhile. SDL's video subsystem must be
+    # up, and nothing may use the device before `finish_open`.
+    fn start_open(debug: bool)
+        opening = alloc[DeviceOpening](1)
+        opening.debug = debug
+        opening_thread = spawn(make_device, opening)
+
+    # Waits for the device that `start_open` began and claims `window_handle` to present to. Ends
+    # the program if SDL could not make the device or claim the window.
+    fn finish_open(window_handle: *SDL_Window)
+        join(opening_thread)
+        device = opening.device
+        if not device
+            var text: [1024]u8 = undefined
+            fatal(format(&text, "SDL_CreateGPUDevice failed: {str(&opening.error[0] as cstr)}"))
+        free(opening)
+        opening = null
+        coarse.open(device)
+        claim(window_handle)
+
+    # Claims `window_handle` for the device to present to. Ends the program if SDL cannot.
+    fn claim(window_handle: *SDL_Window)
         window = window_handle
         if not SDL_ClaimWindowForGPUDevice(device, window): fail_sdl("SDL_ClaimWindowForGPUDevice")
         swapchain_format = SDL_GetGPUSwapchainTextureFormat(device, window)
@@ -135,3 +164,20 @@ struct Gpu
 # Returns `c` as SDL's float color.
 fn sdl_color(c: Color) -> SDL_FColor
     return SDL_FColor(c.r, c.g, c.b, c.a)
+
+# A GPU device being made on a thread of its own (`Gpu.start_open`): whether with validation, and
+# the device or, if SDL could not make one, its reason, which SDL keeps per thread.
+struct DeviceOpening
+    debug: bool
+    device: *SDL_GPUDevice
+    error: [512]u8
+
+# Makes the device of `opening`. Runs on a thread of its own, so it allocates nothing.
+private fn make_device(opening: *DeviceOpening)
+    opening.device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_DXIL, opening.debug, null)
+    if opening.device: return
+    let reason = str(SDL_GetError())
+    let count = min(reason.len, opening.error.len - 1)
+    for i in 0..count
+        opening.error[i] = reason[i]
+    opening.error[count] = 0
