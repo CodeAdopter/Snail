@@ -434,9 +434,11 @@ An error that says exactly what to write carries that edit as its fix, shown aft
 for the `let` of a local that is changed, `ref` before a loop's item that is changed or an
 argument passed by reference, `let _ = ` before a call whose `T?` is dropped, the name meant for a
 misspelled one (a local, function, global, constant or type within one edit, two for names longer
-than five letters), and a use path without its quotes. `snailc check --fix` applies the first
-error's fix, says so (`Fixed  main.snail: write 'var' for 'let' at 12:5`) and checks again, until
-the program checks or an error has no fix; the editor offers each as a quick fix.
+than five letters), a use path without its quotes, and the habits of other languages: braces left
+out, `fn` for `def`, `func`, `function`, `fun` or `void`, and `->` for `returns`. `snailc check
+--fix` applies the first error's fix, says so (`Fixed  main.snail: write 'var' for 'let' at 12:5`)
+and checks again, until the program checks or an error has no fix; the editor offers each as a
+quick fix. Every brace of a file is reported at once.
 
 Errors inside function bodies are reported together, one per function that fails, followed by
 their count (`3 errors`); an error in lexing, parsing or a declaration stops the compile at that

@@ -23,7 +23,10 @@ files and build options, see [tooling.md](tooling.md). For calling C libraries, 
 
 ## Source layout
 
-- Blocks are delimited by indentation, using spaces only. There are no braces and no semicolons.
+- Blocks are delimited by indentation, using spaces only. A brace is an error, whose fix
+  (`snailc check --fix`) leaves it out, or makes a `{` with a statement after it on its line the
+  `:` of a one-statement block. A `;` that ends a line changes nothing, so the habit of C-like
+  languages costs no build; a `;` anywhere else is an error.
 - A block holding one simple statement may follow its header after a colon:
   `if count == 0: return`.
 - `#` starts a comment that runs to the end of the line.
@@ -659,6 +662,10 @@ fuzz "json reads any text"
   ```
 
   `fn main() -> int` returns the exit code, as `exit(code)` gives it from anywhere.
+- Function declarations written as other languages write them are errors that name the Snail
+  form, most with a fix for `snailc check --fix`: `def`, `func`, `function` or `fun` for `fn`, a
+  result type before the name (`int sum(...)`), no keyword (`main()`), and `returns int` for
+  `-> int`.
 - Parameters may have defaults: `fn noise(duration: f32, q: f32 = 1.0, gain: f32 = 0.5)`. Calls
   omit them or name the ones they set: `noise(0.1, gain: 0.2)`.
 - `ref` parameters pass by reference: `fn bump(ref x: int)`, called as `bump(ref count)`.

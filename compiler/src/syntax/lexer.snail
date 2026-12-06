@@ -58,6 +58,8 @@ struct Lexer
     depth: int          # bracket nesting; line breaks inside brackets are not tokens
     scan: i64           # byte offset up to which col_at has counted on this line
     extra: i64          # UTF-8 bytes minus UTF-16 code units in [line_start, scan)
+    first_brace: i64    # the index in recorded_errors of the first brace found
+    braces: int         # braces found, each recorded as an error
 
     # Starts a new line at byte offset `at`.
     fn new_line(at: i64)
@@ -148,7 +150,18 @@ struct Lexer
             if ch == '\''
                 lex_char()
                 continue
+            if ch == ';'
+                skip_semicolon()
+                continue
+            if ch == '{' or ch == '}'
+                record_brace()
+                continue
             lex_punct()
+
+        # Every brace is reported at once, since a block written with braces has two of them.
+        if braces > 0
+            let first = recorded_errors[first_brace]
+            fail_fix(first.pos, first.message, first.fix)
 
         # End the last line, then close the blocks still open.
         if tokens.len > 0 and tokens[tokens.len - 1].kind != Newline
@@ -187,6 +200,55 @@ struct Lexer
         if next + 1 >= end or src[next] != '.': return false
         return src[next + 1] == '_' or is_letter_at(src, next + 1)
 
+    # Returns true if nothing but spaces, ';'s and a comment follow byte `at` on its line.
+    fn line_ends_after(at: i64) -> bool
+        let end = src.len
+        var next = at
+        while next < end and (src[next] == ' ' or src[next] == '\t' or src[next] == ';')
+            next += 1
+        return next >= end or src[next] == '\n' or src[next] == '#'
+
+    # Steps past a ';' that ends a line, the habit of C-like languages, which changes nothing there.
+    # Snail ends a statement at its line break, so a ';' anywhere else is an error.
+    fn skip_semicolon()
+        if depth > 0
+            fail(here(), "a ';' cannot go inside brackets: items are separated by ',', and a C for loop is for i in 0..n")
+        if not line_ends_after(i + 1)
+            fail(here(),
+                "a ';' may only end a line, since Snail ends a statement at its line break: put what follows it on a line of its own")
+        i += 1
+
+    # Records a brace as an error, with its fix, and steps past it. Snail marks blocks by indentation
+    # alone. The fix leaves out a '{' that ends its line and a '}', and makes a '{' with a statement
+    # after it the ':' of a one-statement block. It takes the spaces before the brace with it, or
+    # after it for a brace that starts its line, so `} else` keeps the line's indentation. A brace
+    # alone on its line takes the whole line.
+    fn record_brace()
+        let at = here()
+        let opens = src[i] == '{'
+        var start = i
+        while start > line_start and src[start - 1] == ' '
+            start -= 1
+        var stop = i + 1
+        if start == line_start
+            while stop < src.len and src[stop] == ' '
+                stop += 1
+            if not line_ends_after(i + 1)
+                start = i
+        var message = "Snail marks blocks by indentation, not braces: leave out the '\}', as a block ends at the first line indented less"
+        var replacement = ""
+        if opens and line_ends_after(i + 1)
+            message = "Snail marks blocks by indentation, not braces: leave out the '\{', and indent the block's lines below this one"
+        elif opens
+            message = "Snail marks blocks by indentation, not braces: a block of one statement follows a ':' on its line, as in if done: return"
+            replacement = ":"
+        let fix_at = Pos(file, line, at.col - (i - start) as int)
+        if braces == 0
+            first_brace = recorded_errors.len
+        braces += 1
+        record_error(at, message, Fix(fix_at, (stop - start) as int, replacement))
+        i += 1
+
     # Measures the indentation of the next line that is neither blank nor a comment, and emits the
     # `Indent` or `Dedent` tokens it implies. Returns false at the end of input.
     fn handle_indentation() -> bool
@@ -204,7 +266,8 @@ struct Lexer
                 line += 1
                 new_line(i)
                 continue
-            if src[i] == '#'
+            # A line of nothing but ';'s is blank too.
+            if src[i] == '#' or (src[i] == ';' and line_ends_after(i))
                 while i < end and src[i] != '\n'
                     i += 1
                 continue
