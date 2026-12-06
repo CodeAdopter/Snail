@@ -379,6 +379,17 @@ static unsigned char *snc_list_dir(const char *path, int len, int64_t *size)
 
 // Writes the current folder's path to out and returns its length, or -1 on failure or when it does
 // not fit in cap bytes.
+// Makes path the current folder. 1 on success, 0 on failure.
+static int snc_set_cwd(const char *path, int len)
+{
+    char *z = (char *)malloc((size_t)len + 1);
+    memcpy(z, path, (size_t)len);
+    z[len] = 0;
+    int ok = chdir(z) == 0;
+    free(z);
+    return ok;
+}
+
 static int snc_cwd(char *out, int cap)
 {
     char buffer[4096];
@@ -745,6 +756,34 @@ static long long snc_start(const char *command, int command_len)
     __atomic_store_n(&snc_spawning, 0, __ATOMIC_RELEASE);
     free(argv);
     return started ? (long long)pid : 0;
+}
+
+// glibc (since 2.26) and musl declare this only with _GNU_SOURCE, both as 0x80.
+#ifndef POSIX_SPAWN_SETSID
+#define POSIX_SPAWN_SETSID 0x80
+#endif
+
+// Starts a command that goes on after this process ends: in a session of its own, with its standard
+// input and output on /dev/null. 1 if it started. Its exit is never waited for, so until this
+// process ends it remains as a zombie after it exits.
+static int snc_start_detached(const char *command, int command_len)
+{
+    char **argv = snc_split_command(command, command_len);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    for (int fd = 0; fd < 3; fd++)
+        posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", fd == 0 ? O_RDONLY : O_WRONLY, 0);
+    posix_spawnattr_t attributes;
+    posix_spawnattr_init(&attributes);
+    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSID);
+    while (__atomic_exchange_n(&snc_spawning, 1, __ATOMIC_ACQUIRE)) sched_yield();
+    pid_t pid = 0;
+    int started = argv[0][0] && posix_spawnp(&pid, argv[0], &actions, &attributes, argv, environ) == 0;
+    __atomic_store_n(&snc_spawning, 0, __ATOMIC_RELEASE);
+    posix_spawnattr_destroy(&attributes);
+    posix_spawn_file_actions_destroy(&actions);
+    free(argv);
+    return started;
 }
 
 // Returns true if the process has exited, waiting up to `ms` for it to. Its exit code goes to

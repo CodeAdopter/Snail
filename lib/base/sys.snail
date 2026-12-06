@@ -37,6 +37,8 @@ extern fn snc_read_in(buffer: *u8, len: i64) -> i64
 extern fn snc_run(command: *u8, command_len: int, capture: int, input: *u8, input_len: i64, out: **u8, out_len: *i64,
     err: **u8, err_len: *i64) -> int
 extern fn snc_start(command: *u8, command_len: int) -> i64
+extern fn snc_start_detached(command: *u8, command_len: int) -> int
+extern fn snc_set_cwd(path: *u8, len: int) -> int
 extern fn snc_ended(process: i64, ms: int, code: *int) -> int
 extern fn snc_stop(process: i64)
 extern fn snc_process_id(process: i64) -> int
@@ -77,7 +79,11 @@ fn path_list_sep() -> u8
 # variables as build inputs.
 fn local_data_dir() -> str
     if on_windows(): return env_var("LOCALAPPDATA") or ""
-    return env_var("XDG_CACHE_HOME") or cat2(env_var("HOME") or "", "/.cache")
+    # An empty XDG_CACHE_HOME counts as unset, as the XDG spec says, so that restoring it as empty
+    # does not make the caches relative to the current folder.
+    let cache = env_var("XDG_CACHE_HOME") or ""
+    if cache.len > 0: return cache
+    return cat2(env_var("HOME") or "", "/.cache")
 
 # What the program is working on, which its crash report names on a line of its own under the
 # headline: "while checking C:\game\main.snail:12 in update". A crash reads `crash_place` as it is
@@ -361,6 +367,11 @@ fn current_dir() -> str
     if length < 0: return ""
     return keep(path_buffer[0..length] as str)
 
+# Makes `path` the current folder. Returns false on an error.
+fn set_current_dir(path: str) -> bool
+    forget_listings()
+    return snc_set_cwd(path.ptr, path.len as int) != 0
+
 # Returns the path of this program's executable, or "" on an error.
 fn self_path() -> str
     let length = snc_self_path(&path_buffer[0], PathBytes)
@@ -477,7 +488,14 @@ fn write_stdout(text: str)
 
 # Writes `text` to standard error.
 fn write_stderr(text: str)
+    if stderr_capture != null
+        stderr_capture.add(text)
+        return
     snc_write_out(1, text.ptr, text.len)
+
+# While not null, `write_stderr` adds to this instead of writing: a compile server keeps what a
+# build says for the snailc that asked for the build.
+var stderr_capture: *Text = null
 
 # Returns true if messages written to standard error may use ANSI colors: when it is a terminal
 # that shows them, unless NO_COLOR is set (no-color.org). SNAIL_COLOR=1 forces colors and

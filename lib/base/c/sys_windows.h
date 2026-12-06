@@ -100,6 +100,7 @@ __declspec(dllimport) int __stdcall snc_w_FindNextFileW(void *find, snc_find_dat
 __declspec(dllimport) int __stdcall snc_w_FindClose(void *find) __asm__("FindClose");
 
 __declspec(dllimport) unsigned long __stdcall snc_w_GetCurrentDirectoryW(unsigned long size, snc_wchar *buffer) __asm__("GetCurrentDirectoryW");
+__declspec(dllimport) int __stdcall snc_w_SetCurrentDirectoryW(const snc_wchar *path) __asm__("SetCurrentDirectoryW");
 __declspec(dllimport) unsigned long __stdcall snc_w_GetTempPathW(unsigned long size, snc_wchar *buffer) __asm__("GetTempPathW");
 __declspec(dllimport) unsigned long __stdcall snc_w_GetEnvironmentVariableW(const snc_wchar *name, snc_wchar *buffer,
     unsigned long size) __asm__("GetEnvironmentVariableW");
@@ -416,6 +417,15 @@ static int snc_cwd(char *out, int cap)
     snc_wchar buffer[4096];
     unsigned long n = snc_w_GetCurrentDirectoryW(4096, buffer);
     return n == 0 || n >= 4096 ? -1 : snc_narrow(buffer, (int)n, out, cap);
+}
+
+// Makes path the current folder. 1 on success, 0 on failure.
+static int snc_set_cwd(const char *path, int len)
+{
+    snc_wchar *w = snc_wide(path, len);
+    int ok = snc_w_SetCurrentDirectoryW(w);
+    free(w);
+    return ok != 0;
 }
 
 static int snc_temp_dir(char *out, int cap)
@@ -849,6 +859,29 @@ static long long snc_start(const char *command, int command_len)
     if (!started) return 0;
     snc_w_CloseHandle(info.thread);
     return (long long)info.process;
+}
+
+// Starts a command that goes on after this process ends: with a console of its own that has no
+// window (CREATE_NO_WINDOW), which the programs it starts share, as without one each of them would
+// get a console of its own, which took clang 10 ms a run; in a process group of its own
+// (CREATE_NEW_PROCESS_GROUP); out of this process's job where the job lets it go
+// (CREATE_BREAKAWAY_FROM_JOB); and with no standard handles or other handles inherited. 1 if it
+// started.
+static int snc_start_detached(const char *command, int command_len)
+{
+    snc_startup startup;
+    memset(&startup, 0, sizeof startup);
+    startup.cb = sizeof startup;
+    snc_wchar *w = snc_wide(command, command_len);
+    snc_process_info info;
+    memset(&info, 0, sizeof info);
+    int started = snc_w_CreateProcessW(NULL, w, NULL, NULL, 0, 0x08000000 | 0x200 | 0x01000000, NULL, NULL, &startup, &info);
+    if (!started) started = snc_w_CreateProcessW(NULL, w, NULL, NULL, 0, 0x08000000 | 0x200, NULL, NULL, &startup, &info);
+    free(w);
+    if (!started) return 0;
+    snc_w_CloseHandle(info.thread);
+    snc_w_CloseHandle(info.process);
+    return 1;
 }
 
 // Returns true if the process has exited, waiting up to `ms` for it to. Its exit code goes to
