@@ -52,35 +52,54 @@ fn tool_job(env: *void)
 # Runs `snailc check` on the program at `entry`. Returns false if the program or its C has errors.
 #
 # Generic functions are checked once, not per instance, so an error that only one instance has can
-# first show up in clang. So check also runs clang over the C (syntax and types only, no code
-# generation), with #line directives so that its errors point at Snail lines.
+# first show up in clang. So check also has clang compile the C, as the files of a debug build, with
+# #line directives so that its errors point at Snail lines (`check_split`): a file the debug build
+# folder compiled before passed already, the others compile on every core, and what they leave is
+# what the next debug build links. A whole program's clang check took 500 ms on one core; after an
+# edit it is one file's compile. Some errors are in C that the split writes once for every file,
+# such as the wrapper an extern is called through, which names no Snail line, so when clang rejects
+# a file the program is checked again as one file of C (`whole_c_check`), which does.
 fn check_command(entry: str, options: *Options) -> bool
-    let dir = check_dir()
-    let c_file = combine(dir, cat2(file_name_without_extension(entry), ".c"))
-    var job = CompileJob(entry: entry, debug: options.debug, line_file: c_file, options: options)
-    if not try_call(compile_job, &job)
-        delete_tree(dir)
-        fail_again()
-    write_text(c_file, job.c)
+    options.split = true
+    var job = CompileJob(entry: entry, debug: true, line_file: "split", options: options)
+    if not try_call(compile_job, &job): fail_again()
     var tool = ToolJob(name: "clang", explicit: options.cc)
     if not try_call(tool_job, &tool)
         print_zeroing_notes()
         print_unused_warnings()
         write_stdout("ok (clang not found, so the C was not checked)\n")
-        delete_tree(dir)
         return true
-    var args = syntax_args(options, c_file)
-    let (ok, output) = capture(tool.path, args.ptr[0..args.len])
-    if not ok
-        write_stderr(output)
+    if not check_split(build_folder(entry, "debug"), options)
+        options.split = false
+        let (whole_ok, output) = whole_c_check(entry, options)
+        if not whole_ok
+            write_stderr(output)
+        else
+            write_stderr(split_check_errors.view())
         note_generated_c_errors()
-        delete_tree(dir)
         return false
     print_zeroing_notes()
     print_unused_warnings()
     write_stdout("ok\n")
-    delete_tree(dir)
     return true
+
+# Compiles the program at `entry` again as one file of C with #line directives and has clang check
+# it, syntax and types only. Returns true if clang accepts it, and what clang said. Returns true and
+# nothing if the program does not compile or there is no clang, which the caller has reported.
+fn whole_c_check(entry: str, options: *Options) -> (bool, str)
+    let dir = check_dir()
+    defer delete_tree(dir)
+    let c_file = combine(dir, cat2(file_name_without_extension(entry), ".c"))
+    # The front end keeps global state, so it is reset and the program compiled again from scratch.
+    reset_compile_state()
+    var job = CompileJob(entry: entry, debug: options.debug, line_file: c_file, options: options)
+    if not try_call(compile_job, &job): return true, ""
+    write_text(c_file, job.c)
+    var tool = ToolJob(name: "clang", explicit: options.cc)
+    if not try_call(tool_job, &tool): return true, ""
+    var args = syntax_args(options, c_file)
+    let (ok, output) = capture(tool.path, args.ptr[0..args.len])
+    return ok, output
 
 # Runs `snailc check --fix`. While the program's first error carries a fix (base/error's `Fix`), it
 # applies the fix to its file, says so, and checks again, up to 100 fixes. Then it checks the
@@ -134,22 +153,7 @@ fn print_unused_warnings()
 # errors are also shown at the Snail lines they came from. Link errors pass this check, so nothing
 # more is printed for them.
 fn show_at_snail_lines(entry: str, options: *Options)
-    let dir = check_dir()
-    let c_file = combine(dir, cat2(file_name_without_extension(entry), ".c"))
-    # The front end keeps global state, so it is reset and the program compiled again from scratch.
-    reset_compile_state()
-    var job = CompileJob(entry: entry, debug: options.debug, line_file: c_file, options: options)
-    if not try_call(compile_job, &job)
-        delete_tree(dir)
-        return
-    write_text(c_file, job.c)
-    var tool = ToolJob(name: "clang", explicit: options.cc)
-    if not try_call(tool_job, &tool)
-        delete_tree(dir)
-        return
-    var args = syntax_args(options, c_file)
-    let (ok, output) = capture(tool.path, args.ptr[0..args.len])
+    let (ok, output) = whole_c_check(entry, options)
     if not ok and output.len > 0
         write_stderr("snailc: the same errors at the Snail lines they came from:\n")
         write_stderr(output)
-    delete_tree(dir)

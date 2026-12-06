@@ -341,7 +341,10 @@ the next body is checked. Once every body is checked, or 100 have failed, the pr
 the first recorded error, and `report_error` prints all of them with their count. Errors in
 lexing, parsing and declarations still stop the compile, since what follows depends on them.
 
-`snailc check` (`driver/check_command.snail`) runs the front end and then clang over the generated
-C, syntax and types only, with `#line` directives so clang's errors name Snail lines. When clang
+`snailc check` (`driver/check_command.snail`) runs the front end and then has clang compile the
+generated C as a debug build's files, with `#line` directives so clang's errors name Snail lines,
+without linking (`check_split`). It uses the folder of the program's debug builds, so a file
+compiled before passed already, the files that changed compile on every core, and the next debug
+build links what the check compiled. When clang
 rejects a build, the program is compiled again with `#line` directives and checked, so the errors
 are also shown at their Snail lines.

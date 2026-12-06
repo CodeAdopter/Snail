@@ -3,8 +3,9 @@
 # The C is split into many files (emit/split.snail): a shared header compiled once into a
 # precompiled header, and function files compiled in parallel, one per core, and linked by lld:
 # at -O0 for a debug build, and for a release build optimized as ThinLTO bitcode that the link
-# optimizes as a whole (`build_split_as`). Each program and configuration has its own folder, and a step whose inputs are unchanged is
-# skipped:
+# optimizes as a whole (`build_split_as`). `snailc check` compiles a debug build's files without
+# the link (`check_split`). Each program and configuration has its own folder, and a step whose
+# inputs are unchanged is skipped:
 #
 #   sn_common.pch   rebuilt when the header text, flags, clang or any C header it read changed
 #   sn_NN.obj       rebuilt when the file's text or the precompiled header changed, or anything
@@ -131,7 +132,19 @@ fn arg_list(list: *[..]str) -> []str
 # Builds the split C in `split_files` into `exe` as a debug build, keeping intermediate files and
 # stamps in `dir`. Prints clang's errors. Returns true if the build succeeded.
 fn build_split(exe: str, dir: str, options: *Options) -> bool
-    return build_split_as(exe, dir, options, false)
+    return build_split_as(exe, dir, options, false, true)
+
+# Compiles the split C in `split_files` as a debug build does into `dir`, the folder of the program's
+# debug builds, without linking it: so clang checks every file whose text changed since the build
+# folder last compiled it, on every core, and a file it compiled before passed already. The objects
+# it leaves are those the next debug build links. Returns true if every file compiled, and else
+# keeps clang's errors in `split_check_errors` for the caller.
+fn check_split(dir: str, options: *Options) -> bool
+    split_check_errors.clear()
+    return build_split_as("", dir, options, false, false)
+
+# What clang said about the files `check_split` compiled.
+var split_check_errors: Text
 
 # Returns true if a release build with `options` can compile its C split, as `build_split_as` does
 # for a release. A universal, profile-guided, tune or checked build, one whose C is kept or that
@@ -148,13 +161,15 @@ fn release_can_split(options: *Options) -> bool
 # optimization level and for the CPU the options give, as ThinLTO bitcode, and lld's link optimizes
 # the program as a whole on every core, so a function may still be inlined into another file. The
 # link keeps what ThinLTO made of each file in `dir`/lto-cache, so after an edit it remakes only the
-# files whose code or imports changed. Prints clang's errors. Returns true if the build succeeded.
-fn build_split_as(exe: str, dir: str, options: *Options, release: bool) -> bool
+# files whose code or imports changed. Unless `link` is set, the files are compiled but not linked,
+# and nothing is said on success. Prints clang's errors. Returns true if the build succeeded.
+fn build_split_as(exe: str, dir: str, options: *Options, release: bool, link_it: bool) -> bool
     let clock = now_ms()
     phase_start()
     make_dirs_for(dir)
-    make_dirs_for(directory_name(exe))
-    copy_files(options, exe)
+    if link_it
+        make_dirs_for(directory_name(exe))
+        copy_files(options, exe)
     let clang = find_tool("clang", options.cc)
     let identity = tool_identity(clang)
     var flags = release ? clang_flags(options) : debug_flags(options)
@@ -251,10 +266,14 @@ fn build_split_as(exe: str, dir: str, options: *Options, release: bool) -> bool
     var at_snail_lines = false
     for i, result in results
         let base = combine(dir, file_name_without_extension(split_files[compiled[i]].name))
-        if result.out.len > 0
-            write_stderr(result.out)
-        if result.err.len > 0
-            write_stderr(result.err)
+        if not link_it
+            split_check_errors.add(result.out)
+            split_check_errors.add(result.err)
+        else
+            if result.out.len > 0
+                write_stderr(result.out)
+            if result.err.len > 0
+                write_stderr(result.err)
         if result.code != 0
             ok = false
             if contains_text(result.err, ".snail:"): at_snail_lines = true
@@ -264,10 +283,11 @@ fn build_split_as(exe: str, dir: str, options: *Options, release: bool) -> bool
             deps = read_deps(cat2(base, ".d"), own, &header_files)
         # keys[k - 1] belongs to split_files[k], since split_files[0] is the header.
         write_stamp(cat2(base, ".key"), keys[compiled[i] - 1], &deps)
-    if at_snail_lines: note_generated_c_errors()
+    if at_snail_lines and link_it: note_generated_c_errors()
     if not ok: return false
     remove_stale_parts(dir)
     phase_end("build: stamps")
+    if not link_it: return true
 
     # The link.
     var link = link_flags(options)
