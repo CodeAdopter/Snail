@@ -1,0 +1,116 @@
+# Functions whose body is written after `=>`, as in `fn half(x: f64) => x / 2`. Without `-> T`, the
+# type of the value the body gives is the function's result type. It is found by checking the body
+# the first time something names the function, or when check_bodies comes to it, so a function may
+# use one declared after it.
+
+use base/mem
+use base/sys
+use base/error
+use check/types
+use check/builtin_types
+use check/symbols
+use syntax/ast_types
+use syntax/ast_decls
+use syntax/ast_stmts
+use syntax/ast_exprs
+
+# The function whose `=>` body one `arrow_job` checks.
+struct ArrowJob
+    f: *FnSym
+
+# Checks the body of the function that the `ArrowJob` at `env` names.
+fn arrow_job(env: *void)
+    check_body((env as *ArrowJob).f)
+
+# Makes sure the result type of `function` is known: one still to come from its `=>` body is found
+# by checking that body now, apart from the statement that names the function at `at`. An error in
+# that body leaves the result type unknown, so each later use reports the same error again.
+fn settle_result(function: *FnSym, at: Pos)
+    if function.ret != ty_infer: return
+    let kept = function.arrow_error
+    if kept != null: fail_fix(kept.pos, kept.message, kept.fix)
+    if function.checked
+        fail(at, cat(["'", function.display(), "' takes its result type from its => body, which needs that type ",
+            "itself here; name it with -> T"]))
+    let mark = scope_top
+    let body_of = ck.body_of
+    let type_env = ck.type_env
+    let local_suffix = ck.local_suffix
+    let place = crash_place
+    let loop_header = ck.loop_header
+    let loop_sequence = ck.loop_sequence
+    let naming_callee = ck.naming_callee
+    let in_defer = ck.in_defer
+    let field_copies = ck.field_copies
+    ck.loop_header = false
+    ck.loop_sequence = null
+    ck.naming_callee = false
+    ck.in_defer = false
+    ck.field_copies = 0
+    var job = ArrowJob(function)
+    let checked = try_call(arrow_job, &job)
+    scope_top = mark
+    ck.body_of = body_of
+    ck.type_env = type_env
+    ck.local_suffix = local_suffix
+    crash_place = place
+    ck.loop_header = loop_header
+    ck.loop_sequence = loop_sequence
+    ck.naming_callee = naming_callee
+    ck.in_defer = in_defer
+    ck.field_copies = field_copies
+    if not checked
+        let error = take(sizeof(RecordedError)) as *RecordedError
+        error.pos = error_pos
+        error.message = error_message
+        error.fix = error_fix
+        function.arrow_error = error
+        fail_again()
+
+# Returns true if a return statement in `function` is its `=>` body, with no result type to check
+# its value against: one still to be inferred from the value, or none, as the function gives
+# nothing.
+fn gives_arrow_value(function: *FnSym) -> bool
+    if function.ret == ty_infer: return true
+    return function.ret == ty_void and function.decl != null and function.decl.arrow
+
+# Checks the value that `return_stmt`, the `=>` body of the function being checked, gives, when
+# `gives_arrow_value` holds for the function. A function still to get its result type takes the
+# value's. A value of no type, such as a call of a function that gives nothing, or any value of a
+# function that gives nothing, makes the statement a plain expression statement.
+fn check_arrow_value(return_stmt: *ReturnStmt, scope: *Scope)
+    let function = scope.fn_sym
+    let value = return_stmt.value
+    check_expr(value, scope, null)
+    if function.ret == ty_infer
+        let t = value.ty == ty_void ? ty_void : landed(value)
+        if t.kind == KMeta or t == ty_null
+            fail(value.pos, cat(["a ", ty_name(t), " cannot be a function's result type; name the type with -> T"]))
+        if t.kind == KSeq
+            fail(value.pos, cat(["a function that gives a seq names its result type: -> ", ty_name(t)]))
+        require_gives_as_marked(function, t, value.pos)
+        function.ret = t
+        if t.kind == KFn
+            ck.fn_returners.push(function)
+    if function.ret == ty_void
+        return_stmt.kind = SExpr
+        check_alone(value)
+        return
+    require_assignable(value, function.ret)
+    require_lasting(value, "returned",
+        "return a [..]u8 instead, which makes it a new list holding the text, for the caller to free")
+    if function.ret.kind == KFn
+        check_returned_fn(value, function)
+
+# Reports an error if `t`, the type that the `=>` body of `function` gives at `at`, breaks what an
+# attribute of the function, or its being an operator, asks of its result. Those checks wait for
+# the result type, which declaring the function did not know.
+fn require_gives_as_marked(function: *FnSym, t: *Ty, at: Pos)
+    let decl = function.decl as *Decl
+    for name in ["on_reset", "on_panic", "when"]
+        if t != ty_void and decl.has_attr(name)
+            fail(at, cat(["a function marked @", name, " gives nothing, and this gives a ", ty_name(t)]))
+    if decl.has_attr("display") and t != ty_str
+        fail(at, cat(["a @display method gives a str, and this gives a ", ty_name(t)]))
+    if function.decl.is_operator and t == ty_void
+        fail(at, cat(["operator ", function.name, " must give a value"]))

@@ -7,6 +7,7 @@ use syntax/tokens
 use syntax/ast_types
 use syntax/ast_decls
 use syntax/ast_exprs
+use syntax/ast_stmts
 
 extend Parser
     # Parses the whole file into `source`: its use lines and declarations. A use line may name
@@ -167,7 +168,7 @@ extend Parser
             fn_decl.name = next().text
             fn_decl.is_operator = true
             parse_params(fn_decl)
-            fn_decl.body = parse_block()
+            fn_decl.body = parse_fn_body(fn_decl)
             return fn_decl
         # A method name may be a keyword, as a field name may: `arena.init`.
         fn_decl.name = is_method ? expect_name("method name") : expect_ident("function name")
@@ -194,7 +195,7 @@ extend Parser
                 fn_decl.cparams = (items as **Param)[0..count]
             expect(RBracket, "']'")
         parse_params(fn_decl)
-        fn_decl.body = parse_block()
+        fn_decl.body = parse_fn_body(fn_decl)
         fn_decl.is_inline = is_seq_type(fn_decl.ret) or extending_seq
         for param in fn_decl.params
             if is_seq_type(param.type)
@@ -203,6 +204,34 @@ extend Parser
         if (fn_decl.tparams.len > 0 or in_generic or fn_decl.is_inline or extending_items) and not reparsing
             fn_decl.tokens = saved_tokens(start, p)
         return fn_decl
+
+    # Parses the body of `fn_decl`: an indented block, a ':' and one statement, or '=>' and the
+    # value the function gives, which may continue on the next lines. Without `-> T` the value's
+    # type is the result type. A value followed by an assignment operator makes the body that
+    # assignment, as in `fn reset() => count = 0`, which gives nothing.
+    fn parse_fn_body(fn_decl: *FnDecl) -> *Block
+        if not at(FatArrow): return parse_block()
+        let block = new_block(here())
+        next()
+        fn_decl.arrow = true
+        let value = parse_expr_or_tuple()
+        var stmt: *Stmt = null
+        if is_assign_op(peek().kind)
+            let assign = new_stmt(SAssign, sizeof(AssignStmt), value.pos) as *AssignStmt
+            assign.target = value
+            assign.op = next().kind
+            assign.value = parse_expr()
+            stmt = assign as *Stmt
+        else
+            let return_stmt = new_stmt(SReturn, sizeof(ReturnStmt), value.pos) as *ReturnStmt
+            return_stmt.value = value
+            stmt = return_stmt as *Stmt
+            fn_decl.infers_ret = fn_decl.ret == null
+        end_simple()
+        let stmts = take(sizeof(*Stmt)) as **Stmt
+        stmts[0] = stmt
+        block.stmts = stmts[0..1]
+        return block
 
     # Returns true if `te` is written `seq[T]`.
     fn is_seq_type(te: *TypeExpr) -> bool

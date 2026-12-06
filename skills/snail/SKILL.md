@@ -58,15 +58,13 @@ struct Item
     kind: Kind
     weight: f32 = 1.0              # a default, used when a literal leaves it out
 
-    fn heavy() -> bool
-        return weight > 2.0        # fields need no self.
+    fn heavy() => weight > 2.0     # => gives a value, whose type is the result; fields need no self.
 
 struct Vec
     x: f32
     y: f32
 
-fn +(a: Vec, b: Vec) -> Vec        # operators are top-level functions
-    return Vec(a.x + b.x, a.y + b.y)
+fn +(a: Vec, b: Vec) => Vec(a.x + b.x, a.y + b.y)     # operators are top-level functions
 
 fn largest[T](xs: []T) -> T        # generic: one copy per type used
     var best = xs[0]
@@ -259,10 +257,12 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   `fn get(key: str, at: str = caller())`, it is where each call is, so a panic can name the
   caller's line: `panic("no key {key} at {at}")`.
 - **Functions.** Defaults (`fn noise(q: f32 = 1.0)`), named arguments (`noise(q: 0.5)`), `ref`
-  parameters (`bump(ref total)`), tuples returned (`return q, r`). Lambdas: `|x| x * 2`, one
-  expression, capturing surrounding variables by reference. Type parameters: `fn f[T](...)`,
-  `struct Stack[T]`, `Stack[int]`. Compile-time values: `fn step[along: Axis](...)` makes a copy
-  per value, and a run-time value picks the copy.
+  parameters (`bump(ref total)`), tuples returned (`return q, r`). A body that is one value goes
+  after `=>`, and its type is the result: `fn area(w: f64, h: f64) => w * h`; one that calls
+  itself names the type, `fn fact(n: int) -> int => n < 2 ? 1 : n * fact(n - 1)`. A `;` ending a
+  line is ignored. Lambdas: `|x| x * 2`, one expression, capturing surrounding variables by
+  reference. Type parameters: `fn f[T](...)`, `struct Stack[T]`, `Stack[int]`. Compile-time values:
+  `fn step[along: Axis](...)` makes a copy per value, and a run-time value picks the copy.
 - **Fields of a struct.** `for f in fields(T)` writes its body out per field at compile time:
   `f.name`, `f.index`, `x.(f)` (the field, typed), `f.has("skip")` and `f.tag("json")` read tags
   written on fields (`hp: int @json("health")`). `if f.name == "hp": x.(f) += 1` is checked only

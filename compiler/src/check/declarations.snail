@@ -32,7 +32,8 @@ fn declare_methods(methods: []*FnDecl, owner: *NamedTy, instance: bool)
         if instance and method.sym.generic == null
             method.sym.type_env = ck.type_env
         if (method as *Decl).has_attr("display")
-            if method.is_static or method.params.len > 0 or method.cparams.len > 0 or method.sym.ret != ty_str
+            let ret = method.sym.ret
+            if method.is_static or method.params.len > 0 or method.cparams.len > 0 or ret != ty_str and ret != ty_infer
                 fail(method.pos, "a @display method takes no arguments and gives a str: fn name() -> str")
             # The current method is not in `owner.methods` yet, so this finds only an earlier one.
             let other = display_method(owner as *Ty)
@@ -282,7 +283,11 @@ fn declare_concrete(decl: *FnDecl, owner: *NamedTy) -> *FnSym
         local.cname = cname_local(param.name)
         sym.params.push(local)
         sym.defaults.push(param.default)
-    sym.ret = decl.ret == null ? ty_void : resolve_type(decl.ret)
+    # An `=>` body without `-> T` gives the result type once it is checked (check/arrow_bodies.snail).
+    sym.ret = decl.ret != null ? resolve_type(decl.ret) : decl.infers_ret ? ty_infer : ty_void
+    if decl.infers_ret and decl.is_inline
+        fail(decl.pos, cat2("a function taking a seq is written out where it is called, ",
+            "so it names its result type: -> T => ..."))
     if sym.ret.kind == KArray and decl.is_extern
         fail(decl.pos, "a C function cannot return an array; C returns arrays only inside a struct")
     if sym.ret.kind == KFn
@@ -299,7 +304,9 @@ fn declare_concrete(decl: *FnDecl, owner: *NamedTy) -> *FnSym
         sym.self = self_sym
     # A running hot build's reset calls the functions marked `@on_reset` by themselves
     # (docs/hot.md).
-    let takes = decl.cparams.len > 0 or decl.params.len > 0 or sym.ret != ty_void
+    # A result type still to come from an `=>` body is checked against these marks once it is known.
+    let gives = sym.ret != ty_void and sym.ret != ty_infer
+    let takes = decl.cparams.len > 0 or decl.params.len > 0 or gives
     if (decl as *Decl).has_attr("on_reset") and (owner != null or takes)
         fail(decl.pos, cat2("a function marked @on_reset is a free function that takes nothing and gives nothing,",
             " as a reset calls it"))
@@ -312,7 +319,7 @@ fn declare_concrete(decl: *FnDecl, owner: *NamedTy) -> *FnSym
     let when = find_attr((decl as *Decl).attrs, "when")
     if when != null
         if when.args.len != 1: fail(decl.pos, "@when takes one condition: @when(log_level <= Debug)")
-        if sym.ret != ty_void or decl.is_extern
+        if gives or decl.is_extern
             fail(decl.pos, "a function marked @when gives nothing, as a call it skips has no value to give")
         sym.when_cond = when.args[0]
     if ck.lazy_methods

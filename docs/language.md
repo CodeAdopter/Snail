@@ -662,6 +662,24 @@ fuzz "json reads any text"
   ```
 
   `fn main() -> int` returns the exit code, as `exit(code)` gives it from anywhere.
+- A function whose body is one value may give it after `=>`. Without `-> T`, the value's type is
+  the result type. It is found from the body the first time something names the function, so the
+  function may use one declared after it. A value that gives nothing, such as a call of a function
+  that gives nothing, makes a function that gives nothing, and so does an assignment. The value may
+  go on to the next lines after a `=>` that ends a line. Methods, operators and generic functions
+  take the form too.
+
+  ```snail
+  fn area(w: f64, h: f64) => w * h                  # gives an f64
+  fn label(n: int) -> str => n == 1 ? "one" : "many"
+  fn greet(name: str) => print("hello {name}")      # gives nothing
+  fn reset() => count = 0
+  fn +(a: Vec2, b: Vec2) => Vec2(a.x + b.x, a.y + b.y)
+  ```
+
+  A function whose `=>` body calls itself, directly or through other such functions, names its
+  result type, since the body cannot give a type it needs itself; so does one taking a `seq`,
+  which is written out where it is called.
 - Function declarations written as other languages write them are errors that name the Snail
   form, most with a fix for `snailc check --fix`: `def`, `func`, `function` or `fun` for `fn`, a
   result type before the name (`int sum(...)`), no keyword (`main()`), and `returns int` for
