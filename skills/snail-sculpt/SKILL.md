@@ -242,11 +242,14 @@ fn main()
 - A part's look goes with its name: `.part("shell", rgb(40, 120, 60), look: spots(rgb(20, 30,
   20), 0.08).shine(0.15))`; `metal()`, `glow(1.5)`, `stripes(color, width, line)` (`line` 0.1
   for thin lines), `bricks(mortar, width, height)`, `speckles(color, size)`, `staves(color,
-  count)` (a barrel's), `rings`, `waves`, `grain` and the rest are in
+  count)` (a barrel's), `rings`, `waves`, `grain`, `cells(color, size)` (rounded hollows, as of
+  leaves or hammered metal) and the rest are in
   `docs/sculpt.md`. Sheets show the patterns, so you can review them without a window. A pattern
   goes with what is done to the solid after `.part(...)`: stripes run across the part's y, so
   turn the look (`stripes(c, 0.06).turned(Vec3(0.0, 0.0, 1.0), 90.0)` runs up and down, as
-  planks) or name a plank standing on its edge, then turn it flat.
+  planks) or name a plank standing on its edge, then turn it flat. `.bumped(depth)` stands the
+  pattern out in the light without moving a triangle (`cells(light_green, 0.12).bumped(0.03)` on
+  a blob is a stylised tree's leaves); sheets show its color only, so look in the window.
   `snailc hot send "style clay"` (or `parts`, `lit`) changes how the window draws the whole
   model, and `"level 2"` shows a coarser level of detail, as a game draws it far away.
 - Many copies (a meadow, a forest, a wall) are one `s.scatter([tuft, stone], Vec3(0.3, 1.0,

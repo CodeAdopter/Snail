@@ -535,6 +535,8 @@ fn main()
 | `stripes(color, width, line)` | Bands across y whose share of each band and gap together is `line` (0.5 unless given): 0.1 makes thin lines, as between a door's planks |
 | `bricks(mortar, width, height, line = height / 8)` | A brick wall: mortar lines `line` wide round bricks of the part's color, `width` long and `height` high, each course set over by half a brick. The courses run along x and z alike, so they wrap round a box's corners; a level face takes one course's color, so give a roof or a top its own part |
 | `waves(color, width, height)`, `grain(color, width)` | Bands across y rolling up and down by `height`, each wave four widths long: a mackerel's back, water; wood grain, bands that wander slowly along x |
+| `cells(color, size)` | Rounded hollows about `size` across round a scatter of points (cellular noise), `color` rising on the creased ridges between them: a clump of leaves, hammered copper, a toad's back |
+| `look.bumped(depth)` | The look's pattern in relief: where its color shows stands `depth` out of the surface (in, below 0), in the part's lengths. The light shows it pixel by pixel and no triangle moves, so it costs nothing and the outline stays smooth: `cells(rgb(150, 178, 72), 0.12).bumped(0.03)` on a green blob is a stylised tree's leaves, `bricks(mortar, 0.2, 0.06).bumped(-0.01)` sinks the mortar |
 | `look.turned(axis, degrees)` | The look's pattern turned in the part's space: `stripes(dark, 0.06).turned(Vec3(0.0, 0.0, 1.0), 90.0)` runs up and down, as a door's planks |
 | `look.shine(rough)`, `look.glowing(amount)` | The look with that roughness, or that glow |
 
@@ -544,8 +546,10 @@ it, and what was done before does not. Stripes run across y, so for grain along 
 plank standing on its edge and lay it flat after:
 `s.box(Vec3(1.4, 0.24, 0.035)).part("seat", wood, look: stripes(grain, 0.04)).turn(Vec3(1.0, 0.0, 0.0), 90.0)`.
 Review sheets show a part's pattern, the same spots in the same places, from the hash the shader
-uses, but not its shine, metal or glow; a report's line for a part says its look in words:
-`'shell': ...; glossy, spots of rgb(20, 30, 20) 0.080 across`.
+uses, but not its shine, metal, glow or bump; a report's line for a part says its look in words:
+`'shell': ...; glossy, spots of rgb(20, 30, 20) 0.080 across`, and `raised 0.030` for a bump.
+A bump changes how the light falls, not the shape: a check, a collider and the outline see the
+smooth surface, so where the relief must show in the silhouette, `roughen` the solid instead.
 
 The workshop draws the whole model in one of three styles, which Tab steps through and `snailc hot
 send "style clay"` sets: `lit`, in light and shadow with each part's look, as a game draws it;

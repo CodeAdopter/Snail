@@ -78,7 +78,7 @@ float band_of(float y)
 }
 
 // How much of a part's pattern color shows at `at`: 0 to 1. Kinds: 1 stripes, 2 spots, 3 checks,
-// 4 speckles, 5 staves, 6 rings, 7 waves, 8 grain, 9 bricks (sculpt/look's Pattern); `spread` is
+// 4 speckles, 5 staves, 6 rings, 7 waves, 8 grain, 9 bricks, 10 cells (sculpt/look's Pattern); `spread` is
 // how far waves roll and grain wanders, and a brick's length; `lines` is the share of stripes that
 // is band, and the width of bricks' mortar.
 float pattern_amount(uint kind, float3 at, float size, float spread, float lines)
@@ -139,6 +139,18 @@ float pattern_amount(uint kind, float3 at, float size, float spread, float lines
         float gap = min(min(u, brick - u), min(v, size - v));
         float soft = size * 0.02;
         return 1.0 - smoothstep(lines * 0.5 - soft, lines * 0.5 + soft, gap);
+    }
+    if (kind == 10)
+    {
+        // The distance to the nearest of a point in each cell, squared: round hollows, creased ridges.
+        float3 cell = floor(x);
+        float nearest = 10.0;
+        [loop] for (int k = 0; k < 27; k++)
+        {
+            float3 at_cell = cell + float3(k % 3 - 1, (k / 3) % 3 - 1, k / 9 - 1);
+            nearest = min(nearest, length(x - (at_cell + hash3(at_cell))));
+        }
+        return min(nearest * nearest * 2.0, 1.0);
     }
     return 0.0;
 }
