@@ -12,9 +12,10 @@ The state of work on `main` that is not in a release yet. Released versions list
   heap needs them assigned, as `*p = web_app[S](setup)` does for a `WebApp[S]`.
 - A function that keeps a parameter of a function type (stores it in a field, global, list or
   `var`) cannot be a function value itself, since calls through the value could not be checked.
-- `compiler/src` must build with the last release (0.1.7), so it cannot use what came after it.
+- `compiler/src` must build with the last release (0.1.15), so it cannot use what came after it.
   Neither can `lib/base`, which the compiler and `tools/` mount. Their `lo..hi + 1` ranges can
-  move to `..=` now that 0.1.7 has it; the other libraries and the tests already use it.
+  move to `..=`, which releases have had since 0.1.7; the other libraries and the tests already
+  use it.
 
 ### Libraries
 
@@ -49,11 +50,5 @@ The state of work on `main` that is not in a release yet. Released versions list
   counting compile attempts) has been run for the distance-field `lib/sculpt` of 0.1.7: two failed
   builds in 24, both on a line wrapped after an operator, which the language now accepts. It has
   not been run for the mesh `lib/sculpt` or the language guide alone. `snailc fmt` and loops at compile
-  time are not started; `snailc fix` waits for the next change that breaks code.
-- **`lib/sculpt` makes triangles, not distance fields**, since 0.1.7: a model is made into meshes
-  in milliseconds (a lighthouse of 17,000 triangles in 45 ms, where meshing its field took 37 s),
-  cuts are mesh booleans, and anchors, checks, sheets and colliders ask the triangles. Blends,
-  `Solid.packed`, `bodies(detail)` as GPU packs, `game/field_view`, the disk cache of meshes and
-  the `detail` arguments are gone; `smooth`, `roughen`, `faceted`, `lowpoly` and
-  `Sculpt.tolerance` are new, and `on` stands a solid in the anchor's frame, as `recess` cuts.
-  What it lacks is listed in [sculpt.md](sculpt.md#not-yet).
+  time are not started; `snailc fix` waits for the next change that breaks code. What
+  `lib/sculpt` lacks is listed in [sculpt.md](sculpt.md#not-yet).
