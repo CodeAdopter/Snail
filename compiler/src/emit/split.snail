@@ -1,12 +1,15 @@
-# Split output for debug builds: the program as one shared header and many C files. So each file
-# compiles on its own core against a precompiled header, and unchanged files are not recompiled.
+# Split output for debug and release builds: the program as one shared header and many C files. So
+# each file compiles on its own core against a precompiled header, and unchanged files are not
+# recompiled.
 #
 #   sn_common.h   C headers, the runtime, every type, and declarations of everything shared
 #   sn_data.c     globals, constants, embedded files, shaders, thunks, extern wrappers, main
-#   sn_fNN.c      functions, NN chosen by the Snail file each is declared in
+#   sn_XXXXXXXX.c functions: a run of them in source order, named after the hash of the first one
 #
 # An edit to one function changes only its own file:
-# - functions are grouped by source path and ordered by position rather than discovery order;
+# - functions are ordered by source path and position rather than discovery order;
+# - the runs are cut at functions picked by their names' hashes, not by position or size, so an
+#   edit that changes a function's size moves no cut;
 # - lambdas are named after their enclosing function;
 # - embedded files are named after their paths;
 # - the header lists everything by name.
@@ -43,9 +46,15 @@ var split_files: [..]SplitFile
 
 const HotRuntimeFile = "sn_hot.c"
 
-# The number of function files: a power of two, about one per 192 KB of function C, at most 64.
-const SplitMost = 64
-const SplitBytes = 196608
+# How the functions are cut into files. A file ends after a function whose name's hash is a
+# multiple of `CutEvery`, once it holds `ChunkLeast` bytes of C, and in any case once it holds
+# `ChunkMost`. Each file costs a clang process and a load of the precompiled header, about 30 ms,
+# so fewer, larger files build faster: a clean debug build of a 35,000-line game took 0.93 s with
+# 48 KB files, 0.80 s with 96 KB and 0.69 s with 192 KB, while an edit took 0.38 s with any of
+# them.
+const ChunkLeast = 196608
+const ChunkMost = 786432
+const CutEvery: u64 = 8
 
 # What a hot build's split was made from, which a hot session's fast patch splits again once it has
 # written the functions that changed (driver/hot_fast.snail). None of it comes from a function's
@@ -230,14 +239,8 @@ fn split_program(headers: *[..]str, runtime: str, list_runtime: str, simd_runtim
         header.free_all()
         return ""
 
-    # sn_fNN.c: a hash of the Snail file's path picks each function's file, and each file holds its
-    # functions in source order (path, line, column), independent of discovery order.
-    var total: i64 = 0
-    for inst in em.instance_list
-        total += inst.body.len + inst.lambdas.len
-    var count: i64 = 1
-    while count < SplitMost and count * SplitBytes < total
-        count *= 2
+    # The function files: the functions in source order (path, line, column), independent of
+    # discovery order, cut into runs as `CutEvery` describes.
     var placed: [..]SortItem
     for inst in em.instance_list
         let function = inst.fn_sym
@@ -246,20 +249,22 @@ fn split_program(headers: *[..]str, runtime: str, list_runtime: str, simd_runtim
         elif function.init != null: at = function.init.pos
         placed.push(SortItem(key: file_name(at.file), a: at.line, b: at.col, key2: inst.cname, ptr: inst))
     sort_items(&placed)
-    var files: [..]Text
-    files.resize(count)
-    for item in placed
+    var chunk: Text
+    var chunk_name = ""
+    var names: Set[str]
+    for i, item in placed
         let inst = item.ptr as *Instance
-        let file_text = &files[(hash_folded(item.key) & (count - 1) as u64) as i64]
-        file_text.add(inst.lambdas.view())
-        file_text.add(inst.body)
-    for i in 0..count
-        let name = cat4("sn_f", i < 10 ? "0" : "", int_text(i), ".c")
-        split_files.push(SplitFile(name, keep(files[i].view())))
-        files[i].free_all()
+        if chunk.len == 0
+            chunk_name = chunk_file_name(inst.cname, &names)
+        chunk.add(inst.lambdas.view())
+        chunk.add(inst.body)
+        let cut = chunk.len >= ChunkMost or (chunk.len >= ChunkLeast and hash_folded(inst.cname) % CutEvery == 0)
+        if cut or i == placed.len - 1
+            split_files.push(SplitFile(chunk_name, keep(chunk.view())))
+            chunk.clear()
+    chunk.free_all()
     if em.hot
         split_files.push(SplitFile(HotRuntimeFile, hot_runtime_text()))
-    files.free()
     placed.free()
     prototypes.free()
     wrappers.free()
@@ -268,6 +273,30 @@ fn split_program(headers: *[..]str, runtime: str, list_runtime: str, simd_runtim
     data.free_all()
     header.free_all()
     return ""
+
+# Returns the name of the function file that starts with the function `cname`: sn_ and eight hex
+# digits of the name's hash, which stays the same while that function starts the file. A name
+# already in `names` gets a further digit until it is new. Adds the name to `names`.
+fn chunk_file_name(cname: str, names: *Set[str]) -> str
+    let digits = hex_digits(hash_folded(cname) & 0xFFFFFFFF, 8)
+    var name = cat3("sn_", digits, ".c")
+    var extra = 0
+    while not names.add(name)
+        name = cat5("sn_", digits, "_", int_text(extra), ".c")
+        extra += 1
+    return name
+
+# Returns the low `count` hex digits of `value`, with leading zeros.
+private fn hex_digits(value: u64, count: int) -> str
+    var digits: [16]u8
+    var rest = value
+    var i = count - 1
+    while i >= 0
+        let digit = (rest & 15) as u8
+        digits[i] = digit < 10 ? '0' + digit : 'A' + digit - 10
+        rest = rest >> 4
+        i -= 1
+    return keep(digits[0..count] as str)
 
 # Splits a hot build's shared header and data again from what its first split was made from, once
 # more functions are written.

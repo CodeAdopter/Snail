@@ -90,8 +90,10 @@ Composite types are recorded with `need_type` as the code that uses them is writ
 recorded type, each after the types it contains. The GPU C defines only the types its code uses.
 
 Debug builds take a different final step: `split_program` (`emit/split.snail`) writes the same
-program as one shared header and many C files, grouped by source file, so each compiles on its own
-core and unchanged files are not recompiled.
+program as one shared header and many C files, so each compiles on its own core and unchanged
+files are not recompiled. The functions go into the files in source order, cut after a function
+whose name's hash picks it once a file holds 192 KB of C, so an edit that changes a function's size
+moves no cut, and each file is named after the hash of its first function.
 
 ### Building
 

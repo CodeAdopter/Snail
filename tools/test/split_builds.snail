@@ -1,0 +1,63 @@
+# Debug builds' split C: functions cut into files that an edit recompiles one at a time.
+
+use base/mem
+use base/text
+use base/sys
+use base/paths
+use harness
+
+# How many functions the generated program of `split_edit` has: enough C for several files.
+const SplitFunctions = 6000
+
+# Writes the program of `split_edit` into `dir`: `SplitFunctions` functions, which return, in a few
+# statements, their argument plus their number, except `edited`, which returns its argument times
+# 100 in the same lines. So the edit moves no other function's lines, and leaves the function as
+# large, so that it is not folded into its callers.
+fn write_split_program(dir: str, edited: int)
+    var out: [..]u8
+    defer out.free()
+    for i in 0..SplitFunctions
+        let start = i == edited ? "x * 100" : "x + {i}"
+        out += "fn f{i}(x: int) -> int\n    var y = {start}\n    y = y * 3 - y * 2\n    if y < 0: y = -y\n    return y\n\n"
+    out += "fn main()\n    var total = 0\n"
+    for i in 0..SplitFunctions
+        out += "    total += f{i}(1)\n"
+    out += "    print(\"total \{total}\")\n"
+    write_text(combine(dir, "main.snail"), str(out))
+
+# Returns the sum the program of `write_split_program` prints, with function `edited` changed if it
+# is not -1.
+fn split_total(edited: int) -> int
+    var total = 0
+    for i in 0..SplitFunctions
+        total += i == edited ? 100 : 1 + i
+    return total
+
+# Checks that a program large enough for several function files recompiles one of them after an
+# edit to one function's body, and still runs right.
+fn split_edit()
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+    let exe = combine(dir, exe_name("split"))
+    write_split_program(dir, -1)
+    let first = snailc(["build", combine(dir, "main.snail"), "-o", exe])
+    if first.code != 0
+        record("split edit", cat2("first build ", exit_problem(first)))
+        return
+    write_split_program(dir, 3000)
+    let second = snailc(["build", combine(dir, "main.snail"), "-o", exe])
+    if second.code != 0
+        record("split edit", cat2("second build ", exit_problem(second)))
+        return
+    let output = cat2(second.out, second.err)
+    let at = index_of_text(output, "debug: 1 of ")
+    if at < 0
+        record("split edit", cat2("the edit did not recompile exactly one part:\n", output))
+        return
+    let parts = parse_int(output[at + 12..output.len])
+    if parts < 3
+        record("split edit", cat3("the program made ", int_text(parts), " parts, too few to tell"))
+        return
+    let result = run(exe, [])
+    record("split edit", result.code != 0 ? exit_problem(result) : check_contains(result.out,
+        [cat2("total ", int_text(split_total(3000)))]))
