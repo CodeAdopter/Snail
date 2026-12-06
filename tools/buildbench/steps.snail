@@ -6,6 +6,7 @@ use base/text
 use base/sys
 use base/paths
 use base/process
+use base/stream
 use files
 use report
 
@@ -23,8 +24,12 @@ enum Step: u8
     Start
     EditRun
     Run
+    HotStart
+    HotFirst
+    HotPatch
     Release
     ReleaseAgain
+    ReleaseEdit
     ReleaseStart
 
     # Returns the step's name, as `--steps` and the table write it.
@@ -39,8 +44,12 @@ enum Step: u8
             Start: "start"
             EditRun: "edit-run"
             Run: "run"
+            HotStart: "hot-start"
+            HotFirst: "hot-first"
+            HotPatch: "hot-patch"
             Release: "release"
             ReleaseAgain: "release-again"
+            ReleaseEdit: "release-edit"
             ReleaseStart: "release-start"
 
     # Returns what the step times, for the table.
@@ -55,8 +64,12 @@ enum Step: u8
             Start: "debug exe: launch to exit after its first frame"
             EditRun: "one-line change, snailc run, to the first frame"
             Run: "snailc run again, nothing changed, to the first frame"
+            HotStart: "snailc run --hot, nothing changed, to the program's first hot point"
+            HotFirst: "a hot session's first change: save to the change taken"
+            HotPatch: "a hot session's next change: save to the change taken"
             Release: "release build, build cache empty, shader cache kept"
             ReleaseAgain: "release build, nothing changed"
+            ReleaseEdit: "release build after a one-line change to main"
             ReleaseStart: "release exe: launch to exit after its first frame"
 
 # What the steps share: the compiler, the copied project and where its builds go.
@@ -73,6 +86,8 @@ struct Bench
     edit_ran: bool          # `EditRun` ran in this round, so `Run` follows a run
     debug_started: bool     # the debug executable's path has been started once, untimed
     release_started: bool
+    hot: Process            # the hot session `HotStart` started, ended after `HotPatch`
+    hot_on: bool
     files: int              # files snailc loaded, from the front step
     c_lines: int            # lines of C the front step wrote
     c_bytes: i64
@@ -118,8 +133,23 @@ fn run_step(b: *Bench, step: Step)
             remove_folders_named(combine3(b.cache, "snailc", "builds"), "-release")
             remove_tree(directory_name(b.release_exe))
             record(step.label, step.about, timed_snailc(b, ["build", "-c", "release", "-q", "-o", b.release_exe, b.source]))
+        HotStart
+            # Earlier steps of the round leave an edit in main, which would make this a hot build
+            # of that edit; the round's first session starts on the program as it was copied.
+            restore_main(b)
+            record(step.label, step.about, start_hot(b))
+        HotFirst
+            if not b.hot_on: start_hot(b)
+            record(step.label, step.about, timed_hot_change(b))
+        HotPatch
+            if not b.hot_on: start_hot(b)
+            record(step.label, step.about, timed_hot_change(b))
         ReleaseAgain
             ensure_release(b)
+            record(step.label, step.about, timed_snailc(b, ["build", "-c", "release", "-q", "-o", b.release_exe, b.source]))
+        ReleaseEdit
+            ensure_release(b)
+            edit_main(b)
             record(step.label, step.about, timed_snailc(b, ["build", "-c", "release", "-q", "-o", b.release_exe, b.source]))
         ReleaseStart
             ensure_release(b)
@@ -140,9 +170,9 @@ fn run_front(b: *Bench, step: Step)
         let rest = trim(line[8..line.len])
         if ends_with(rest, " files")
             b.files = parse_int(rest) as int
-        record_phase(rest, "load and parse", "  parse", "  loading and parsing the files")
-        record_phase(rest, "check", "  check", "  checking: names, types, shader keys")
-        record_phase(rest, "emit", "  emit", "  writing the C")
+        record_phase(rest, "load and parse", "front.parse", "loading and parsing the files")
+        record_phase(rest, "check", "front.check", "checking: names, types, shader keys")
+        record_phase(rest, "emit", "front.emit", "writing the C")
     let c_text = read_file(c_path) or []
     b.c_bytes = c_text.len
     b.c_lines = 0
@@ -168,6 +198,83 @@ fn warm_up_debug(b: *Bench)
     if b.debug_started: return
     timed_program(b, b.debug_exe)
     b.debug_started = true
+
+# Starts `snailc run --hot` on the copy, with the program arguments other than --frames and its
+# value, and returns the milliseconds until the program reached its first hot point, which it
+# reports in the session's applied.txt as "0 ready". Fails the bench if that takes more than two
+# minutes.
+fn start_hot(b: *Bench) -> f64
+    stop_hot(b)
+    var args: [..]str
+    defer args.free()
+    for word in ["run", "--hot", "-q", b.source, "--"]
+        args.push(word)
+    var i = 0
+    while i < b.program_args.len
+        if b.program_args[i] == "--frames"
+            i += 2
+            continue
+        args.push(b.program_args[i])
+        i += 1
+    # A session of an earlier round left its answers; the new session's first one is wanted.
+    let earlier = hot_folder(b)
+    if earlier.len > 0
+        delete_file(combine(earlier, "applied.txt"))
+        delete_file(combine(earlier, "state.txt"))
+    let started = now_ms()
+    b.hot = start_piped(b.snailc, args.ptr[0..args.len]) or panic("buildbench: cannot start {b.snailc}")
+    b.hot_on = true
+    loop
+        # The session writes these files: listings this process keeps of their folders are stale.
+        forget_listings()
+        let folder = hot_folder(b)
+        if folder.len > 0
+            let applied = (read_file(combine(folder, "applied.txt")) or []) as str
+            if starts_with(applied, "0 ready"): return now_ms() - started
+        if now_ms() - started > 120000.0: fail_bench("the hot session did not start within two minutes")
+        sleep_ms(2)
+
+# Returns the session folder of the copy's hot build, under the bench's cache, or "" before the
+# session made it.
+fn hot_folder(b: *Bench) -> str
+    let builds = combine3(b.cache, "snailc", "builds")
+    let (entries, listed) = list_dir(builds)
+    if not listed: return ""
+    for entry in entries
+        if entry.is_dir and contains_text(entry.name, "-hot-")
+            let folder = combine3(builds, entry.name, "session")
+            if file_exists(combine(folder, "session.txt")): return folder
+    return ""
+
+# Makes the one-line edit to main while the hot session runs, and returns the milliseconds until the
+# session has taken it: its state.txt says it is idle with the newest write time of what it watches
+# at least the main file's new one, as `snailc hot wait` reads it, without the wait for a crash
+# that command adds. Fails the bench if the session reports an error or a pause instead, or takes
+# more than a minute.
+fn timed_hot_change(b: *Bench) -> f64
+    let folder = hot_folder(b)
+    edit_main(b)
+    let started = now_ms()
+    let saved = (file_stat(b.main_path) or FileStamp()).ticks
+    loop
+        forget_listings()
+        let state = split_char(trim((read_file(combine(folder, "state.txt")) or []) as str), ' ')
+        if state.len >= 3 and state[0] == "idle" and parse_int(state[2]) >= saved: return now_ms() - started
+        if state.len >= 1 and (state[0] == "paused" or state[0] == "ended")
+            fail_bench("the hot session stopped at the edit: {state[0]}")
+        if now_ms() - started > 60000.0: fail_bench("the hot session did not take the edit within a minute")
+        sleep_ms(1)
+
+# Ends the hot session and its program, if one runs.
+fn stop_hot(b: *Bench)
+    if not b.hot_on: return
+    let folder = hot_folder(b)
+    let lines = split_char((read_file(combine(folder, "session.txt")) or []) as str, 10)
+    b.hot.stop()
+    b.hot_on = false
+    # The program the session started outlives it on Windows.
+    if lines.len >= 2 and parse_int(lines[1]) > 0 and on_windows()
+        run_command(command_line("taskkill", ["/F", "/PID", trim(lines[1])]), 1, "", false)
 
 # Builds the debug executable, untimed, if it is missing or older than the source.
 fn ensure_debug(b: *Bench)
@@ -265,10 +372,10 @@ test "the edit needs a main with a line after it"
     assert(last_line.len == 0)
 
 test "a phase line makes a row, and a sub-phase line makes none"
-    record_phase("check: HLSL headers 10.4 ms, arena 33 MB", "check", "  check", "checking")
-    record_phase("load and parse 27.2 ms, arena 28 MB", "check", "  check", "checking")
+    record_phase("check: HLSL headers 10.4 ms, arena 33 MB", "check", "front.check", "checking")
+    record_phase("load and parse 27.2 ms, arena 28 MB", "check", "front.check", "checking")
     assert(rows.len == 0)
-    record_phase("check 21.9 ms, arena 37 MB", "check", "  check", "checking")
+    record_phase("check 21.9 ms, arena 37 MB", "check", "front.check", "checking")
     assert(rows.len == 1)
     assert(rows[0].times[0] == 21.9)
 
