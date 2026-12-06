@@ -29,7 +29,7 @@ interfaces may change between releases.
 | `mat4` | `Mat4`, column-major as HLSL reads it: `translation`, `scaling`, `rotation`, `trs`, `perspective`, `orthographic`, `screen` (pixels, y down), `look_at`, `inverse`, `m * v`, `a * b`. Projections are reverse-Z |
 | `color` | `Color` (0 to 1 channels); `rgb(r, g, b)` and `rgba` from 0 to 255; `Color.rgb(r, g, b)` from 0 to 1; `Color.hex(0x336699)`; `with_alpha`, `lerp`, `bytes` |
 | `random` | `Rng`, the PCG32 generator, the same on every machine for a seed: `float`, `range`, `int_range`, `below`, `chance`, `direction`, `in_circle`, `unit_vector`. A zeroed `Rng` works. `hash_u32`, `hash2`, `hash3`, `hash_float` mix numbers without state |
-| `noise` | Value noise from 0 to 1: `noise2`, `noise3`, `fbm2`, `fbm3` (octaves of finer detail), `warped2`; each takes an optional seed and needs no setup |
+| `noise` | Value noise from 0 to 1: `noise2`, `noise3`, `fbm2`, `fbm3` (octaves of finer detail), `warped2`; cellular (Worley) noise `cellular2`, `cellular3`, the distance to the nearest of a scatter of points, which draws cells; each takes an optional seed and needs no setup |
 | `motion` | Frame-rate independent `damp`, `damp2`, `damp3`; critically damped springs `spring`, `spring2`, `spring3`; easing `ease_in`, `ease_out`, `ease_in_out`, `ease_out_back`, `ease_out_elastic`, `ease_out_bounce` |
 | `timer` | `Timer.every(seconds)`, whose `tick(dt)` is true once each interval, at the same average rate at any frame rate; `restart` waits a whole interval again |
 | `curve` | `catmull_rom` (for `f32`, `catmull_rom2`, `catmull_rom3`), `quadratic_bezier`, `cubic_bezier` |

@@ -186,7 +186,7 @@ Colors: `rgb(r, g, b)` and `rgba(r, g, b, a)` from 0 to 255, `Color.hex(0x336699
 | Scalars | `lerp(a, b, t)`, `remap`, `saturate`, `smoothstep`, `sign`, `fract`, `wrap_angle`, `angle_diff`, `Pi`, `Tau` |
 | Collision | `Rect.centered(c, size)`, `r.contains(p)` or `p in r`, `r.overlaps(o)`; `circles_overlap(a, ra, b, rb)`, `circle_overlaps_rect(c, r, rect)`, `circle_push(a, ra, b, rb)` |
 | `SpatialGrid` | Many things near each other: `grid.clear()`, `grid.add(i, pos)` each frame, then `grid.query(pos, radius, &found)` or `grid.nearest(pos, radius)` |
-| Noise | `noise2(x, y)`, `fbm2(x, y, octaves)` from 0 to 1 |
+| Noise | `noise2(x, y)`, `fbm2(x, y, octaves)` from 0 to 1; `cellular2(x, y)` the distance to the nearest of scattered points, for cells |
 
 ## Bigger games
 
