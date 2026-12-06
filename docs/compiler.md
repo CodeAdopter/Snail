@@ -93,7 +93,9 @@ Debug builds take a different final step: `split_program` (`emit/split.snail`) w
 program as one shared header and many C files, so each compiles on its own core and unchanged
 files are not recompiled. The functions go into the files in source order, cut after a function
 whose name's hash picks it once a file holds 192 KB of C, so an edit that changes a function's size
-moves no cut, and each file is named after the hash of its first function.
+moves no cut, and each file is named after the hash of its first function. A function of 32 KB of
+C or more, such as a game's main with its loop, gets a file of its own, so an edit of it recompiles
+it alone.
 
 On Windows a plain debug build links without its PDB, which took half of a debug link's time, and
 leaves the link that makes it beside the executable as `name.pdblink` (`driver/lazy_pdb.snail`). A

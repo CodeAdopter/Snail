@@ -49,12 +49,19 @@ const HotRuntimeFile = "sn_hot.c"
 # How the functions are cut into files. A file ends after a function whose name's hash is a
 # multiple of `CutEvery`, once it holds `ChunkLeast` bytes of C, and in any case once it holds
 # `ChunkMost`. Each file costs a clang process and a load of the precompiled header, about 30 ms,
-# so fewer, larger files build faster: a clean debug build of a 35,000-line game took 0.93 s with
-# 48 KB files, 0.80 s with 96 KB and 0.69 s with 192 KB, while an edit took 0.38 s with any of
-# them.
+# so fewer, larger files build faster: a clean debug build of a 35,000-line game took 0.73 s with
+# 48 KB files, 0.62 s with 96 KB and 0.57 s with 192 KB.
 const ChunkLeast = 196608
 const ChunkMost = 786432
 const CutEvery: u64 = 8
+
+# A function with at least this much C gets a file of its own, so an edit of it recompiles it
+# alone. That game's main, with its loop, is 50 KB of C: with 192 KB files an edit of it took 374
+# ms, as its file held 140 KB of other functions, and 290 ms on its own; its release edit took 576
+# ms instead of 959, and the clean release build 2.03 s instead of 2.48, as main's ThinLTO module
+# no longer held up the others. Taking every function of 16 KB or more apart made 9 more files and
+# a clean debug build 40 ms slower, for no faster edit of main.
+const OwnFileLeast = 32768
 
 # A release build's least file size. Its files are ThinLTO modules, each optimized on a core of its
 # own at the link, so more of them use more cores, but each also imports and optimizes again what
@@ -281,11 +288,16 @@ fn split_program(headers: *[..]str, runtime: str, list_runtime: str, simd_runtim
     var names: Set[str]
     for i, item in placed
         let inst = item.ptr as *Instance
+        let own_file = inst.lambdas.len + inst.body.len >= OwnFileLeast
+        if own_file and chunk.len > 0
+            split_files.push(SplitFile(chunk_name, keep(chunk.view())))
+            chunk.clear()
         if chunk.len == 0
             chunk_name = chunk_file_name(inst.cname, &names)
         chunk.add(inst.lambdas.view())
         chunk.add(inst.body)
-        let cut = chunk.len >= split_least * 4 or (chunk.len >= split_least and hash_folded(inst.cname) % CutEvery == 0)
+        let cut = own_file or chunk.len >= split_least * 4 or (chunk.len >= split_least and hash_folded(inst.cname) %
+            CutEvery == 0)
         if cut or i == placed.len - 1
             split_files.push(SplitFile(chunk_name, keep(chunk.view())))
             chunk.clear()
