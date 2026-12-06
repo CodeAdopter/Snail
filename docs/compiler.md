@@ -162,7 +162,13 @@ global keeps.
 Build steps are skipped when their inputs are unchanged (`driver/build_stamps.snail`). A step's key
 is the SHA-256 of its inputs, such as the C text, the flags and the clang executable's identity.
 Its stamp file holds the key followed by the size and write time of every file the step read, so
-the step reruns when any of them changes.
+the step reruns when any of them changes. The keys of a split build's function files share one
+stamp, `parts.key`, and a long stamp's files are checked on several threads.
+
+On Windows the first read of a file that another process wrote waits while the virus scanner looks
+at it, 5 to 10 ms for a stamp, whose hashes it examines closely. So a debug build reads the stamps
+it will need ahead on a thread (`warm_files`), while it checks its manifest and compiles, and
+`snailc run` reads the new manifest ahead while the program runs.
 
 A whole build is skipped before anything is compiled when its manifest still holds
 (`driver/manifest.snail`): every folder the compile listed has the same names, every file it read

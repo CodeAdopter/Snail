@@ -27,10 +27,34 @@ fn tool_identity(path: str) -> str
     let info = file_stat(path) ?? FileStamp()
     return cat5(path, "|", int_text(info.size), "|", int_text(info.ticks))
 
+# A stamp's lines that start with this hold data of the step's own, such as the keys of the parts
+# index (driver/debug_build.snail), and are not files to check.
+const StampData = "P\t"
+
+# A file a stamp lists, with the size and write time it had.
+private struct StampedFile
+    path: str
+    size: i64
+    ticks: i64
+
+# The files of a stamp that worker threads check, the next one to take, and whether one changed.
+private struct StampCheck
+    files: []StampedFile
+    next: i64
+    changed: int
+
+# A stamp listing at least this many files has them checked on several threads.
+private const ParallelStamp = 48
+
 # Returns true if the file `stamp` exists, starts with `key`, and every file it lists still has the
-# recorded size and write time.
+# recorded size and write time. Asking for a file's size and time costs about 25 microseconds on
+# Windows, and a precompiled header's stamp lists some 260 C headers, so a long list is checked on
+# several threads, unless the files read are being watched (base/sys.snail), which only
+# `file_stat` on this thread records.
 fn stamp_holds(stamp: str, key: str) -> bool
     let text = (read_file(stamp) or return false) as str
+    var files: [..]StampedFile
+    defer files.free()
     var start: i64 = 0
     var first = true
     while start < text.len
@@ -43,16 +67,77 @@ fn stamp_holds(stamp: str, key: str) -> bool
             if line != key: return false
             first = false
             continue
-        if line.len == 0: continue
+        if line.len == 0 or starts_with(line, StampData): continue
         # size \t ticks \t path
         let first_tab = index_of(line, '\t')
         if first_tab < 0: return false
         let second_tab = first_tab + 1 + index_of(line[first_tab + 1..line.len], '\t')
         if second_tab <= first_tab: return false
-        let info = file_stat(line[second_tab + 1..line.len]) or return false
-        if int_text(info.size) != line[0..first_tab] or int_text(info.ticks) != line[first_tab + 1..second_tab]
-            return false
-    return not first
+        let size = decimal_value(line[0..first_tab])
+        let ticks = decimal_value(line[first_tab + 1..second_tab])
+        if size < 0 or ticks < 0: return false
+        files.push(StampedFile(line[second_tab + 1..line.len], size, ticks))
+    if first: return false
+    if files.len < ParallelStamp or watching
+        for file in files
+            let info = file_stat(file.path) or return false
+            if info.size != file.size or info.ticks != file.ticks: return false
+        return true
+    var check = StampCheck(files: files.ptr[0..files.len])
+    let threads = min(min(cpu_count(), 8) as i64, files.len / 16)
+    var handles: [..]u64
+    defer handles.free()
+    for worker in 1..threads
+        handles.push(spawn(stamp_worker, &check))
+    stamp_worker(&check)
+    for handle in handles
+        join(handle)
+    return atomic_load(&check.changed) == 0
+
+# Checks files of `check` until none is left or one changed. Runs on worker threads, so it calls
+# the OS directly and allocates nothing from the arena.
+private fn stamp_worker(check: *StampCheck)
+    loop
+        if atomic_load(&check.changed) != 0: return
+        let i = atomic_add(&check.next, 1)
+        if i >= check.files.len: return
+        let file = check.files[i]
+        var size: i64 = 0
+        var ticks: i64 = 0
+        if snc_stat(file.path.ptr, file.path.len as int, &size, &ticks) == 0 or size != file.size or ticks != file.ticks
+            atomic_store(&check.changed, 1)
+            return
+
+# The files a thread reads ahead for `warm_files`.
+private struct Warming
+    paths: [..]str
+
+# Reads the files `paths` on a thread of their own and returns its handle, for `join`. On Windows the
+# first read of a file that another process wrote waits while the virus scanner looks at it, 5 to
+# 10 ms for a stamp, whose hashes it examines closely, and its verdict is then kept for the file.
+# A build reads ahead the stamps the last build wrote, while it checks its manifest and compiles the
+# program, so those waits overlap that work.
+fn warm_files(paths: [..]str) -> u64
+    let warming = new Warming
+    warming.paths = paths
+    return spawn(warm_worker, warming)
+
+# Reads each file of `warming` and drops what it read. Runs on its own thread, so it calls the OS
+# directly and allocates nothing from the arena.
+private fn warm_worker(warming: *Warming)
+    for path in warming.paths
+        var size: i64 = 0
+        let data = snc_read_file(path.ptr, path.len as int, &size)
+        if data != null: snc_free(data)
+
+# Returns the number the decimal digits `text` spell, or -1 if it is empty or holds anything else.
+private fn decimal_value(text: str) -> i64
+    if text.len == 0 or text.len > 18: return -1
+    var value: i64 = 0
+    for c in text
+        if not is_digit(c): return -1
+        value = value * 10 + (c - '0') as i64
+    return value
 
 # Returns the file paths that a stamp's text lists.
 fn stamp_files(text: str) -> [..]str
@@ -68,6 +153,7 @@ fn stamp_files(text: str) -> [..]str
         if first
             first = false
             continue
+        if starts_with(line, StampData): continue
         var tabs = 0
         for i in 0..line.len
             if line[i] == '\t'

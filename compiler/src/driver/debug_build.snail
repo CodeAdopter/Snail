@@ -13,7 +13,8 @@
 #   the executable  relinked when any object, the link flags or the libraries changed
 #
 # Each step's stamp (name.key) holds the SHA-256 of its inputs followed by the size and write time
-# of each file the step read, as listed in clang's dependency output.
+# of each file the step read, as listed in clang's dependency output. The function files share one
+# stamp, parts.key, with the key of each.
 
 use base/mem
 use base/maps
@@ -92,12 +93,17 @@ fn reads_files(text: str) -> bool
 
 # Deletes the files in the build folder `dir` that belong to function files the last split did not
 # make: the C, object, key and dependency files of a function file whose name changed because the
-# functions it starts with did.
-fn remove_stale_parts(dir: str)
+# functions it starts with did. Also deletes the stamp of a file the parts index covers, which
+# builds before the index kept: `own_stamps` names the files that keep their own.
+fn remove_stale_parts(dir: str, own_stamps: *Set[str])
     var current: Set[str]
     current.map.ignore_case = paths_ignore_case()
     for file in split_files
         current.add(file_name_without_extension(file.name))
+    var kept: Set[str]
+    kept.map.ignore_case = paths_ignore_case()
+    for name in own_stamps.items()
+        kept.add(file_name_without_extension(name))
     let (entries, listed) = list_dir(dir)
     if not listed: return
     for entry in entries
@@ -106,8 +112,36 @@ fn remove_stale_parts(dir: str)
         if extension != ".c" and extension != ".obj" and extension != ".o" and extension != ".key" and extension != ".d"
             continue
         let stem = file_name_without_extension(entry.name)
-        if stem == "sn_common" or current.has(stem): continue
+        if stem == "sn_common": continue
+        if current.has(stem) and (extension != ".key" or kept.has(stem)): continue
         delete_file(combine(dir, entry.name))
+
+# The name, in a build folder, of the stamp of the function files' keys (`build_split_as`).
+const PartsIndex = "parts.key"
+
+# Returns the path of the stamp of the link of `exe` in the build folder `dir`. run's and build's
+# executables can come from the same folder, so each has a link stamp of its own.
+fn link_stamp_path(dir: str, exe: str) -> str
+    return combine(dir, cat3("link-", split_hash(exe), ".key"))
+
+# Returns the stamps a debug build of `exe` in the build folder `dir` reads after it compiled the
+# program, which `warm_files` reads ahead.
+fn split_stamps(dir: str, exe: str) -> [..]str
+    var paths: [..]str
+    paths.push(combine(dir, PartsIndex))
+    paths.push(link_stamp_path(dir, exe))
+    paths.push(combine(dir, "sn_common.key"))
+    return paths
+
+# Returns the keys that the parts index `text` lists, by the name of their function file.
+fn parts_index(text: str) -> Map[str, str]
+    var keys: Map[str, str]
+    for line in text.split('\n')
+        if not starts_with(line, StampData): continue
+        let rest = line[StampData.len..line.len]
+        let tab = index_of(rest, '\t')
+        if tab > 0: keys.set(rest[0..tab], rest[tab + 1..rest.len])
+    return keys
 
 # Returns the link flags of a split release build: ThinLTO at the build's optimization level, its
 # code generation on every core, and its cache in `dir`/lto-cache.
@@ -191,8 +225,16 @@ fn build_split_as(exe: str, dir: str, options: *Options, release: bool, link_it:
     let header = split_files[0]
     let cut = index_of_text(header.text, TypesMarker)
     var base_pch = BasePch()
+    # The C headers the precompiled header read, which the objects' stamps leave out: first those
+    # sn_base read, which its own stamp covers, so the program's half leaves them out too and a
+    # build checks each once; then the program's half's own.
+    var header_files: Set[str]
+    header_files.map.ignore_case = paths_ignore_case()
     if cut > 0
         base_pch = shared_base_pch(clang, identity, &flags, header.text[0..cut]) or return false
+        note_stamp(base_pch.stamp, base_pch.key)
+        for file in stamp_files((read_file(base_pch.stamp) or []) as str)
+            header_files.add(file)
     let program_text = cut > 0 ? header.text[cut..header.text.len] : header.text
     # The chained header compiles sn_program.h, the program's half. sn_common.h keeps the whole
     # header, which a hot session compares the next compile's with (driver/hot_patch.snail).
@@ -217,8 +259,7 @@ fn build_split_as(exe: str, dir: str, options: *Options, release: bool, link_it:
         if not run_line(clang_job_command(clang, arg_list(&args), program_file, pch, base_pch.path,
             combine(dir, "sn_common.d"), []))
             return false
-        var none: Set[str]
-        var deps = read_deps(combine(dir, "sn_common.d"), own, &none)
+        var deps = read_deps(combine(dir, "sn_common.d"), own, &header_files)
         write_stamp(pch_stamp, pch_key, &deps)
         made_pch = true
     note_stamp(pch_stamp, pch_key)
@@ -228,14 +269,21 @@ fn build_split_as(exe: str, dir: str, options: *Options, release: bool, link_it:
     # files the header's stamp already covers.
     let stamp_data = read_file(pch_stamp) or []
     let pch_identity = sha_of(["pch", stamp_data as str])
-    var header_files: Set[str]
-    header_files.map.ignore_case = paths_ignore_case()
     for file in stamp_files(stamp_data as str)
         header_files.add(file)
 
-    # The function files and the data file: those that changed are compiled in parallel.
+    # The function files and the data file: those that changed are compiled in parallel. The keys
+    # of the files that read nothing but the header are kept in one stamp, the parts index, rather
+    # than a stamp each: on Windows the first open of a file just written waits for the virus
+    # scanner, and a 35,000-line game's 38 stamps took 320 ms to read after a full build. A file
+    # that reads other files, as sn_data.c reads what embed() places, keeps a stamp of its own,
+    # which lists them.
+    let index_path = combine(dir, PartsIndex)
+    let index_text = (read_file(index_path) or []) as str
+    var index = parts_index(index_text)
     var objects: [..]str
     var keys: [..]str
+    var own_stamps: Set[str]
     var commands: [..]str
     var compiled: [..]i64
     for file_index in 1..split_files.len
@@ -248,8 +296,13 @@ fn build_split_as(exe: str, dir: str, options: *Options, release: bool, link_it:
             sha_of(["obj", identity, flag_text, file.name, file.text]))
         objects.push(obj)
         keys.push(key)
-        note_stamp(cat2(base, ".key"), key)
-        if file_exists(obj) and stamp_holds(cat2(base, ".key"), key): continue
+        let reads = reads_files(file.text)
+        if reads
+            own_stamps.add(file.name)
+            note_stamp(cat2(base, ".key"), key)
+            if file_exists(obj) and stamp_holds(cat2(base, ".key"), key): continue
+        elif file_exists(obj) and index.get_or(file.name, "") == key
+            continue
         let c_file = combine(dir, file.name)
         write_text(c_file, file.text)
         var args: [..]str
@@ -261,7 +314,7 @@ fn build_split_as(exe: str, dir: str, options: *Options, release: bool, link_it:
             args.push(job_place(PlacePch))
         for piece in ["-c", job_place(PlaceInput), "-o", job_place(PlaceOutput)]
             args.push(piece)
-        if reads_files(file.text)
+        if reads
             for piece in ["-MD", "-MF", job_place(PlaceDeps), "-MT", "sn"]
                 args.push(piece)
         commands.push(clang_job_command(clang, arg_list(&args), c_file, obj, pch, cat2(base, ".d"), []))
@@ -272,8 +325,10 @@ fn build_split_as(exe: str, dir: str, options: *Options, release: bool, link_it:
     phase_end(cat3("build: compiling ", int_text(commands.len), " parts"))
     var ok = true
     var at_snail_lines = false
+    var failed: Set[str]
     for i, result in results
-        let base = combine(dir, file_name_without_extension(split_files[compiled[i]].name))
+        let file = split_files[compiled[i]]
+        let base = combine(dir, file_name_without_extension(file.name))
         if not link_it
             split_check_errors.add(result.out)
             split_check_errors.add(result.err)
@@ -284,16 +339,28 @@ fn build_split_as(exe: str, dir: str, options: *Options, release: bool, link_it:
                 write_stderr(result.err)
         if result.code != 0
             ok = false
+            failed.add(file.name)
             if contains_text(result.err, ".snail:"): at_snail_lines = true
             continue
-        var deps: [..]str
-        if reads_files(split_files[compiled[i]].text)
-            deps = read_deps(cat2(base, ".d"), own, &header_files)
-        # keys[k - 1] belongs to split_files[k], since split_files[0] is the header.
-        write_stamp(cat2(base, ".key"), keys[compiled[i] - 1], &deps)
+        if own_stamps.has(file.name)
+            var deps = read_deps(cat2(base, ".d"), own, &header_files)
+            # keys[k - 1] belongs to split_files[k], since split_files[0] is the header.
+            write_stamp(cat2(base, ".key"), keys[compiled[i] - 1], &deps)
+    # The index lists every file it covers whose object is current, and is written only when that
+    # changed, so a build that compiled nothing leaves it as it was.
+    var listed: Text
+    for file_index in 1..split_files.len
+        let name = split_files[file_index].name
+        if own_stamps.has(name) or failed.has(name): continue
+        listed.add(cat5(StampData, name, "\t", keys[file_index - 1], "\n"))
+    let index_key = sha_of(["parts 1", listed.view()])
+    let new_index = cat3(index_key, "\n", listed.view())
+    if new_index != index_text: write_text(index_path, new_index)
+    note_stamp(index_path, index_key)
+    listed.free_all()
     if at_snail_lines and link_it: note_generated_c_errors()
     if not ok: return false
-    remove_stale_parts(dir)
+    remove_stale_parts(dir, &own_stamps)
     phase_end("build: stamps")
     if not link_it: return true
 
@@ -312,9 +379,7 @@ fn build_split_as(exe: str, dir: str, options: *Options, release: bool, link_it:
     if options.hot and on_windows()
         link.push("-fms-runtime-lib=dll")
         link.push(cat2("-Wl,/map:", change_extension(exe, ".map")))
-    # run's and build's executables can come from the same folder, so each has a link stamp of
-    # its own.
-    let link_stamp = combine(dir, cat3("link-", split_hash(exe), ".key"))
+    let link_stamp = link_stamp_path(dir, exe)
     var link_parts: [..]str
     link_parts.push("link 2")
     link_parts.push(identity)
