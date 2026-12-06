@@ -1,0 +1,92 @@
+# Debug builds without a PDB, made when a crash report needs one.
+#
+# A debug build keeps line tables, so that a crash report names Snail lines (driver/crash_reports.
+# snail). On Windows the link gathers them into a PDB, which took half of a debug link's time: 64
+# of 127 ms for a 35,000-line game, paid by every edit. So a plain debug build links without one,
+# laid out exactly as it would be with one (no unreferenced code removed, no identical functions
+# folded), and leaves beside the executable a recipe, name.pdblink: the link that makes the same
+# executable with its PDB, and the size and write time of the executable and of every object and
+# library that link reads. A crash report whose executable has no PDB beside it runs that link into
+# the build folder and reads the lines from its copy. The code of the copy is where the original's
+# is; only data after the PDB's record moves. If the executable or what it was linked from changed
+# since, the recipe no longer holds and the report says how to get Snail lines.
+#
+# A build that keeps debug information (debug_info), a checked build, whose sanitizers name lines
+# with the PDB as the program runs, and a hot build keep the PDB.
+
+use base/mem
+use base/text
+use base/sys
+use base/paths
+use driver/options
+use driver/build_stamps
+use driver/direct_jobs
+use emit/embeds
+
+# The extension of the recipe beside an executable linked without its PDB.
+const PdbRecipe = ".pdblink"
+
+# The key a recipe starts with.
+const PdbRecipeKey = "pdblink 1"
+
+# Returns true if a debug build with `options` links without a PDB.
+fn lazy_pdb(options: *Options) -> bool
+    return on_windows() and not options.debug_info and not options.hot and not options.checks_on()
+
+# Returns the link flags that keep a link without its PDB laid out as one with it: without the
+# PDB, lld removes unreferenced functions and folds identical ones unless told not to.
+fn lazy_pdb_flags() -> [..]str
+    var flags: [..]str
+    flags.push("-Wl,/opt:noref")
+    flags.push("-Wl,/opt:noicf")
+    return flags
+
+# Writes the recipe for the executable `exe`, just linked by `clang` with the arguments `args` from
+# the objects `objects`, which read the libraries `libraries`. Its link makes a copy of `exe` with
+# its PDB in the build folder `dir`.
+fn write_pdb_recipe(exe: str, dir: str, clang: str, args: *[..]str, objects: []str, libraries: *[..]str)
+    let copy = combine(dir, cat3("symbols-", split_hash(exe), ".exe"))
+    var with_pdb: [..]str
+    for item in args
+        with_pdb.push(item)
+    with_pdb.push("-g")
+    var files: [..]str
+    files.push(exe)
+    for item in objects
+        files.push(item)
+    for item in libraries
+        files.push(item)
+    var out: Text
+    out.add(PdbRecipeKey)
+    out.ch('\n')
+    out.add(cat3(StampData, copy, "\n"))
+    out.add(cat3(StampData, clang_job_command(clang, with_pdb.ptr[0..with_pdb.len], "", copy, "", "", objects), "\n"))
+    for file in files
+        let info = file_stat(file) or continue
+        out.add(cat5(int_text(info.size), "\t", int_text(info.ticks), "\t", file))
+        out.ch('\n')
+    write_text(change_extension(exe, PdbRecipe), out.view())
+    out.free_all()
+    with_pdb.free()
+    files.free()
+
+# Returns the file whose debug information places the code of the module `module`: the module
+# itself if a PDB is beside it, else the copy that the module's recipe links, made now. Returns ""
+# if there is neither, or if the recipe no longer holds.
+fn module_symbols(module: str) -> str
+    if file_exists(change_extension(module, ".pdb")): return module
+    let recipe = change_extension(module, PdbRecipe)
+    if not file_exists(recipe) or not stamp_holds(recipe, PdbRecipeKey): return ""
+    var data: [..]str
+    for line in ((read_file(recipe) or []) as str).split('\n')
+        if starts_with(line, StampData): data.push(line[StampData.len..line.len])
+    if data.len != 2: return ""
+    let result = run_command(data[1], 1, "", false)
+    if result.code != 0 or not file_exists(change_extension(data[0], ".pdb")): return ""
+    return data[0]
+
+# Deletes what a build of `exe` with the other choice left beside it: the PDB of an earlier build
+# with one, which would place this build's code wrongly, or the recipe of an earlier build without.
+fn remove_other_pdb(exe: str, lazy: bool)
+    let other = change_extension(exe, lazy ? ".pdb" : PdbRecipe)
+    if file_exists(other): delete_file(other)

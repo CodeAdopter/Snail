@@ -390,6 +390,12 @@ report: C:\game\build\debug\crash-20261130-130631-4242.txt
 `snailc crash <report>` does the same for a saved report, such as one a player sends, from the
 executable and debug information the report names, which must be those of the build that crashed.
 
+On Windows a debug build is linked without its PDB, which saves half of each link, unless it keeps
+debug information (`debug_info`), has checks or runs `--hot`. The first report that needs Snail
+lines links the same objects again with the PDB, into the build folder, following the recipe
+`name.pdblink` beside the executable. So a debug build's report can be placed while that build is
+still the latest one of its folder.
+
 Debug builds keep line tables for this. A release build keeps them with `--debug-info` (or
 `debug_info = true` in `snail.toml`); without it a report shows only offsets. A hot build handles
 crashes itself (see [hot.md](hot.md)), and so do the sanitizers of `--check`.

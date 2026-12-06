@@ -95,6 +95,11 @@ files are not recompiled. The functions go into the files in source order, cut a
 whose name's hash picks it once a file holds 192 KB of C, so an edit that changes a function's size
 moves no cut, and each file is named after the hash of its first function.
 
+On Windows a plain debug build links without its PDB, which took half of a debug link's time, and
+leaves the link that makes it beside the executable as `name.pdblink` (`driver/lazy_pdb.snail`). A
+crash report runs that link into the build folder when it needs Snail lines. Builds with
+`debug_info`, checks or `--hot` keep the PDB.
+
 ### Building
 
 A release build splits its C too and builds it as a debug build does (`build_split_as` in
