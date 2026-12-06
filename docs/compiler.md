@@ -304,9 +304,11 @@ rather than in the checker. clang compiles the GPU C to PTX, which `gpu_code()` 
 Before function bodies are checked, the `shader()` calls whose arguments are literals are
 collected from the syntax tree and their cache keys computed on every core
 (`gpu/shader_keys.snail`). A key covers the shader's text, every HLSL file in its folder and every
-file it includes, the entry point, the stage and the DXC binary. A shader missing from the cache
-is compiled with DXC when the checker reaches its call, and its resource counts are read from
-DXC's listing (`gpu/shader_compile.snail`). See [shaders.md](shaders.md).
+file it includes, the entry point, the stage and the DXC binary. The shaders missing from the
+cache are then compiled at once, one DXC process per core, and published into the cache. When the
+checker reaches a call, it reads the shader's resource counts from DXC's listing
+(`gpu/shader_compile.snail`). A shader that failed to compile, or whose call was not keyed ahead,
+is compiled there, so its error names the call. See [shaders.md](shaders.md).
 
 ## Diagnostics
 

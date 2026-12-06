@@ -73,6 +73,54 @@ fn require_space(path: str, entry: str, stage: int, name: str, kind: str, bind: 
     fail(pos, cat([file_name_of(path), ": ", entry, " reads ", name, " at ", replace_char(bind, ',', ' '),
         ", where SDL binds nothing for a ", ShaderStages[stage], " shader; SDL gives one ", SpaceText[stage]]))
 
+# Compiles every shader that `precompute_shader_keys` keyed but did not find in the cache, one DXC
+# process per core, and publishes each into the cache, so the checker then finds them all cached.
+# DXC takes tens of milliseconds a shader, and a game has dozens, so compiling each when the
+# checker reaches it, one after another, made most of a cold build. A shader that fails here is
+# left out of the cache, and `compile_shader` compiles it again when the checker reaches it and
+# reports the error at its call.
+fn compile_missing_shaders(jobs: *[..]*KeyJob, dxc: str, libraries: *Map[str, str])
+    var missing: [..]*KeyJob
+    var commands: [..]str
+    var listings: [..]str
+    var hashes: Set[str]
+    let part = cat([".", int_text(process_id()), ".part"])
+    let folders = include_folders(libraries)
+    let root = combine(combine(local_data_dir(), "snailc"), "shaders")
+    for job in jobs
+        if job.found: continue
+        # Calls that differ only in how they name the same file share a key and a cache folder,
+        # where two compiles would write the same files.
+        let hash = keep(job.hash[0..24] as str)
+        if not hashes.add(hash): continue
+        let cache = make_dirs(combine(root, hash))
+        let dxil = combine(cache, "code.dxil")
+        let listing = combine(cache, "listing.txt")
+        var args: [..]str
+        for arg in ["-T", ShaderProfiles[job.stage], "-E", job.entry, "-HV", "2021"]
+            args.push(arg)
+        for folder in folders
+            args.push("-I")
+            args.push(folder)
+        for arg in ["-Fo", cat2(dxil, part), "-Fc", cat2(listing, part), job.path]
+            args.push(arg)
+        commands.push(command_line(dxc, args.ptr[0..args.len]))
+        listings.push(listing)
+        missing.push(job)
+        args.free()
+    if commands.len == 0: return
+    let results = run_all(commands.ptr[0..commands.len])
+    for i, result in results
+        if result.code != 0: continue
+        # The listing goes first, as in `compile_shader`, so a build that finds code.dxil finds the
+        # listing too.
+        let listing = listings[i]
+        let dxil = combine(directory_name(listing), "code.dxil")
+        if not publish(cat2(listing, part), listing) or not publish(cat2(dxil, part), dxil): continue
+        look_in_cache(missing[i])
+    # The checker's next phase line, the keys, then shows only what is left after the compiles.
+    phase_end("check: shader keys and compiles, on every core")
+
 # Compiles a shader, or reuses its cached build, and reads its resource counts from DXC's listing.
 # A key computed ahead by `precompute_shader_keys` is used if there is one. Otherwise the key is
 # hashed here.

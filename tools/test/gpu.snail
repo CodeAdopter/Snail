@@ -14,6 +14,8 @@ fn run_gpu_suites()
         skip("shaders/", "no DXC: set SNAIL_DXC, put dxc.exe on PATH, or install the Windows SDK")
     else
         shaders(dxc)
+        cold_shaders(dxc)
+        broken_shader(dxc)
         register_spaces(dxc)
     hlsl_headers()
 
@@ -74,6 +76,43 @@ fn shaders(dxc: str)
         "lit_ps stage 1 bytes true samplers 0 textures 0 buffers 0 uniforms 1 rw 0 0 threads 0 0 0",
         "lib_ps stage 1 bytes true samplers 0 textures 0 buffers 0 uniforms 0 rw 0 0 threads 0 0 0",
         "lit includes from true"]))
+
+# Builds tests/shaders as `shaders` does, with snailc's caches in a new, empty folder, so every
+# shader goes through the cold path: keyed ahead and compiled by DXC processes side by side before
+# the checker reaches the calls.
+fn cold_shaders(dxc: str)
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+    let (old_cache, had_cache) = env_var("LOCALAPPDATA")
+    set_env_var("LOCALAPPDATA", dir)
+    let exe = combine(dir, "shaders.exe")
+    let built = snailc(["build", test_path("shaders/main.snail"), "--dxc", dxc, "--lib",
+        test_path("shader_lib/palette"), "-o", exe])
+    set_env_var("LOCALAPPDATA", had_cache ? old_cache : "")
+    if built.code != 0
+        record("shaders/ cold", cat2(exit_problem(built), built.out))
+        return
+    let result = run(exe, [])
+    record("shaders/ cold", result.code != 0 ? cat2(exit_problem(result), result.out) : check_contains(result.out, [
+        "ps_main stage 1 bytes true samplers 1 textures 0 buffers 0 uniforms 1 rw 0 0 threads 0 0 0",
+        "cs_main stage 2 bytes true samplers 0 textures 0 buffers 1 uniforms 1 rw 0 1 threads 64 1 1",
+        "far_ps stage 1 bytes true samplers 0 textures 0 buffers 0 uniforms 0 rw 0 0 threads 0 0 0",
+        "lib_ps stage 1 bytes true samplers 0 textures 0 buffers 0 uniforms 0 rw 0 0 threads 0 0 0"]))
+
+# Checks that a shader DXC rejects is an error at its `shader()` call, with DXC's message, when it
+# is compiled side by side with shaders that compile, from an empty cache.
+fn broken_shader(dxc: str)
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+    let (old_cache, had_cache) = env_var("LOCALAPPDATA")
+    set_env_var("LOCALAPPDATA", dir)
+    let result = snailc(["check", test_path("shader_broken/main.snail"), "--dxc", dxc])
+    set_env_var("LOCALAPPDATA", had_cache ? old_cache : "")
+    if result.code == 0
+        record("shader_broken/", "checked a program whose shader DXC rejects")
+        return
+    record("shader_broken/", check_contains(cat2(result.err, result.out), [
+        "main.snail:4:", "broken.hlsl does not compile as a fragment shader", "missing_color"]))
 
 # Checks that a shader reading a resource in a register space where SDL binds nothing for its stage
 # is an error at the `shader()` call.
