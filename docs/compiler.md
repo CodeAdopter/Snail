@@ -180,6 +180,12 @@ global keeps.
 
 ## Caching
 
+Objects are also kept in a cache that every build of the user shares, `<local data>/snailc/objects`
+(`object_cache`, `driver/debug_build.snail`), as hard links named after their keys, which hold what
+an object is made from (the header's key, not when it was made). A build that has no current object
+for a file takes the cache's, with the stamp of what the file read beside it for a file that reads
+others. It is pruned at most hourly to two weeks and 2 GB.
+
 Build steps are skipped when their inputs are unchanged (`driver/build_stamps.snail`). A step's key
 is the SHA-256 of its inputs, such as the C text, the flags and the clang executable's identity.
 Its stamp file holds the key followed by the size and write time of every file the step read, so

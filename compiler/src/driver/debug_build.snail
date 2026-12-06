@@ -32,6 +32,7 @@ use driver/direct_jobs
 use driver/phases
 use driver/shared_pch
 use driver/lazy_pdb
+use base/time
 
 # Returns the folder where a program's debug or release builds keep what they reuse:
 # <local data>\snailc\builds\<name>-<config>-<path hash>, where <local data> is `local_data_dir()`
@@ -118,6 +119,63 @@ fn remove_stale_parts(dir: str, own_stamps: *Set[str])
         if stem == "sn_common": continue
         if current.has(stem) and (extension != ".key" or kept.has(stem)): continue
         delete_file(combine(dir, entry.name))
+
+# Returns the folder of the objects that every build of the user shares, named after their keys:
+# <local data>/snailc/objects. A function file that reads only the header compiles to the same object
+# whenever its key is the same, so a build after its folder was deleted, back on a version of a file
+# it built before, or of another copy of a release build takes the object from here instead of
+# compiling it.
+fn object_cache() -> str
+    return combine3(local_data_dir(), "snailc", "objects")
+
+# Returns the path in the shared cache of the object of `key`.
+fn cached_object(key: str) -> str
+    return combine(object_cache(), cat2(key[0..32], ".obj"))
+
+# Returns the path in the shared cache of the stamp of the object of `key`, for an object whose file
+# read other files, as sn_data.c reads what embed() places: it lists them, so the object serves only
+# while they are as they were.
+fn cached_stamp(key: str) -> str
+    return combine(object_cache(), cat2(key[0..32], ".key"))
+
+# Takes the object of `key` from the shared cache into `obj`, as another name of the same file (a
+# hard link), so nothing is copied and the virus scanner, which looked at the file already, need not
+# look again. Returns false if the cache does not have it.
+fn take_cached_object(key: str, obj: str) -> bool
+    delete_file(obj)
+    return link_file(cached_object(key), obj)
+
+# Puts `obj`, just compiled from `key`, in the shared cache, as another name of the file. clang
+# writes an object as a new file and renames it into place, so the build folder's next object of the
+# same name leaves this one as it is.
+fn keep_cached_object(key: str, obj: str)
+    make_dirs_for(object_cache())
+    link_file(obj, cached_object(key))
+
+# The most the shared objects may take, and how long one is kept.
+const ObjectCacheBytes: i64 = 2147483648
+const ObjectCacheTicks: i64 = 12096000000000     # 14 days in 100 ns ticks
+
+# Deletes the shared objects older than two weeks, then the oldest while they take more than 2 GB.
+# Looks at most once an hour, as pruned.txt in the cache says.
+fn prune_object_cache()
+    let cache = object_cache()
+    let mark = combine(cache, "pruned.txt")
+    let (marked, ok) = file_stat(mark)
+    # File times count 100 ns from the year 1, wall times microseconds from 1970.
+    let now = now().us * 10 + 621355968000000000
+    if ok and now - marked.ticks < 36000000000: return
+    make_dirs_for(cache)
+    write_text(mark, "")
+    var entries = list_dir(cache) or []
+    entries.sort(|a, b| a.ticks < b.ticks)
+    var total: i64 = 0
+    for entry in entries
+        total += entry.size
+    for entry in entries
+        if entry.is_dir or not ends_with(entry.name, ".obj") and not ends_with(entry.name, ".key"): continue
+        if total <= ObjectCacheBytes and now - entry.ticks < ObjectCacheTicks: continue
+        if delete_file(combine(cache, entry.name)): total -= entry.size
 
 # The name, in a build folder, of the stamp of the function files' keys (`build_split_as`).
 const PartsIndex = "parts.key"
@@ -235,7 +293,8 @@ fn build_split_as(exe: str, dir: str, options: *Options, release: bool, link_it:
     # The precompiled header keeps the __DATE__ that sn_build_date read on the day it was made.
     if release: flags.push("-Wno-pch-date-time")
     let flag_text = join_list("\n", &flags)
-    let own = cat2(dir, "\\")
+    # The build folder as clang's dependency files name its files, with this system's separator.
+    let own = cat2(normalize_separators(dir), sep_text())
 
     # The precompiled header: the C headers and the runtime from the shared sn_base
     # (driver/shared_pch.snail), and the program's types and declarations chained on it.
@@ -281,11 +340,13 @@ fn build_split_as(exe: str, dir: str, options: *Options, release: bool, link_it:
         made_pch = true
     note_stamp(pch_stamp, pch_key)
     phase_end("build: precompiled header")
-    # Every object's key includes the header's whole stamp, so a rebuilt header, or a change to
-    # any C header it read, recompiles every object. The objects' own stamps then leave out the
-    # files the header's stamp already covers.
+    # Every object's key includes the header's key, so a change to the header's text, its flags or
+    # any C header sn_base read (through sn_base's identity) recompiles every object. The key holds
+    # what the header is made from, not when it was made, so an object of the same key compiled
+    # against a header made again or in another folder is the same, and the shared cache serves it
+    # (`object_cache`). The objects' own stamps leave out the files the header's stamp covers.
     let stamp_data = read_file(pch_stamp) or []
-    let pch_identity = sha_of(["pch", stamp_data as str])
+    let pch_identity = sha_of(["pch", pch_key])
     for file in stamp_files(stamp_data as str)
         header_files.add(file)
 
@@ -303,6 +364,7 @@ fn build_split_as(exe: str, dir: str, options: *Options, release: bool, link_it:
     var own_stamps: Set[str]
     var commands: [..]str
     var compiled: [..]i64
+    var from_cache = 0
     for file_index in 1..split_files.len
         let file = split_files[file_index]
         let base = combine(dir, file_name_without_extension(file.name))
@@ -318,7 +380,17 @@ fn build_split_as(exe: str, dir: str, options: *Options, release: bool, link_it:
             own_stamps.add(file.name)
             note_stamp(cat2(base, ".key"), key)
             if file_exists(obj) and stamp_holds(cat2(base, ".key"), key): continue
+            # Its object comes from the shared cache only while the files it read are as they were.
+            if stamp_holds(cached_stamp(key), key) and take_cached_object(key, obj)
+                copy_file(cached_stamp(key), cat2(base, ".key"))
+                from_cache += 1
+                continue
         elif file_exists(obj) and index.get_or(file.name, "") == key
+            continue
+        # An object compiled from the same key before, in this build folder or another, comes from
+        # the shared cache instead (`object_cache`).
+        elif take_cached_object(key, obj)
+            from_cache += 1
             continue
         let c_file = combine(dir, file.name)
         write_text(c_file, file.text)
@@ -359,10 +431,14 @@ fn build_split_as(exe: str, dir: str, options: *Options, release: bool, link_it:
             failed.add(file.name)
             if contains_text(result.err, ".snail:"): at_snail_lines = true
             continue
+        # keys[k - 1] belongs to split_files[k], since split_files[0] is the header.
         if own_stamps.has(file.name)
             var deps = read_deps(cat2(base, ".d"), own, &header_files)
-            # keys[k - 1] belongs to split_files[k], since split_files[0] is the header.
             write_stamp(cat2(base, ".key"), keys[compiled[i] - 1], &deps)
+            # With the stamp beside it in the cache, which says what files it read.
+            make_dirs_for(object_cache())
+            copy_file(cat2(base, ".key"), cached_stamp(keys[compiled[i] - 1]))
+        keep_cached_object(keys[compiled[i] - 1], cat2(base, ".obj"))
     # The index lists every file it covers whose object is current, and is written only when that
     # changed, so a build that compiled nothing leaves it as it was.
     var listed: Text
@@ -381,6 +457,7 @@ fn build_split_as(exe: str, dir: str, options: *Options, release: bool, link_it:
     if at_snail_lines and link_it: note_generated_c_errors()
     if not ok: return false
     remove_stale_parts(dir, &own_stamps)
+    if commands.len > 0: prune_object_cache()
     phase_end("build: stamps")
     if not link_it: return true
 
@@ -456,6 +533,7 @@ fn build_split_as(exe: str, dir: str, options: *Options, release: bool, link_it:
     done.add(release ? cat5("release: clang -O", options.opt, ", ", options.march, ", ThinLTO, ") : "debug: ")
     if made_pch: done.add("runtime header, ")
     done.add(cat4(int_text(commands.len), " of ", int_text(objects.len), " parts"))
+    if from_cache > 0: done.add(cat3(", ", int_text(from_cache), " from the cache"))
     if linked: done.add(", linked")
     status("Compiling", done.done(), now_ms() - clock)
     return true

@@ -141,7 +141,11 @@ A library may mount other libraries in turn.
 A debug build compiles only the C files whose inputs changed, and when nothing changed it starts
 the program immediately. In a 466,000-line program, a clean debug build takes about 3.5 s, a rebuild
 after editing one function about 1.5 s, and a no-change start about 0.15 s. A release build that
-finds nothing changed is not rebuilt either.
+finds nothing changed is not rebuilt either. Compiled objects also go into a cache that all your
+builds share (`<local data>/snailc/objects`, at most 2 GB and two weeks), named after what they were
+compiled from, so a build after its folder was deleted, or back on a version of a file it built
+before, takes them from there: a 35,000-line game's clean debug build took 0.3 s so instead of
+0.54.
 
 A debug build that compiled the whole program leaves a compile server behind for its command line:
 a snailc that keeps the program checked and written in memory. The next `snailc build` or
