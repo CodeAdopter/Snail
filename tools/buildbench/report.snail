@@ -1,0 +1,107 @@
+# The bench's results: each row's times over the rounds, printed as a table of medians, saved for
+# later runs, and compared with a saved run.
+
+use base/mem
+use base/text
+use base/sys
+use base/paths
+use base/maps
+
+# One row of the table: a step, or a phase of the front step, with its time from each round.
+struct Row
+    name: str
+    about: str
+    times: [..]f64
+
+var rows: [..]Row
+
+# Adds `ms` to the row `name`, adding the row after the others if it is new.
+fn record(name: str, about: str, ms: f64)
+    for ref row in rows
+        if row.name == name
+            row.times.push(ms)
+            return
+    let row = rows.add()
+    row.name = name
+    row.about = about
+    row.times.push(ms)
+
+# Returns the median of `times`, sorting them.
+fn median(times: *[..]f64) -> f64
+    times.sort()
+    let count = times.len
+    if count == 0: return 0.0
+    if count % 2 == 1: return times[count / 2]
+    return (times[count / 2 - 1] + times[count / 2]) / 2.0
+
+# Prints the table: each row's median, fastest and slowest time in milliseconds, and, when `saved`
+# holds the row, the saved median and the change from it.
+fn print_table(saved: *Map[str, f64])
+    let comparing = saved.len > 0
+    if comparing
+        print("{"step":-15}{"median":8}{"min":8}{"max":8}{"saved":8}{"change":8}   what it times")
+    else
+        print("{"step":-15}{"median":8}{"min":8}{"max":8}   what it times")
+    for ref row in rows
+        let middle = median(&row.times)
+        let fastest = row.times[0]
+        let slowest = row.times[row.times.len - 1]
+        write("{row.name:-15}{middle:8.0}{fastest:8.0}{slowest:8.0}")
+        if comparing
+            let old = saved.find(row.name)
+            if old == null or *old <= 0.0
+                write("{"":8}{"":8}")
+            else
+                let change = (middle / *old - 1.0) * 100.0
+                let label = "{change >= 0.0 ? "+" : ""}{change:.1}%"
+                write("{*old:8.0}{label:8}")
+        print("   {row.about}")
+
+# Writes each row's median to `path`, a line of the row's name, a tab and the milliseconds.
+# Returns false if the file cannot be written.
+fn save_medians(path: str) -> bool
+    var out: [..]u8
+    defer out.free()
+    for ref row in rows
+        out += "{trim(row.name)}\t{median(&row.times):.1}\n"
+    return write_text(path, str(out))
+
+# Reads the medians a run saved in `path` into `saved`, keyed by row name. Returns false if the file
+# cannot be read.
+fn load_medians(path: str, saved: *Map[str, f64]) -> bool
+    let data = read_file(path) or return false
+    for line in str(data).split('\n')
+        let tab = index_of(line, '\t')
+        if tab <= 0
+            continue
+        saved.set(row_name(line[0..tab]), parse_float(line[tab + 1..line.len]))
+    return true
+
+# Returns the row name that a saved name stands for: a phase of the front step is saved without the
+# indent its row has in the table.
+fn row_name(saved_name: str) -> str
+    for ref row in rows
+        if trim(row.name) == saved_name: return row.name
+    return saved_name
+
+test "the median of an even count is the mean of the middle two"
+    var times: [..]f64
+    defer times.free()
+    for ms in [5.0, 1.0, 3.0, 9.0]
+        times.push(ms)
+    assert(median(&times) == 4.0)
+    times.push(2.0)
+    assert(median(&times) == 3.0)
+
+test "saved medians read back under their rows' names"
+    record("front", "snailc emit", 100.0)
+    record("  parse", "parsing", 20.0)
+    record("  parse", "parsing", 30.0)
+    let path = combine(temp_dir(), "buildbench-test-{process_id()}.tsv")
+    defer delete_file(path)
+    assert(save_medians(path))
+    var saved: Map[str, f64]
+    assert(load_medians(path, &saved))
+    assert(saved.len == 2)
+    assert(saved.get("front") == 100.0)
+    assert(saved.get("  parse") == 25.0)

@@ -1,0 +1,283 @@
+# The steps the bench times, each a run of snailc or of the built program, and the edit that the
+# edit steps make to the program's main file.
+
+use base/mem
+use base/text
+use base/sys
+use base/paths
+use base/process
+use files
+use report
+
+# The steps of a round, in the order they run. Each step after `Clean` builds on what the steps
+# before it left; a step that needs a build no earlier step made gets one first, untimed. `Run`
+# follows `EditRun`, as in an edit loop: snailc keeps separate stamps for build and run, so a run
+# right after a build checks the whole program again before it finds nothing to compile.
+enum Step: u8
+    Cold
+    Clean
+    Again
+    Edit
+    Check
+    Front
+    Start
+    EditRun
+    Run
+    Release
+    ReleaseAgain
+    ReleaseStart
+
+    # Returns the step's name, as `--steps` and the table write it.
+    fn label() -> str
+        return match self
+            Cold: "cold"
+            Clean: "clean"
+            Again: "again"
+            Edit: "edit"
+            Check: "check"
+            Front: "front"
+            Start: "start"
+            EditRun: "edit-run"
+            Run: "run"
+            Release: "release"
+            ReleaseAgain: "release-again"
+            ReleaseStart: "release-start"
+
+    # Returns what the step times, for the table.
+    fn about() -> str
+        return match self
+            Cold: "debug build, every cache empty: shaders compiled too"
+            Clean: "debug build, build cache empty, shader cache kept"
+            Again: "debug build, nothing changed"
+            Edit: "debug build after a one-line change to main"
+            Check: "snailc check: the Snail and clang's view of the C"
+            Front: "snailc emit: load, parse, check and write the C"
+            Start: "debug exe: launch to exit after its first frame"
+            EditRun: "one-line change, snailc run, to the first frame"
+            Run: "snailc run again, nothing changed, to the first frame"
+            Release: "release build, build cache empty, shader cache kept"
+            ReleaseAgain: "release build, nothing changed"
+            ReleaseStart: "release exe: launch to exit after its first frame"
+
+# What the steps share: the compiler, the copied project and where its builds go.
+struct Bench
+    snailc: str             # the compiler timed
+    source: str             # the project's copy, which the steps build and edit
+    cache: str              # LOCALAPPDATA for every run, holding snailc's build and shader caches
+    debug_exe: str
+    release_exe: str
+    program_args: [..]str   # what the start steps pass the program
+    main_path: str          # the copy's main file, which the edit steps change
+    main_text: str          # the main file as copied, written back after each round
+    edits: int              # edits made so far; each writes a new number, so the C changes
+    edit_ran: bool          # `EditRun` ran in this round, so `Run` follows a run
+    debug_started: bool     # the debug executable's path has been started once, untimed
+    release_started: bool
+    files: int              # files snailc loaded, from the front step
+    c_lines: int            # lines of C the front step wrote
+    c_bytes: i64
+
+# Runs `step` once and records its time, and for the front step the times of snailc's phases.
+fn run_step(b: *Bench, step: Step)
+    match step
+        Cold
+            remove_tree(b.cache)
+            make_dirs(b.cache)
+            remove_tree(directory_name(b.debug_exe))
+            record(step.label, step.about, timed_snailc(b, ["build", "-q", "-o", b.debug_exe, b.source]))
+        Clean
+            remove_folders_named(combine3(b.cache, "snailc", "builds"), "-debug")
+            remove_tree(directory_name(b.debug_exe))
+            record(step.label, step.about, timed_snailc(b, ["build", "-q", "-o", b.debug_exe, b.source]))
+        Again
+            ensure_debug(b)
+            record(step.label, step.about, timed_snailc(b, ["build", "-q", "-o", b.debug_exe, b.source]))
+        Edit
+            ensure_debug(b)
+            edit_main(b)
+            record(step.label, step.about, timed_snailc(b, ["build", "-q", "-o", b.debug_exe, b.source]))
+        Check
+            record(step.label, step.about, timed_snailc(b, ["check", b.source]))
+        Front
+            run_front(b, step)
+        Start
+            ensure_debug(b)
+            warm_up_debug(b)
+            record(step.label, step.about, timed_program(b, b.debug_exe))
+        EditRun
+            ensure_debug(b)
+            warm_up_debug(b)
+            edit_main(b)
+            record(step.label, step.about, timed_run(b))
+            b.edit_ran = true
+        Run
+            if not b.edit_ran: ensure_debug(b)
+            warm_up_debug(b)
+            record(step.label, step.about, timed_run(b))
+        Release
+            remove_folders_named(combine3(b.cache, "snailc", "builds"), "-release")
+            remove_tree(directory_name(b.release_exe))
+            record(step.label, step.about, timed_snailc(b, ["build", "-c", "release", "-q", "-o", b.release_exe, b.source]))
+        ReleaseAgain
+            ensure_release(b)
+            record(step.label, step.about, timed_snailc(b, ["build", "-c", "release", "-q", "-o", b.release_exe, b.source]))
+        ReleaseStart
+            ensure_release(b)
+            if not b.release_started
+                timed_program(b, b.release_exe)
+                b.release_started = true
+            record(step.label, step.about, timed_program(b, b.release_exe))
+
+# Times `snailc emit`, and records the load, check and emit phases that SNAILC_PHASES makes it
+# print, the files it loaded, and the size of the C it wrote.
+fn run_front(b: *Bench, step: Step)
+    let c_path = combine(directory_name(b.cache), "front.c")
+    let (ms, output) = timed_command(b.snailc, ["emit", "-o", c_path, b.source])
+    record(step.label, step.about, ms)
+    for line in output.split('\n')
+        if not starts_with(line, "snailc: ")
+            continue
+        let rest = trim(line[8..line.len])
+        if ends_with(rest, " files")
+            b.files = parse_int(rest) as int
+        record_phase(rest, "load and parse", "  parse", "  loading and parsing the files")
+        record_phase(rest, "check", "  check", "  checking: names, types, shader keys")
+        record_phase(rest, "emit", "  emit", "  writing the C")
+    let c_text = read_file(c_path) or []
+    b.c_bytes = c_text.len
+    b.c_lines = 0
+    for byte in c_text
+        if byte == '\n': b.c_lines += 1
+
+# Records the phase `phase` of a SNAILC_PHASES line `rest` ("check 21.9 ms, arena 37 MB") as the
+# row `name`. Lines of other phases, and the check's own sub-phases ("check: HLSL headers ..."), are
+# left out.
+fn record_phase(rest: str, phase: str, name: str, about: str)
+    if rest.len <= phase.len + 1 or not starts_with(rest, phase) or rest[phase.len] != ' '
+        return
+    let number = rest[phase.len + 1..rest.len]
+    if number.len == 0 or not is_digit(number[0])
+        return
+    record(name, about, parse_float(number))
+
+# Starts the debug executable once, untimed, the first time a step starts it. The first start of an
+# executable at a path not run before takes about a second longer, even when the same bytes ran
+# from another path. A new build at a known path does not, so the extra second says nothing about
+# the build, and it would swamp the first round.
+fn warm_up_debug(b: *Bench)
+    if b.debug_started: return
+    timed_program(b, b.debug_exe)
+    b.debug_started = true
+
+# Builds the debug executable, untimed, if it is missing or older than the source.
+fn ensure_debug(b: *Bench)
+    timed_snailc(b, ["build", "-q", "-o", b.debug_exe, b.source])
+
+# Builds the release executable, untimed, if it is missing or older than the source.
+fn ensure_release(b: *Bench)
+    timed_snailc(b, ["build", "-c", "release", "-q", "-o", b.release_exe, b.source])
+
+# Runs snailc with `args` and returns the milliseconds it took.
+fn timed_snailc(b: *Bench, args: []str) -> f64
+    let (ms, _) = timed_command(b.snailc, args)
+    return ms
+
+# Runs `exe` with the program arguments and returns the milliseconds from its launch to its exit.
+fn timed_program(b: *Bench, exe: str) -> f64
+    let (ms, _) = timed_command(exe, b.program_args)
+    return ms
+
+# Runs `snailc run` on the copy with the program arguments and returns the milliseconds it took.
+fn timed_run(b: *Bench) -> f64
+    var args: [..]str
+    defer args.free()
+    for word in ["run", "-q", "-o", b.debug_exe, b.source, "--"]
+        args.push(word)
+    for word in b.program_args
+        args.push(word)
+    let (ms, _) = timed_command(b.snailc, args)
+    return ms
+
+# Runs `tool` with `args`, its output captured, and returns the milliseconds from its start to its
+# exit, and its standard error. Prints its output and exits if it fails, since every later step
+# builds on what this one made.
+fn timed_command(tool: str, args: []str) -> (f64, str)
+    let line = command_line(tool, args)
+    let started = now_ms()
+    let result = run_command(line, 1, "", false)
+    let elapsed = now_ms() - started
+    if result.code != 0
+        write_stderr("buildbench: this exited with {result.code}: {line}\n")
+        write_stderr(result.out)
+        write_stderr(result.err)
+        exit(1)
+    return elapsed, result.err
+
+# Writes the main file with one line added as the first statement of `main`, a different line each
+# time, so the next build has one changed function to compile.
+fn edit_main(b: *Bench)
+    b.edits += 1
+    var edited = with_first_statement(b.main_text, "if arg_count() < 0: print(\"buildbench {b.edits}\")")
+    defer edited.free()
+    if edited.len == 0
+        fail_bench("no line starting 'fn main(' with a body after it in {b.main_path}")
+    if not write_text(b.main_path, str(edited))
+        fail_bench("cannot write {b.main_path}")
+
+# Returns `text`, a program's main file, with `statement` added as the first line of `main`'s body,
+# indented as the line after `fn main(`. Returns an empty list if no line starts with `fn main(` or
+# no line follows it.
+fn with_first_statement(text: str, statement: str) -> [..]u8
+    var out: [..]u8
+    let found = index_of_text(text, "\nfn main(")
+    let first = starts_with(text, "fn main(")
+    if not first and found < 0
+        return out
+    var at = first ? 0 : found + 1
+    while at < text.len and text[at] != '\n'
+        at += 1
+    if at + 1 >= text.len
+        return out
+    at += 1
+    var probe = at
+    while probe < text.len and text[probe] == ' '
+        probe += 1
+    let indent = probe > at ? text[at..probe] : "    "
+    out += text[0..at]
+    out += indent
+    out += statement
+    out += '\n'
+    out += text[at..text.len]
+    return out
+
+test "the edit becomes the first line of main, indented as main's body"
+    var edited = with_first_statement("use x\n\nfn main()\n  var a = 1\n", "f()")
+    defer edited.free()
+    assert(str(edited) == "use x\n\nfn main()\n  f()\n  var a = 1\n")
+    var at_start = with_first_statement("fn main(args: []str)\n    g()\n", "f()")
+    defer at_start.free()
+    assert(str(at_start) == "fn main(args: []str)\n    f()\n    g()\n")
+
+test "the edit needs a main with a line after it"
+    var no_main = with_first_statement("fn other()\n    f()\n", "g()")
+    assert(no_main.len == 0)
+    var last_line = with_first_statement("use x\nfn main()", "g()")
+    assert(last_line.len == 0)
+
+test "a phase line makes a row, and a sub-phase line makes none"
+    record_phase("check: HLSL headers 10.4 ms, arena 33 MB", "check", "  check", "checking")
+    record_phase("load and parse 27.2 ms, arena 28 MB", "check", "  check", "checking")
+    assert(rows.len == 0)
+    record_phase("check 21.9 ms, arena 37 MB", "check", "  check", "checking")
+    assert(rows.len == 1)
+    assert(rows[0].times[0] == 21.9)
+
+# Writes the main file back as it was copied.
+fn restore_main(b: *Bench)
+    if not write_text(b.main_path, b.main_text)
+        fail_bench("cannot write {b.main_path}")
+
+# Prints `message` and exits with code 1.
+fn fail_bench(message: str)
+    write_stderr("buildbench: {message}\n")
+    exit(1)

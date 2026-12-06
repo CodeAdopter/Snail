@@ -16,7 +16,7 @@ to build and test it, and the conventions every change follows.
 | `lib/sdl3/` | SDL 3 bindings, headers and the SDL library for Windows and Linux (see `lib/sdl3/README.md`). |
 | `lib/math/` | Vectors, matrices, colors, random numbers, noise, springs, collision, rays and the view frustum for games (see `docs/math.md`). |
 | `lib/sculpt/` | 3D models from code as triangle meshes, over `math` and `base`: solids and outlines made into triangles, joined, cut, smoothed and placed by anchors, checked and drawn as review pictures (see `docs/sculpt.md`). |
-| `tools/` | Snail programs for developing Snail: `test`, `install`, `profile`. |
+| `tools/` | Snail programs for developing Snail: `test`, `install`, `profile`, `buildbench`. |
 | `tests/` | Regression tests (see `tests/README.md`). |
 | `examples/` | Example applications to start from (see `examples/README.md`). The programs that teach the language are in `tests/examples/`. |
 | `skills/` | Guides for AI agents, one `SKILL.md` per topic: the language, games, hot mode. `snailc guide` prints them and `snailc setup` installs them as Claude Code skills (see `skills/README.md`). |
@@ -55,6 +55,20 @@ snailc run tools/test              # runs every regression test against it
 `tools/test` accepts `--snailc <exe>` to test another compiler, `--baseline <exe>` to require
 byte-identical generated C, and `--suite <name>` to run one suite; it runs its suites side by side
 and prints the slowest tests at the end. See `tests/README.md`.
+
+A change meant to make builds faster is measured with `tools/buildbench` on a large program. It
+copies the program and times a cold and a clean debug build, a build with nothing changed, a build
+after a one-line edit, `snailc check`, `snailc emit` with its phases, starting the program to its
+first frame, `snailc run` after an edit, and a release build:
+
+```
+snailc run tools/buildbench -- <program folder> --snailc compiler/build/snailc.exe --save after.tsv
+snailc run tools/buildbench -- <program folder> --against after.tsv
+```
+
+`--save` keeps each step's median, and `--against` prints the change from a saved run. Builds use
+every core, so time only on an idle machine. `tools/profile` shows where snailc itself spends its
+time.
 
 ## Verifying changes
 

@@ -1,0 +1,159 @@
+# Times snailc on one program: debug builds from empty caches to a one-line edit, checking, starting
+# the program, and release builds. It is the measure for work on the speed of the compiler and of
+# its builds.
+#
+#   snailc run tools/buildbench -- <project> [--snailc <exe>] [--rounds N] [--steps a,b]
+#                                  [--args "<program arguments>"] [--skip a,b]
+#                                  [--save <file>] [--against <file>]
+#
+#   <project>          the folder holding the program's snail.toml. It is copied first, and only
+#                      the copy is built and edited.
+#   --snailc <exe>     the compiler to time (default: snailc on PATH)
+#   --rounds N         how many times each step runs; the table shows the median, fastest and
+#                      slowest (default 3)
+#   --steps a,b        only these steps, in the order of a round (default: every step)
+#   --args "..."       the program's arguments for the start and run steps (default:
+#                      "--frames 1 --hidden", which lib/engine reads as: draw off screen and quit
+#                      after the first frame)
+#   --skip a,b         folders to leave out of the copy, besides build and hidden folders
+#   --save <file>      writes each row's median to <file>
+#   --against <file>   compares each median with the one a --save wrote to <file>
+#
+# The copy, the executables and the caches go in snail-buildbench under the system temp folder,
+# which every run empties first. Each program it starts gets LOCALAPPDATA set to a folder there, so
+# snailc's build and shader caches belong to the bench alone and the cold step can empty them, and
+# SDL_AUDIO_DRIVER=dummy, so the program's sound runs without reaching the speakers. The working
+# folder is the copy, where a program's files land. Builds use every core, so the times are
+# meaningful only on an idle machine.
+#
+# `snailc test tools/buildbench` runs the tool's own tests.
+
+use base/mem
+use base/text
+use base/sys
+use base/paths
+use base/process
+use base/maps
+use files
+use report
+use steps
+
+# Reads the arguments, copies the project, runs the rounds and prints the table.
+fn main(args: []str)
+    var project = ""
+    var snailc = "snailc"
+    var rounds = 3
+    var only: [..]str
+    var skip: [..]str
+    var program_words = "--frames 1 --hidden"
+    var save_path = ""
+    var against_path = ""
+    var i = 0
+    while i < args.len
+        let argument = args[i]
+        let has_value = i + 1 < args.len
+        if argument == "--snailc" and has_value
+            snailc = full_path(args[i + 1])
+        elif argument == "--rounds" and has_value
+            rounds = max(parse_int(args[i + 1]) as int, 1)
+        elif argument == "--steps" and has_value
+            only = split_char(args[i + 1], ',')
+        elif argument == "--skip" and has_value
+            skip = split_char(args[i + 1], ',')
+        elif argument == "--args" and has_value
+            program_words = args[i + 1]
+        elif argument == "--save" and has_value
+            save_path = full_path(args[i + 1])
+        elif argument == "--against" and has_value
+            against_path = full_path(args[i + 1])
+        elif starts_with(argument, "-") or project.len > 0
+            fail_bench("unknown argument '{argument}'")
+        else
+            project = full_path(argument)
+            i += 1
+            continue
+        i += 2
+    if project.len == 0
+        fail_bench("usage: snailc run tools/buildbench -- <project folder> [--snailc <exe>] [--rounds N] [--steps a,b] [--args \"...\"] [--skip a,b] [--save <file>] [--against <file>]")
+    for name in only
+        if not step_named(name)
+            fail_bench("no step is named '{name}'")
+    if against_path.len > 0 and not file_exists(against_path)
+        fail_bench("no saved run at {against_path}")
+    let toml_path = combine(project, "snail.toml")
+    if not file_exists(toml_path)
+        fail_bench("no snail.toml in {project}")
+
+    var b: Bench
+    b.snailc = snailc
+    for word in program_words.split()
+        b.program_args.push(word)
+    let work = combine(temp_dir(), "snail-buildbench")
+    remove_tree(work)
+    b.source = combine(work, "project")
+    b.cache = combine(work, "cache")
+    b.debug_exe = combine3(work, "debug", "program.exe")
+    b.release_exe = combine3(work, "release", "program.exe")
+    if not copy_project(project, b.source, skip)
+        fail_bench("cannot copy {project} to {b.source}")
+    make_dirs(b.cache)
+    b.main_path = combine(b.source, main_file(combine(b.source, "snail.toml")))
+    b.main_text = str(read_file(b.main_path) or panic("cannot read {b.main_path}"))
+    if not change_dir(b.source)
+        fail_bench("cannot enter {b.source}")
+    set_env_var("LOCALAPPDATA", b.cache)
+    set_env_var("SDL_AUDIO_DRIVER", "dummy")
+    set_env_var("SNAILC_PHASES", "1")
+
+    let (version_ok, version) = capture(snailc, ["--version"])
+    if not version_ok
+        fail_bench("cannot run {snailc}")
+    print("buildbench: {project}")
+    print("compiler:   {trim(version)} ({snailc})")
+    print("program:    {program_words}")
+    for round in 0..rounds
+        write_stderr("round {round + 1} of {rounds}\n")
+        b.edit_ran = false
+        for step in Step
+            if only.len == 0 or step.label in only
+                run_step(&b, step)
+        restore_main(&b)
+    if b.c_lines > 0
+        print("workload:   {b.files} files, {b.c_lines} lines of C ({b.c_bytes / 1024} KB)")
+    print("rounds:     {rounds}, times in ms\n")
+
+    var saved: Map[str, f64]
+    if against_path.len > 0 and not load_medians(against_path, &saved)
+        fail_bench("cannot read {against_path}")
+    print_table(&saved)
+    if save_path.len > 0
+        if not save_medians(save_path)
+            fail_bench("cannot write {save_path}")
+        print("\nsaved to {save_path}")
+
+# Returns true if a step is named `name`.
+fn step_named(name: str) -> bool
+    for step in Step
+        if step.label == name: return true
+    return false
+
+# Returns the main file that the snail.toml at `toml_path` names, or main.snail if it names none.
+fn main_file(toml_path: str) -> str
+    let data = read_file(toml_path) or return "main.snail"
+    for line in str(data).split('\n')
+        let setting = trim(line)
+        if not starts_with(setting, "main")
+            continue
+        let open = index_of(setting, '"')
+        let close = last_index_of(setting, '"')
+        if open >= 0 and close > open
+            return setting[open + 1..close]
+    return "main.snail"
+
+test "the main file is the one snail.toml names, else main.snail"
+    let path = combine(temp_dir(), "buildbench-test-{process_id()}.toml")
+    defer delete_file(path)
+    assert(write_text(path, "# the game\nmain = \"src/game.snail\"\nlibs = [\"base\"]\n"))
+    assert(main_file(path) == "src/game.snail")
+    assert(write_text(path, "libs = [\"base\"]\n"))
+    assert(main_file(path) == "main.snail")
