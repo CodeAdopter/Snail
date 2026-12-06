@@ -151,8 +151,9 @@ way instead of 260. Any other change, such as a new field, a changed signature o
 build compiles itself. After each build a fresh server compiles the program from its files and
 builds it, which puts right anything the fast way could have missed. A server waits in the
 temporary folder, ends after 10 minutes without a build, or when its build folder is deleted, and
-keeps its files in the build folder (`server-<key>`). `SNAILC_BUILD_SERVER=0` turns servers off;
-hot builds have their session's server instead.
+keeps its files in the build folder (`server-<key>`). A build that must replace the snailc a server
+runs from, as a build of the compiler does, ends the server first. `SNAILC_BUILD_SERVER=0` turns
+servers off; hot builds have their session's server instead.
 
 Options that only a release build supports (`--pgo`, `--universal`, `--opt`, `--whole`,
 `--symbols`) select a release build.

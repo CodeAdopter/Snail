@@ -36,6 +36,7 @@ use driver/debug_build
 use driver/build_stamps
 use driver/hot_fast
 use driver/status
+use driver/server_registry
 use emit/split
 
 # How long a server waits for a request before it ends, and how long a build waits for a busy server
@@ -157,9 +158,13 @@ fn build_serve_command(entry: str, exe: str, dir: str, options: *Options, manife
     let (state, pid, held_key) = server_state(folder)
     if state.len > 0 and pid != process_id() and process_running(pid): return 0
     set_server_state(folder, "starting", key)
-    # Requests and replies a build that ended left behind.
-    for entry in list_dir(folder) or []
-        if starts_with(entry.name, "request-") or starts_with(entry.name, "reply-"): delete_file(combine(folder, entry.name))
+    # Listed, so that a build that must replace this snailc can end it (driver/server_registry.snail).
+    register_server(folder)
+    defer unregister_server()
+    # Requests and replies a build that ended left behind, and a quit meant for a server before it.
+    for leftover in list_dir(folder) or []
+        if starts_with(leftover.name, "request-") or starts_with(leftover.name, "reply-") or leftover.name == "quit.txt"
+            delete_file(combine(folder, leftover.name))
     let home = current_dir()
     status_quiet = true
     var said: Text
@@ -187,8 +192,12 @@ fn build_serve_command(entry: str, exe: str, dir: str, options: *Options, manife
     defer watch.close()
     loop
         forget_listings()
-        # A build folder deleted, as a clean build deletes it, ends its servers.
+        # A build folder deleted, as a clean build deletes it, ends its servers, as does a build that
+        # must replace this snailc.
         if not dir_exists(folder): return 0
+        if file_exists(combine(folder, "quit.txt"))
+            delete_file(combine(folder, "quit.txt"))
+            break
         let request = next_request(folder)
         if request.len == 0
             if now_ms() - last_request > ServerIdleMs: break

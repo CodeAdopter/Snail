@@ -51,6 +51,50 @@ fn served_build(program: str, exe: str, served: bool, printed: str) -> str
     let ran = run(exe, [])
     return check_contains(ran.out, [printed])
 
+# Checks that a build that must replace the snailc a compile server runs from ends the server first
+# (compiler/src/driver/server_registry.snail): a copy of the compiler beside it, where it finds the
+# libraries as it does, starts a server, and a build with the compiler written over the copy
+# succeeds and leaves no server running.
+fn server_ends_for_replace()
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+    let cache = combine(dir, "cache")
+    make_dir(cache)
+    let program = combine(dir, "program")
+    make_dir(program)
+    write_served_program(program)
+    let copy = combine(directory_name(h.snailc), exe_name(cat2("snailc-servers-", int_text(process_id()))))
+    defer delete_file(copy)
+    let (old_cache, had_cache) = env_var(cache_variable())
+    set_env_var(cache_variable(), cache)
+    set_env_var("SNAILC_BUILD_SERVER", "1")
+    defer set_env_var(cache_variable(), had_cache ? old_cache : "")
+    defer set_env_var("SNAILC_BUILD_SERVER", "0")
+    defer remove_tree(combine3(cache, "snailc", "builds"))
+    var problem = passed()
+    if not copy_file(h.snailc, copy): problem = "cannot copy the compiler"
+    var server = 0
+    if is_null(problem)
+        let first = run(copy, ["build", program, "-o", combine(dir, exe_name("first"))])
+        if first.code != 0: problem = exit_problem(first)
+    if is_null(problem)
+        server = ready_server(cache)
+        if server == 0: problem = "the copy started no server"
+    if is_null(problem)
+        let over = snailc(["build", program, "-o", copy])
+        if over.code != 0: problem = cat2("the build over the copy failed:\n", cat2(over.out, over.err))
+        elif process_running(server): problem = "the server of the copy still runs"
+    record("build servers end for a new snailc", problem)
+
+# Builds `program` into `exe` again with nothing changed, and returns a problem unless the build
+# found nothing changed, as the manifest that a build or a server wrote should let it.
+fn fresh_build(program: str, exe: str) -> str
+    let built = snailc(["build", program, "-o", exe])
+    let said = cat2(built.out, built.err)
+    if built.code != 0 or not contains_text(said, "nothing changed")
+        return cat2("a build with nothing changed was not fresh:\n", said)
+    return passed()
+
 # Checks compile servers end to end, with servers on and a build cache of the test's own.
 fn build_servers()
     let dir = new_temp_dir()
@@ -68,6 +112,7 @@ fn build_servers()
 
     write_served_program(program)
     var problem = served_build(program, exe, false, "value 1")
+    if is_null(problem): problem = fresh_build(program, exe)
     var server = 0
     if is_null(problem)
         server = ready_server(cache)
@@ -76,6 +121,7 @@ fn build_servers()
         write_helper(program, "", "2")
         problem = served_build(program, exe, true, "value 2")
     if is_null(problem) and ready_server(cache) == 0: problem = "no next server became ready after a served build"
+    if is_null(problem): problem = fresh_build(program, exe)
     if is_null(problem)
         write_helper(program, "", "nope")
         let failed = snailc(["build", program, "-o", exe])
