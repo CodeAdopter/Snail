@@ -102,7 +102,10 @@ A release build splits its C too and builds it as a debug build does (`build_spl
 lld optimizes and generates the code at the link on every core, keeping its results in the build
 folder's `lto-cache`. The split defines `@inline` functions in the shared header
 (`in_split_header`, `emit/functions.snail`), so every file inlines them, and cuts smaller files
-for a release, 96 KB, as each is a module of its own at the link. A build with `--whole`, `--pgo`,
+for a release, 96 KB, as each is a module of its own at the link. A program whose function files
+hold less than `WholeBelow` (1 MB) of C is compiled again as one file (`split_function_bytes`,
+`emit/split.snail`), except for `run`, as one file runs a few percent faster and still builds in a
+few seconds. A build with `--whole`, `--pgo`,
 `--universal`, `--tune`, `--check`, `--keep-c`, `--symbols` or `--debug-info`
 (`driver/builder.snail`) compiles the C as one file with clang (`-O2` by default) and links it.
 `--pgo` builds an instrumented executable, runs it with the training arguments and rebuilds with

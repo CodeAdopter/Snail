@@ -152,9 +152,11 @@ and keeps what it made of each file, so after an edit it remakes only what chang
 functions are defined in the shared header, so every file inlines them. A clean release build of a
 35,000-line game takes about 1.9 s this way, against 13.6 s as one file on one core. ThinLTO
 optimizes each file with what it imports rather than the program as a whole, and Snail Chess
-searched about 3% slower built so: `--whole` (or `whole = true`) compiles the C as one file
-instead, as profile-guided, universal, tune and checked builds always do, and so do builds with
-`--keep-c`, `--symbols` or `--debug-info`.
+searched about 3% slower built so. So a program with less than a megabyte of function C, which
+builds as one file in a few seconds anyway, is built as one file: Snail Chess in 2.3 s. A quick
+build for `snailc run -c release` stays split. `--whole` (or `whole = true`) compiles a larger
+program's C as one file too, as profile-guided, universal, tune and checked builds always do, and
+so do builds with `--keep-c`, `--symbols` or `--debug-info`.
 
 ### Build options
 

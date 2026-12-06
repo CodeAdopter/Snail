@@ -14,13 +14,17 @@ const SplitFunctions = 6000
 # Writes the program of `split_edit` into `dir`: `SplitFunctions` functions, which return, in a few
 # statements, their argument plus their number, except `edited`, which returns its argument times
 # 100 in the same lines. So the edit moves no other function's lines, and leaves the function as
-# large, so that it is not folded into its callers.
-fn write_split_program(dir: str, edited: int)
+# large, so that it is not folded into its callers. Each function repeats a statement that keeps
+# its value `repeats` times, which makes the program's C larger.
+fn write_split_program(dir: str, edited: int, repeats: int = 1)
     var out: [..]u8
     defer out.free()
     for i in 0..SplitFunctions
         let start = i == edited ? "x * 100" : "x + {i}"
-        out += "fn f{i}(x: int) -> int\n    var y = {start}\n    y = y * 3 - y * 2\n    if y < 0: y = -y\n    return y\n\n"
+        out += "fn f{i}(x: int) -> int\n    var y = {start}\n"
+        for k in 0..repeats
+            out += "    y = y * 3 - y * 2\n"
+        out += "    if y < 0: y = -y\n    return y\n\n"
     out += "fn main()\n    var total = 0\n"
     for i in 0..SplitFunctions
         out += "    total += f{i}(1)\n"
@@ -129,17 +133,21 @@ fn shared_header()
         return
     record("shared header", result.code != 0 ? exit_problem(result) : check_contains(result.out, ["value 9"]))
 
-# Checks a release build of the program of `split_edit`: split into several ThinLTO files, one of
-# them compiled again after an edit, with the program's sums right each time, and with --whole one
-# file of C, without ThinLTO.
+# How many times the release tests' larger program repeats its statement: enough for more than the
+# megabyte of function C below which a release build is one file (`WholeBelow`).
+const LargeRepeats = 8
+
+# Checks a release build of the program of `split_edit`, made larger: split into several ThinLTO
+# files, one of them compiled again after an edit, with the program's sums right each time, and with
+# --whole one file of C, without ThinLTO.
 fn release_split()
     let dir = new_temp_dir()
     defer remove_tree(dir)
     let exe = combine(dir, exe_name("release"))
-    write_split_program(dir, -1)
+    write_split_program(dir, -1, LargeRepeats)
     let first = snailc(["build", "-c", "release", combine(dir, "main.snail"), "-o", exe])
     let first_run = run(exe, [])
-    write_split_program(dir, 3000)
+    write_split_program(dir, 3000, LargeRepeats)
     let second = snailc(["build", "-c", "release", combine(dir, "main.snail"), "-o", exe])
     let second_run = run(exe, [])
     let whole = snailc(["build", "-c", "release", "--whole", combine(dir, "main.snail"), "-o", exe])
@@ -165,6 +173,28 @@ fn release_split()
             record("release split", problem)
             return
     record("release split", passed())
+
+# Checks that a release build of a small program, the program of `split_edit` with less than a
+# megabyte of function C, is one file of C without ThinLTO, which runs faster, and runs right; a
+# quick build for run stays split.
+fn release_small()
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+    let exe = combine(dir, exe_name("small"))
+    write_split_program(dir, -1)
+    let built = snailc(["build", "-c", "release", combine(dir, "main.snail"), "-o", exe])
+    if built.code != 0
+        record("release small", exit_problem(built))
+        return
+    let output = cat2(built.out, built.err)
+    if contains_text(output, "ThinLTO")
+        record("release small", cat2("a small program's release build was split:\n", output))
+        return
+    let ran = snailc(["run", "-c", "release", combine(dir, "main.snail")])
+    if not contains_text(cat2(ran.out, ran.err), "ThinLTO")
+        record("release small", cat2("a quick release build for run was not split:\n", cat2(ran.out, ran.err)))
+        return
+    record("release small", check_contains(run(exe, []).out, [cat2("total ", int_text(split_total(-1)))]))
 
 # Checks that `snailc check` compiles a debug build's files: after an edit, check compiles the
 # changed file into the build folder, and the build that follows compiles nothing and links.
