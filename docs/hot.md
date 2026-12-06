@@ -22,7 +22,10 @@ code changes, as [tooling.md](tooling.md) shows from the outside. The parts:
   the count moves.
 - **The session** (`driver/hot_session.snail`) watches every file the build read, and every file
   that a compile of a change reads, such as a new file that a new `use` names, from the moment that
-  compile read it. A file no longer used stays watched, and a save of it changes nothing. On a save
+  compile read it. A file no longer used stays watched, and a save of it changes nothing. A save
+  wakes it at once through the system's notice of a change in the files' folders (base's
+  `FolderWatch`: change notifications on Windows, inotify on Linux); it also looks at the files'
+  times every 20 ms, which covers a folder the notices do not. On a save
   it has the change compiled and compares each function's C with what the program runs
   (`driver/hot_patch.snail`, `driver/hot_index.snail`). The functions that changed become one
   object file, which the program loads at its next hot point. The new declarations and data they
@@ -300,8 +303,6 @@ global keeps them for the program starting over.
 ## Next
 
 1. **A starter** that opens a hot window of an empty scene for an agent to build into.
-2. **Watching files** by the system's notice of a change (inotify, ReadDirectoryChangesW) instead
-   of looking at each file's time every 20 ms, which a program of thousands of files feels.
 
 ## Later
 

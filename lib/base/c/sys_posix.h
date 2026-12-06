@@ -25,6 +25,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/inotify.h>
+#endif
 
 extern char **environ;
 
@@ -775,6 +778,62 @@ static int snc_process_id(long long process) { return (int)process; }
 
 // Linux timers wake on time already.
 static void snc_fine_timer(void) {}
+
+// Watches each folder in `paths`, one per line, with inotify for files written, created, moved in
+// or deleted. Returns the inotify descriptor plus one, or 0 if nothing could be watched.
+static long long snc_watch_folders(const char *paths, int len)
+{
+#ifdef __linux__
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0) return 0;
+    int watched = 0;
+    int start = 0;
+    for (int i = 0; i <= len; i++)
+    {
+        if (i < len && paths[i] != '\n') continue;
+        if (i > start)
+        {
+            char *z = snc_z(paths + start, i - start);
+            if (inotify_add_watch(fd, z, IN_CLOSE_WRITE | IN_MODIFY | IN_CREATE | IN_MOVED_TO | IN_DELETE) >= 0) watched++;
+            free(z);
+        }
+        start = i + 1;
+    }
+    if (!watched)
+    {
+        close(fd);
+        return 0;
+    }
+    return (long long)fd + 1;
+#else
+    (void)paths;
+    (void)len;
+    return 0;
+#endif
+}
+
+// Waits up to `ms` for an inotify event, and drains the events that came. Returns 1 for a change and
+// 0 when the time ran out. The process is the caller's to check: Linux has no handle to wait on.
+static int snc_watch_wait(long long watch, long long process, int ms)
+{
+    (void)process;
+    if (!watch)
+    {
+        usleep((useconds_t)ms * 1000);
+        return 0;
+    }
+    struct pollfd p = { (int)(watch - 1), POLLIN, 0 };
+    if (poll(&p, 1, ms) <= 0) return 0;
+    char events[4096];
+    while (read((int)(watch - 1), events, sizeof events) > 0) {}
+    return 1;
+}
+
+// Closes an inotify watch.
+static void snc_watch_close(long long watch)
+{
+    if (watch) close((int)(watch - 1));
+}
 
 // Returns true if the process with the id `id` is running, or has ended without its parent
 // waiting for it yet.

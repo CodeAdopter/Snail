@@ -113,6 +113,7 @@ struct HotSession
     program: Started
     files: [..]WatchedFile
     watched: Set[str]   # the paths of `files`
+    watch: FolderWatch  # the folders of `files`, whose changes wake the session
     listed: Text        # patches.txt's lines
     next: int           # the number the next request takes
     running: bool
@@ -154,6 +155,7 @@ struct HotSession
         for file in files
             watched.add(file.path)
         write_watched()
+        rewatch()
         program = start_program(exe, run_args)
         running = program.handle != 0
         if not running: write_stderr(cat3("snailc: cannot start ", shown_path(exe), "\n"))
@@ -190,7 +192,21 @@ struct HotSession
             files.push(file)
             added = true
         delete_file(list)
-        if added: write_watched()
+        if added
+            write_watched()
+            rewatch()
+
+    # Watches the folders of the watched files, as the files changed.
+    fn rewatch()
+        watch.close()
+        var seen: Set[str]
+        seen.map.ignore_case = paths_ignore_case()
+        var folders: [..]str
+        for file in files
+            let folder_of = directory_name(file.path)
+            if seen.add(folder_of): folders.push(folder_of)
+        watch = watch_folders(folders.ptr[0..folders.len])
+        folders.free()
 
     # Prints a status line and keeps it in the log, under the change being taken.
     fn say(step: str, text: str, elapsed_ms: f64)
@@ -674,11 +690,13 @@ struct HotSession
         fine_timer()
         say("Hot", cat2(shown, ": save a change to its code and the running program takes it"), -1.0)
         while true
-            # Each look reads every file's size and time, so larger programs are looked at less
-            # often.
+            # A save in a watched folder, or the program's end, wakes the session at once. Between
+            # them it looks at the files anyway, which takes a folder the watch could not; each look
+            # reads every file's size and time, so larger programs are looked at less often.
             let wait = max(20, (files.len / 20) as int)
             if running
-                let (ended, code) = program.ended(wait)
+                watch.wait(program.handle, wait)
+                let (ended, code) = program.ended(0)
                 if ended
                     if not crashed(code)
                         stop_server()
@@ -689,7 +707,7 @@ struct HotSession
                     restart("the crash was outside main's frame loop")
                     continue
             else
-                sleep_ms(wait)
+                watch.wait(0, wait)
             look_for_crashes()
             take_requests()
             if files_changed(&files, &saved)

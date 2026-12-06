@@ -125,6 +125,12 @@ __declspec(dllimport) int __stdcall snc_w_UpdateProcThreadAttribute(void *list, 
     void *value, size_t size, void *previous, size_t *returned) __asm__("UpdateProcThreadAttribute");
 __declspec(dllimport) void __stdcall snc_w_DeleteProcThreadAttributeList(void *list) __asm__("DeleteProcThreadAttributeList");
 __declspec(dllimport) unsigned long __stdcall snc_w_WaitForSingleObject(void *handle, unsigned long ms) __asm__("WaitForSingleObject");
+__declspec(dllimport) unsigned long __stdcall snc_w_WaitForMultipleObjects(unsigned long count, void *const *handles, int all,
+    unsigned long ms) __asm__("WaitForMultipleObjects");
+__declspec(dllimport) void *__stdcall snc_w_FindFirstChangeNotificationW(const snc_wchar *path, int subtree,
+    unsigned long filter) __asm__("FindFirstChangeNotificationW");
+__declspec(dllimport) int __stdcall snc_w_FindNextChangeNotification(void *handle) __asm__("FindNextChangeNotification");
+__declspec(dllimport) int __stdcall snc_w_FindCloseChangeNotification(void *handle) __asm__("FindCloseChangeNotification");
 __declspec(dllimport) int __stdcall snc_w_GetExitCodeProcess(void *process, unsigned long *code) __asm__("GetExitCodeProcess");
 __declspec(dllimport) int __stdcall snc_w_TerminateProcess(void *process, unsigned int code) __asm__("TerminateProcess");
 __declspec(dllimport) unsigned long __stdcall snc_w_GetProcessId(void *process) __asm__("GetProcessId");
@@ -865,6 +871,71 @@ static void snc_stop(long long process)
 
 // Returns the id of the process that a handle from snc_start names.
 static int snc_process_id(long long process) { return (int)snc_w_GetProcessId((void *)process); }
+
+// The change notifications of a FolderWatch (base/sys.snail), one per folder.
+typedef struct snc_watch {
+    int count;
+    void *handles[63];
+} snc_watch;
+
+// Starts a change notification for each folder in `paths`, one per line, up to 63, the most that
+// WaitForMultipleObjects waits on besides a process. Returns the watch, or 0 if no folder could be
+// watched.
+static long long snc_watch_folders(const char *paths, int len)
+{
+    snc_watch *watch = (snc_watch *)calloc(1, sizeof(snc_watch));
+    int start = 0;
+    for (int i = 0; i <= len && watch->count < 63; i++)
+    {
+        if (i < len && paths[i] != '\n') continue;
+        if (i > start)
+        {
+            snc_wchar *w = snc_wide(paths + start, i - start);
+            // FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE
+            void *handle = snc_w_FindFirstChangeNotificationW(w, 0, 0x01 | 0x08 | 0x10);
+            free(w);
+            if (handle != (void *)(long long)-1) watch->handles[watch->count++] = handle;
+        }
+        start = i + 1;
+    }
+    if (watch->count == 0)
+    {
+        free(watch);
+        return 0;
+    }
+    return (long long)watch;
+}
+
+// Waits up to `ms` for a change in a watched folder or for `process` (0 for none) to end. Returns 1
+// for a change, whose notification is armed again, 2 if the process ended, 0 when the time ran out.
+static int snc_watch_wait(long long watch_handle, long long process, int ms)
+{
+    snc_watch *watch = (snc_watch *)watch_handle;
+    void *handles[64];
+    unsigned long count = 0;
+    if (watch)
+        for (int i = 0; i < watch->count; i++) handles[count++] = watch->handles[i];
+    if (process) handles[count++] = (void *)process;
+    if (count == 0)
+    {
+        snc_w_Sleep((unsigned long)ms);
+        return 0;
+    }
+    unsigned long result = snc_w_WaitForMultipleObjects(count, handles, 0, (unsigned long)ms);
+    if (result >= count) return 0;
+    if (process && result == count - 1) return 2;
+    snc_w_FindNextChangeNotification(watch->handles[result]);
+    return 1;
+}
+
+// Ends a watch's change notifications.
+static void snc_watch_close(long long watch_handle)
+{
+    snc_watch *watch = (snc_watch *)watch_handle;
+    if (!watch) return;
+    for (int i = 0; i < watch->count; i++) snc_w_FindCloseChangeNotification(watch->handles[i]);
+    free(watch);
+}
 
 // Sets this process's timer resolution to 1 ms with winmm's timeBeginPeriod, which since Windows 10
 // (2004) applies to the calling process alone. winmm is loaded only now, so programs that never ask
