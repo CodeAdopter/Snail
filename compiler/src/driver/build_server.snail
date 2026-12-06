@@ -1,0 +1,351 @@
+# Compile servers for debug builds: a snailc that keeps the program it compiled checked and written,
+# so that a build after a change to function bodies alone compiles only those functions again, the
+# fast way a hot session's server takes (driver/hot_fast.snail), instead of the whole program.
+#
+#   snailc build|run --build-serve [the build's other arguments]
+#
+# A debug build that compiled the program in full starts a server for its command line, detached,
+# and the server works in its own folder of the build folder, server-<key>, named after the
+# manifest's header: the same snailc, folder and arguments. It compiles and builds the program as
+# any build does, so it also builds what changed since, writes the manifest, and waits. A later
+# build whose manifest does not hold, though its environment is unchanged, asks the server instead
+# of compiling: it writes request-<pid>.txt, and the server answers in reply-<pid>.txt with the
+# build's exit code and what the build said, or "full" for a change it cannot take the fast way,
+# which the build then compiles itself.
+#
+# After it built a change, a server starts the next one and ends. The next one compiles the program
+# from its files again and builds it, so whatever the fast way could have left out, its build puts
+# right, and no server holds more than one compile. A server waits in the temporary folder, so the
+# program's folder and the build folder can be deleted meanwhile, and ends after 10 minutes without
+# a request or when its folder is gone.
+#
+# SNAILC_BUILD_SERVER=0 turns servers off, as tools/test does for every test but the one of servers.
+
+use base/mem
+use base/text
+use base/maps
+use base/sys
+use base/paths
+use base/error
+use base/process
+use driver/options
+use driver/program
+use driver/builder
+use driver/manifest
+use driver/debug_build
+use driver/build_stamps
+use driver/hot_fast
+use driver/status
+use emit/split
+
+# How long a server waits for a request before it ends, and how long a build waits for a busy server
+# to become ready before it compiles itself.
+private const ServerIdleMs = 600000.0
+private const ServerBusyWaitMs = 3000.0
+
+# Marks the line of a reply that holds the exit code, before what the build said.
+private const ReplyCode = "code "
+private const ReplyFull = "full"
+
+# What a server answered a build: whether it took the build, and if so the build's exit code and
+# what the build said.
+struct ServerAnswer
+    taken: bool
+    code: int
+    said: str
+
+# Returns true if debug builds may use compile servers: unless SNAILC_BUILD_SERVER is 0.
+fn build_servers_on() -> bool
+    let (value, found) = env_var("SNAILC_BUILD_SERVER")
+    return not found or value != "0"
+
+# Returns the folder of the server for the build folder `dir` and the manifest header `key`.
+private fn server_folder(dir: str, key: str) -> str
+    return combine(dir, cat2("server-", key[0..16]))
+
+# Starts the server for the build whose command line is `args` (the command first) and whose
+# manifest header is `key`, detached, unless one runs already.
+fn start_build_server(dir: str, key: str, args: *[..]str)
+    # The server's files are no inputs of the build.
+    let was = watching
+    watching = false
+    defer watching = was
+    let folder = server_folder(dir, key)
+    let (state, pid, held_key) = server_state(folder)
+    if state.len > 0 and held_key == key and process_running(pid): return
+    var serve_args: [..]str
+    serve_args.push(args.ptr[0])
+    serve_args.push("--build-serve")
+    for i in 1..args.len
+        serve_args.push(args.ptr[i])
+    start_detached(self_path(), serve_args.ptr[0..serve_args.len])
+
+# Returns the state a server folder's server.txt names, the server's process id and the header it
+# serves, or an empty state if there is none. The state is "starting" while the server compiles the
+# program, "ready", or "busy" with a request.
+private fn server_state(folder: str) -> (str, int, str)
+    for attempt in 0..3
+        let (data, ok) = read_file(combine(folder, "server.txt"))
+        if not ok
+            if not file_exists(combine(folder, "server.txt")): return "", 0, ""
+            sleep_ms(1)
+            continue
+        let fields = split_char(trim(data as str), ' ')
+        if fields.len != 3: return "", 0, ""
+        return fields[0], parse_int(fields[1]) as int, fields[2]
+    return "", 0, ""
+
+# Asks the server of the build folder `dir` for the build whose manifest header is `key`. Returns an
+# answer that is not taken if there is no server for it, if the server cannot take the change the
+# fast way, or if it ends before it answers.
+fn ask_build_server(dir: str, key: str) -> ServerAnswer
+    let was = watching
+    watching = false
+    defer watching = was
+    let folder = server_folder(dir, key)
+    let started = now_ms()
+    var pid = 0
+    loop
+        let (state, server_pid, held_key) = server_state(folder)
+        pid = server_pid
+        if state.len == 0 or held_key != key or not process_running(pid): return ServerAnswer()
+        if state == "ready": break
+        # A server that is starting takes longer than a compile, so the build compiles itself.
+        if state != "busy" or now_ms() - started > ServerBusyWaitMs: return ServerAnswer()
+        sleep_ms(2)
+    # The request is written under another name and then renamed, so the server never reads half
+    # of one.
+    let own = int_text(process_id())
+    let request = combine(folder, cat3("request-", own, ".txt"))
+    let reply = combine(folder, cat3("reply-", own, ".txt"))
+    delete_file(reply)
+    let part = cat2(request, ".part")
+    if not write_text(part, cat4(key, "\n", stderr_colors() ? "1" : "0", "\n")) or not move_file(part, request)
+        delete_file(part)
+        return ServerAnswer()
+    fine_timer()
+    var watch = watch_folders([folder])
+    defer watch.close()
+    loop
+        forget_listings()
+        if file_exists(reply)
+            let (data, ok) = read_file(reply)
+            if ok
+                delete_file(reply)
+                return answer_of(data as str)
+        if not process_running(pid)
+            delete_file(request)
+            return ServerAnswer()
+        watch.wait(0, 20)
+
+# Returns the answer that the reply `text` holds.
+private fn answer_of(text: str) -> ServerAnswer
+    let end = index_of(text, '\n')
+    let first = end < 0 ? text : text[0..end]
+    if not starts_with(first, ReplyCode): return ServerAnswer()
+    let said = end < 0 ? "" : text[end + 1..text.len]
+    return ServerAnswer(true, parse_int(first[ReplyCode.len..first.len]) as int, said)
+
+# Runs a server for the debug build of `entry` into `exe`, in the build folder `dir`, whose manifest
+# is at `manifest` and whose header is `key`. `args` is its command line, `--build-serve` included,
+# for the next server. Returns the exit code of the server: 0 when it ends on its own.
+fn build_serve_command(entry: str, exe: str, dir: str, options: *Options, manifest: str, key: str, args: *[..]str) -> int
+    # Only the compile's reads are inputs of the build, not the server's own files.
+    watching = false
+    let folder = server_folder(dir, key)
+    make_dirs_for(folder)
+    let (state, pid, held_key) = server_state(folder)
+    if state.len > 0 and pid != process_id() and process_running(pid): return 0
+    set_server_state(folder, "starting", key)
+    # Requests and replies a build that ended left behind.
+    for entry in list_dir(folder) or []
+        if starts_with(entry.name, "request-") or starts_with(entry.name, "reply-"): delete_file(combine(folder, entry.name))
+    let home = current_dir()
+    status_quiet = true
+    var said: Text
+    stderr_capture = &said
+    var job = CompileJob(entry: entry, debug: true, line_file: "split", options: options)
+    watching = true
+    let compiled = try_call(compile_job, &job)
+    watching = false
+    if not compiled
+        delete_file(combine(folder, "server.txt"))
+        return 1
+    stamps_used.clear()
+    manifest_due = manifest
+    manifest_due_header = key
+    if not build_split(exe, dir, options)
+        delete_file(combine(folder, "server.txt"))
+        return 1
+    write_due_manifest()
+    stderr_capture = null
+    said.free_all()
+    set_server_state(folder, "ready", key)
+    set_current_dir(temp_dir())
+    var last_request = now_ms()
+    var watch = watch_folders([folder])
+    defer watch.close()
+    loop
+        forget_listings()
+        # A build folder deleted, as a clean build deletes it, ends its servers.
+        if not dir_exists(folder): return 0
+        let request = next_request(folder)
+        if request.len == 0
+            if now_ms() - last_request > ServerIdleMs: break
+            watch.wait(0, 1000)
+            continue
+        last_request = now_ms()
+        let goes_on = serve_request(entry, exe, dir, options, manifest, key, folder, home, request, args)
+        if not goes_on: return 0
+    delete_file(combine(folder, "server.txt"))
+    return 0
+
+# Writes the server's state to its folder's server.txt: `state`, this process's id and `key`.
+private fn set_server_state(folder: str, state: str, key: str)
+    let path = combine(folder, "server.txt")
+    for attempt in 0..20
+        if write_text(path, cat5(state, " ", int_text(process_id()), " ", key)): return
+        sleep_ms(1)
+
+# Returns the path of the oldest request in `folder`, or "" if there is none.
+private fn next_request(folder: str) -> str
+    let (entries, ok) = list_dir(folder)
+    if not ok: return ""
+    var found = ""
+    var oldest: i64 = 0
+    for entry in entries
+        if entry.is_dir or not starts_with(entry.name, "request-") or not ends_with(entry.name, ".txt"): continue
+        if found.len == 0 or entry.ticks < oldest
+            found = combine(folder, entry.name)
+            oldest = entry.ticks
+    return found
+
+# Answers the request at `request`, building the change the fast way if it can. Returns true if the
+# server goes on waiting, false if it ends: after a build, which the next server checks, and after
+# a change it could not take.
+private fn serve_request(entry: str, exe: str, dir: str, options: *Options, manifest: str, key: str, folder: str, home: str,
+        request: str, args: *[..]str) -> bool
+    let clock = now_ms()
+    let text = (read_file(request) or []) as str
+    delete_file(request)
+    let reply = combine(folder, cat2("reply-", file_name_of(request)[8..file_name_of(request).len]))
+    let lines = split_char(text, '\n')
+    if lines.len < 2 or trim(lines[0]) != key
+        answer_full(folder, reply, "a request for another build")
+        return true
+    set_env_var("SNAIL_COLOR", trim(lines[1]))
+    set_server_state(folder, "busy", key)
+    if not set_current_dir(home)
+        answer_full(folder, reply, cat2("the program's folder is gone: ", home))
+        return false
+    # The files that changed since the compile, each with its size and time as they are now, taken
+    # before it is read. Anything else the manifest lists must hold, or the build is left to a full
+    # compile.
+    var changed: [..]str
+    var stamps: [..]FileStamp
+    let other = changes_since(manifest, key, &changed, &stamps)
+    if other.len > 0
+        answer_full(folder, reply, other)
+        return false
+    var said: Text
+    stderr_capture = &said
+    status_quiet = false
+    fast_split_all = true
+    let taken = fast_take(changed.ptr[0..changed.len])
+    if taken == FastFull
+        stderr_capture = null
+        answer_full(folder, reply, fast_reason)
+        return false
+    if taken == FastErrors or taken == FastErrorsEnd
+        stderr_capture = null
+        answer(reply, cat3(ReplyCode, "1\n", said.view()))
+        set_current_dir(temp_dir())
+        set_server_state(folder, "ready", key)
+        return taken == FastErrors
+    let shown = build_name(entry, options)
+    status("Checking", cat4(shown, ": ", int_text(changed.len), changed.len == 1 ? " file changed, compile server" :
+        " files changed, compile server"), now_ms() - clock)
+    restamp_watch_lines(&changed, &stamps)
+    stamps_used.clear()
+    manifest_due = manifest
+    manifest_due_header = key
+    let built = build_split(exe, dir, options)
+    if built: write_due_manifest()
+    manifest_due = ""
+    stderr_capture = null
+    answer(reply, cat4(ReplyCode, built ? "0" : "1", "\n", said.view()))
+    # The next server, started in the program's folder as this one was, compiles the program from
+    # its files and builds it, which puts right whatever this fast build missed.
+    delete_file(combine(folder, "server.txt"))
+    if built: start_detached(self_path(), args.ptr[0..args.len])
+    return false
+
+# Answers the request whose reply file is `path` that the build must compile itself, and says why
+# in the folder's last-full.txt.
+private fn answer_full(folder: str, path: str, why: str)
+    write_text(combine(folder, "last-full.txt"), cat2(why, "\n"))
+    answer(path, ReplyFull)
+
+# Writes `text` to the reply file `path`, under another name first, so the build never reads half
+# of it.
+private fn answer(path: str, text: str)
+    let part = cat2(path, ".part")
+    write_text(part, text)
+    if not move_file(part, path): delete_file(part)
+
+# Collects in `changed` the Snail files of the program that the manifest at `manifest` lists with
+# another size or time than they have now, and their stamps now in `stamps`. Returns "" if that is
+# all that changed, and else what else did: anything else the manifest lists, or a file that is not
+# one of the program's Snail files.
+private fn changes_since(manifest: str, key: str, changed: *[..]str, stamps: *[..]FileStamp) -> str
+    let (data, ok) = read_file(manifest)
+    if not ok: return "the manifest cannot be read"
+    var first = true
+    for line in split_char(data as str, '\n')
+        if line.len < 2: continue
+        let fields = manifest_fields(line)
+        if first
+            if line[0] != 'H' or fields.len != 2 or fields[1] != key: return "the manifest is another build's"
+            first = false
+            continue
+        if line[0] == 'F' and fields.len == 4
+            let (stamp, there) = file_stamp(fields[3])
+            if (there ? int_text(stamp.size) : "-1") == fields[1] and (there ? int_text(stamp.ticks) : "-1") == fields[2]
+                continue
+            if not there or not ends_with_ignore_case(fields[3], ".snail") or not program_file(fields[3])
+                return cat2(fields[3], " changed, which is not one of the program's Snail files")
+            changed.push(fields[3])
+            stamps.push(stamp)
+        elif line[0] == 'S'
+            # The steps' stamps are the build's to check: a changed file changes them anyway.
+            continue
+        elif not manifest_line_holds(line, fields)
+            return cat2("this changed: ", line)
+    return first ? "the manifest is empty" : ""
+
+# Returns true if `path` is one of the Snail files the program was compiled from.
+private fn program_file(path: str) -> bool
+    for source in ck.files
+        if same_path(source.path, path): return true
+    return false
+
+# Gives the files `changed` the sizes and times `stamps` in the watch lines the manifest is written
+# from, as read before the fast way read them.
+private fn restamp_watch_lines(changed: *[..]str, stamps: *[..]FileStamp)
+    var out: Text
+    for line in split_char(watch_lines.view(), '\n')
+        if line.len == 0: continue
+        var replaced = false
+        if line[0] == 'F'
+            let fields = manifest_fields(line)
+            for i, path in changed
+                if fields.len == 4 and same_path(fields[3], path)
+                    out.add(cat7("F\t", int_text(stamps.ptr[i].size), "\t", int_text(stamps.ptr[i].ticks), "\t", path, "\n"))
+                    replaced = true
+                    break
+        if not replaced
+            out.add(line)
+            out.ch('\n')
+    watch_lines.clear()
+    watch_lines.add(out.view())
+    out.free_all()

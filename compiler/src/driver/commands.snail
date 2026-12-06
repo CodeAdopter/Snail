@@ -17,6 +17,7 @@ use driver/hot_serve
 use driver/hot_session
 use driver/status
 use driver/crash_reports
+use driver/build_server
 
 # Returns true if `command` is one of the commands that compile a program.
 fn is_command(command: str) -> bool
@@ -55,7 +56,7 @@ fn apply_job(env: *void)
 fn is_build_option(word: str) -> bool
     for option in ["-o", "-c", "--config", "--debug", "--pgo", "--no-pgo", "--keep-c", "--march", "--universal",
         "--whole", "--tune", "--cc", "--dxc", "--lib", "--time", "--opt", "--symbols", "--debug-info", "--gpu-arch", "-q",
-        "--quiet", "--hot", "--hot-patch", "--hot-serve", "--check"]
+        "--quiet", "--hot", "--hot-patch", "--hot-serve", "--build-serve", "--check"]
         if word == option: return true
     return false
 
@@ -92,14 +93,31 @@ fn debug_command(command: str, entry: str, options: *Options, explicit_output: b
         write_stderr(cat3("snailc: ", exe, " is in use; is the server still running?\n"))
         return 1
 
+    # The manifest's header leaves out --build-serve, so a compile server serves the builds of the
+    # command line that started it.
+    var key_args: [..]str
+    for arg in all_args
+        if arg != "--build-serve": key_args.push(arg)
     let manifest = manifest_path(dir, command, exe)
-    let header = manifest_header(all_args)
+    let header = manifest_header(&key_args)
+    if options.build_serve: return build_serve_command(entry, exe, dir, options, manifest, header, all_args)
     let shown = build_name(entry, options)
     let warming = warm_files(split_stamps(dir, exe))
+    # A compile server builds a change to function bodies without compiling the whole program
+    # (driver/build_server.snail). A hot build has its session's.
+    let servers = not options.hot and build_servers_on()
+    var served = false
     if manifest_holds(manifest, header)
         copy_files(options, exe)
         status("Fresh", cat2(shown, ": nothing changed"), now_ms() - clock)
-    else
+        served = true
+    elif servers and manifest_env_holds(manifest, header)
+        let answer = ask_build_server(dir, header)
+        if answer.taken
+            write_stderr(answer.said)
+            if answer.code != 0: return 1
+            served = true
+    if not served
         # A line file turns the #line directives on, so clang's errors and bounds-check panics name
         # Snail lines.
         compile_program(entry, true, "split", options)
@@ -115,6 +133,7 @@ fn debug_command(command: str, entry: str, options: *Options, explicit_output: b
         if options.hot: write_hot_index(build_index_path(dir))
         if options.hot: write_manifest(manifest, header)
         else: write_due_manifest()
+        if servers: start_build_server(dir, header, &key_args)
     join(warming)
 
     # A crash names the Snail functions the compile above emitted, when there was one.

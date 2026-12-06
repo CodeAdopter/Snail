@@ -102,6 +102,17 @@ leaves the link that makes it beside the executable as `name.pdblink` (`driver/l
 crash report runs that link into the build folder when it needs Snail lines. Builds with
 `debug_info`, checks or `--hot` keep the PDB.
 
+A debug build that compiled the program starts a compile server for its command line
+(`driver/build_server.snail`): `snailc build --build-serve ...`, detached, which compiles and builds
+the program again and waits in the build folder's `server-<key>`. A later build whose manifest does
+not hold, with the same environment, writes a request there; the server takes a change to
+function bodies the fast way of a hot session (`fast_take`, `driver/hot_fast.snail`), splits the
+program again, function files included (`split_all_again`), builds it and answers with the exit
+code and what the build said, which `write_stderr` collected (`stderr_capture`). Any other change
+it answers "full", and the build compiles itself. After a build it starts the next server, which
+compiles the program from its files and builds it, so what the fast way missed is put right and no
+server holds more than one compile.
+
 ### Building
 
 A release build splits its C too and builds it as a debug build does (`build_split_as` in

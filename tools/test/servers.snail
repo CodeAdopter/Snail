@@ -1,0 +1,99 @@
+# Compile servers of debug builds (compiler/src/driver/build_server.snail): a build that compiled the
+# program starts one, a change to a function's body is built by it, an error in such a change is
+# reported and its fix built the fast way too, a change elsewhere is compiled by the build itself,
+# and a server ends once its build folder is gone.
+
+use base/mem
+use base/text
+use base/sys
+use base/paths
+use harness
+
+# Writes the program of `build_servers` into `dir`: main prints the value helper.snail's function
+# returns (`write_helper`), given the number of arguments, so that it runs when the program does
+# rather than at compile time, which the fast way leaves to a full compile.
+fn write_served_program(dir: str)
+    write_text(combine(dir, "snail.toml"), "main = \"main.snail\"\n")
+    write_text(combine(dir, "main.snail"), "use helper\n\nfn main()\n    print(\"value \{value(arg_count())}\")\n")
+    write_helper(dir, "", "1")
+
+# Writes helper.snail into `dir`: a function that takes `n` and `params` and returns `body` plus
+# nothing of `n`. The other files stay as they are, so the change is to helper.snail alone.
+fn write_helper(dir: str, params: str, body: str)
+    write_text(combine(dir, "helper.snail"), "fn value(n: int{params}) -> int\n    return n * 0 + {body}\n")
+
+# Waits until a server in the build cache `cache` says it is ready, and returns its process id, or 0
+# if none is within 30 seconds.
+fn ready_server(cache: str) -> int
+    let builds = combine3(cache, "snailc", "builds")
+    let started = now_ms()
+    while now_ms() - started < 30000.0
+        forget_listings()
+        for build in list_dir(builds) or []
+            for entry in list_dir(combine(builds, build.name)) or []
+                if not entry.is_dir or not starts_with(entry.name, "server-"): continue
+                let state = (read_file(combine3(builds, build.name, combine(entry.name, "server.txt"))) or []) as str
+                if starts_with(state, "ready ")
+                    let fields = split_char(trim(state), ' ')
+                    return parse_int(fields[1]) as int
+        sleep_ms(20)
+    return 0
+
+# Builds `program` into `exe` and runs it, and returns a problem, or passed() if the build said
+# `served` when a server built it (or did not say it when one should not have) and the program
+# printed `printed`.
+fn served_build(program: str, exe: str, served: bool, printed: str) -> str
+    let built = snailc(["build", program, "-o", exe])
+    let said = cat2(built.out, built.err)
+    if built.code != 0: return cat2("the build failed:\n", said)
+    if contains_text(said, "compile server") != served
+        return cat2(served ? "a server did not build it:\n" : "a server built a change it should leave to the build:\n", said)
+    let ran = run(exe, [])
+    return check_contains(ran.out, [printed])
+
+# Checks compile servers end to end, with servers on and a build cache of the test's own.
+fn build_servers()
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+    let cache = combine(dir, "cache")
+    make_dir(cache)
+    let program = combine(dir, "program")
+    make_dir(program)
+    let exe = combine(dir, exe_name("served"))
+    let (old_cache, had_cache) = env_var(cache_variable())
+    set_env_var(cache_variable(), cache)
+    set_env_var("SNAILC_BUILD_SERVER", "1")
+    defer set_env_var(cache_variable(), had_cache ? old_cache : "")
+    defer set_env_var("SNAILC_BUILD_SERVER", "0")
+
+    write_served_program(program)
+    var problem = served_build(program, exe, false, "value 1")
+    var server = 0
+    if is_null(problem)
+        server = ready_server(cache)
+        if server == 0: problem = "no server became ready after a build"
+    if is_null(problem)
+        write_helper(program, "", "2")
+        problem = served_build(program, exe, true, "value 2")
+    if is_null(problem) and ready_server(cache) == 0: problem = "no next server became ready after a served build"
+    if is_null(problem)
+        write_helper(program, "", "nope")
+        let failed = snailc(["build", program, "-o", exe])
+        if failed.code == 0 or not contains_text(cat2(failed.out, failed.err), "nope")
+            problem = cat2("a served build with an error did not report it:\n", cat2(failed.out, failed.err))
+    if is_null(problem)
+        write_helper(program, "", "3")
+        problem = served_build(program, exe, true, "value 3")
+    if is_null(problem) and ready_server(cache) == 0: problem = "no next server became ready after the fix"
+    if is_null(problem)
+        write_helper(program, ", x: int = 0", "4")
+        problem = served_build(program, exe, false, "value 4")
+    # With its build folder gone, the server ends.
+    if is_null(problem)
+        server = ready_server(cache)
+        remove_tree(combine3(cache, "snailc", "builds"))
+        let started = now_ms()
+        while server != 0 and process_running(server) and now_ms() - started < 10000.0
+            sleep_ms(20)
+        if server != 0 and process_running(server): problem = "a server went on after its build folder was deleted"
+    record("build servers", problem)

@@ -143,6 +143,17 @@ the program immediately. In a 466,000-line program, a clean debug build takes ab
 after editing one function about 1.5 s, and a no-change start about 0.15 s. A release build that
 finds nothing changed is not rebuilt either.
 
+A debug build that compiled the whole program leaves a compile server behind for its command line:
+a snailc that keeps the program checked and written in memory. The next `snailc build` or
+`snailc run` after a change to function bodies alone asks it, and it compiles only those functions
+again, the way a hot session takes such a change: a 35,000-line game's edit build took 172 ms this
+way instead of 260. Any other change, such as a new field, a changed signature or snail.toml, the
+build compiles itself. After each build a fresh server compiles the program from its files and
+builds it, which puts right anything the fast way could have missed. A server waits in the
+temporary folder, ends after 10 minutes without a build, or when its build folder is deleted, and
+keeps its files in the build folder (`server-<key>`). `SNAILC_BUILD_SERVER=0` turns servers off;
+hot builds have their session's server instead.
+
 Options that only a release build supports (`--pgo`, `--universal`, `--opt`, `--whole`,
 `--symbols`) select a release build.
 
