@@ -38,8 +38,10 @@ code changes, as [tooling.md](tooling.md) shows from the outside. The parts:
   bodies into the program it holds, and checks and writes just those functions, so a change
   compiles at the same speed in a program of any size. Any other change, such as a new field,
   function or parameter, a fresh server compiles in full, and then waits for the next change.
-  After each fast patch a fresh server compiles the whole program in the background, patches
-  whatever the fast way missed, and takes the next change.
+  After a fast patch the server waits on, and a checker, another `snailc`, compiles the whole
+  program in the background and patches whatever the fast way missed. A change saved while it
+  runs goes to the server at once and ends the checker, which checked older code; the checker that
+  follows that change checks both.
 - **Names that say what they name** (`emit/hot_names.snail`). In a hot build each C name of a type,
   function, global or constant ends in a hash of what it is: a struct's fields, a function's
   signature, a global's type, a constant's value. A changed struct or signature is then a new name
@@ -239,9 +241,10 @@ program did not link.
 - **Errors stay fast.** An error in a change, in its syntax or its checks, is reported as a full
   compile reports it. The server then puts back the bodies the program runs, parsed anew from the
   file as it was, and goes on, so the fix comes in the fast way too.
-- **Checked after.** The fresh server that follows a fast patch compiles the whole program and
+- **Checked after.** The checker that follows a fast patch compiles the whole program and
   compares it with what the running program has, as for any change. What the fast way missed comes
-  in as a patch a moment later, and the session says so.
+  in as a patch a moment later, and the session says so; the server, whose program lacks it, then
+  gives way to a fresh one. A checker's result counts only if no change came after it began.
 - **The compiler, directly.** The clang driver works out its compiler's command line, `clang -cc1`
   and some 300 arguments, each time it runs, which on Windows means finding Visual Studio. The
   session's first patch asks the driver for it (`clang -###`) and keeps it with its file names left

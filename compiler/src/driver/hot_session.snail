@@ -8,8 +8,10 @@
 # A compile server, a snailc that compiled the program and waits (driver/hot_serve.snail), takes a
 # change to function bodies alone the fast way, at the speed of a small program's compile however
 # large the program is. Any other change is compiled in full by a fresh server, which then waits
-# for the next change. After a fast patch, a fresh server compiles the whole program in the
-# background to check it, patches what the fast way missed, and waits for the next change.
+# for the next change. After a fast patch the server waits on, and a checker compiles the whole
+# program in the background to check the patch and patches what the fast way missed. A change
+# saved meanwhile goes to the server at once and ends the checker, whose check was of older code;
+# the checker after that change checks both.
 #
 # The program never ends because of a change while the session runs. A crash or panic in main
 # pauses it at its frame loop until a fix comes in. A change whose values cannot move to a new
@@ -133,6 +135,11 @@ struct HotSession
     server_checks: bool # whether the busy server checks a fast patch, or else began the session
     loop_name: str      # the checkpoint each change starts at (snailc hot loop), or ""
     server_text: Text   # what the server wrote that is not taken yet
+    checker: Process    # the full compile that checks the last fast patch
+    checker_on: bool
+    checker_base: str   # where the checker's patch goes
+    checker_change: int # the change it checks; a later one makes its result stale
+    checker_text: Text  # what the checker wrote
 
     # Starts a fresh session for the build just made: the index is the build's, and nothing is
     # listed.
@@ -309,6 +316,7 @@ struct HotSession
     fn restart(reason: str)
         say("Restarting", reason, -1.0)
         stop_server()
+        stop_checker()
         if running
             program.stop()
             running = false
@@ -360,7 +368,7 @@ struct HotSession
             # that, such as snailc hot wait, need not wait for the server to start.
             if result.fast
                 set_idle()
-                start_server(true)
+                start_checker()
                 return
         set_idle()
 
@@ -392,9 +400,70 @@ struct HotSession
         if server_state != ServerNone: server.stop()
         server_state = ServerNone
 
+    # Starts the checker: a compile of the whole program as it is now, after the fast patch of the
+    # change just taken, into a patch of what the fast way missed. The server meanwhile waits for
+    # the next change, which then need not wait for a check of older code.
+    fn start_checker()
+        stop_checker()
+        checker_base = new_base()
+        var args: [..]str
+        for piece in ["build", entry, "--hot", "-q", "--hot-patch", checker_base]
+            args.push(piece)
+        for piece in passed
+            args.push(piece)
+        let (started, ok) = start_piped(self_path(), args.ptr[0..args.len])
+        checker = started
+        checker_on = ok
+        checker_change = change
+        checker_text.clear()
+
+    # Stops the checker, if one runs.
+    fn stop_checker()
+        if checker_on: checker.stop()
+        checker_on = false
+
+    # Takes the checker's result once it has ended, if no change came since it began: a patch of what
+    # the fast way missed comes in, and as that is not in the server's program, a fresh server
+    # compiles the whole program for the next change; errors the fast way did not find end the
+    # server too, so the next change is compiled in full.
+    fn take_checker()
+        if not checker_on: return
+        var buffer: [4096]u8
+        loop
+            let ready = checker.output.waiting()
+            if ready == 0: return
+            if ready > 0
+                let read_count = checker.output.read(buffer[0..min(ready, 4096)])
+                if read_count > 0
+                    checker_text.add(buffer[0..read_count] as str)
+                    continue
+            break
+        let code = checker.wait()
+        checker_on = false
+        watch_read(checker_base)
+        if checker_change != change: return
+        let said = checker_text.view()
+        if said.len > 0
+            write_stderr(said)
+            log_errors(said)
+        let info = (read_file(cat2(checker_base, ".txt")) or []) as str
+        if code == PatchReady
+            hand_over(checker_base, info, now_ms(), true)
+            start_server(false)
+        elif code == PatchErrors
+            say("Error", "the full compile found errors the fast one did not; the program goes on with its code", -1.0)
+            stop_server()
+        elif code == PatchRestart
+            restart(info_field(info, "restart"))
+        elif code != PatchNothing
+            say("Error", cat2("the full compile ended with code ", int_text(code)), -1.0)
+            stop_server()
+
     # Compiles the change just saved at `clock`: the fast way, by the server waiting for it, or in
     # full, by a fresh server, which then waits for the next change.
     fn compile_change(clock: f64) -> Compiled
+        # A checker of the last fast patch checks older code than this change's.
+        stop_checker()
         # A server still compiling the whole program may have read this change too, and its patch
         # then brings it.
         var taken = false
@@ -422,8 +491,8 @@ struct HotSession
                 return Compiled(PatchErrors, said, base, true, taken)
             if starts_with(answer, "done ")
                 let code = answer_code(answer)
-                # A server ends after a patch, and waits on when there was none.
-                if code != PatchNothing
+                # A server waits on after a fast patch or none, and ends after anything else.
+                if code != PatchNothing and code != PatchReady
                     server.wait()
                     server_state = ServerNone
                 return Compiled(code, said, base, true, taken)
@@ -700,6 +769,7 @@ struct HotSession
                 if ended
                     if not crashed(code)
                         stop_server()
+                        stop_checker()
                         return code
                     let how = on_windows() ? cat2("exception ", hex_code(code)) : cat2("signal ", int_text(code - 128))
                     say("Crashed", cat2("the program ended with ", how), -1.0)
@@ -721,6 +791,7 @@ struct HotSession
             if server_state == ServerBusy
                 let (answer, said) = server_answer(false)
                 if answer.len > 0: take_check(answer, said, server_checks, now_ms())
+            take_checker()
         return 0
 
 const ServerNone = 0       # no compile server
