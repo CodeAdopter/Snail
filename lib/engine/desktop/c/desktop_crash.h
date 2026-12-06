@@ -818,7 +818,7 @@ static void sncr_prune(void)
 
 /* Starts reports into folder, made when it is not there, headed with name. hang_ms is how long the
    main thread may stay busy, 0 for 15 seconds. 0 when Windows lacks what it needs. */
-static int sn_crash_start(const unsigned char *folder, int folder_len, const unsigned char *name, int name_len, int hang_ms)
+static int sncr_start(const unsigned char *folder, int folder_len, const unsigned char *name, int name_len, int hang_ms)
 {
     if (sncr_on) return 1;
     sncr_wch kernel[16] = { 'k','e','r','n','e','l','3','2','.','d','l','l',0 };
@@ -855,7 +855,7 @@ static int sn_crash_start(const unsigned char *folder, int folder_len, const uns
 
 /* A line for the report's notes, of what the program was doing, what and its detail after a space.
    The newest SNC_NOTES are kept. */
-static void sn_crash_note(const unsigned char *what, int what_len, const unsigned char *detail, int detail_len)
+static void sncr_add_note(const unsigned char *what, int what_len, const unsigned char *detail, int detail_len)
 {
     if (!sncr_on) return;
     long long i = __atomic_fetch_add(&sncr_note_count, 1, __ATOMIC_SEQ_CST);
@@ -873,13 +873,13 @@ static void sn_crash_note(const unsigned char *what, int what_len, const unsigne
 }
 
 /* The main thread going to work, busy 1, or waiting for events, busy 0. */
-static void sn_crash_beat(int busy)
+static void sncr_beat(int busy)
 {
     if (sncr_on) sncr_busy_ms = busy ? sncr_GetTickCount64() : 0;
 }
 
 /* The program closing as it should, so its exit is no report. */
-static void sn_crash_end(void)
+static void sncr_end(void)
 {
     sncr_ended = 1;
 }
@@ -893,7 +893,7 @@ static int sncr_deeper(volatile int *n)
 }
 
 /* Fails on purpose, for tests: 1 writes through a bad pointer, 2 aborts, 3 overflows the stack. */
-static void sn_crash_try(int kind)
+static void sncr_try(int kind)
 {
     volatile int depth = 0;
     if (kind == 1) *(volatile int *)(sncr_u64)0x10 = 1;
