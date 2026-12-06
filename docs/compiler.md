@@ -178,9 +178,12 @@ it will need ahead on a thread (`warm_files`), while it checks its manifest and 
 `snailc run` reads the new manifest ahead while the program runs.
 
 A whole build is skipped before anything is compiled when its manifest still holds
-(`driver/manifest.snail`): every folder the compile listed has the same names, every file it read
-has the same size and write time, the environment is unchanged, and every step's stamp holds.
-`lib/base/sys.snail` records these inputs as the compiler reads them.
+(`driver/manifest.snail`): every folder the compile listed has the same names, every path it asked
+about holds the same kind of thing (a file, a folder or nothing), every file it read has the same
+size and write time, the environment is unchanged, and every step's stamp holds.
+`lib/base/sys.snail` records these inputs as the compiler reads them. A split build writes its
+manifest as its link starts and reads it back while lld runs, so the next build finds it scanned;
+a link that fails writes no stamp, and the manifest does not hold.
 
 PTX for GPU code and DXIL for shaders are cached in the local data folder, keyed in the same way
 (see GPU code and Shaders).
