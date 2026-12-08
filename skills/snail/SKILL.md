@@ -174,6 +174,9 @@ Each of these is a compile error or a wrong value that costs a build cycle.
 - **Strings join, compare and match.** `a + b` is the interpolated text `"{a}{b}"`, with its
   lifetime (above). Strings compare with `<` by their bytes, so `names.sort()` works, and
   `match` takes string labels: `"quit", "q": stop()`.
+- **A string ends on its line.** There is no multi-line string. Long text is literals joined by
+  `+`, one a line: `const Usage = "usage: tool <command>\n" +` and `"  run   run a file\n"` on
+  the next line are one plain literal, so it can be a constant, a default or a global's value.
 - **No `if` expression.** Use `cond ? a : b`, or a `match` expression.
 - **Operators bind as in Python.** Comparisons chain: `0 <= x < w` is `0 <= x and x < w`, with
   `x` evaluated once. `x & mask == 0` means `(x & mask) == 0`, as bit operators bind tighter than

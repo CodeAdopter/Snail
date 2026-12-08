@@ -978,8 +978,18 @@ each exactly once. Text beyond ASCII is stored as UTF-8 bytes, so `.len` counts 
 fields, `Item(name: coin, at: Vec(x: 0.5, y: 1.0))`, a tuple as its items, a list or slice as
 its length and a pointer as its address; a union cannot be printed whole.
 
+A string literal ends on the line it starts on. Long text is written as literals joined by `+`,
+one a line, which are one literal: with no values in them it is plain text, so it can be a
+constant, a field's default or a global's value, and takes no memory as the program runs.
+
+```snail
+const Usage = "usage: slate <command> [options]\n" +
+    "  run <file>       run a script\n" +
+    "  test             run the tests\n"
+```
+
 An interpolated string is also a value of its own, wherever a `str` or a `cstr` is wanted, and so
-is `a + b` of two `str`, which is the interpolated text `"{a}{b}"`:
+is `a + b` of two `str` that are not both literals, which is the interpolated text `"{a}{b}"`:
 
 ```snail
 draw_text(16, 16, "score {score}")
