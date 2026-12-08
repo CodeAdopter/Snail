@@ -1,4 +1,5 @@
-# Tests of base/args: flags read into a struct's fields, the errors for wrong ones, and the usage.
+# Tests of base/args: flags read into a struct's fields, commands read into an enum's members, the
+# errors for wrong ones, and the usage.
 
 use base/mem
 use base/args
@@ -75,8 +76,10 @@ test "a required flag left out is an error"
 
 test "-h asks for the usage"
     var p = ArgParser(program: "tool")
+    defer p.free()
     var o: Options
     assert(not p.parse(["-h"], &o) and p.help_asked)
+    assert(starts_with(str(p.help), "Usage: tool [flags] [files...]"))
 
 test "the usage lists the flags with their help and defaults"
     var p = ArgParser(program: "tool")
@@ -100,6 +103,188 @@ test "the usage lists the flags with their help and defaults"
     lines.free()
     usage.free()
 
+struct CopyOptions
+    force: bool @short("f") @help("write over what is there")
+    from: str @rest @required @help("the file to copy")
+    to: str @rest("target") @help("where the copy goes")
+    more: [..]str @rest
+
+enum Remote
+    Add(name: str, url: str) @help("add a remote")
+    List
+
+enum Command
+    Copy(CopyOptions) @help("copy a file")
+    Remote(Remote) @help("change the remotes")
+    Open([..]str) @help("open files")
+    Level(int)
+    DumpAst @help("print the syntax tree")
+
+struct Tool
+    verbose: bool @short("v") @help("say more")
+    command: Command @command
+
+# Checks that `text` is `want`, line by line, printing the lines that differ.
+private fn same_lines(text: str, want: []str) -> bool
+    var lines = split_char(text, 10)
+    defer lines.free()
+    var same = lines.len == want.len
+    if not same: print(text)
+    for k in 0..min(lines.len, want.len)
+        if lines[k] != want[k]
+            print("[{lines[k]}] want [{want[k]}]")
+            same = false
+    return same
+
+# Returns the number that `command` carries if it is Level, or else -1.
+private fn level_of(command: Command) -> int
+    match command
+        Level(number): return number
+        else: return -1
+
+# Returns the remote that `command` carries if it is Remote, or else List.
+private fn remote_of(command: Command) -> Remote
+    match command
+        Remote(remote): return remote
+        else: return List
+
+# Returns the error of parsing `args` as a command, copied into the arena, with the command it
+# was in after a `|`.
+private fn command_error(args: []str) -> str
+    var p = ArgParser(program: "tool")
+    defer p.free()
+    var command: Command
+    assert(not p.parse(args, &command) and not p.help_asked)
+    return keep("{str(p.error)}|{str(p.command)}")
+
+test "arguments fill the @rest fields in order, and a list takes the others"
+    var p = ArgParser(program: "tool")
+    defer p.free()
+    var copy: CopyOptions
+    assert(p.parse(["a.txt", "-f", "b.txt", "c.txt", "d.txt"], &copy))
+    assert(copy.force and copy.from == "a.txt" and copy.to == "b.txt")
+    assert(copy.more.len == 2 and copy.more[0] == "c.txt" and copy.more[1] == "d.txt")
+    copy.more.free()
+    var bare: CopyOptions
+    assert(not p.parse(["-f"], &bare) and str(p.error) == "<from> is required")
+    var needs: Needs
+    assert(not p.parse(["--name", "x", "y"], &needs))
+    assert(str(p.error) == "y is not a flag, and this program takes no other arguments")
+
+struct One
+    count: int @rest("number")
+
+test "a @rest field that is no list takes one argument, under the name its tag gives"
+    var p = ArgParser(program: "tool")
+    defer p.free()
+    var one: One
+    assert(p.parse(["4"], &one) and one.count == 4)
+    assert(not p.parse(["4", "5"], &one) and str(p.error) == "5 is one argument too many")
+    assert(not p.parse(["x"], &one) and str(p.error) == "number needs a whole number that fits, not x")
+
+test "a command is a member of an enum, and its arguments fill what the member carries"
+    var p = ArgParser(program: "tool")
+    defer p.free()
+    var command: Command
+    assert(p.parse(["copy", "-f", "a", "b"], &command) and p.command.len == 0)
+    match command
+        Copy(copy): assert(copy.force and copy.from == "a" and copy.to == "b" and copy.more.len == 0)
+        else: assert(false)
+    assert(p.parse(["dump-ast"], &command) and command is DumpAst)
+    assert(p.parse(["level", "-3"], &command) and level_of(command) == -3)
+    assert(p.parse(["open", "a", "--", "-b"], &command))
+    match command
+        Open(ref names)
+            assert(names.len == 2 and names[0] == "a" and names[1] == "-b")
+            names.free()
+        else: assert(false)
+
+test "a member that carries an enum has commands of its own, and one with several values has flags"
+    var p = ArgParser(program: "tool")
+    defer p.free()
+    var command: Command
+    assert(p.parse(["remote", "add", "--name", "origin", "--url=there"], &command))
+    assert(command is Remote and remote_of(command) == Add(name: "origin", url: "there"))
+    assert(p.parse(["remote", "list"], &command) and command is Remote and remote_of(command) == List)
+
+test "a wrong command says which there are, and a wrong argument which command it was for"
+    assert(command_error([]) == "a command is needed: copy, remote, open, level, dump-ast|")
+    assert(command_error(["move"]) == "there is no command move: the commands are copy, remote, open, level, dump-ast|")
+    assert(command_error(["--fast"]) == "there is no flag --fast|")
+    assert(command_error(["DumpAst"]) == "there is no command DumpAst: the commands are copy, remote, open, level, dump-ast|")
+    assert(command_error(["copy", "--nope"]) == "there is no flag --nope| copy")
+    assert(command_error(["copy"]) == "<from> is required| copy")
+    assert(command_error(["remote"]) == "a command is needed: add, list| remote")
+    assert(command_error(["remote", "add", "x"]) == "x is not a flag, and this program takes no other arguments| remote add")
+    assert(command_error(["remote", "list", "x"]) == "x is one argument too many| remote list")
+    assert(command_error(["dump-ast", "-x"]) == "there is no flag -x| dump-ast")
+    assert(command_error(["level"]) == "an argument is needed: <int>| level")
+    assert(command_error(["level", "1", "2"]) == "2 is one argument too many| level")
+    assert(command_error(["level", "x"]) == "the argument needs a whole number that fits, not x| level")
+
+test "flags for every command come before it, in a struct with a @command field"
+    var p = ArgParser(program: "tool")
+    defer p.free()
+    var tool: Tool
+    assert(p.parse(["-v", "level", "7"], &tool) and tool.verbose and level_of(tool.command) == 7)
+    var quiet: Tool
+    assert(p.parse(["dump-ast"], &quiet) and not quiet.verbose and quiet.command is DumpAst)
+    assert(not p.parse(["-v"], &quiet) and str(p.error) == "a command is needed: copy, remote, open, level, dump-ast")
+    assert(not p.parse(["level", "7", "-v"], &quiet) and str(p.error) == "there is no flag -v")
+
+test "the usage of commands lists them, and --help after a command gives that command's"
+    var p = ArgParser(program: "tool", about: "Tool does things to files.")
+    defer p.free()
+    var command: Command
+    assert(not p.parse(["--help"], &command) and p.help_asked)
+    assert(same_lines(str(p.help), ["Usage: tool <command>", "", "Tool does things to files.", "", "Commands:",
+        "  copy      copy a file",
+        "  remote    change the remotes",
+        "  open      open files",
+        "  level",
+        "  dump-ast  print the syntax tree", "",
+        "Run tool <command> --help for a command's usage.", ""]))
+    assert(not p.parse(["copy", "-h"], &command) and p.help_asked)
+    assert(same_lines(str(p.help), ["Usage: tool copy [flags] <from> [target] [more...]", "", "copy a file", "",
+        "Arguments:",
+        "  from    the file to copy",
+        "  target  where the copy goes", "",
+        "Flags:",
+        "  -f, --force  write over what is there",
+        "  -h, --help   show this help", ""]))
+    assert(not p.parse(["remote", "add", "-h"], &command))
+    assert(same_lines(str(p.help), ["Usage: tool remote add [flags]", "", "add a remote", "", "Flags:",
+        "  --name <text>",
+        "  --url <text>",
+        "  -h, --help     show this help", ""]))
+    assert(not p.parse(["remote", "-h"], &command))
+    assert(same_lines(str(p.help), ["Usage: tool remote <command>", "", "change the remotes", "", "Commands:",
+        "  add   add a remote",
+        "  list", "",
+        "Run tool remote <command> --help for a command's usage.", ""]))
+    assert(not p.parse(["dump-ast", "--help"], &command))
+    assert(same_lines(str(p.help), ["Usage: tool dump-ast", "", "print the syntax tree", ""]))
+    assert(not p.parse(["open", "--help"], &command))
+    assert(same_lines(str(p.help), ["Usage: tool open [text...]", "", "open files", ""]))
+    assert(not p.parse(["level", "--help"], &command))
+    assert(same_lines(str(p.help), ["Usage: tool level <int>", ""]))
+
+test "the usage of a struct with a @command field lists the commands and the flags"
+    var p = ArgParser(program: "tool", about: "Tool does things to files.")
+    defer p.free()
+    var usage = p.usage[Tool]()
+    assert(same_lines(str(usage), ["Usage: tool [flags] <command>", "", "Tool does things to files.", "", "Commands:",
+        "  copy      copy a file",
+        "  remote    change the remotes",
+        "  open      open files",
+        "  level",
+        "  dump-ast  print the syntax tree", "",
+        "Flags:",
+        "  -v, --verbose  say more",
+        "  -h, --help     show this help", "",
+        "Run tool <command> --help for a command's usage.", ""]))
+    usage.free()
+
 fuzz "flags read any arguments"
     # The bytes, split at each zero byte, as the arguments.
     var args: [..]str
@@ -113,5 +298,11 @@ fuzz "flags read any arguments"
     let _ = p.parse(args, &o)
     o.tags.free()
     o.files.free()
-    p.error.free()
+    p.free()
+    var command: Command
+    let _ = p.parse(args, &command)
+    match command
+        Copy(ref copy): copy.more.free()
+        Open(ref names): names.free()
+    p.free()
     args.free()

@@ -1,5 +1,6 @@
-# Parses command-line flags into a struct through `fields(T)`. Each field is a flag named after it,
-# with `-` for `_`, and the struct's defaults are the flags' defaults.
+# Parses command-line arguments: flags into a struct through `fields(T)`, and commands into an enum
+# through `members(T)`. Each field is a flag named after it, with `-` for `_`, and the struct's
+# defaults are the flags' defaults.
 #
 #     struct Options
 #         port: int = 8080 @help("the port to listen on")
@@ -14,67 +15,134 @@
 # - A bool flag is set by `--name` and given a value by `--name=false`. Any other flag takes a
 #   value, as `--port 9000`, `--port=9000` or `-p9000`.
 # - A list takes a value each time its flag is given.
-# - The field tagged `@rest` takes the arguments that are not flags, and every argument after `--`.
+# - A field tagged `@rest` takes the arguments that are not flags, and every argument after `--`.
+#   A list takes them all. Fields that are no lists take one each, in their order, as
+#   `from: str @rest` and `to: str @rest` do. `@rest("file")` names the argument in the usage and
+#   the errors, where the field's name stands otherwise.
 # - `@flag("name")` names a flag, `@short("v")` gives it a one-letter form, `@help("...")` says what
 #   it is for, and `@required` makes leaving it out an error.
 # - Integers, floats, str, enums (by member name, in any case), `T?` and lists of them can be flags.
 #
-# For `-h` or `--help`, `parse_args` prints the usage, made from the fields, and ends the program.
-# For a wrong flag, it prints what is wrong and exits with code 2. An `ArgParser` parses a list of
-# arguments without ending the program.
+# A program with commands gives them as the members of an enum. A member that carries a struct takes
+# that struct's flags and arguments after the command.
+#
+#     enum Command
+#         Run(RunOptions) @help("run a script")
+#         Test(TestOptions) @help("run the scripts in a folder")
+#         Version @help("print the version")
+#
+#     match parse_args[Command](about: "Slate runs small scripts.")
+#         Run(options): run(options)        # slate run --max-steps 100 main.script
+#         Test(options): test(options)
+#         Version: print("slate 1.0")
+#
+# - A command is its member's name in lowercase, with `-` between its words: `DumpAst` is
+#   `dump-ast`. A member's `@help` says what the command is for.
+# - A member that carries several values takes them as flags: `Add(name: str, force: bool)` is
+#   `add --name x --force`.
+# - A member that carries one value that is no struct takes it as its argument: `Open(str)` is
+#   `open notes.txt`. If that value is an enum, its members are commands in turn:
+#   `Remote(RemoteCommand)` is `remote add`.
+# - Flags for every command go in a struct whose field tagged `@command` is the enum. They are
+#   written before the command: `slate -v run main.script`.
+#
+# For `-h` or `--help`, `parse_args` prints the usage, made from the fields, the members and the
+# `about` text, and ends the program. After a command, the usage is that command's. For a wrong
+# argument, it prints what is wrong and exits with code 2. An `ArgParser` parses a list of arguments
+# without ending the program.
 
 use base/mem
 use base/paths
 use base/text
 use base/sys
 
-# Reads this program's command-line flags into a `T`, as the top of this file describes.
-fn parse_args[T]() -> T
+# Reads this program's command-line arguments into a `T`, a struct of flags or an enum of commands,
+# as the top of this file describes. `about` says what the program is for, under the first line of
+# the usage.
+fn parse_args[T](about: str = "") -> T
     var args: [..]str
     for i in 1..arg_count()
         args.push(arg(i))
-    var parser = ArgParser(program: file_name_without_extension(arg(0)))
+    var parser = ArgParser(program: file_name_without_extension(arg(0)), about: about)
     var options: T
     if not parser.parse(args, &options)
         if parser.help_asked
-            var usage = parser.usage[T]()
-            write(str(usage))
+            write(str(parser.help))
             exit(0)
         write_stderr("{parser.program}: {str(parser.error)}\n")
-        write_stderr("run {parser.program} --help to see its flags\n")
+        write_stderr("run {parser.program}{str(parser.command)} --help for its usage\n")
         exit(2)
     args.free()
+    parser.free()
     return options
 
-# Parses arguments into a struct's fields. After a parse returns false, `error` says what was
-# wrong, or `help_asked` is set for `-h` and `--help`. The parser owns the error text until `free`.
+# Parses arguments into a struct's fields or an enum's members. After a parse returns false,
+# `error` says what was wrong, or `help_asked` is set for `-h` and `--help` and `help` holds the
+# usage that was asked for. The parser owns its texts until `free`.
 struct ArgParser
     program: str
+    # What the program is for. The usage shows it under its first line.
+    about: str
     error: [..]u8
     help_asked: bool
+    # The usage that `-h` or `--help` asked for: the program's, or that of the command it followed.
+    help: [..]u8
+    # The commands read so far, each after a space, as " remote add". After a parse fails, it names
+    # the command whose arguments were wrong.
+    command: [..]u8
+    # What the last of those commands is for: its `@help`, which its usage shows in place of `about`.
+    command_about: str
 
-    # Frees the error text.
+    # Frees the parser's texts.
     fn free()
         error.free()
+        help.free()
+        command.free()
 
-    # Reads `args` into the fields of `into`. Fields whose flag is not given keep their values.
-    # Returns false on a wrong flag or a request for help.
+    # Reads `args` into `into`: flags into the fields of a struct, or a command into an enum. Fields
+    # whose flag is not given keep their values. Returns false on a wrong argument or a request for
+    # help.
     fn parse[T](args: []str, into: *T) -> bool
+        error.clear()
+        help.clear()
+        command.clear()
+        help_asked = false
+        command_about = ""
+        return read(args, into)
+
+    # Reads `args` into `into`, which is the program's or what a command carries: a struct, an enum,
+    # or one value.
+    fn read[T](args: []str, into: *T) -> bool
+        if T is struct: return parse_flags(args, into)
+        elif T is enum or T is sum: return parse_command(args, into)
+        else: return parse_values(args, into)
+
+    # Returns what the usage says the program, or the command read last, is for.
+    fn usage_about() -> str
+        return command.len > 0 ? command_about : about
+
+    # Reads `args` into the fields of the struct `into`: its flags, the arguments its `@rest` fields
+    # take, and from the first argument that is no flag on, the command of its `@command` field.
+    fn parse_flags[T](args: []str, into: *T) -> bool
         var given: u64 = 0
         var only_rest = false
+        var rest_taken: i64 = 0
+        var command_at = args.len
         var i: i64 = 0
         while i < args.len
             let arg = args[i]
             i += 1
             if only_rest or arg.len < 2 or arg[0] != '-'
-                rest(into, arg) or return false
+                if not only_rest and has_command[T]()
+                    command_at = i - 1
+                    break
+                rest(into, arg, rest_taken, &given) or return false
+                rest_taken += 1
                 continue
             if arg == "--"
                 only_rest = true
                 continue
-            if arg == "-h" or arg == "--help"
-                help_asked = true
-                return false
+            if arg == "-h" or arg == "--help": return asked[T]()
             # --name, --name=value, -n, -nvalue.
             var name = arg[1..2]
             var value = ""
@@ -93,9 +161,11 @@ struct ArgParser
             let shown = long ? "--{name}" : "-{name}"
             var found = false
             for field in fields(T)
-                if not found and not field.has("rest") and not field.has("skip")
-                    if (long and flag_named(name, field.tag("flag").len > 0 ? field.tag("flag") : field.name)
-                        or not long and name == field.tag("short"))
+                # The tags are known as the program compiles, so a field that is no flag needs no
+                # type a flag can hold.
+                if not field.has("rest") and not field.has("skip") and not field.has("command")
+                    if (not found and (long and flag_named(name, field.tag("flag").len > 0 ? field.tag("flag") : field.name)
+                            or not long and name == field.tag("short")))
                         found = true
                         given |= 1 << (field.index as u64 & 63)
                         if takes_no_value(into.(field)) and not has_value
@@ -108,16 +178,89 @@ struct ArgParser
                             set(&into.(field), value, shown) or return false
             if not found: return failed("there is no flag {shown}")
         for field in fields(T)
-            if field.has("required") and given & (1 << (field.index as u64 & 63)) == 0
+            if field.has("required") and not field.has("command") and given & (1 << (field.index as u64 & 63)) == 0
+                if field.has("rest")
+                    return failed("<{field.tag("rest").len > 0 ? field.tag("rest") : field.name}> is required")
                 return failed("--{flag_text(field.tag("flag").len > 0 ? field.tag("flag") : field.name)} is required")
+        for field in fields(T)
+            if field.has("command"): return read(args[command_at..args.len], &into.(field))
         return true
 
-    # Stores `arg`, an argument that is not a flag, in the field tagged `@rest`. Fails if there is
-    # no such field.
-    fn rest[T](into: *T, arg: str) -> bool
+    # Stores `arg`, an argument that is not a flag and comes after `taken` others, in a field tagged
+    # `@rest`, and notes in `given` that the field has a value. A list takes every argument, and a
+    # field that is no list takes one. Fails if no field is left to take it.
+    fn rest[T](into: *T, arg: str, taken: i64, given: *u64) -> bool
+        var place: i64 = 0
         for field in fields(T)
-            if field.has("rest"): return set(&into.(field), arg, "an argument")
-        return failed("{arg} is not a flag, and this program takes no other arguments")
+            if field.has("rest")
+                if takes_many(into.(field)) or place == taken
+                    *given |= 1 << (field.index as u64 & 63)
+                    return set(&into.(field), arg, field.tag("rest").len > 0 ? field.tag("rest") : field.name)
+                place += 1
+        if place == 0: return failed("{arg} is not a flag, and this program takes no other arguments")
+        return failed("{arg} is one argument too many")
+
+    # Reads `args` into the enum `into`. The first names a member, as `dump-ast` names `DumpAst`,
+    # and the others are for what that member carries.
+    fn parse_command[T](args: []str, into: *T) -> bool
+        if args.len == 0
+            error.clear()
+            error += "a command is needed: "
+            add_command_names[T](&error)
+            return false
+        let name = args[0]
+        if name == "-h" or name == "--help": return asked[T]()
+        for m in members(T)
+            if command_named(name, m.name)
+                *into = m.value
+                let outer_len = command.len
+                let outer_about = command_about
+                command.push(' ')
+                command += name
+                command_about = m.tag("help")
+                if m.count == 0
+                    takes_nothing(args[1..args.len]) or return false
+                else
+                    read(args[1..args.len], &into.(m)) or return false
+                command.resize(outer_len)
+                command_about = outer_about
+                return true
+        if is_flag(name): return failed("there is no flag {name}")
+        error.clear()
+        error += "there is no command {name}: the commands are "
+        add_command_names[T](&error)
+        return false
+
+    # Checks `args`, the arguments after a command that carries nothing: there are none. Returns
+    # false for any, and for a request for help.
+    fn takes_nothing(args: []str) -> bool
+        if args.len == 0: return true
+        if args[0] == "-h" or args[0] == "--help"
+            help_asked = true
+            help.clear()
+            help += "Usage: {program}{str(command)}\n"
+            if command_about.len > 0: help += "\n{command_about}\n"
+            return false
+        if is_flag(args[0]): return failed("there is no flag {args[0]}")
+        return failed("{args[0]} is one argument too many")
+
+    # Reads `args` into `into`, the one value a command carries that is no struct or enum. A list
+    # takes each argument, and any other value takes the one argument there must be.
+    fn parse_values[T](args: []str, into: *T) -> bool
+        var taken = 0
+        var only_values = false
+        for arg in args
+            if not only_values
+                if arg == "-h" or arg == "--help": return asked[T]()
+                if arg == "--"
+                    only_values = true
+                    continue
+                if is_flag(arg): return failed("there is no flag {arg}")
+            if taken > 0 and not takes_many(*into): return failed("{arg} is one argument too many")
+            set(into, arg, "the argument") or return false
+            taken += 1
+        if taken == 0 and not takes_many(*into): return failed("an argument is needed: <{value_text(*into)}>")
+        return true
 
     # Parses `text` as the value of `flag` and stores it in `*out`. Returns false and sets `error`
     # if the text does not fit the field's type.
@@ -148,7 +291,7 @@ struct ArgParser
         elif F is list
             return push_value(out, text, flag)
         else
-            static_assert(false, "a flag holds a bool, an integer, a float, a str, an enum, a T? or a list of them")
+            static_assert(false, "a flag holds a bool, an integer, a float, a str, an enum, a T? or a list of them; an enum of commands is a field tagged @command")
             return false
 
     fn set_some[U](out: *(U?), text: str, flag: str) -> bool
@@ -169,18 +312,59 @@ struct ArgParser
         error += what
         return false
 
-    # Returns the usage text of `T`'s flags: each flag, what it takes, its `@help` and its default.
+    # Notes that the usage of `T` was asked for, keeps it in `help`, and returns false.
+    fn asked[T]() -> bool
+        help_asked = true
+        help.clear()
+        add_usage[T](&help)
+        return false
+
+    # Returns the usage text of `T`. For a struct, that is each flag with what it takes, its `@help`
+    # and its default, and the arguments and commands the struct takes. For an enum, it is the
+    # commands.
     fn usage[T]() -> [..]u8
+        var out: [..]u8
+        add_usage[T](&out)
+        return out
+
+    # Appends the usage text of `T` to `out`.
+    fn add_usage[T](out: *[..]u8)
+        *out += "Usage: {program}{str(command)}"
+        if T is struct
+            add_flags_usage[T](out)
+        elif T is enum or T is sum
+            var commands: UsageRows
+            add_commands[T](&commands)
+            *out += " <command>\n"
+            if usage_about().len > 0: *out += "\n{usage_about()}\n"
+            commands.write(out, "Commands")
+            *out += "\nRun {program}{str(command)} <command> --help for a command's usage.\n"
+        else
+            var value: T
+            *out += takes_many(value) ? " [{value_text(value)}...]\n" : " <{value_text(value)}>\n"
+            if usage_about().len > 0: *out += "\n{usage_about()}\n"
+
+    # Appends to `out` the rest of the usage of the struct `T`, after the program's name: its
+    # arguments in the first line, and a part each for the arguments with a `@help`, the commands
+    # and the flags.
+    fn add_flags_usage[T](out: *[..]u8)
         var defaults: T
-        var lefts: [..][..]u8
-        var helps: [..][..]u8
-        var rest_name = ""
+        var arguments: UsageRows
+        var commands: UsageRows
+        var flags: UsageRows
+        *out += " [flags]"
         for field in fields(T)
             if field.has("rest")
-                rest_name = field.name
+                let name = field.tag("rest").len > 0 ? field.tag("rest") : field.name
+                let dots = takes_many(defaults.(field)) ? "..." : ""
+                if field.has("required"): *out += " <{name}{dots}>"
+                else: *out += " [{name}{dots}]"
+                if field.tag("help").len > 0: arguments.add(name, field.tag("help"))
+            elif field.has("command")
+                *out += " <command>"
+                add_commands_of(&commands, defaults.(field))
             elif not field.has("skip")
                 var left: [..]u8
-                left += "  "
                 if field.tag("short").len > 0: left += "-{field.tag("short")}, "
                 left += "--{flag_text(field.tag("flag").len > 0 ? field.tag("flag") : field.name)}"
                 if not takes_no_value(defaults.(field)): left += " <{value_text(defaults.(field))}>"
@@ -188,33 +372,109 @@ struct ArgParser
                 help += field.tag("help")
                 if field.has("required"): help += help.len > 0 ? " (required)" : "(required)"
                 else: default_text(&help, defaults.(field))
-                lefts.push(left)
-                helps.push(help)
-        lefts.push("  -h, --help")
-        helps.push("show this help")
+                flags.add(str(left), str(help))
+                left.free()
+                help.free()
+        flags.add("-h, --help", "show this help")
+        out.push('\n')
+        if usage_about().len > 0: *out += "\n{usage_about()}\n"
+        let has_commands = commands.lefts.len > 0
+        arguments.write(out, "Arguments")
+        commands.write(out, "Commands")
+        flags.write(out, "Flags")
+        if has_commands: *out += "\nRun {program}{str(command)} <command> --help for a command's usage.\n"
+
+# The rows of one part of a usage text, in two columns: what is written, and what it is for.
+private struct UsageRows
+    lefts: [..][..]u8
+    rights: [..][..]u8
+
+    # Adds a row of copies of `left` and `right`.
+    fn add(left: str, right: str)
+        var left_copy: [..]u8
+        left_copy += left
+        var right_copy: [..]u8
+        right_copy += right
+        lefts.push(left_copy)
+        rights.push(right_copy)
+
+    # Appends the rows to `out` under the line `title:`, their second column lined up, and frees
+    # them. Without rows, appends nothing.
+    fn write(out: *[..]u8, title: str)
+        if lefts.len == 0: return
         var width: i64 = 0
         for entry in lefts
             width = max(width, entry.len)
-        var out: [..]u8
-        out += "Usage: {program} [flags]"
-        if rest_name.len > 0: out += " [{rest_name}...]"
-        out += "\n\nFlags:\n"
+        *out += "\n{title}:\n"
         for i in 0..lefts.len
-            out += str(lefts[i])
-            if helps[i].len > 0
+            *out += "  "
+            *out += str(lefts[i])
+            if rights[i].len > 0
                 for k in lefts[i].len..width + 2
                     out.push(' ')
-                out += str(helps[i])
+                *out += str(rights[i])
             out.push('\n')
             lefts[i].free()
-            helps[i].free()
+            rights[i].free()
         lefts.free()
-        helps.free()
-        return out
+        rights.free()
+
+# Adds a row to `rows` for each member of the enum `T`: its command and its `@help`.
+private fn add_commands[T](rows: *UsageRows)
+    static_assert(T is enum or T is sum, "a field tagged @command is an enum, whose members are the commands")
+    for m in members(T)
+        var name: [..]u8
+        add_command_text(&name, m.name)
+        rows.add(str(name), m.tag("help"))
+        name.free()
+
+# Adds a row to `rows` for each member of the enum that `x` is of.
+private fn add_commands_of[T](rows: *UsageRows, x: T)
+    add_commands[T](rows)
+
+# Appends to `out` the commands of the enum `T`, as "run, test, version".
+private fn add_command_names[T](out: *[..]u8)
+    for m in members(T)
+        if m.index > 0: *out += ", "
+        add_command_text(out, m.name)
+
+# Returns true if `written` is the command of the member named `member`: the name in lowercase,
+# with `-` before each capital after the first, as `dump-ast` is of `DumpAst`.
+private fn command_named(written: str, member: str) -> bool
+    var at: i64 = 0
+    for i in 0..member.len
+        let letter = member[i]
+        if i > 0 and letter >= 'A' and letter <= 'Z'
+            if at >= written.len or written[at] != '-': return false
+            at += 1
+        if at >= written.len or written[at] != lower_ascii(letter): return false
+        at += 1
+    return at == written.len
+
+# Appends to `out` the command of the member named `member`, as `dump-ast` for `DumpAst`.
+private fn add_command_text(out: *[..]u8, member: str)
+    for i in 0..member.len
+        let letter = member[i]
+        if i > 0 and letter >= 'A' and letter <= 'Z': out.push('-')
+        out.push(lower_ascii(letter))
+
+# Returns true if `arg` is written as a flag: `-` and more, which is no number.
+private fn is_flag(arg: str) -> bool
+    return arg.len >= 2 and arg[0] == '-' and not is_digit(arg[1])
+
+# Returns true if the struct `T` has a field tagged `@command`.
+private fn has_command[T]() -> bool
+    for field in fields(T)
+        if field.has("command"): return true
+    return false
 
 # Returns true if a flag of `x`'s type is given without a value, which only a bool is.
 fn takes_no_value[F](x: F) -> bool
     return F is bool
+
+# Returns true if a field of `x`'s type takes every argument given to it, which a list does.
+private fn takes_many[F](x: F) -> bool
+    return F is list
 
 # Returns what a flag of `x`'s type takes, for the usage: int, number, text, or a|b|c for an enum.
 fn value_text[F](x: F) -> str
