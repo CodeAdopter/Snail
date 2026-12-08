@@ -35,7 +35,7 @@ The language reference ([language.md](language.md)) shows how the built-ins fit 
 | Built-in | Result | Notes |
 |---|---|---|
 | `print(text)`, `print(a, b, ...)` | | Writes `text`, or the values with a space between them, and a line break to standard output. A struct prints as its name and fields, `Vec(x: 1.0, y: 2.0)`, and a tuple as its items. |
-| `write(text)`, `write(a, b, ...)` | | The same without a line break. |
+| `write(text)`, `write(a, b, ...)` | | The same without a line break. Both write the bytes of their text and no other, a zero byte included, on every system: a line break is the one byte `\n` on Windows too, so a program's output is the same everywhere and `write` can carry bytes that are not text. |
 | `format(&buffer, text)` | `str` | Writes what `print` would into a `[N]u8` (through a pointer) or a `[]u8`, and returns the part written. Text that does not fit is cut off; the buffer always ends with a zero byte, so `result.ptr as cstr` passes it to C. |
 | `flush()` | | Flushes standard output. `print` and `write` already flush after every call. |
 | `parse_int(s)` | `i64` | Skips leading spaces and tabs, reads an optional sign and the digits that follow, and stops at the first other byte. No digits gives 0; overflow is not detected. |

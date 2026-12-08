@@ -20,6 +20,8 @@
 #include <stdarg.h>
 #ifdef _WIN32
 #include <malloc.h>
+#include <io.h>
+#include <fcntl.h>
 #else
 #include <time.h>
 #include <unistd.h>
@@ -1718,10 +1720,17 @@ static char **sn_utf8_argv(int *argc, char **argv)
 // static because it must outlive every use of stdout. The main thread has a 16 MB stack: on
 // Windows the link reserves it (`link_flags`, compiler/src/driver/builder.snail), on Linux the
 // limit is raised here.
+//
+// Standard output and error carry the bytes the program writes, on Windows as elsewhere. The C
+// library opens them there in text mode, which writes every line break as a carriage return and a
+// line break: a program's output would differ by system, and bytes that are not text would be
+// changed on their way out.
 static void sn_start(int argc, char **argv)
 {
 #ifdef _WIN32
     argv = sn_utf8_argv(&argc, argv);
+    _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
 #else
     sn_main_stack();
 #endif
