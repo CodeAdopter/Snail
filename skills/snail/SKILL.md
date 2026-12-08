@@ -243,7 +243,9 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   `for piece in text.split(',')` or `text.split()` (whitespace), each with `reverse`, `step k` or
   `where cond`. `match` on integers, enums and str, with `a, b:`, ranges `'a'..='z':` and
   `else:`. As a statement its arms are statements or indented blocks (`North: y -= 1`) and may
-  leave members out; as an expression it must name every member of the enum or have an `else`.
+  leave members out; as an expression it must name every member of the enum or have an `else`,
+  and it ends its statement (`let v = match k`, `return match k`, an arm `0: match b`): it cannot
+  be a call's argument, so name its value with `let` first.
   One statement may follow a colon: `if done: break`. There is no `pass`: leave out an arm or
   `else` that does nothing, and write `continue` for an empty loop body.
 - **Clean-up.** `defer stmt` runs when the block is left however it is left. `with r = open(x)`

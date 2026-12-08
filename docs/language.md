@@ -590,7 +590,11 @@ A `match` becomes a C `switch`, or an `if` chain when an arm breaks out of an en
 without a final `return`; a value outside the enum takes the last arm. As an expression, each arm
 gives a value:
 `let h = match kind` with arms `Pine: 16.0` and `Birch, Cedar: 13.0`. Only the chosen arm is
-evaluated, and an `else` is required unless every enum member is named.
+evaluated, and an `else` is required unless every enum member is named. The expression ends with
+its last arm, so it is the last thing in its statement: the value of a `let`, an assignment, a
+`return`, a `=>` body or another match's arm (`0: match b`, with its arms indented under it). It
+cannot stand inside brackets, such as a call's arguments, where line breaks do not count: give its
+value a name with `let` first.
 
 As a statement, a `match` need not name every member: a value that no arm names runs nothing.
 Snail has no `pass`, so an arm or `else` with nothing to do is left out; an empty loop body is
