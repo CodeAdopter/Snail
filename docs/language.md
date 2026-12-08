@@ -46,7 +46,10 @@ files and build options, see [tooling.md](tooling.md). For calling C libraries, 
   ```
 - Each file lists the files it depends on with `use`: `use geometry/vector`. Dependencies are
   loaded first. All files share one namespace, so public names must be unique across a program
-  (`snailc names` reports clashes; see [tooling.md](tooling.md)).
+  (`snailc names` reports clashes; see [tooling.md](tooling.md)). A library's public names are
+  part of it from the first file that uses the library, so a clash can appear in a file that
+  never names it: the error is reported at the program's declaration, names the library's, and
+  is ended by another name or by `private`.
 - `private` before a top-level `fn`, `struct`, `union`, `enum`, `packed`, `type`, `const` or `var`
   keeps it to its file: no other file sees it, so two files, or a file and a library, may each
   have a private `helper` of their own. Inside its file a private name comes before a public one
