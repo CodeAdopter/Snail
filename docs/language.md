@@ -186,7 +186,10 @@ struct Particle
   pointer, or a field of one. On a `let`, a constant or a `for` loop's copy of an item it is an
   error, as assigning a field there is: a `let` never changes, and a loop's copy would change
   alone. A parameter is the function's own copy and may change. Changing a list's items or what a
-  field points to does not count.
+  field points to does not count. Freeing is the one change a `let` allows, since it ends the
+  value and gives it no other: `let json = to_json(report)` and then `json.free()` or
+  `defer json.free()`, for a list and for a struct's own method called `free`. Afterwards a list
+  is empty.
 - A struct literal takes fields by position or by name: `Point(1, 2)`, `Point(y: 2, x: 1)`. A
   literal ending in `..value` copies the fields it does not name from `value`:
   `Style(width: 3, ..base)`. The value after `..` is evaluated first.
