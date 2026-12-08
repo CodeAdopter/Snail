@@ -742,8 +742,8 @@ is not a keyword: a function or variable may still be called `test`.
 
 A `fuzz` block is a test whose body is given bytes, `data: []u8`, and must not crash, panic or
 fail an assert on any of them. `snailc fuzz` feeds it inputs that libFuzzer makes up, and
-`snailc test` runs it on the inputs saved in its corpus folder (see
-[tooling.md](tooling.md#fuzzing)):
+`snailc test` runs it on the inputs saved in its folder, `fuzz/<file>-<title>` beside the file:
+the crashes found and inputs written by hand (see [tooling.md](tooling.md#fuzzing)):
 
 ```snail
 fuzz "json reads any text"

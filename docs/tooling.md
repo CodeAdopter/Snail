@@ -18,7 +18,7 @@ project files, libraries and build configurations.
 | `snailc serve [options] [target] [args...]` | Release build, then run `<exe> serve [args...]` from the executable's folder. |
 | `snailc check [target] [--fix]` | Check the program, including clang's view of the generated C, without building. `--fix` applies the fixes errors carry (see [Diagnostics and reports](#diagnostics-and-reports)). |
 | `snailc test [options] [target] [title]` | Build the program's `test` blocks and run each in a process of its own (see [Tests](#tests)). |
-| `snailc fuzz [target] [title] [--seconds n]` | Run a `fuzz` block under libFuzzer with the address and undefined checks until it crashes (see [Fuzzing](#fuzzing)). |
+| `snailc fuzz [target] [title] [--seconds n] [--max-len n] [--dict file] [--verbose]` | Run a `fuzz` block under libFuzzer with the address and undefined checks until it crashes (see [Fuzzing](#fuzzing)). |
 | `snailc crash <report>` | Show a saved crash report's stack at its Snail lines (see [Crash reports](#crash-reports)). |
 | `snailc hot wait \| get \| shot \| send \| reset \| resume \| save \| restore \| loop \| status [target]` | Talk to a running `snailc run --hot` session: wait for the last save and see what came of it, read the program's values by name, look at or play its window, start the program over in its window, let it go on after a crash, or save its state and put it back (see [Changing a running program](#changing-a-running-program)). |
 | `snailc emit [target] [-o out.c]` | Write the generated C. |
@@ -428,24 +428,43 @@ A chain of more than eight calls shows the ones nearest the allocation and the o
 
 A `fuzz "title"` block is given bytes as `data: []u8` and must survive any of them. `snailc fuzz`
 builds the one block whose title holds the title given (any, when the target has one) with
-libFuzzer and `--check address,undefined`, and runs it on inputs libFuzzer makes up and changes,
-keeping those that reach new code, until an input crashes it, `--seconds n` pass or Ctrl+C:
+libFuzzer and `--check address,undefined`, optimized as a release build is, and runs it on inputs
+libFuzzer makes up and changes, keeping those that reach new code, until an input crashes it,
+`--seconds n` pass or Ctrl+C:
 
 ```
-    Fuzzing  json reads any text (lib\base\tests\fuzz\json-json-reads-any-text); stop it with Ctrl+C
-...
-panic: base/tests/json.snail:181:47: written JSON did not read back: expected a number
-    Crashed  the input is saved as lib\base\tests\fuzz\json-json-reads-any-text\crash-71ead2bf...; snailc test replays it
+    Fuzzing  json reads any text for 60 s; stop it with Ctrl+C
+    Fuzzing  4,194,304 runs, 512 inputs kept                    16.02 s
+     Fuzzed  json reads any text: 14,302,117 runs, no crash, 538 inputs kept   60.04 s
+```
+
+A crash shows what the program wrote before it and where the input went:
+
+```
+    Fuzzing  json reads any text; stop it with Ctrl+C
+           panic: base/tests/json.snail:181:47: written JSON did not read back: expected a number
+    Crashed  after 76,773 runs: the input is saved as lib\base\tests\fuzz\json-json-reads-any-text\crash-71ead2bf...; snailc test replays it
 ```
 
 - A crash is a crash, a `panic`, a failed `assert` or a memory or undefined-behavior bug the checks
-  find. libFuzzer saves the input as `crash-<hash>` in the block's corpus folder, beside the inputs
-  it keeps: `fuzz/<file>-<title>` next to the file, the title in lowercase with `-` for anything
-  but letters and digits.
-- `snailc test` runs every fuzz block on the empty input and on each file of its corpus, so a crash
-  once found fails the tests until it is fixed, and stays fixed. Keep `crash-` files as the
-  regression tests they are; the rest of a corpus is made again by fuzzing. Inputs of your own,
-  such as a real request or save file, go in the folder too and seed the fuzzing.
+  find. The input is saved as `crash-<hash>` in the block's own folder, `fuzz/<file>-<title>` next
+  to the file, the title in lowercase with `-` for anything but letters and digits.
+- `snailc test` runs every fuzz block on the empty input and on each file of that folder, so a
+  crash once found fails the tests until it is fixed, and stays fixed: keep the `crash-` files as
+  the regression tests they are. Inputs of your own, such as a real request or save file, go in
+  the folder too and seed the fuzzing.
+- The inputs libFuzzer keeps for reaching new code go to the build cache, not the source tree:
+  the next run goes on from them, `snailc test` does not replay them, and fuzzing makes them again
+  if the cache is cleared. `--verbose` names the folder.
+- A line of progress comes at most every ten seconds, when libFuzzer next reports, with the inputs
+  tried so far and how many it keeps. After a crash come the last lines the program and the
+  checks wrote, without the stack in the generated C: `snailc test` replays the input in a debug
+  build and names the Snail lines. `--verbose` shows libFuzzer's own log instead, a line for every
+  input kept, with its stacks and the dictionary it recommends.
+- `--max-len n` keeps inputs to `n` bytes (by itself libFuzzer goes up to 4096, or its longest
+  seed), for a block whose time grows with the input. `--dict file` gives libFuzzer words to put
+  into inputs, which the fuzzing of a parser needs to get past its keywords: one `"word"` or
+  `name="word"` a line, `\xNN` for other bytes and `#` before a comment.
 - A good block checks what must hold for any input, not only that nothing crashes: what a reader
   reads, its writer writes as text that reads back.
 - Works on Windows and Linux with the clang snailc uses, which ships libFuzzer.

@@ -1,9 +1,16 @@
 # `snailc fuzz`: builds one fuzz block with libFuzzer, AddressSanitizer and
-# UndefinedBehaviorSanitizer (emit/tests.snail, `fuzz_main_text`). Then it runs the block until it
-# finds a crash, the given seconds pass or it is stopped. libFuzzer keeps the inputs that reach new
-# code in the block's corpus folder (`fuzz_corpus` in driver/test_command.snail). It saves a
-# crashing input there as crash-<hash>, so `snailc test`, which replays the corpus, fails on it
-# until the crash is fixed.
+# UndefinedBehaviorSanitizer (emit/tests.snail, `fuzz_main_text`), optimized as a release build is.
+# Then it runs the block until it finds a crash, the given seconds pass or it is stopped.
+#
+# libFuzzer keeps the inputs that reach new code in a folder of the build cache, so the next run
+# goes on from them and the source tree stays as it was. It also reads the block's own folder
+# (`fuzz_corpus` in driver/test_command.snail), which holds the inputs written by hand and the
+# crashes found. A crashing input is saved there as crash-<hash>, so `snailc test`, which replays
+# that folder, fails on it until the crash is fixed.
+#
+# libFuzzer writes a line for every input it keeps, hundreds a second. The command reads that log
+# through a pipe and shows a line of progress now and then, what the program wrote before a crash,
+# and a summary. `--verbose` lets the log through as it is.
 #
 #     fuzz "json reads any text"
 #         var r = JsonReader(text: str(data))
@@ -14,6 +21,7 @@ use base/text
 use base/sys
 use base/paths
 use base/process
+use base/stream
 use syntax/ast_decls
 use check/symbols
 use check/checker
@@ -25,10 +33,32 @@ use driver/debug_build
 use driver/status
 use driver/test_command
 
+# The least time between two lines of progress.
+const ProgressMs = 10000.0
+# The most bytes kept of what the program wrote, and the most lines of it shown after a crash.
+const SaidLimit = 65536
+const SaidLines = 20
+
+# The part of libFuzzer's log that `FuzzLog` is leaving out: the dictionary it recommends, the
+# bytes of the input it saved, or the memory around a bad address.
+const SkipNothing = 0
+const SkipDictionary = 1
+const SkipInput = 2
+const SkipShadow = 3
+
+# Returns how many words of the command line a `snailc fuzz` option takes, its value included, or
+# 0 if `arg` is not one.
+fn fuzz_option_words(arg: str) -> int
+    if arg == "--seconds" or arg == "--max-len" or arg == "--dict": return 2
+    return arg == "--verbose" ? 1 : 0
+
 # Builds and runs the fuzz block whose title holds `filter`, or the only one if `filter` is null.
 # `seconds` above 0 stops it after that long. Returns libFuzzer's exit code, which is 0 if no crash
-# was found. Returns 2 if no block or more than one matches.
+# was found. Returns 2 if no block or more than one matches, or the dictionary is missing.
 fn fuzz_command(entry: str, root: str, filter: str, seconds: int, options: *Options, clock: f64) -> int
+    if options.fuzz_dict.len > 0 and not file_exists(options.fuzz_dict)
+        write_stderr(cat3("snailc fuzz: there is no dictionary at ", options.fuzz_dict, "\n"))
+        return 2
     options.testing = true
     options.test_root = root
     options.debug = false
@@ -61,43 +91,218 @@ fn fuzz_command(entry: str, root: str, filter: str, seconds: int, options: *Opti
         return 2
     let block = found[0]
     if not build_c(c_text, exe, options): return 1
-    let corpus = fuzz_corpus(block)
+
+    # libFuzzer writes the inputs it keeps into the first folder it is given and reads the others.
+    # What it saves on a crash goes to a folder of its own, which is emptied first, so what is
+    # there after the run is this run's.
+    let seeds = fuzz_corpus(block)
+    let corpus = combine(combine(dir, "corpus"), file_name_of(seeds))
+    let artifacts = combine(combine(dir, "found"), file_name_of(seeds))
     make_dirs(corpus)
+    make_dirs(artifacts)
+    let (leftovers, listed) = list_dir(artifacts)
+    for leftover in leftovers
+        delete_file(combine(artifacts, leftover.name))
     var args: [..]str
     args.push(corpus)
-    args.push(cat2("-artifact_prefix=", cat2(corpus, sep_text())))
+    if dir_exists(seeds): args.push(seeds)
+    args.push(cat3("-artifact_prefix=", artifacts, sep_text()))
     if seconds > 0: args.push(cat2("-max_total_time=", int_text(seconds)))
-    status("Fuzzing", cat4(block.title, " (", shown_path(corpus), "); stop it with Ctrl+C"), -1.0)
-    # File times are 100 ns ticks since 0001-01-01; the newest of the corpus's files now.
-    var started: i64 = 0
-    let (before, listed) = list_dir(corpus)
-    for entry in before
-        started = max(started, entry.ticks + 1)
-    let code = run_program(exe, args.ptr[0..args.len])
-    if code != 0
-        let found = newest_artifact(corpus, started)
-        let name = file_name_of(found)
-        if starts_with(name, "crash-")
-            status("Crashed", cat3("the input is saved as ", shown_path(found), "; snailc test replays it"), -1.0)
-        elif starts_with(name, "oom-")
-            status("Out of memory", cat3("the input that went past libFuzzer's 2 GB is saved as ", shown_path(found),
-                "; memory a run keeps adds up over every run"), -1.0)
-        elif starts_with(name, "timeout-")
-            status("Too slow", cat3("the input that took more than libFuzzer's 20 minutes is saved as ", shown_path(found), ""), -1.0)
-        elif starts_with(name, "leak-")
-            status("Leaked", cat3("the input is saved as ", shown_path(found), ""), -1.0)
+    if options.fuzz_max_len > 0: args.push(cat2("-max_len=", int_text(options.fuzz_max_len)))
+    if options.fuzz_dict.len > 0: args.push(cat2("-dict=", options.fuzz_dict))
+    let limit = seconds > 0 ? cat3(" for ", int_text(seconds), " s") : ""
+    let folder = options.fuzz_verbose ? cat3(" (", shown_path(corpus), ")") : ""
+    status("Fuzzing", cat4(block.title, limit, folder, "; stop it with Ctrl+C"), -1.0)
+
+    let started = now_ms()
+    var log: FuzzLog
+    var code = 0
+    if options.fuzz_verbose: code = run_program(exe, args.ptr[0..args.len])
+    else: code = log.run(exe, args.ptr[0..args.len], started)
+    let took = now_ms() - started
+    let saved = keep_artifacts(artifacts, seeds)
+    if code == 0
+        if not options.fuzz_verbose
+            status("Fuzzed", cat([block.title, ": ", thousands(log.runs), " runs, no crash, ", thousands(log.kept),
+                " inputs kept"]), took)
+        return 0
+    log.show()
+    # An input already in the block's folder that still crashes stops the run before any other.
+    let counted = log.runs > 0 ? cat3("after ", thousands(log.runs), " runs: ") : ""
+    let kind = file_name_of(saved)
+    if starts_with(kind, "crash-")
+        status("Crashed", cat4(counted, "the input is saved as ", shown_path(saved), "; snailc test replays it"), took)
+    elif starts_with(kind, "oom-")
+        status("Out of memory", cat4(counted, "the input that went past libFuzzer's 2 GB is saved as ", shown_path(saved),
+            "; memory a run keeps adds up over every run"), took)
+    elif starts_with(kind, "timeout-")
+        status("Too slow", cat3(counted, "the input that took more than libFuzzer's 20 minutes is saved as ",
+            shown_path(saved)), took)
+    elif starts_with(kind, "leak-")
+        status("Leaked", cat3(counted, "the input is saved as ", shown_path(saved)), took)
+    else
+        let hint = options.fuzz_verbose ? "" : "; --verbose shows its whole log"
+        status("Stopped", cat4("the fuzzer ended with code ", int_text(code), " and saved no input", hint), took)
     return code
 
-# Returns the file that libFuzzer wrote last in the corpus for this run (crash-, oom-, timeout- or
-# leak- and a hash), written at or after the ticks `since`. Returns "" if there is none.
-fn newest_artifact(corpus: str, since: i64) -> str
-    let (entries, listed) = list_dir(corpus)
-    var best = ""
-    var ticks: i64 = 0
+# Moves what libFuzzer saved in `artifacts` (crash-, oom-, timeout- or leak- and a hash) into the
+# block's own folder `seeds`, which it makes if there is something to move. Returns where the last
+# of them is now, or "" if there is none. A file that cannot be moved is left, and named as it is.
+fn keep_artifacts(artifacts: str, seeds: str) -> str
+    let (entries, listed) = list_dir(artifacts)
+    var kept = ""
     for entry in entries
-        let artifact = (starts_with(entry.name, "crash-") or starts_with(entry.name, "oom-") or
-            starts_with(entry.name, "timeout-") or starts_with(entry.name, "leak-"))
-        if artifact and entry.ticks >= since and (best.len == 0 or entry.ticks > ticks)
-            best = combine(corpus, entry.name)
-            ticks = entry.ticks
-    return best
+        if entry.is_dir: continue
+        make_dirs(seeds)
+        let from = combine(artifacts, entry.name)
+        let to = combine(seeds, entry.name)
+        # A copy, since the build cache and the program may be on different drives.
+        if copy_file(from, to)
+            delete_file(from)
+            kept = to
+        else
+            kept = from
+    return kept
+
+# What a run has read of libFuzzer's log: the counts of its last progress line, and the lines that
+# are not libFuzzer's own, which the program or a check wrote.
+struct FuzzLog
+    runs: i64           # the inputs tried
+    kept: i64           # the inputs in the corpus
+    said: Text          # the last lines the program and the checks wrote, each with its line end
+    reason: str         # why libFuzzer stopped, as its ERROR line says; null if it did not say
+    skipping: int       # the part of the log being left out, one of the Skip constants
+    partial: Text       # the start of a line whose end has not been read yet
+    shown_at: f64       # when progress was last shown, as now_ms() gives it
+
+    # Runs the fuzz executable with `args`, reading its log until it ends, and returns its exit
+    # code, or -1 if it did not start. `started` is when the run began, as now_ms() gives it.
+    fn run(exe: str, args: []str, started: f64) -> int
+        let (process, ok) = start_piped(exe, args)
+        if not ok: return -1
+        var child = process
+        child.input.close()
+        shown_at = started
+        var buffer: [4096]u8
+        loop
+            let ready = child.output.waiting()
+            if ready < 0: break
+            # With nothing waiting, a read of one byte waits for the next line or the end.
+            let want = ready > 0 ? min(ready, 4096) : 1
+            let count = child.output.read(buffer[0..want])
+            if count <= 0: break
+            read_text(buffer[0..count] as str, started)
+        if partial.len > 0: read_line(partial.view(), started)
+        partial.free_all()
+        return child.wait()
+
+    # Takes the next bytes of the log, which end anywhere in a line.
+    fn read_text(chunk: str, started: f64)
+        var start: i64 = 0
+        for i in 0..chunk.len
+            if chunk[i] != '\n': continue
+            partial.add(chunk[start..i])
+            read_line(partial.view(), started)
+            partial.clear()
+            start = i + 1
+        partial.add(chunk[start..chunk.len])
+
+    # Takes one line of the log: counts a progress line, leaves out what libFuzzer and the checks
+    # write around a report, and keeps the rest in `said`.
+    fn read_line(raw: str, started: f64)
+        var line = raw
+        if line.len > 0 and line[line.len - 1] == '\r': line = line[0..line.len - 1]
+        if skipping == SkipDictionary
+            if starts_with(line, "###### End"): skipping = SkipNothing
+            return
+        if skipping == SkipInput
+            if starts_with(line, "artifact_prefix="): skipping = SkipNothing
+            return
+        if skipping == SkipShadow
+            # The memory map ends at "==123==ABORTING", or at libFuzzer's lines about the input.
+            if not starts_with(line, "==") and not starts_with(line, "MS: "): return
+            skipping = SkipNothing
+        let text = trim(line)
+        if text.len == 0: return
+        # "#1048576	pulse  cov: 7 ..." is progress, and "    #3 0x7ff6d34a365d in ..." a frame of a
+        # stack in the generated C, which `snailc test` shows at its Snail lines.
+        if text.len > 1 and text[0] == '#' and is_digit(text[1])
+            if line[0] == '#': read_progress(line, started)
+            return
+        if starts_with(line, "INFO: ") or starts_with(line, "stat::") or starts_with(line, "Base64: "): return
+        if starts_with(line, "Done ") and ends_with(line, "second(s)"): return
+        if starts_with(line, "NOTE: libFuzzer has") or starts_with(text, "Combine libFuzzer with"): return
+        if starts_with(line, "###### Recommended dictionary")
+            skipping = SkipDictionary
+            return
+        if starts_with(line, "MS: ")
+            skipping = SkipInput
+            return
+        if starts_with(line, "Shadow bytes around")
+            skipping = SkipShadow
+            return
+        # A row of = signs before a report, and "==123==ABORTING" after it.
+        if starts_with(line, "==") and (ends_with(line, "==") or ends_with(line, "ABORTING")): return
+        let stopped = index_of_text(line, "ERROR: libFuzzer: ")
+        if stopped >= 0
+            reason = keep(line[stopped + 18..line.len])
+            return
+        if starts_with(line, "SUMMARY: libFuzzer: "): return
+        # "allocated by thread T0 here:" heads a stack, which is left out.
+        if ends_with(line, " here:"): return
+        add_said(line)
+
+    # Takes the counts of a progress line, such as
+    # "#1048576	pulse  cov: 7 ft: 35 corp: 29/783b lim: 4096 exec/s: 524288 rss: 166Mb", and shows
+    # them if `ProgressMs` have passed since the last line shown. The DONE line, libFuzzer's last,
+    # is not shown, since the summary follows it.
+    fn read_progress(line: str, started: f64)
+        runs = number_at(line, 1)
+        let corpus = index_of_text(line, "corp: ")
+        if corpus >= 0: kept = number_at(line, corpus + 6)
+        let now = now_ms()
+        if now - shown_at < ProgressMs or contains_text(line, "DONE "): return
+        shown_at = now
+        status("Fuzzing", cat4(thousands(runs), " runs, ", thousands(kept), " inputs kept"), now - started)
+
+    # Adds a line to `said`. Past `SaidLimit` bytes, the older half goes, up to the end of a line.
+    fn add_said(line: str)
+        if said.len > SaidLimit
+            let text = said.view()
+            var cut = text.len / 2
+            while cut < text.len and text[cut - 1] != '\n'
+                cut += 1
+            var newer: Text
+            newer.add(text[cut..text.len])
+            said.clear()
+            said.add(newer.view())
+            newer.free_all()
+        said.add(line)
+        said.ch('\n')
+
+    # Writes the last `SaidLines` lines of `said` to standard error, indented under the Fuzzing
+    # line, or why libFuzzer stopped if the program wrote nothing. The checks name files by full
+    # path; below the current folder, the relative path is enough.
+    fn show()
+        var text = replace_text(said.view(), cat2(current_dir(), sep_text()), "")
+        if text.len == 0 and reason.len > 0: text = cat2("libFuzzer: ", reason)
+        var start = text.len
+        var ends = 0
+        while start > 0
+            if text[start - 1] == '\n'
+                ends += 1
+                if ends > SaidLines: break
+            start -= 1
+        var out: Text
+        add_indented(&out, text[start..text.len])
+        write_stderr(out.view())
+        out.free_all()
+
+# Returns the decimal number whose digits start at `at` in `text`, or 0 if none does.
+fn number_at(text: str, at: i64) -> i64
+    var number: i64 = 0
+    var i = at
+    while i < text.len and is_digit(text[i])
+        number = number * 10 + (text[i] - '0')
+        i += 1
+    return number

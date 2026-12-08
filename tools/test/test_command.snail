@@ -1,7 +1,8 @@
 # `snailc test`: the report of tests/testing, whose tests pass and fail in each way a test can,
 # under the default checks and without them; the title filter; a release build of the tests; the
 # leak check on tests/leaking; and the tests of lib/base, lib/web and lib/sculpt. Then
-# `snailc fuzz` finds a planted crash, which `snailc test` replays.
+# `snailc fuzz` finds a planted crash, which `snailc test` replays, and fuzzes a block that
+# survives, with its options.
 
 use base/mem
 use base/text
@@ -16,6 +17,7 @@ fn run_test_command_suite()
     if step(): testing_project()
     if step(): leaking_project()
     if step(): fuzz_finds_a_crash()
+    if step(): fuzz_keeps_quiet()
 
 # Checks that `snailc test` passes the tests of lib/`library`.
 fn library_tests(library: str)
@@ -100,19 +102,82 @@ fn leaking_project()
         exit_problem(result)) : check_contains(result.err, ["--check leaks is a check of snailc test"]))
 
 # Checks `snailc fuzz` on a block that panics on the bytes "bug". libFuzzer finds them within
-# seconds, the input is saved in the block's corpus, and `snailc test` then fails on it, naming the
-# input.
+# seconds, and the command shows the panic without libFuzzer's log. The input is the one file saved
+# in the block's folder beside the source, and `snailc test` then fails on it, naming the input.
 fn fuzz_finds_a_crash()
     let dir = new_temp_dir()
     defer remove_tree(dir)
+    let (old_cache, had_cache) = use_own_cache(dir)
+    defer restore_cache(old_cache, had_cache)
     let file = combine(dir, "main.snail")
     write_text(file,
         "fn main()\n    print(1)\n\nfuzz \"finds the planted bug\"\n    if data.len >= 3 and data[0] == 'b' and data[1] == 'u' and data[2] == 'g'\n        panic(\"found it\")\n")
     var result = snailc(["fuzz", file, "--seconds", "60"])
     var problem = result.code == 0 ? "wanted libFuzzer to find the crash" : check_contains(result.err, [
-        "found it", "Crashed  the input is saved as", "main-finds-the-planted-bug"])
+        "panic: main.snail:6:14: found it", "Crashed  ", " runs: the input is saved as ",
+        "main-finds-the-planted-bug", "; snailc test replays it"])
+    if is_null(problem) and (contains_text(result.err, "INFO:") or contains_text(result.err, "libFuzzer"))
+        problem = cat2("libFuzzer's log was shown:\n", result.err)
+    if is_null(problem)
+        let saved = files_in(combine(combine(dir, "fuzz"), "main-finds-the-planted-bug"))
+        if saved.len != 1 or not starts_with(saved[0], "crash-")
+            problem = cat2("wanted the crashing input alone in the block's folder, which holds: ", join_list(" ", &saved))
     record("snailc fuzz finds a planted crash", problem)
     result = snailc(["test", file])
     record("snailc test replays the crashing input", result.code != 1 ? cat2("wanted exit 1; ",
         exit_problem(result)) : check_contains(result.err, [
         "main.snail:4: finds the planted bug", "input ", "crash-", "found it", "main: 0 passed, 1 failed"]))
+
+# Checks `snailc fuzz` on a block that survives every input, with a length limit and a dictionary:
+# the run ends with a summary and without libFuzzer's log, and the inputs it keeps are in the build
+# cache, with no folder made beside the source. `--verbose` shows libFuzzer's log, and an option
+# with a value it cannot take is refused.
+fn fuzz_keeps_quiet()
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+    let (old_cache, had_cache) = use_own_cache(dir)
+    defer restore_cache(old_cache, had_cache)
+    let file = combine(dir, "main.snail")
+    write_text(file,
+        "fn main()\n    print(1)\n\nfuzz \"counts the letters\"\n    var letters = 0\n    for byte in data\n        if byte >= 'a' and byte <= 'z': letters += 1\n    assert(letters <= data.len)\n")
+    let words = combine(dir, "words.dict")
+    write_text(words, "\"let\"\nword=\"fn\"\n")
+    var result = snailc(["fuzz", file, "--seconds", "1", "--max-len", "16", "--dict", words])
+    var problem = result.code != 0 ? exit_problem(result) : check_contains(result.err, [
+        "Fuzzing  counts the letters for 1 s; stop it with Ctrl+C", "Fuzzed  counts the letters: ", " runs, no crash, ",
+        " inputs kept"])
+    if is_null(problem) and (contains_text(result.err, "INFO:") or contains_text(result.err, "libFuzzer"))
+        problem = cat2("libFuzzer's log was shown:\n", result.err)
+    if is_null(problem) and dir_exists(combine(dir, "fuzz"))
+        problem = "a fuzz folder was made beside the source"
+    if is_null(problem)
+        # <cache>/snailc/builds/main-fuzz-<checks>-<hash>/corpus/main-counts-the-letters
+        let builds = combine(combine(combine(dir, "cache"), "snailc"), "builds")
+        var kept = 0
+        var longest: i64 = 0
+        for build in files_in(builds)
+            let corpus = combine(combine(combine(builds, build), "corpus"), "main-counts-the-letters")
+            for entry in list_dir(corpus) or []
+                kept += 1
+                longest = max(longest, entry.size)
+        if kept == 0: problem = "no input was kept in the build cache"
+        elif longest > 16: problem = cat3("--max-len 16 let an input of ", int_text(longest), " bytes through")
+    record("snailc fuzz ends with a summary and keeps its inputs in the build cache", problem)
+
+    result = snailc(["fuzz", file, "--seconds", "1", "--verbose"])
+    record("snailc fuzz --verbose shows libFuzzer's log", result.code != 0 ? exit_problem(result) : check_contains(
+        result.err, ["Fuzzing  counts the letters for 1 s (", "main-counts-the-letters); stop it with Ctrl+C", "INFO: ",
+        "Done "]))
+    result = snailc(["fuzz", file, "--max-len", "long"])
+    record("snailc fuzz refuses a length that is no number", result.code != 2 ? cat2("wanted exit 2; ",
+        exit_problem(result)) : check_contains(result.err, ["--max-len takes a whole number above 0, not 'long'"]))
+    result = snailc(["fuzz", file, "--dict", combine(dir, "none.dict")])
+    record("snailc fuzz refuses a dictionary that is not there", result.code != 2 ? cat2("wanted exit 2; ",
+        exit_problem(result)) : check_contains(result.err, ["snailc fuzz: there is no dictionary at ", "none.dict"]))
+
+# Returns the names of the files and folders in `dir`, or none if it cannot be read.
+fn files_in(dir: str) -> [..]str
+    var names: [..]str
+    for entry in list_dir(dir) or []
+        names.push(entry.name)
+    return names

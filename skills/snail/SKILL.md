@@ -21,7 +21,7 @@ games run `snailc guide game`, and for changing a running game `snailc guide hot
 | `snailc build -c release` | Optimized executable, in `build/` |
 | `snailc test`, `snailc test combo` | Runs the `test` blocks, each in its own process; a word runs only titles with it |
 | `snailc api math`, `snailc api base json` | A library's public declarations, signatures and comments: read before guessing a name |
-| `snailc fuzz`, `snailc fuzz json --seconds 60` | Runs a `fuzz` block under libFuzzer until a crash, which it saves for `snailc test` |
+| `snailc fuzz`, `snailc fuzz json --seconds 60` | Runs a `fuzz` block under libFuzzer until a crash, which it saves for `snailc test`, or the seconds pass |
 | `snailc run --check address,undefined` | Stops at a use after free, a read past an `alloc` block or a signed overflow, naming the Snail line. Tests have it on by default, with a leak check |
 | `snailc check file.snail`, `snailc run file.snail` | A lone file, with no `snail.toml` |
 | `snailc servers`, `snailc servers stop` | Lists the compile servers that builds leave running to make the next build fast; ends them. They end by themselves after 10 minutes, or when the program's main file is gone |
@@ -309,8 +309,12 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   and where, `assertion failed: "four" in "one two three"`, so one comparison or search per assert
   says the most. A library's tests run with its folder as the target: `snailc test lib/base`.
   `fuzz "what it reads"` is a test given `data: []u8` that must survive any bytes: `snailc fuzz`
-  runs it under libFuzzer until it crashes, saving the input in `fuzz/<file>-<title>/`, which
-  `snailc test` replays. Give every parser one.
+  runs it under libFuzzer, optimized and with the address and undefined checks, until it crashes
+  or `--seconds 30` pass. It ends with one line, the runs tried and `no crash`, or with the panic
+  and the input saved in `fuzz/<file>-<title>/`, which `snailc test` replays until the bug is
+  fixed. The inputs it keeps go to the build cache, and files of your own in that folder seed it.
+  `--dict words.dict` (a `"keyword"` a line) gets it past a grammar's keywords, and `--max-len 64`
+  keeps inputs short. Give every parser one.
 - **Where a call came from.** `caller()` is `"file:line:col"` of where it is written; as a default,
   `fn get(key: str, at: str = caller())`, it is where each call is, so a panic can name the
   caller's line: `panic("no key {key} at {at}")`.
@@ -330,7 +334,8 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   member), `x is m`, and `x.(m)` (what `x` carries, unchecked). `if T is int:
   return ...` in a generic function picks code per type, and the rest is left to other types;
   `T is struct`, `enum`, `sum` (a sum type), `integer`, `float`, `list`, `slice`, `array`,
-  `optional`, `pointer` and `tuple` test the kind, and a helper such as `fn items[U](xs: []U)` takes a list's element type.
+  `optional`, `pointer` and `tuple` test the kind, and a helper such as `fn items[U](xs: []U)`
+  takes a list's element type.
 - **Sequences.** `fn evens() -> seq[int]` with `yield`; a parameter `seq[T]` takes a generator or
   any array, list or `str`. To let a loop change items, yield pointers: `-> seq[*Item]` with
   `yield &items[i]`. Nothing is allocated: the loop is written out in place. `use base/seq`
