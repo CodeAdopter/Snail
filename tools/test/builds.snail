@@ -35,6 +35,7 @@ fn run_build_suites()
 fn run_hot_suites()
     if step(): hot_build()
     if step(): hot_session()
+    if step(): hot_session_cached()
     if step(): hot_resume()
     if step(): hot_steps()
     if step(): hot_fast()
@@ -197,6 +198,33 @@ fn hot_session()
     let all = cat2(result.out, result.err)
     record("hot_session/", result.code != 0 ? cat3(exit_problem(result), "\n", all) : check_contains(all, ["Patched",
         "value (main.snail:", "value 2, changes 0 then 1"]))
+
+# Checks that a hot session patches a program whose objects came from the shared cache
+# (compiler/src/driver/debug_build.snail, `object_cache`). The program of `hot_session` runs in two
+# folders with a cache of the test's own, which the first run fills, so the second build compiles
+# nothing. The session compares a change with the build's C, which such a build must still leave
+# in its folder: without it every change restarted the program with "the build's C is gone".
+fn hot_session_cached()
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+    let (old_cache, had_cache) = use_own_cache(dir)
+    defer restore_cache(old_cache, had_cache)
+    var problem = passed()
+    for folder in ["first", "second"]
+        let project = combine(dir, folder)
+        make_dir(project)
+        for source_file in ["main.snail", "snail.toml"]
+            copy_file(test_path(cat2("hot_session/", source_file)), combine(project, source_file))
+        let result = snailc(["run", "--hot", project, combine(project, "main.snail")])
+        let all = cat2(result.out, result.err)
+        if result.code != 0: problem = cat3(exit_problem(result), "\n", all)
+        else: problem = check_contains(all, ["Patched", "value (main.snail:", "value 2, changes 0 then 1"])
+        if not is_null(problem)
+            problem = cat4("in the ", folder, " folder: ", problem)
+            break
+        if folder == "second" and contains_text(all, "Restarting")
+            problem = cat2("the build from the cache restarted the program:\n", all)
+    record("hot_session/ from the cache", problem)
 
 # Checks a change to main while its loop runs. tests/hot_resume's program adds a global, a
 # function, a local and a call to its own source. Main goes on at its loop with what it had, so the
