@@ -29,6 +29,9 @@ void *sn_temp_at_ptr(void);
 #define sn_temp_first ((u8 *)sn_temp_first_ptr())
 #define sn_temp_at (*(sn_temp_mark *)sn_temp_at_ptr())
 #else
+// A program built as several C files has these declared extern in each, and defined once
+// (compiler/src/emit/split.snail, split_temp_runtime): text that a function returns is released by
+// the block that called it, which may be in another file.
 static _Thread_local u8 sn_temp_first[SN_TEMP_FIRST];
 static _Thread_local sn_temp_mark sn_temp_at;
 #endif
