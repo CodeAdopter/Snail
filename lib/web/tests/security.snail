@@ -1,7 +1,8 @@
 # lib/web's server held to the rules its README states, over real sockets: requests a lenient
-# parser would let through are refused, limits answer with their statuses, and the protocol's
-# harder parts (100-continue, pipelining, lingering close) work. Each test starts a server on a
-# port the system picks and talks to it as a client would.
+# parser would let through are refused, limits answer with their statuses, the protocol's harder
+# parts (100-continue, pipelining, lingering close) work, and a stop closes the clients still
+# connected. Each test starts a server on a port the system picks and talks to it as a client
+# would.
 
 use web/web
 use net/client
@@ -59,6 +60,7 @@ private fn statuses(reply: str) -> [..]int
 private fn refused(server: *WebServer, data: str, allowed: []int) -> bool
     var reply = exchange(server, data, 3000)
     let st = statuses(str(reply))
+    defer st.free()
     var ok = st.len == 1
     if ok
         ok = false
@@ -164,6 +166,7 @@ test "100 pipelined requests are answered, in order"
     requests += "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
     var reply = exchange(&s, str(requests), 5000)
     let st = statuses(str(reply))
+    defer st.free()
     assert(st.len == 100)
     for x in st
         assert(x == 200)
@@ -184,6 +187,27 @@ test "many idle connections do not keep anyone else waiting"
     for i in 0..idle.len
         idle[i].close()
     idle.free()
+
+# The clients stay connected while the server stops: one waits to send its next request, one has
+# sent half a head, and one was refused and is given time to read why. A connection the server
+# could not close would keep its memory, which the leak check reports.
+test "stop closes the connections that stay open, and frees their memory"
+    var s = test_server()
+    var answer: [512]u8
+    var idle = net_connect("127.0.0.1", s.bound_port()) or panic("no connection")
+    idle.timeout(3000)
+    idle.send("GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert(idle.recv(answer) > 0)
+    var half = net_connect("127.0.0.1", s.bound_port()) or panic("no connection")
+    half.send("GET /health HTTP/1.1\r\nHo")
+    var lingering = net_connect("127.0.0.1", s.bound_port()) or panic("no connection")
+    lingering.timeout(3000)
+    lingering.send("GET /health HTTP/1.1\r\n\r\n")
+    assert(lingering.recv(answer) > 0)
+    s.stop()
+    idle.close()
+    half.close()
+    lingering.close()
 
 fuzz "the request head reads any bytes"
     var req: WebRequest

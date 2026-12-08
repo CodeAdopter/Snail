@@ -42,6 +42,7 @@ __declspec(dllimport) void *__stdcall sn_net_w_CreateIoCompletionPort(void *file
 __declspec(dllimport) int __stdcall sn_net_w_GetQueuedCompletionStatus(void *port, unsigned long *bytes, unsigned long long *key, void **overlapped, unsigned long ms) __asm__("GetQueuedCompletionStatus");
 __declspec(dllimport) int __stdcall sn_net_w_PostQueuedCompletionStatus(void *port, unsigned long bytes, unsigned long long key, void *overlapped) __asm__("PostQueuedCompletionStatus");
 __declspec(dllimport) int __stdcall sn_net_w_CloseHandle(void *handle) __asm__("CloseHandle");
+__declspec(dllimport) int __stdcall sn_net_w_CancelIoEx(void *file, void *overlapped) __asm__("CancelIoEx");
 __declspec(dllimport) int __stdcall sn_net_w_ReadFile(void *file, void *buffer, unsigned long size, unsigned long *read, void *overlapped) __asm__("ReadFile");
 __declspec(dllimport) void *__stdcall sn_net_w_CreateFileW(const unsigned short *path, unsigned long access, unsigned long share, void *security, unsigned long disposition, unsigned long flags, void *from) __asm__("CreateFileW");
 __declspec(dllimport) int __stdcall sn_net_w_GetFileSizeEx(void *file, long long *size) __asm__("GetFileSizeEx");
@@ -141,6 +142,9 @@ static int sn_net_port_add(void *port, sn_net_socket s, unsigned long long key)
     return sn_net_w_CreateIoCompletionPort((void *)s, port, key, 0) != 0;
 }
 
+// Closes a port. No thread may wait on it, and no operation may be in flight on its sockets.
+static void sn_net_port_free(void *port) { if (port) sn_net_w_CloseHandle(port); }
+
 static void *sn_net_io_new(void *owner, int op)
 {
     sn_net_io *io = (sn_net_io *)calloc(1, sizeof(sn_net_io));
@@ -175,6 +179,10 @@ static int sn_net_accept(void *port, sn_net_socket listener, void *block)
     io->accepted = SN_NET_NO_SOCKET;
     return 0;
 }
+
+// Returns 1 if closing a listener finishes the accepts posted on it, each as a failed operation
+// that sn_net_wait gives back. It does here, and the system uses an accept's io block until then.
+static int sn_net_accepts_finish(void) { return 1; }
 
 // Makes an accepted socket a full socket of the listener, with no delay on small writes.
 static int sn_net_accepted(sn_net_socket listener, sn_net_socket s)
@@ -224,8 +232,14 @@ static int sn_net_wake(void *port, unsigned long long key) { return sn_net_w_Pos
 
 static void sn_net_close(sn_net_socket s) { if (s != SN_NET_NO_SOCKET) sn_net_w_closesocket(s); }
 
-// Stops a socket's traffic both ways, so whatever is waiting on it finishes with an error.
-static void sn_net_stop(sn_net_socket s) { sn_net_w_shutdown(s, 2); }
+// Stops a socket's traffic both ways, so whatever is waiting on it finishes with an error. The
+// shutdown alone leaves a receive waiting for as long as the peer stays silent, so the operations
+// in flight are canceled too.
+static void sn_net_stop(sn_net_socket s)
+{
+    sn_net_w_shutdown(s, 2);
+    sn_net_w_CancelIoEx((void *)s, 0);
+}
 
 // Ends the sending side: the peer reads what was sent, then sees the end of the stream.
 static void sn_net_shutdown_send(sn_net_socket s) { sn_net_w_shutdown(s, 1); }

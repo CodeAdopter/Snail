@@ -205,7 +205,11 @@ return once `stopping()` is true; `request_stop()` stops the program as Ctrl+C d
 
 On Ctrl+C, SIGTERM or `request_stop()`, `run` stops accepting connections, closes those waiting for
 a request, gives the requests in flight up to `shutdown-ms` to finish (each connection closes after
-its answer), waits for the tasks, and returns.
+its answer), waits for the tasks, frees the memory the connections used, and returns.
+
+A program that hosts itself, or a test, calls `app.start()` and later `app.stop()`, which does the
+same. `app.free_all()` then frees the routes, the files and the tasks the app was given, so a test
+that starts an app ends with nothing left allocated.
 
 With `supervise = true` the program runs itself again as a child, and starts the child once more
 whenever it ends other than cleanly, waiting longer the faster it keeps failing (from a quarter of
@@ -276,7 +280,10 @@ hand:
 
 - `WebServer`: the HTTP server. Give it `handler: fn(*WebRequest, *WebResponse)`, which every
   request reaches, and `app`, which handlers find as `req.app`. `start`, `drain(ms)` and `stop`.
-- `WebFiles`: files served from memory, with the rules above.
+  `stop` and `drain` close every connection, wait for the workers and free what `start` allocated;
+  after a `start` that fails, only `error` is left to free.
+- `WebFiles`: files served from memory, with the rules above. `add` copies the path and keeps the
+  bytes as given, and `free_all()` frees the list.
 - `WebLimiter`: a fixed-window rate limiter by key.
 - `base/json`'s `JsonWriter` writes JSON as it goes, and `JsonDoc` reads JSON strictly, saying where
   it went wrong.

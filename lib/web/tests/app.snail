@@ -1,6 +1,7 @@
 # web_app over real sockets: routes and their parameters, JSON in and out, the 400s that body[T]
-# and param_int send, 405 with Allow, HEAD, files from embed_dir, 404, and redirects with their
-# reason phrases. Each test starts an app on a port the system picks.
+# and param_int send, 405 with Allow, HEAD, files from embed_dir, 404, redirects with their reason
+# phrases, and a start that fails. Each test starts an app on a port the system picks, and stops
+# and frees it.
 
 use web/web
 use net/client
@@ -14,7 +15,7 @@ struct Book
     pages: int
 
 private fn shelf_setup(s: *Shelf, cfg: *Config) -> bool
-    s.books.push(Book(title: "Dune", pages: 412))
+    s.books.push(Book(title: own_text("Dune"), pages: 412))
     return true
 
 private fn list_books(c: *Ctx[Shelf])
@@ -69,7 +70,16 @@ private fn shelf_app() -> *WebApp[Shelf]
     if not app.start(): panic("the app did not start")
     return app
 
-# Sends one request and gives the whole answer, the connection closing after it.
+# Frees an app that shelf_app made, with its books, once it has stopped.
+private fn shelf_free(app: *WebApp[Shelf])
+    for book in app.services.books
+        free(book.title.ptr)
+    app.services.books.free()
+    app.free_all()
+    free(app)
+
+# Sends one request and gives the whole answer, the connection closing after it. The caller frees
+# the answer.
 private fn ask(app: *WebApp[Shelf], request: str) -> [..]u8
     var reply: [..]u8
     var c = net_connect("127.0.0.1", app.server.bound_port()) or panic("no connection")
@@ -85,53 +95,87 @@ private fn get(app: *WebApp[Shelf], path: str) -> [..]u8
 private fn has(reply: [..]u8, text: str) -> bool
     return contains_text(str(reply), text)
 
+# Whether the answer to a GET of the path holds the text.
+private fn get_has(app: *WebApp[Shelf], path: str, text: str) -> bool
+    let reply = get(app, path)
+    defer reply.free()
+    return has(reply, text)
+
 test "routes take :name and *name, ignoring case and one trailing slash"
     let app = shelf_app()
-    assert(has(get(app, "/hello/ann?from=home"), "hello ann, home"))
-    assert(has(get(app, "/HELLO/bo/"), "hello bo, nowhere"))
-    assert(has(get(app, "/files/a/b.txt"), "[a/b.txt]"))
-    assert(has(get(app, "/files"), "[]"))
-    assert(has(get(app, "/hello"), "HTTP/1.1 404"))
+    defer shelf_free(app)
+    assert(get_has(app, "/hello/ann?from=home", "hello ann, home"))
+    assert(get_has(app, "/HELLO/bo/", "hello bo, nowhere"))
+    assert(get_has(app, "/files/a/b.txt", "[a/b.txt]"))
+    assert(get_has(app, "/files", "[]"))
+    assert(get_has(app, "/hello", "HTTP/1.1 404"))
     app.stop(1000)
 
 test "JSON goes out and comes in, and bad input is answered 400 saying why"
     let app = shelf_app()
+    defer shelf_free(app)
     let listed = get(app, "/books")
+    defer listed.free()
     assert(has(listed, "application/json") and has(listed, "[{{\"title\":\"Dune\",\"pages\":412}]"))
-    assert(has(get(app, "/books/0"), "{{\"title\":\"Dune\",\"pages\":412}"))
-    assert(has(get(app, "/books/x"), "{{\"error\":\"'id' must be a whole number\"}"))
-    assert(has(get(app, "/books/9"), "HTTP/1.1 404"))
+    assert(get_has(app, "/books/0", "{{\"title\":\"Dune\",\"pages\":412}"))
+    assert(get_has(app, "/books/x", "{{\"error\":\"'id' must be a whole number\"}"))
+    assert(get_has(app, "/books/9", "HTTP/1.1 404"))
     let body = "{{\"title\":\"Emma\",\"pages\":474}"
-    assert(has(ask(app, "POST /books HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {body.len}\r\n\r\n{body}"), "HTTP/1.1 201"))
-    assert(has(get(app, "/books/1"), "Emma"))
+    let added = ask(app,
+        "POST /books HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {body.len}\r\n\r\n{body}")
+    defer added.free()
+    assert(has(added, "HTTP/1.1 201"))
+    assert(get_has(app, "/books/1", "Emma"))
     let bad = "{{\"title\":5}"
     let refused = ask(app, "POST /books HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {bad.len}\r\n\r\n{bad}")
+    defer refused.free()
     assert(has(refused, "HTTP/1.1 400") and has(refused, "the body is not the JSON wanted"))
     app.stop(1000)
 
 test "another method gets 405 with Allow, and HEAD runs GET without a body"
     let app = shelf_app()
+    defer shelf_free(app)
     let wrong = ask(app, "DELETE /books HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    defer wrong.free()
     assert(has(wrong, "HTTP/1.1 405") and has(wrong, "Allow: GET, HEAD, POST"))
     let head = ask(app, "HEAD /books/0 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    defer head.free()
     assert(has(head, "HTTP/1.1 200") and not has(head, "Dune"))
     app.stop(1000)
 
 test "files come from embed_dir, index.html and .html found, with the security headers"
     let app = shelf_app()
+    defer shelf_free(app)
     let home = get(app, "/")
+    defer home.free()
     assert(has(home, "<h1>home</h1>") and has(home, "text/html") and has(home, "Content-Security-Policy"))
-    assert(has(get(app, "/about"), "<p>about</p>"))
+    assert(get_has(app, "/about", "<p>about</p>"))
     let css = get(app, "/css/site.css")
+    defer css.free()
     assert(has(css, "text/css") and has(css, "ETag: "))
-    assert(has(get(app, "/nothing.png"), "HTTP/1.1 404"))
+    assert(get_has(app, "/nothing.png", "HTTP/1.1 404"))
     app.stop(1000)
 
 test "redirects carry their Location and reason phrase"
     let app = shelf_app()
+    defer shelf_free(app)
     let found = get(app, "/old")
+    defer found.free()
     assert(has(found, "HTTP/1.1 302 Found\r\n") and has(found, "Location: /books\r\n"))
-    assert(has(get(app, "/older"), "HTTP/1.1 301 Moved Permanently\r\n"))
+    assert(get_has(app, "/older", "HTTP/1.1 301 Moved Permanently\r\n"))
+    app.stop(1000)
+
+test "an app whose address is taken does not start, and is freed all the same"
+    let app = shelf_app()
+    defer shelf_free(app)
+    let second = new WebApp[Shelf]
+    defer shelf_free(second)
+    *second = web_app[Shelf](shelf_setup)
+    second.get("/books", list_books)
+    second.files("/", embed_dir("site"))
+    second.server.port = app.server.bound_port()
+    assert(not second.start())
+    assert(contains_text(str(second.server.error), "cannot listen on"))
     app.stop(1000)
 
 test "every status the server or a handler sends has its reason phrase"

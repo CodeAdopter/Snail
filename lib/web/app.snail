@@ -89,6 +89,15 @@ struct Ctx[S]
         spilled.clear()
         reader.free()
 
+    # Frees the context's buffers. The texts it gave out end with them.
+    fn free_all()
+        held.free()
+        for i in 0..spilled.len
+            spilled[i].free()
+        spilled.free()
+        work.free()
+        reader.free()
+
     # Returns the value of the route's `:name`, or "" if it has none.
     fn param(name: str) -> str
         for i in 0..param_count
@@ -253,8 +262,10 @@ struct WebApp[S]
     # Serves the files in `list` under `prefix`, as `embed_dir("public")` gives them. A path ending
     # in / serves its index.html, and a path without an extension serves its .html file.
     fn files(prefix: str, list: []EmbeddedFile)
+        var path: [..]u8
+        defer path.free()
         for file in list
-            var path: [..]u8
+            path.clear()
             path += prefix
             if path.len == 0 or path[path.len - 1] != '/': path.push('/')
             path += file.path
@@ -299,15 +310,31 @@ struct WebApp[S]
         contexts = alloc[*Ctx[S]](server.max_connections)
         if not server.start()
             log_error(str(server.error))
+            free_contexts()
             return false
         host.start_tasks(&services, tasks)
         return true
 
-    # Stops serving, giving the requests in flight up to ms milliseconds, and waits for the tasks.
+    # Stops serving, giving the requests in flight up to ms milliseconds, waits for the tasks, and
+    # frees the memory the connections used.
     fn stop(ms: i64 = 5000)
         request_stop()
         server.drain(ms)
         host.join_tasks()
+        free_contexts()
+
+    # Frees the routes, the files and the tasks the app was given, and what a failed start left.
+    # Call it once the app has stopped, or if it never started. The services are the program's own
+    # to free.
+    fn free_all()
+        free_contexts()
+        for i in 0..routes.len
+            routes[i].parts.free()
+        routes.free()
+        pages.free_all()
+        tasks.free()
+        host.threads.free()
+        server.error.free()
 
     # Returns the `Ctx` of a connection's slot, made on its first request.
     fn context(slot: int) -> *Ctx[S]
@@ -316,6 +343,18 @@ struct WebApp[S]
             ctx = alloc[Ctx[S]](1)
             contexts[slot] = ctx
         return ctx
+
+    # Frees the `Ctx` of every slot. Call it only once the server's workers have ended, since they
+    # answer through them.
+    fn free_contexts()
+        if contexts == null: return
+        for slot in 0..server.max_connections
+            let ctx = contexts[slot]
+            if ctx == null: continue
+            ctx.free_all()
+            free(ctx)
+        free(contexts)
+        contexts = null
 
     # Answers a GET for a file. Returns false if there is none at the path.
     fn serve_file(ctx: *Ctx[S]) -> bool
@@ -334,6 +373,7 @@ struct WebApp[S]
         return true
 
 # Returns a web app whose services `setup` fills in when `run` starts, after the settings are read.
+# The caller frees it with `free_all()` once it has stopped.
 fn web_app[S](setup: fn(*S, *Config) -> bool) -> WebApp[S]
     return WebApp[S](setup: setup)
 

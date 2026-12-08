@@ -15,6 +15,7 @@ const WebAccepts = 32               # how many accepts wait at once
 const WebInfinite = -1              # a wait with no time limit
 const WebBufferStart = 16384        # the size of a connection's first input buffer
 const WebPipelined = 16             # the most pipelined requests answered before sending
+const WebStopMs: i64 = 5000         # how long `stop` waits for the operations in flight to finish
 # A streamed body is read from its files and sent this much at a time.
 const WebChunk: i64 = 262144
 
@@ -347,7 +348,7 @@ struct WebConn
 
 # An HTTP/1.1 server on an I/O completion port. One worker thread per core takes whatever finished
 # next, so a connection costs a slot and its buffers, never a thread. `handler` answers each request
-# on the worker that read it.
+# on the worker that read it. `start` allocates the server's memory, and `stop` or `drain` frees it.
 struct WebServer
     address: str = "127.0.0.1"
     port: int = 8090
@@ -375,12 +376,14 @@ struct WebServer
     timer: u64
     stopping: int
     draining: int       # set by drain: no more connections, and each closes after its answer
+    accepting: int      # the accepts posted or being taken on, whose io blocks are still in use
     dates: [2][32]u8
     date_index: int
     requests: i64
     error: [..]u8
 
-    # Starts listening and serving. Returns false, with `error` set, if the address cannot be used.
+    # Starts listening and serving. Returns false, with `error` set, if the address cannot be used:
+    # the caller then frees `error`, the only memory a failed start leaves.
     fn start() -> bool
         error.clear()
         if sn_net_start() == 0
@@ -409,18 +412,21 @@ struct WebServer
             free_list[i] = max_connections - 1 - i
         free_count = max_connections
         refresh_date()
+        accepting = 0
         for i in 0..WebAccepts
             let io = sn_net_io_new(self, WebOpAccept)
             accepts.push(io)
-            sn_net_accept(port_handle, listener, io)
+            if sn_net_accept(port_handle, listener, io) != 0: accepting += 1
         let worker_count = threads > 0 ? threads : cpu_count()
         for i in 0..worker_count: workers.push(spawn(web_worker, self))
         timer = spawn(web_timer, self)
         return true
 
     # Stops gracefully, as Kestrel does: stops accepting, closes connections waiting for a request,
-    # and gives those reading or answering one up to `ms` milliseconds to finish, then stops.
+    # and gives those reading or answering one up to `ms` milliseconds to finish, then stops. Does
+    # nothing if the server is not running.
     fn drain(ms: i64)
+        if workers.len == 0: return
         atomic_store(&draining, 1)
         if listener != NetNoSocket
             sn_net_close(listener)
@@ -442,12 +448,32 @@ struct WebServer
             sleep_ms(10)
         stop()
 
-    # Stops accepting, closes every connection and waits for the threads.
+    # Stops accepting, closes every connection, waits for the threads and frees the server's
+    # memory. Does nothing if the server is not running.
     fn stop()
+        if workers.len == 0: return
         atomic_store(&stopping, 1)
         if listener != NetNoSocket
             sn_net_close(listener)
             listener = NetNoSocket
+        stop_connections()
+        join(timer)
+        # The workers run until no operation is in flight. A connection accepted while the others
+        # were being stopped is stopped here.
+        let end = web_clock() + WebStopMs
+        while not quiet() and web_clock() < end
+            sleep_ms(1)
+            stop_connections()
+        for i in 0..workers.len: sn_net_wake(port_handle, WebStopKey)
+        for worker in workers: join(worker)
+        workers.free()
+        # The system writes to the buffer and the io block of an operation until it finishes, so
+        # the memory stays allocated if one is still in flight.
+        if quiet(): release()
+
+    # Stops every open connection: the operation in flight on it then finishes, and the worker that
+    # takes it closes the connection.
+    fn stop_connections()
         for i in 0..max_connections
             let conn = &slots[i]
             lock(&conn.guard)
@@ -455,10 +481,35 @@ struct WebServer
                 conn.closing = true
                 sn_net_stop(conn.socket)
             unlock(&conn.guard)
-        join(timer)
-        for i in 0..workers.len: sn_net_wake(port_handle, WebStopKey)
-        for worker in workers: join(worker)
-        workers.clear()
+
+    # Returns true if no operation is in flight: every connection has given its slot back, and the
+    # workers have taken every accept that the system finishes once the listener is closed.
+    fn quiet() -> bool
+        lock(&free_lock)
+        let closed = free_count == max_connections
+        unlock(&free_lock)
+        return closed and (sn_net_accepts_finish() == 0 or atomic_load(&accepting) == 0)
+
+    # Frees what `start` allocated: the connections with their buffers, the accepts and the port.
+    # Call it only once the threads have ended and no operation is in flight.
+    fn release()
+        for i in 0..max_connections
+            let conn = &slots[i]
+            sn_net_io_free(conn.io)
+            conn.inbuf.free()
+            conn.out.free()
+            conn.req.path_buffer.free()
+            conn.res.free()
+        free(slots)
+        slots = null
+        free(free_list)
+        free_list = null
+        free_count = 0
+        for io in accepts: sn_net_io_free(io)
+        accepts.free()
+        sn_net_port_free(port_handle)
+        port_handle = null
+        error.free()
 
     # Takes a free connection slot, or returns -1 if none is free.
     fn take_slot() -> int
@@ -487,8 +538,11 @@ struct WebServer
                 sn_net_abort(socket)
             else
                 let conn = &slots[slot]
+                # Under the guard, so `stop` sees the connection either not yet open or open.
+                lock(&conn.guard)
                 conn.socket = socket
                 conn.closing = false
+                unlock(&conn.guard)
                 conn.phase = WebIdle
                 conn.in_len = 0
                 conn.scan = 0
@@ -505,7 +559,11 @@ struct WebServer
                     conn.post_recv()
         else
             sn_net_close(socket)
-        if atomic_load(&stopping) == 0 and atomic_load(&draining) == 0: sn_net_accept(port_handle, listener, io)
+        # The accept is posted again while the server is open. Otherwise it is counted out, which
+        # tells `stop` that the system has finished with its io block.
+        let open_still = atomic_load(&stopping) == 0 and atomic_load(&draining) == 0
+        if not open_still or sn_net_accept(port_handle, listener, io) == 0
+            atomic_add(&accepting, -1)
 
     # Returns the Date header's text for this second.
     fn date() -> str

@@ -141,6 +141,17 @@ static int sn_net_port_add(void *port, sn_net_socket s, unsigned long long key)
     return epoll_ctl(p->epoll, EPOLL_CTL_ADD, (int)s, &e) == 0;
 }
 
+// Closes a port. No thread may wait on it, and no operation may be in flight on its sockets.
+static void sn_net_port_free(void *port)
+{
+    sn_net_port *p = (sn_net_port *)port;
+    if (!p) return;
+    close(p->epoll);
+    close(p->wake);
+    pthread_mutex_destroy(&p->lock);
+    free(p);
+}
+
 static void *sn_net_io_new(void *owner, int op)
 {
     sn_net_io *io = (sn_net_io *)calloc(1, sizeof(sn_net_io));
@@ -167,6 +178,11 @@ static int sn_net_accept(void *port, sn_net_socket listener, void *block)
     pthread_mutex_unlock(&p->lock);
     return 1;
 }
+
+// Returns 1 if closing a listener finishes the accepts posted on it, each as a failed operation
+// that sn_net_wait gives back. It does not here: they stay on the port's list, which only threads
+// waiting on the port read.
+static int sn_net_accepts_finish(void) { return 0; }
 
 static int sn_net_accepted(sn_net_socket listener, sn_net_socket s)
 {
