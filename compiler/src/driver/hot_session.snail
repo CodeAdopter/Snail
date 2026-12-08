@@ -135,6 +135,7 @@ struct HotSession
     server_checks: bool # whether the busy server checks a fast patch, or else began the session
     loop_name: str      # the checkpoint each change starts at (snailc hot loop), or ""
     server_text: Text   # what the server wrote that is not taken yet
+    read_early: bool    # the compile listed last read a saved file before the session's last look
     checker: Process    # the full compile that checks the last fast patch
     checker_on: bool
     checker_base: str   # where the checker's patch goes
@@ -191,17 +192,34 @@ struct HotSession
     # save made since is taken as a change. A file no longer used stays watched: a save of it is
     # compiled and changes nothing. The list is deleted once read, as each full compile writes one
     # as long as the program's files.
+    #
+    # `read_early` then says whether the compile read a saved file before the session last looked at
+    # it: the compile has another size or time for it than the session.
     fn watch_read(base: str)
         let list = cat2(base, ".read")
         var added = false
+        read_early = false
         for file in files_read(list)
-            if not watched.add(file.path): continue
+            if not watched.add(file.path)
+                if read_before_save(file): read_early = true
+                continue
             files.push(file)
             added = true
         delete_file(list)
         if added
             write_watched()
             rewatch()
+
+    # Returns true if `read`, a watched file as a compile read it, was saved since the last change
+    # was taken and had another size or time then than when the session last looked at it.
+    fn read_before_save(read: WatchedFile) -> bool
+        var is_saved = false
+        for path in saved
+            if same_path(path, read.path): is_saved = true
+        if not is_saved: return false
+        for file in files
+            if same_path(file.path, read.path): return file.size != read.size or file.ticks != read.ticks
+        return false
 
     # Watches the folders of the watched files, as the files changed.
     fn rewatch()
@@ -469,10 +487,15 @@ struct HotSession
         var taken = false
         if server_state == ServerBusy
             let (answer, said) = server_answer(true)
-            # Errors it found are in the code saved now, this change's or not.
-            if starts_with(answer, "ended ")
+            let ended = starts_with(answer, "ended ")
+            # Errors it found are in the code saved now, this change's or not. A server that read a
+            # saved file before the session last looked at it is the exception: it may have read
+            # the file half-written, as a save empties a file before it writes it, and its errors
+            # are then in text nobody saved. They are dropped, and a fresh server compiles the
+            # change below. Otherwise the session would wait for a save that already happened.
+            if ended and not read_early
                 return Compiled(answer_code(answer), said, server_base, false, false)
-            taken = take_check(answer, said, false, clock)
+            if not ended: taken = take_check(answer, said, false, clock)
         if server_state == ServerReady
             let base = new_base()
             var line: Text
