@@ -194,7 +194,8 @@ The math built-ins, `min`, `max`, `abs` and `clamp` apply to float vectors lane 
 
 | Built-in | Result | Notes |
 |---|---|---|
-| `spawn(work, data)` | `u64` | Runs `fn work(data: *T)` on a new thread with a 16 MB stack and returns its handle. |
+| `spawn(work, data)` | `u64` | Runs `fn work(data: *T)` on a new thread with a 16 MB stack, as the main thread has, and returns its handle. |
+| `stack_left()` | `i64` | The bytes of stack the calling thread has left, from the call down to the end of its stack. The last few thousand are the stack's guard, so stop well before 0. Not in GPU code. |
 | `join(handle)` | | Waits for the thread to finish. |
 | `lock(&flag)`, `unlock(&flag)` | | A spin lock on an `int`: `lock` acquires and `unlock` releases, so writes made while holding it are visible to the next holder. |
 

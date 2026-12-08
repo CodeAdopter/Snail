@@ -976,7 +976,7 @@ static void sn_free_large(void *p)
 
 // spawn() and join(). The start record is heap-allocated because it must outlive sn_spawn; the new
 // thread frees it. Every thread gets a 16 MB stack on every platform, reserved as address space and
-// committed only as it grows. The thread is returned as a u64 holding its HANDLE or pthread_t;
+// committed only as it grows, and so does the main thread (`sn_start`). The thread is returned as a u64 holding its HANDLE or pthread_t;
 // join() waits for it and releases it. A thread that cannot start is a panic, as running on
 // without it would be.
 typedef struct { void (*fn)(void *); void *data; } sn_thread_start;
@@ -1026,8 +1026,24 @@ static void sn_join(u64 thread)
 // Returns the logical processors in every processor group, for `cpu_count()`. 0xFFFF is
 // ALL_PROCESSOR_GROUPS.
 static int sn_cpu_count(void) { return (int)GetActiveProcessorCount(0xFFFF); }
+
+#ifndef SN_WINDOWS_H
+__declspec(dllimport) void __stdcall GetCurrentThreadStackLimits(size_t *low, size_t *high);
+#endif
+
+// Returns the bytes of stack the calling thread has left, for `stack_left()`: from this call's
+// frame down to the end of the stack's reserved memory, which Windows keeps in the thread's
+// block. The last pages of a stack are its guard, so the program overflows a few thousand bytes
+// before the count reaches 0.
+static i64 sn_stack_left(void)
+{
+    size_t low = 0, high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    return (i64)((size_t)__builtin_frame_address(0) - low);
+}
 #else
 #include <pthread.h>
+#include <sys/resource.h>
 
 static void *sn_thread_main(void *p)
 {
@@ -1052,6 +1068,45 @@ static u64 sn_spawn(void (*fn)(void *), void *data)
 
 static void sn_join(u64 thread) { pthread_join((pthread_t)thread, NULL); }
 static int sn_cpu_count(void) { return (int)sysconf(_SC_NPROCESSORS_ONLN); }
+
+// glibc and musl declare it only with _GNU_SOURCE, which must be defined before the first header.
+extern int pthread_getattr_np(pthread_t thread, pthread_attr_t *attributes);
+
+// Returns the bytes of stack the calling thread has left, for `stack_left()`: from this call's
+// frame down to the end of the thread's stack. The end is looked up once per thread, since for the
+// main thread the C library reads /proc/self/maps to find it. A stack it cannot find counts as one
+// that ends 8 MB below this frame.
+static i64 sn_stack_left(void)
+{
+    static _Thread_local char *low;
+    char *frame = (char *)__builtin_frame_address(0);
+    if (!low)
+    {
+        pthread_attr_t attributes;
+        void *address = NULL;
+        size_t size = 0;
+        if (pthread_getattr_np(pthread_self(), &attributes) == 0)
+        {
+            pthread_attr_getstack(&attributes, &address, &size);
+            pthread_attr_destroy(&attributes);
+        }
+        low = address ? (char *)address : frame - ((size_t)8 << 20);
+    }
+    return (i64)(frame - low);
+}
+
+// Gives the main thread the 16 MB of stack that a spawned thread has, where the system's limit is
+// lower and may be raised. Linux lets the main thread's stack grow as far as the limit in force
+// when it grows, and keeps at least 128 MB below it free of other mappings.
+static void sn_main_stack(void)
+{
+    struct rlimit limit;
+    rlim_t want = (rlim_t)16 << 20;
+    if (getrlimit(RLIMIT_STACK, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY || limit.rlim_cur >= want) return;
+    if (limit.rlim_max != RLIM_INFINITY && limit.rlim_max < want) want = limit.rlim_max;
+    limit.rlim_cur = want;
+    setrlimit(RLIMIT_STACK, &limit);
+}
 #endif
 
 // pin(mask) and pin(cpus): raise the process's priority and restrict it to some CPUs, so a
@@ -1660,11 +1715,15 @@ static char **sn_utf8_argv(int *argc, char **argv)
 #endif
 
 // Called first in main. stdout gets a 64 KB, fully buffered stream (see sn_print); the buffer is
-// static because it must outlive every use of stdout.
+// static because it must outlive every use of stdout. The main thread has a 16 MB stack: on
+// Windows the link reserves it (`link_flags`, compiler/src/driver/builder.snail), on Linux the
+// limit is raised here.
 static void sn_start(int argc, char **argv)
 {
 #ifdef _WIN32
     argv = sn_utf8_argv(&argc, argv);
+#else
+    sn_main_stack();
 #endif
     sn_argc = argc;
     sn_argv = argv;

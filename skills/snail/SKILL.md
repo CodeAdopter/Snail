@@ -290,7 +290,10 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   `print(a, b)` prints values with a space between them, and a struct or tuple prints its fields:
   `Vec(x: 1.0, y: 2.0)`.
 - **Threads.** `let t = spawn(work, &data)` runs `fn work(d: *T)`; `join(t)`. `atomic_add(&x, 1)`
-  and the other atomics; `lock(&flag)`/`unlock(&flag)`.
+  and the other atomics; `lock(&flag)`/`unlock(&flag)`. Every thread, main included, has a 16 MB
+  stack. Code that recurses on its input (a parser, an interpreter) bounds itself with
+  `if stack_left() < 64 * 1024: return too_deep()`, not with a count of calls: a frame is several
+  times larger in a debug or checked build.
 - **C.** `extern include "x.h"`, `extern fn puts(s: cstr) -> int`, `extern struct`, `extern
   type`. `snailc bind header.h --prefix SDL_` writes the declarations for a whole library.
 - **Speed.** `@inline`, `@align(64)` on fields, SIMD types such as `f32x8`

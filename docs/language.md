@@ -1090,6 +1090,11 @@ build.
 
 - `spawn(work, data)` runs `fn work(data: *T)` on a new thread and returns a handle for
   `join(handle)`.
+- Every thread has a 16 MB stack, the main thread too (on Linux up to the system's hard limit,
+  if that is lower). `stack_left()` gives the bytes the calling thread has left, so code that
+  recurses on input it does not control, such as an interpreter or a parser, can stop with an
+  error of its own: `if stack_left() < 64 * 1024: return too_deep()`. A frame's size differs
+  between debug, release and checked builds, so a count of calls is no measure.
 - `lock(&flag)` / `unlock(&flag)` is a spin lock on an `int`.
 - `atomic_load`, `atomic_store`, `atomic_add`, `atomic_or`, `atomic_and`, `atomic_xor`,
   `atomic_min` and `atomic_max` are relaxed atomics; the read-modify-write forms return the
