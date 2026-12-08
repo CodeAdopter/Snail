@@ -5,9 +5,11 @@
 // The text is formatted into per-thread scratch memory and lasts until the end of the block that
 // made it. A block that makes such text records the scratch position when it starts
 // (`sn_temp_get`) and restores it at every exit (`sn_temp_set`), so a loop's body reuses the same
-// bytes on every pass. Text is never moved once written, so each string made in a block stays
-// valid until that block ends, however many are made after it. Each one ends with a zero byte,
-// past its length, so its bytes are also a C string.
+// bytes on every pass. A `return` whose value makes the text records and restores the position
+// around the value instead, so the paths of its block that make no text do neither. Text is never
+// moved once written, so each string made in a block stays valid until that block ends, however
+// many are made after it. Each one ends with a zero byte, past its length, so its bytes are also
+// a C string.
 //
 // The first `SN_TEMP_FIRST` bytes are a thread-local array, which needs no allocation and goes
 // away with its thread. Text beyond it goes into blocks from `malloc`, each chained to the one

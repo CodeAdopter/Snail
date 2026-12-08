@@ -1103,7 +1103,10 @@ SDL_SetWindowTitle(window, "fps {fps:.0}")      # passes as a C string
 
 Its text lasts until the end of the block that makes it: each pass of a loop's body is a block of
 its own, and a lambda's body lasts until the lambda returns. The block releases the text at every
-exit, so a loop that makes text on every pass reuses the same memory. The checker rejects the uses
+exit, so a loop that makes text on every pass reuses the same memory. Text made in the value of a
+`return` is that return's to release, so a function whose last line is
+`return fail("no such key '{key}'")` pays for the text on that path alone, however often its
+other paths run. The checker rejects the uses
 that would keep the text longer: pushing it onto a list, storing it in a struct or a field,
 assigning it to a variable declared in an outer block, and making it in a loop's condition, a
 default value or a global's value. A function that keeps a `str` it is given, in a global for

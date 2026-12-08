@@ -30,10 +30,7 @@ fn emit_block_body(block: *Block)
     scope.loop_body = em.next_is_loop_body
     scope.frame = em.frame
     em.next_is_loop_body = false
-    if block.temp_text
-        em.uses_temp_text = true
-        scope.temp_mark = temp()
-        line(cat3("sn_temp_mark ", scope.temp_mark, " = sn_temp_get();"))
+    if block.temp_text: scope.temp_mark = take_text_mark()
     em.defer_scopes.push(scope)
     for stmt in block.stmts
         emit_stmt(stmt)
@@ -57,6 +54,20 @@ fn run_defers(scope: *DeferScope, keeps_text: bool = false)
         i -= 1
     em.frame = saved
     if scope.temp_mark != "" and not keeps_text: line(cat3("sn_temp_set(", scope.temp_mark, ");"))
+
+# Returns true if a block being written, from the one at `depth` inward, records the scratch
+# position, which its exits restore.
+fn text_marked_from(depth: i64) -> bool
+    for index in depth..em.defer_scopes.len
+        if em.defer_scopes[index].temp_mark != "": return true
+    return false
+
+# Writes a new C local holding the scratch position, and returns its name.
+fn take_text_mark() -> str
+    em.uses_temp_text = true
+    let mark = temp()
+    line(cat3("sn_temp_mark ", mark, " = sn_temp_get();"))
+    return mark
 
 # Writes the deferred statements that a break or continue runs: those of every block it leaves, up
 # to and including the loop's body.
@@ -141,7 +152,10 @@ fn emit_stmt_at(stmt: *Stmt)
             if em.frame != null
                 emit_frame_return(return_stmt)
                 return
-            if not any_defers()
+            # Text that only the value makes is released here, once the value is worked out: no
+            # block around the return recorded the scratch position for it.
+            let releases = return_stmt.temp_text and not return_stmt.gives_text and not text_marked_from(0)
+            if not any_defers() and not releases
                 if return_stmt.value == null: line("return;")
                 else: line(cat3("return ", result_text(return_stmt.value), ";"))
                 return
@@ -155,11 +169,13 @@ fn emit_stmt_at(stmt: *Stmt)
                 line("return;")
                 return
             need_type(em.fn_sym.ret)
+            let mark = releases ? take_text_mark() : ""
             let held = temp()
             if em.fn_sym.ret.kind == KArray
                 line(cat5(result_type(em.fn_sym.ret), " ", held, " = ", cat2(result_text(return_stmt.value), ";")))
             else
                 line(cat4(c_decl(em.fn_sym.ret, held), " = ", result_text(return_stmt.value), ";"))
+            if releases: line(cat3("sn_temp_set(", mark, ");"))
             var index = em.defer_scopes.len - 1
             while index >= 0
                 run_defers(em.defer_scopes[index], return_stmt.gives_text)

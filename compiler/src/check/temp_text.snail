@@ -1,7 +1,9 @@
 # Interpolated text used as a value, such as "score {n}" passed to a function or bound with `let`.
 # The text is formatted into per-thread scratch memory (runtime/snail_temp.h) that lasts until the
 # end of the block that makes it, or until a lambda's body returns. The block releases it at every
-# exit, so a loop's body reuses the same memory on every pass.
+# exit, so a loop's body reuses the same memory on every pass. Text that the value of a `return`
+# makes is released by that return, which leaves its block anyway: a function whose last line is
+# `return fail("... {x}")` then records no scratch position on the paths that make no text.
 #
 # A function whose result is a `str` may return such text. That return releases nothing, so the
 # text lasts until the end of the block that calls the function, and a call of the function is
@@ -32,11 +34,13 @@ const ReturnedHint = "build text that must last in a [..]u8 with +=, or have the
 
 # A call of a function with a body that returns a `str`: its text is the calling block's if the
 # function turns out to return text made as it runs. `block` or `lambda` is where the call is made,
-# and both are null outside any function.
+# and both are null outside any function. `stmt` is the return statement whose value the call is
+# part of, if that return is in `block`.
 struct TextCall
     call: *CallExpr
     block: *Block
     lambda: *LambdaExpr
+    stmt: *ReturnStmt
     loop_header: bool   # the call is in a loop's condition
 
 # A return statement of `function`, whose result is a `str`.
@@ -82,7 +86,7 @@ fn enclosing_block(scope: *Scope) -> *Block
     return null
 
 # Records that interpolated text is made as a value at `pos`, so the block or lambda it is made in
-# releases the text when it ends.
+# releases the text when it ends, or the return statement whose value makes it does.
 fn note_temp_text(pos: Pos, scope: *Scope, joined: bool = false)
     if ck.loop_header
         fail(pos, "interpolated text in a loop's condition would take new memory on every pass; make the text in the loop's body")
@@ -92,7 +96,8 @@ fn note_temp_text(pos: Pos, scope: *Scope, joined: bool = false)
             current.lambda.temp_text = true
             return
         if current.block != null
-            current.block.temp_text = true
+            if returning_in(current.block) != null: ck.return_stmt.temp_text = true
+            else: current.block.temp_text = true
             return
         current = current.parent
     # The parser makes one literal of string literals joined by +, so a join that gets here has a
@@ -102,6 +107,11 @@ fn note_temp_text(pos: Pos, scope: *Scope, joined: bool = false)
             "ends, so it cannot be a default or the value of a constant or global; there + joins only string ",
             "literals, as in \"one \" + \"two\""))
     fail(pos, "interpolated text is made while a block runs and lasts until the block ends, so it cannot be a default or the value of a constant or global")
+
+# Returns the return statement whose value is being checked, if that statement is in `block`, or
+# null. A block inside the value, such as the body of a loop it runs, releases its own text.
+fn returning_in(block: *Block) -> *ReturnStmt
+    return ck.return_stmt != null and ck.return_block == block ? ck.return_stmt : null
 
 # Returns true if `call` calls a function with a body whose result is a `str`: one that may return
 # text made as it runs.
@@ -246,6 +256,7 @@ fn note_text_call(call: *CallExpr, scope: *Scope)
             break
         if current.block != null
             entry.block = current.block
+            entry.stmt = returning_in(current.block)
             break
         current = current.parent
     text_calls.push(entry)
@@ -297,6 +308,7 @@ fn settle_returned_text()
             fail(entry.call.pos, cat3("'", function.display(),
                 "' returns text made as it runs, which in a loop's condition would take new memory on every pass; call it in the loop's body"))
         if entry.lambda != null: entry.lambda.temp_text = true
+        elif entry.stmt != null: entry.stmt.temp_text = true
         elif entry.block != null: entry.block.temp_text = true
         else
             fail(entry.call.pos, cat3("the text that '", function.display(),

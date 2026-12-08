@@ -50,7 +50,8 @@ is used.
 
 The per-thread scratch memory that interpolated strings used as values are formatted into, added
 after `snail.h` only when a program makes one. A block that makes such text records the scratch
-position when it starts and restores it at every exit; the first 4 KB are a thread-local array,
+position when it starts and restores it at every exit, and a `return` whose value makes it does
+so around the value; the first 4 KB are a thread-local array,
 and text beyond it goes into blocks from `malloc` that restoring frees.
 
 ### `runtime/snail_leaks.c`
