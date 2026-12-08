@@ -664,14 +664,23 @@ static i64 sn_parse_int(str s)
 }
 
 // Parses a decimal number such as -1.5, 2e3 or .25 after leading white space. Returns 0 if there
-// is none. `strtod` needs a zero-terminated string, so only the first 63 bytes are considered.
+// is none. `strtod` needs a zero-terminated string, so the number's text is copied: the leading
+// white space and the bytes after it up to the next white space or control byte, on the stack
+// unless that is long. A number of any length is read whole, and no more of `s` is copied than
+// the number can take.
 static f64 sn_parse_float(str s)
 {
+    i64 n = 0;
+    while (n < s.len && (s.ptr[n] == ' ' || (s.ptr[n] >= '\t' && s.ptr[n] <= '\r'))) n++;
+    while (n < s.len && s.ptr[n] > ' ') n++;
     char buffer[64];
-    i64 n = s.len < 63 ? s.len : 63;
-    memcpy(buffer, s.ptr, (size_t)n);
-    buffer[n] = 0;
-    return strtod(buffer, NULL);
+    char *text = n < (i64)sizeof buffer ? buffer : (char *)malloc((size_t)n + 1);
+    if (!text) return 0;
+    memcpy(text, s.ptr, (size_t)n);
+    text[n] = 0;
+    f64 value = strtod(text, NULL);
+    if (text != buffer) free(text);
+    return value;
 }
 
 // Reads one line of stdin into `*line` for `read_line()`, without its "\n" or "\r\n". The line

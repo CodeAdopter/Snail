@@ -40,7 +40,7 @@ The language reference ([language.md](language.md)) shows how the built-ins fit 
 | `flush()` | | Flushes standard output. `print` and `write` already flush after every call. |
 | `parse_int(s)` | `i64` | Skips leading spaces and tabs, reads an optional sign and the digits that follow, and stops at the first other byte. No digits gives 0; overflow is not detected. |
 | `parse_hex(s)` | `u64` | Reads hexadecimal digits after an optional `0x` or `0X`, stopping at the first other byte. |
-| `parse_float(s)` | `f64` | C's `strtod` on the first 63 bytes of `s`. |
+| `parse_float(s)` | `f64` | C's `strtod` on the number `s` starts with, after leading white space, however long it is. No number gives 0. |
 | `str(c)` | `str` | A `cstr` as a `str`, measured with `strlen`; a null `cstr` gives `""`. |
 | `str(bytes)` | `str` | A `[]u8`, `[N]u8` or `[..]u8` read as text, without copying, such as a digest's bytes. An array a call gives must be kept in a `let` first, as the text would outlive it. |
 | `text += piece` | | On a `[..]u8` (or a pointer to one): appends a `str`, an interpolated string formatted in place, or a byte. See [Strings and printing](language.md#strings-and-printing). |
