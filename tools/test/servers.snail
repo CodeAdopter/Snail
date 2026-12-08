@@ -196,6 +196,42 @@ fn build_servers()
         elif dir_exists(builds): problem = "a server started after its build folder was deleted made it again"
     record("build servers", problem)
 
+# Checks that the arguments `snailc run` passes on to the program are no part of its build: run
+# again with other arguments, the program is not compiled again, and it has one compile server,
+# not one for each list of arguments.
+fn run_arguments()
+    let dir = new_temp_dir()
+    defer remove_tree(dir)
+    let cache = combine(dir, "cache")
+    make_dir(cache)
+    let program = combine(dir, "program")
+    make_dir(program)
+    let (old_cache, had_cache) = env_var(cache_variable())
+    set_env_var(cache_variable(), cache)
+    set_env_var("SNAILC_BUILD_SERVER", "1")
+    defer set_env_var(cache_variable(), had_cache ? old_cache : "")
+    defer set_env_var("SNAILC_BUILD_SERVER", "0")
+    write_text(combine(program, "snail.toml"), "main = \"main.snail\"\n")
+    write_text(combine(program, "main.snail"), "fn main()\n    print(\"got \{arg(1)}\")\n")
+
+    let first = snailc(["run", program, "one"])
+    var problem = first.code != 0 ? exit_problem(first) : check_contains(first.out, ["got one"])
+    if is_null(problem) and ready_server(cache) == 0: problem = "no server became ready after the first run"
+    for round in 0..2
+        if not is_null(problem): break
+        let again = round == 0 ? snailc(["run", program, "--", "two"]) : snailc(["run", program])
+        problem = again.code != 0 ? exit_problem(again) : check_contains(again.out, [round == 0 ? "got two" : "got \n"])
+        if is_null(problem) and not contains_text(again.err, "nothing changed")
+            problem = cat2("a run with other arguments for the program built it again:\n", again.err)
+    var servers = 0
+    let builds = combine3(cache, "snailc", "builds")
+    for build in list_dir(builds) or []
+        for entry in list_dir(combine(builds, build.name)) or []
+            if entry.is_dir and starts_with(entry.name, "server-"): servers += 1
+    if is_null(problem) and servers != 1
+        problem = cat3("the program has ", int_text(servers), " compile servers, not 1")
+    record("build servers: run arguments", problem)
+
 # Returns true if the process `id` ends within `ms`.
 fn ended_within(id: int, ms: f64) -> bool
     let started = now_ms()

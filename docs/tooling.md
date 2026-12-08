@@ -14,7 +14,7 @@ project files, libraries and build configurations.
 | `snailc init --web \| --api \| --service \| --net [folder]` | Start a program that runs until it is stopped, on `lib/web`, `lib/app` and `lib/net` (see [web.md](web.md)), with an `app.toml` of its settings: `--web` a web app with pages in `public/` and a JSON route, `--api` a JSON API, `--service` a program that works in the background, `--net` a TCP server. |
 | `snailc init --example [name] [folder]` | Copy an example game that came with `snailc`, such as `survivors`, into `folder` (default: a new folder named after it), ready to run and change. Without a name, list them. An installed `snailc` keeps them in `share/snail/examples`; one built in the Snail repository uses `examples/games`. |
 | `snailc build [options] [target]` | Build an executable. A debug build unless `-c release`. |
-| `snailc run [options] [target] [args...]` | Build, then run the program with `args`. |
+| `snailc run [options] [target] [args...]` | Build, then run the program with `args`. The executable stays in the build cache, so `run` leaves none beside the program: `snailc build` writes one. The `args` are no part of the build, so a run with other arguments builds nothing again. |
 | `snailc serve [options] [target] [args...]` | Release build, then run `<exe> serve [args...]` from the executable's folder. |
 | `snailc check [target] [--fix]` | Check the program, including clang's view of the generated C, without building. `--fix` applies the fixes errors carry (see [Diagnostics and reports](#diagnostics-and-reports)). |
 | `snailc test [options] [target] [title]` | Build the program's `test` blocks and run each in a process of its own (see [Tests](#tests)). |
@@ -136,7 +136,7 @@ A library may mount other libraries in turn.
 | Optimizer | off | clang `-O2` by default (`opt`) |
 | Bounds checks | every index, reporting the Snail line | none |
 | C output | split over many files, compiled in parallel and cached | one file, cached as a whole |
-| Output folder | `build/debug/` | `build/` |
+| Output folder | `build/debug/` (`snailc run` builds in the build cache instead) | `build/` |
 
 A debug build compiles only the C files whose inputs changed, and when nothing changed it starts
 the program immediately. In a 466,000-line program, a clean debug build takes about 3.5 s, a rebuild
@@ -147,8 +147,9 @@ compiled from, so a build after its folder was deleted, or back on a version of 
 before, takes them from there: a 35,000-line game's clean debug build took 0.3 s so instead of
 0.54.
 
-A debug build that compiled the whole program leaves a compile server behind for its command line:
-a snailc that keeps the program checked and written in memory. The next `snailc build` or
+A debug build that compiled the whole program leaves a compile server behind for its command line,
+the arguments that `run` passes on to the program apart: a snailc that keeps the program checked
+and written in memory. The next `snailc build` or
 `snailc run` after a change to function bodies alone asks it, and it compiles only those functions
 again, the way a hot session takes such a change: a 35,000-line game's edit build took 172 ms this
 way instead of 260. Any other change, such as a new field, a changed signature or snail.toml, the
