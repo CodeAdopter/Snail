@@ -45,6 +45,19 @@ typedef struct { u8 *ptr; i64 len; } str;
 // become calls.
 #define SN_INLINE static inline __attribute__((always_inline))
 
+// SN_BIG_ARGS marks a function that takes a struct of more than 16 bytes by value. The System V
+// ABI passes such an argument in memory, and clang 23.1 at -O2 turns a call of the function to
+// itself in the last position into a loop that writes the next call's argument over the current
+// one before it has read all of it: `return total(*node.next) + node.value` added the wrong
+// value, and once the function was inlined the write went into the caller's own variable. Without
+// tail calls in the function there is no such loop. Windows passes a pointer to a copy the caller
+// makes, which clang leaves alone.
+#if defined(__clang__) && !defined(_WIN32)
+#define SN_BIG_ARGS __attribute__((disable_tail_calls))
+#else
+#define SN_BIG_ARGS
+#endif
+
 // --check address (ASan) sees only the memory a program asked for as its own, so a runtime that
 // hands out more, such as the padding of sn_alloc, poisons the rest: a read or write there stops
 // the program as one past the end of the block does. Without ASan this is nothing.
