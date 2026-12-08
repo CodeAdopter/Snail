@@ -67,6 +67,17 @@ struct Vec
 
 fn +(a: Vec, b: Vec) => Vec(a.x + b.x, a.y + b.y)     # operators are top-level functions
 
+enum Shape                         # a sum type: its members carry values
+    Dot
+    Circle(radius: f32)
+    Box(w: f32, h: f32)
+
+fn area(shape: Shape) -> f32
+    match shape                    # a label names the values its member carries
+        Dot: return 0.0
+        Circle(r): return 3.0 * r * r
+        Box(w, h): return w * h
+
 fn largest[T](xs: []T) -> T        # generic: one copy per type used
     var best = xs[0]
     for x in xs
@@ -112,6 +123,11 @@ fn main()
         5..20: "mid"
         else: "high"
     print("grade {grade}, kinds {Kind.count}, {items[0].kind}")
+    let shapes = [Dot, Circle(1.0), Box(2.0, 3.0)]
+    var covered: f32 = 0.0
+    for shape in shapes
+        covered += area(shape)
+    print("covered {covered}, last {shapes[2]}, round {shapes[1] is Circle}")
 ```
 
 ```text
@@ -121,6 +137,7 @@ p = (1.5, 2.5)
 0,2,4,6
 yeh
 grade mid, kinds 3, Coin
+covered 9.0, last Box(w: 2.0, h: 3.0), round true
 ```
 
 ## Traps: where a guess fails
@@ -247,11 +264,19 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   like any other (`items: [..]T`, `fn push(x: T)`), and a zeroed `var q: Queue[Order]` is ready.
 - **Enums.** `enum Dir: u8`, members numbered from 0 or given (`East = 4`), written bare where the
   type is clear. `Dir.count`. Printing gives the member's name.
+- **Sum types.** An enum whose members carry values: `Nil`, `Num(f64)`,
+  `Pair(left: *Value, right: *Value)` under `enum Value`. Build a value by naming a member, as a
+  struct literal takes its values: `Nil`, `Num(2.5)`, `Pair(left: a, right: b)`. Read it with
+  `match v`, or on a pointer to one: `Num(x): ...` and `Pair(l, r): ...` name copies of the
+  values, `_` skips one, `Num(ref x)` names the stored value to change it, and labels without
+  brackets may share an arm (`Nil, Num: ...`). The values are reached no other way. `v is Num`
+  tests the member, `==` compares member and values (`v == Nil`), and printing shows
+  `Num(2.5)`. A member holds its own type through a pointer or a list: `*Value`, `[..]Value`.
 - **Control.** `if`/`elif`/`else`, `while`, `loop` (forever), `break`, `continue`, `return`.
   `for i in 0..n` (to `n - 1`), `for i in 1..=n` (to `n`), `for i, x in xs`, `for (k, v) in pairs`,
   `for d in Dir` (an enum's members), `for bit in mask`, `for c in text` (bytes),
   `for piece in text.split(',')` or `text.split()` (whitespace), each with `reverse`, `step k` or
-  `where cond`. `match` on integers, enums and str, with `a, b:`, ranges `'a'..='z':` and
+  `where cond`. `match` on integers, enums, sum types and str, with `a, b:`, ranges `'a'..='z':` and
   `else:`. As a statement its arms are statements or indented blocks (`North: y -= 1`) and may
   leave members out; as an expression it must name every member of the enum or have an `else`,
   and it ends its statement (`let v = match k`, `return match k`, an arm `0: match b`): it cannot

@@ -1,0 +1,158 @@
+# The C of a match on a value of a sum type (check/sum_types.snail): a pointer to the value is
+# held, its member is what the arms test, and each name an arm gives to a value the member carries
+# is a variable that starts as that value, or with `ref` a pointer to it.
+
+use base/mem
+use base/text
+use base/error
+use check/types
+use check/builtin_types
+use check/type_interning
+use check/symbols
+use syntax/ast_stmts
+use syntax/ast_exprs
+
+# Returns the C statements that declare `held`, a pointer to the value of the sum type `sum` that
+# `subject` gives or points to. A value that is stored nowhere is first kept in a variable.
+fn hold_sum(held: str, subject: *Expr, sum: *StructTy) -> str
+    need_type(sum as *Ty)
+    let name = c_type(sum as *Ty)
+    if subject.ty.kind == KPtr: return cat6(name, " *", held, " = ", em_expr(subject, null), ";")
+    if is_addressable(subject): return cat6(name, " *", held, " = &", paren(em_expr(subject, null)), ";")
+    return cat([name, " ", held, "_v = ", em_expr(subject, sum as *Ty), "; ", name, " *", held, " = &", held, "_v;"])
+
+# Returns the C that tells which member the value of `sum` behind the pointer `held` is.
+fn sum_member_text(held: str, sum: *StructTy) -> str
+    return cat3(held, "->", sum.fields[0].cname)
+
+# Returns the name of the C function that gives the text of a value of `sum`, as print shows it,
+# and notes that the function is needed. The text is made in scratch memory, which the block that
+# prints the value releases (check/sum_types.snail).
+fn sum_text_name(sum: *StructTy) -> str
+    var known = false
+    for listed in em.sum_texts
+        if listed == sum
+            known = true
+    if not known: em.sum_texts.push(sum)
+    em.uses_temp_text = true
+    em.enum_names_used.add(sum.members as *Ty)
+    return cat2(sum.type_name, "_text")
+
+# Returns the C of the functions that give the text of a value of each sum type that is printed:
+# its member's name, followed in brackets by the values it carries, each as a struct's field
+# prints. Printing a member's values may need another sum type's function, so the list is walked
+# as it grows.
+fn sum_text_functions() -> str
+    var bodies: Text
+    var index: i64 = 0
+    while index < em.sum_texts.len
+        let sum = em.sum_texts[index]
+        index += 1
+        let name = sum.type_name
+        let tag = sum.fields[0].cname
+        let values = sum.fields[1]
+        bodies.add(cat(["static __attribute__((unused)) str ", name, "_text(", name, " value)\n{{\n    switch (value.", tag,
+            ")\n    {{\n"]))
+        for member in sum.members.members
+            if member.payload == null: continue
+            let held = cat(["value.", values.cname, ".", (values.ty as *StructTy).find(member.name).cname])
+            var format: Text
+            var args: [..]str
+            format.add(member.name)
+            format.ch('(')
+            for i, field in member.payload.fields
+                if i > 0: format.add(", ")
+                if not starts_with(field.name, "_")
+                    format.add(field.name)
+                    format.add(": ")
+                format_typed(cat3(held, ".", field.cname), field.ty, "%", "", "", true, &format, &args)
+            format.ch(')')
+            bodies.add(cat(["        case ", sum.members.type_name, "_", member.name, ": return sn_temp_format(",
+                c_string(format.done())]))
+            for arg in args
+                bodies.add(", ")
+                bodies.add(arg)
+            bodies.add(");\n")
+            format.free_all()
+            args.free()
+        bodies.add(cat(["        default: return sn_temp_format(\"%s\", ", sum.members.type_name, "_name(value.", tag,
+            "));\n    }\n}\n\n"]))
+    # Each is declared before any is defined, since two sum types may hold each other.
+    var out: Text
+    for sum in em.sum_texts
+        out.add(cat(["static __attribute__((unused)) str ", sum.type_name, "_text(", sum.type_name, " value);\n"]))
+    out.add(bodies.done())
+    bodies.free_all()
+    return out.done()
+
+# Returns the C test that `x` and `y`, values of `sum`, are equal: they are the same member, and
+# the values that member carries are equal field by field.
+fn sums_equal(x: str, y: str, sum: *StructTy) -> str
+    let tag = sum.fields[0].cname
+    let values = sum.fields[1]
+    var tests: [..]str
+    tests.push(cat([x, ".", tag, " == ", y, ".", tag]))
+    for member in sum.members.members
+        if member.payload == null: continue
+        let held = (values.ty as *StructTy).find(member.name).cname
+        let carried = fields_equal(cat([x, ".", values.cname, ".", held]), cat([y, ".", values.cname, ".", held]),
+            member.payload as *Ty)
+        tests.push(cat(["(", x, ".", tag, " != ", sum.members.type_name, "_", member.name, " || ", carried, ")"]))
+    let result = cat3("(", join_list(" && ", &tests), ")")
+    tests.free()
+    return result
+
+# Returns the C that tests whether the value that `tested` gives or points to is `member` of its
+# sum type, as `v is Num` asks.
+fn member_test_text(tested: *Expr, member: *EnumMember) -> str
+    let tag = member.owner.sum.fields[0].cname
+    return cat(["(", paren(em_expr(tested, null)), tested.ty.kind == KPtr ? "->" : ".", tag, " == ",
+        member.owner.type_name, "_", member.name, ")"])
+
+# Returns the C statements that declare the variable of `bind`, a name for a value that the member
+# `label` names carries, read through `held`, a pointer to the value of `sum`.
+fn bind_text(bind: ArmBind, label: *Expr, held: str, sum: *StructTy) -> str
+    let member = (label as *NameExpr).target as *EnumMember
+    let values = sum.fields[1]
+    let source = cat([held, "->", values.cname, ".", (values.ty as *StructTy).find(member.name).cname, ".",
+        bind.field.cname])
+    let sym = bind.sym
+    need_type(sym.ty)
+    if sym.is_ref: return cat4(c_decl(ptr_of(sym.ty), sym.cname), " = &", source, ";")
+    # C copies an array only with memcpy.
+    if sym.ty.kind == KArray
+        return cat([c_decl(sym.ty, sym.cname), "; memcpy(", sym.cname, ", ", source, ", sizeof(", sym.cname, "));"])
+    return cat4(c_decl(sym.ty, sym.cname), " = ", source, ";")
+
+# Writes the variables that the label of `arm` names, at the start of the arm's C block.
+fn emit_binds(arm: *MatchArm, held: str, sum: *StructTy)
+    for bind in arm.binds
+        line(bind_text(bind, arm.labels[0], held, sum))
+
+# Writes the body of `arm` as a block of its own that starts with the variables its label names.
+fn emit_arm_block(arm: *MatchArm, held: str, sum: *StructTy)
+    if arm.binds.len == 0
+        emit_block(arm.body)
+        return
+    line("{{")
+    em.indent += 1
+    emit_binds(arm, held, sum)
+    emit_block_body(arm.body)
+    em.indent -= 1
+    line("}")
+
+# Returns the C of the value that `arm` of a match expression gives, of type `want`, after the
+# variables its label names.
+fn arm_value(arm: *MatchExprArm, want: *Ty, held: str, sum: *StructTy) -> str
+    let value = em_expr(arm.value, want)
+    if arm.binds.len == 0: return value
+    if want.kind == KArray
+        fail(arm.value.pos, "an arm that names a member's values cannot give an array; make the match a statement")
+    var out: Text
+    out.add("({{ ")
+    for bind in arm.binds
+        out.add(bind_text(bind, arm.labels[0], held, sum))
+        out.ch(' ')
+    out.add(value)
+    out.add("; })")
+    return out.done()

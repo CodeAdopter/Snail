@@ -165,6 +165,61 @@ its enum's name wherever the type is clear from context (`axis == Vertical`, `ma
 arguments), and anywhere its name is unique among all enums. Printing an enum prints its member's
 name. `E.count` is the number of members, and `for m in E` loops over them.
 
+### Sum types
+
+An enum whose members carry values is a sum type: a value is one of its members, together with
+what that member carries.
+
+```snail
+enum Value
+    Nil
+    Num(f64)
+    Text(*Obj)
+    Pair(left: *Value, right: *Value)
+
+    fn weight() -> int
+        match self
+            Nil: return 0
+            Num, Text: return 1
+            Pair(l, r): return l.weight() + r.weight()
+
+fn double(v: *Value)
+    match v
+        Num(ref x): x *= 2.0        # ref names the value where it is stored
+        Pair(l, r)
+            double(l)
+            double(r)
+```
+
+- A member's values are written in brackets after its name, as types, `Num(f64)`, or as
+  `name: type` to name them. A member without brackets carries nothing. The members are not
+  numbered, so none takes a value after `=`.
+- A value is built by naming a member: `Nil`, `Num(2.5)`, `Pair(left: a, right: b)`, with the
+  values by position or by name, as a struct literal takes them. As with any enum, a member is
+  written bare where the type is clear or its name is unique among all enums, and as
+  `Value.Num(2.5)` elsewhere. A sum type has no literal of its own: `Value(...)` is an error.
+- A `match` on a value, or on a pointer to one, has the members as its labels. A label that
+  names a member's values in brackets gives each a variable in its arm: `Num(x)`, `Pair(l, r)`,
+  by name as `Pair(right: r)`, with `_` for a value the arm does not use. Each is a copy of the
+  value. `Num(ref x)` names the value where it is stored, so `x *= 2.0` changes it, which needs
+  a subject that may be changed: a `var`, a pointer, a `ref` item. A label without brackets
+  names no values, and only such labels share an arm: `Num, Text: return 1`. The rules of
+  [match](#match) hold: as a statement it may leave members out, as an expression it names every
+  member or has an `else`, and one that names them all and returns from every arm can end a
+  function.
+- `v is Num` is true if `v`, or the value that a pointer `v` points to, is that member. `a == b`
+  holds when both are the same member carrying equal values, compared as a struct's fields are,
+  so `v == Nil` tests for a member that carries nothing.
+- A value prints as its member and what it carries: `Nil`, `Num(2.5)`, `Pair(left: 1, right: 2)`
+  for values that are named.
+- A value is as large as the largest member's values and a number for which member it is, a `u8`
+  or the integer type written after the name, `enum Value: u16`. A member cannot carry its own
+  type by value, only through a pointer or a list: `*Value`, `[..]Value`. A variable or field
+  that is given no value is the first member, with its values zero.
+- The values are reached only through a match, never as fields, so each use is checked against
+  the member. `E.count`, `for m in E`, an array `[E]T` and `fields(E)` are for plain enums and
+  structs, and `T is struct` and `T is enum` are both false for a sum type.
+
 ### Structs and unions
 
 ```snail
@@ -528,7 +583,8 @@ variables: `(a - b).length`.
 A struct without an `==` or `!=` function of its own compares field by field: `a == b` holds when
 every field is equal, a `str` by its bytes and a nested struct field by field. A struct with a
 list, slice, array or union field needs its own `==`, as such a field could mean its handle or
-its items.
+its items. Two values of a [sum type](#sum-types) are equal when they are the same member
+carrying equal values.
 
 ## Evaluation order
 
@@ -607,6 +663,9 @@ its last arm, so it is the last thing in its statement: the value of a `let`, an
 `return`, a `=>` body or another match's arm (`0: match b`, with its arms indented under it). It
 cannot stand inside brackets, such as a call's arguments, where line breaks do not count: give its
 value a name with `let` first.
+
+A `match` on a value of a [sum type](#sum-types) names its members, and a label may give names
+to the values its member carries: `Num(x): total += x`.
 
 As a statement, a `match` need not name every member: a value that no arm names runs nothing.
 Snail has no `pass`, so an arm or `else` with nothing to do is left out; an empty loop body is
@@ -774,7 +833,9 @@ apply(21, |x| x * 2)        # T is int, and U is int from the lambda's body
 - `T is int` tests a type at compile time. `T is struct`, `enum`, `integer` (any integer type,
   or a distinct type over one), `float`, `list`, `slice`, `array`, `optional` (a `U?`),
   `pointer` and `tuple` test its kind; a kind word other than `struct` and `enum` is a kind only
-  where no type of that name is declared. A generic helper takes the element type from what it is
+  where no type of that name is declared. A sum type is neither a struct nor an enum to these
+  tests. After a value, `v is Num` asks which member of a [sum type](#sum-types) it is, as the
+  program runs. A generic helper takes the element type from what it is
   given, as `fn first[U](xs: []U)` does from an array or a list, or `fn fill[U](p: *[..]U)` from
   a pointer to a list. In an instance, a branch the test rules out is not checked, so it may hold
   code for other types, and an `if` decided to return ends its block:
@@ -981,8 +1042,9 @@ line; `write` does not. A float with no precision prints as the shortest text th
 its value, `0.1` or `100.0`, as Python writes it. Interpolated values are evaluated left to right,
 each exactly once. Text beyond ASCII is stored as UTF-8 bytes, so `.len` counts bytes.
 `print(a, b, c)` prints its values with a space between them, as `print("{a} {b} {c}")` does. A struct prints as its name and its
-fields, `Item(name: coin, at: Vec(x: 0.5, y: 1.0))`, a tuple as its items, a list or slice as
-its length and a pointer as its address; a union cannot be printed whole.
+fields, `Item(name: coin, at: Vec(x: 0.5, y: 1.0))`, a value of a sum type as its member and
+what it carries, `Num(2.5)`, a tuple as its items, a list or slice as its length and a pointer as
+its address; a union cannot be printed whole.
 
 A string literal ends on the line it starts on. Long text is written as literals joined by `+`,
 one a line, which are one literal: with no values in them it is plain text, so it can be a

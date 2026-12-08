@@ -1,0 +1,366 @@
+# Sum types: an enum whose members carry values, and a match that names those values.
+#
+#     enum Value
+#         Nil
+#         Num(f64)
+#         Pair(left: *Value, right: *Value)
+#
+#     match v
+#         Nil: print("nil")
+#         Num(x): print(x)
+#         Pair(l, r): walk(l, r)
+#
+# A sum type is a struct of two fields that no program can name: the enum of its members, which
+# says which member a value is, and a union of one struct for each member that carries values.
+# Those types are made here, so sizes, copies, the C definitions and a hot build's layouts need
+# nothing of their own for a sum type. A value is built by the constructors of those structs, and
+# a match on one is a match on its member with a variable for each value an arm names.
+
+use base/mem
+use base/text
+use base/maps
+use base/error
+use check/types
+use check/builtin_types
+use check/type_interning
+use check/symbols
+use syntax/ast_types
+use syntax/ast_decls
+use syntax/ast_exprs
+use syntax/ast_stmts
+use check/checker
+use check/scopes
+use check/relations
+use check/private_names
+use check/temp_text
+use emit/c_names
+
+# The names of a sum type's two fields. No program can write them: a name does not start with a
+# bracket.
+const SumMemberField = "(member)"
+const SumValuesField = "(values)"
+
+# Returns true if `decl` declares a sum type: one of its members carries values.
+fn is_sum_decl(decl: *EnumDecl) -> bool
+    for member in decl.members
+        if member.payload.len > 0: return true
+    return false
+
+# Returns `t` as a sum type, or null if it is not one.
+fn sum_of(t: *Ty) -> *StructTy
+    if t == null or t.kind != KStruct or (t as *StructTy).members == null: return null
+    return t as *StructTy
+
+# Returns the sum type that a match on a value of type `t` looks into: `t`, or what a pointer `t`
+# points to, or null if that is no sum type.
+fn matched_sum(t: *Ty) -> *StructTy
+    return sum_of(t != null and t.kind == KPtr ? (t as *PtrTy).elem : t)
+
+# Returns the key that a type made for the sum type `decl` is filed under. `part` is a member's
+# name after a dot, or a word after a `#`, neither of which a type's name can hold.
+fn sum_key(decl: *EnumDecl, part: str) -> str
+    return declared_key(cat2(decl.name, part), decl as *Decl)
+
+# Returns a new struct type for the sum type `decl`, a union with `is_union`, declared at `pos`.
+# Its C name is made from `cname` and it is shown as `shown`, or as its C name if that is empty.
+fn sum_struct(decl: *EnumDecl, cname: str, shown: str, pos: Pos, is_union: bool) -> *StructTy
+    let made = new_decl(DStruct, sizeof(StructDecl)) as *StructDecl
+    made.name = shown.len > 0 ? shown : decl.name
+    made.pos = pos
+    made.file = decl.file
+    made.is_private = decl.is_private
+    made.is_union = is_union
+    let struct_ty = take(sizeof(StructTy)) as *StructTy
+    struct_ty.kind = KStruct
+    struct_ty.type_name = private_cname(cname, decl as *Decl)
+    struct_ty.named = shown
+    struct_ty.decl = made as *Decl
+    made.ty = struct_ty as *NamedTy
+    return struct_ty
+
+# Declares the types of the sum type `decl`: the sum type itself under the enum's name, the enum of
+# its members, the union of their values and a struct for each member that carries any. Their
+# bodies are filled in by `resolve_sum_body`, once every type has a name.
+fn declare_sum(decl: *EnumDecl)
+    let members = take(sizeof(EnumTy)) as *EnumTy
+    members.kind = KEnum
+    members.base = ty_u8
+    members.type_name = private_cname(cat2(decl.name, "__tag"), decl as *Decl)
+    members.named = decl.name
+    members.decl = decl as *Decl
+    let sum = sum_struct(decl, decl.name, decl.is_private ? decl.name : "", decl.pos, false)
+    sum.members = members
+    members.sum = sum
+    decl.ty = sum as *NamedTy
+    ck.types.set(declared_key(decl.name, decl as *Decl), sum as *NamedTy)
+    ck.types.set(sum_key(decl, "#member"), members as *NamedTy)
+    let values = sum_struct(decl, cat2(decl.name, "__values"), cat2("the values of ", decl.name), decl.pos, true)
+    ck.types.set(sum_key(decl, "#values"), values as *NamedTy)
+    for member in decl.members
+        # A value given no member is the first one, which holds only while the members count from 0.
+        if member.value != null
+            fail(member.value.pos, cat3("the members of a sum type are not numbered: leave out the value of '",
+                member.name, "'"))
+        if member.payload.len == 0: continue
+        let carried = sum_struct(decl, cat3(decl.name, "__of_", member.name), cat3(decl.name, ".", member.name),
+            member.pos, false)
+        ck.types.set(sum_key(decl, cat2(".", member.name)), carried as *NamedTy)
+
+# Fills in the fields of the sum type `sum` and of the types made for it. Its enum's members are
+# known by now, in the order they are declared.
+fn resolve_sum_body(sum: *StructTy)
+    let members = sum.members
+    let decl = members.decl as *EnumDecl
+    let values = ck.types.get(sum_key(decl, "#values")) as *StructTy
+    for index, member in decl.members
+        if member.payload.len == 0: continue
+        let carried = ck.types.get(sum_key(decl, cat2(".", member.name))) as *StructTy
+        for place, field in member.payload
+            let info = take(sizeof(FieldInfo)) as *FieldInfo
+            info.name = field.name.len > 0 ? field.name : cat2("_", int_text(place))
+            if carried.find(info.name) != null
+                fail(field.pos, cat(["'", member.name, "' carries '", info.name, "' twice"]))
+            info.cname = field.name.len > 0 ? cname_member(field.name) : info.name
+            info.ty = no_seq(resolve_type(field.type), field.pos, "carried by an enum member")
+            carried.fields.push(info)
+        carried.resolved = true
+        members.members[index].payload = carried
+        values.fields.push(sum_field(member.name, cname_member(member.name), carried as *Ty))
+    values.resolved = true
+    sum.fields.push(sum_field(SumMemberField, "tag", members as *Ty))
+    sum.fields.push(sum_field(SumValuesField, "as", values as *Ty))
+    sum.resolved = true
+
+# Returns a new field called `name`, `cname` in C, of type `ty`.
+fn sum_field(name: str, cname: str, ty: *Ty) -> *FieldInfo
+    let info = take(sizeof(FieldInfo)) as *FieldInfo
+    info.name = name
+    info.cname = cname
+    info.ty = ty
+    return info
+
+# Returns the member of a sum type that the bare `name`, written in `file`, names where a value of
+# type `expected` is wanted: a member of `expected`, or else the one member of that name among all
+# enums. Returns null if there is none, or if that member belongs to a plain enum.
+fn sum_member_named(name: str, expected: *Ty, file: int) -> *EnumMember
+    let wanted = sum_of(expected)
+    if wanted != null
+        let preferred = wanted.members.find(name)
+        if preferred != null: return preferred
+    let found = visible_members(enum_members_named(name), file)
+    if found.len == 1 and found[0].owner.sum != null: return found[0]
+    return null
+
+# Returns one argument holding `value`.
+fn one_arg(value: *Expr) -> []*Arg
+    let arg = take(sizeof(Arg)) as *Arg
+    arg.value = value
+    let args = take(sizeof(*Arg)) as **Arg
+    args[0] = arg
+    return args[0..1]
+
+# Makes `call` the checked expression that builds the value of a sum type that is `member`, which
+# carries what `carried` builds: the checked constructor of the member's struct, or null for a
+# member that carries nothing.
+fn make_sum_value(call: *CallExpr, member: *EnumMember, carried: *CallExpr)
+    let sum = member.owner.sum
+    let tag = new_expr(EName, sizeof(NameExpr), call.pos) as *NameExpr
+    tag.name = member.name
+    tag.name_kind = NEnumMember
+    tag.target = member
+    tag.ty = member.owner as *Ty
+    call.call_kind = CConstructor
+    call.constructed_type = sum as *NamedTy
+    call.ty = sum as *Ty
+    call.base = null
+    call.ordered.clear()
+    call.written.clear()
+    call.ordered.push(tag as *Expr)
+    call.written.push(0)
+    if carried == null
+        call.ordered.push(null)
+        call.written.push(0x7FFFFFFF)
+        var none: []*Arg
+        call.args = none
+        return
+    let values = sum.fields[1].ty as *StructTy
+    let held = new_expr(ECall, sizeof(CallExpr), call.pos) as *CallExpr
+    held.callee = call.callee
+    held.call_kind = CConstructor
+    held.constructed_type = values as *NamedTy
+    held.ty = values as *Ty
+    for field in values.fields
+        let own = field.name == member.name
+        held.ordered.push(own ? carried as *Expr : null)
+        held.written.push(own ? 0 : 0x7FFFFFFF)
+    held.args = one_arg(carried as *Expr)
+    call.ordered.push(held as *Expr)
+    call.written.push(1)
+    call.args = one_arg(held as *Expr)
+
+# Checks `call`, which names `member` of a sum type with values in brackets, as in `Num(2.5)` or
+# `Pair(left: a, right: b)`: the values are those of a struct literal of the member's values.
+fn check_sum_call(call: *CallExpr, member: *EnumMember, scope: *Scope)
+    if member.payload == null
+        fail(call.pos, cat(["'", member.name, "' carries nothing, so it is written without brackets"]))
+    let carried = new_expr(ECall, sizeof(CallExpr), call.pos) as *CallExpr
+    carried.callee = call.callee
+    carried.args = call.args
+    check_constructor_of(carried, member.payload as *Ty, scope, call.callee.pos, false)
+    refer_ty(call.callee.pos, member.owner as *NamedTy, member.name)
+    make_sum_value(call, member, carried)
+
+# Returns a new checked expression at `pos` for the value of a sum type that is `member`, written
+# as its bare name. A member that carries values is an error there.
+fn sum_member_value(member: *EnumMember, pos: Pos) -> *CallExpr
+    if member.payload != null
+        fail(pos, cat(["'", member.name, "' carries ", carried_text(member), ", so it is written ", member.name, "(...)"]))
+    let call = new_expr(ECall, sizeof(CallExpr), pos) as *CallExpr
+    let name = new_expr(EName, sizeof(NameExpr), pos) as *NameExpr
+    name.name = member.name
+    call.callee = name as *Expr
+    refer_ty(pos, member.owner as *NamedTy, member.name)
+    make_sum_value(call, member, null)
+    return call
+
+# Returns what `member` carries, for a message: `f64`, or `left: *Value, right: *Value`.
+fn carried_text(member: *EnumMember) -> str
+    let fields = &member.payload.fields
+    var out: Text
+    for i, field in fields
+        if i > 0
+            out.add(", ")
+        if not starts_with(field.name, "_")
+            out.add(field.name)
+            out.add(": ")
+        out.add(ty_name(field.ty))
+    return out.done()
+
+# Checks the label at `index` of `labels`, an arm's labels in a match on a value of `sum`. A label
+# names a member, as `Nil`, `Value.Nil` or, with a name for each value the member carries,
+# `Num(x)`. Such a label is replaced by the member's bare name, and its names are declared in
+# `inner`, the scope of the arm, and listed in `binds`.
+fn check_sum_label(labels: []*Expr, index: i64, sum: *StructTy, scope: *Scope, inner: *Scope, binds: *[..]ArmBind,
+        seen: *Set[i64])
+    var label = labels[index]
+    var pattern: *CallExpr = null
+    if label.kind == ECall
+        pattern = label as *CallExpr
+        if labels.len > 1
+            fail(label.pos, "a label that names a member's values is its arm's only label; give each member an arm")
+        label = pattern.callee
+    # `Value.Num` names the member as `Num` does.
+    if label.kind == EMember and (label as *MemberExpr).target.kind == EName
+        let member = label as *MemberExpr
+        let owner = member.target as *NameExpr
+        if scope.find(owner.name) == null and lookup_type(owner.name, owner.pos.file) == (sum as *Ty)
+            label = new_name(member.name, member.name_pos) as *Expr
+    if label.kind != EName
+        fail(label.pos, cat(["a match on a ", ty_name(sum as *Ty), " names its members, as ", sum.members.members[0].name,
+            " does"]))
+    let name = label as *NameExpr
+    let member = sum.members.find(name.name)
+    if member == null
+        fail(label.pos, cat([ty_name(sum as *Ty), " has no member '", name.name, "'"]))
+    name.name_kind = NEnumMember
+    name.target = member
+    name.ty = sum.members as *Ty
+    refer_ty(name.pos, sum.members as *NamedTy, name.name)
+    labels[index] = label
+    if not seen.add(member.value): fail(label.pos, "this case is already covered")
+    if pattern != null: bind_carried(pattern, member, inner, binds)
+
+# Declares in `inner` the names that `pattern`, as `Pair(l, r)` or `Pair(right: r)`, gives to the
+# values that `member` carries, and lists them in `binds`. Names without a field's name stand for
+# the values in order, one each. `_` names nothing, and `ref` names the value where it is stored.
+fn bind_carried(pattern: *CallExpr, member: *EnumMember, inner: *Scope, binds: *[..]ArmBind)
+    if member.payload == null
+        fail(pattern.pos, cat(["'", member.name, "' carries nothing, so it is written without brackets"]))
+    let fields = &member.payload.fields
+    var position = 0
+    var named = false
+    for arg in pattern.args
+        if arg.is_base: fail(arg.value.pos, "a label names values; it takes no ..")
+        var field: *FieldInfo = null
+        if is_null(arg.name)
+            if named: fail(arg.value.pos, "a name without a field's name comes before the ones with")
+            if position >= fields.len
+                fail(arg.value.pos, cat(["'", member.name, "' carries ", carried_text(member), ", fewer than are named"]))
+            field = fields[position]
+            position += 1
+        else
+            named = true
+            field = member.payload.find(arg.name)
+            if field == null
+                fail(arg.value.pos, cat(["'", member.name, "' carries no '", arg.name, "', only ", carried_text(member)]))
+        if arg.value.kind != EName
+            fail(arg.value.pos, cat(["a label gives a name to each value, as ", member.name,
+                "(x) does; test the value inside the arm"]))
+        let name = (arg.value as *NameExpr).name
+        if name == "_": continue
+        let sym = new_local(name, field.ty)
+        sym.is_ref = arg.is_ref
+        sym.mutable = arg.is_ref
+        sym.carried = not arg.is_ref
+        declare(inner, sym, arg.value.pos)
+        binds.push(ArmBind(sym, field))
+    if not named and position < fields.len
+        fail(pattern.pos, cat(["'", member.name, "' carries ", carried_text(member),
+            ": name each, with _ for one that is not used, or leave the brackets out"]))
+
+# Returns true if `test`, written `x is Y`, tests a value rather than a type: `x` is an expression
+# other than a name, or a name that is a variable or field and no type.
+fn is_member_test(test: *TypeOpExpr, scope: *Scope) -> bool
+    if test.measure == MeasureIsMember: return true
+    if test.measure != MeasureIs or test.type.kind != TNamed: return false
+    let name = (test.type as *NamedTypeExpr).name
+    if lookup_type(name, test.pos.file) != null: return false
+    let owner = owner_struct(scope)
+    let is_field = owner != null and not scope.fn_sym.is_static and owner.find(name) != null
+    let is_global = find_named(&ck.globals, name, test.pos.file) != null
+    if scope.find(name) == null and not is_field and not is_global: return false
+    test.tested = new_name(name, test.type.pos) as *Expr
+    return true
+
+# Checks `test`, written `value is Num`: the value is of a sum type, or points to one, and `Num`
+# is a member of it. Its result is a bool.
+fn check_member_test(test: *TypeOpExpr, scope: *Scope)
+    check_expr(test.tested, scope, null)
+    let sum = matched_sum(test.tested.ty)
+    if sum == null
+        fail(test.pos, cat(["is tests which member a value of a sum type is, and this is a ", ty_name(test.tested.ty)]))
+    if test.compared.kind != TNamed
+        fail(test.compared.pos, cat(["is takes a member of ", ty_name(sum as *Ty), ", as ", sum.members.members[0].name]))
+    let name = (test.compared as *NamedTypeExpr).name
+    let member = sum.members.find(name)
+    if member == null: fail(test.compared.pos, cat([ty_name(sum as *Ty), " has no member '", name, "'"]))
+    refer_ty(test.compared.pos, sum.members as *NamedTy, name)
+    test.measure = MeasureIsMember
+    test.member = member
+    test.ty = ty_bool
+
+# Returns true if a value of type `t` is of a sum type, or is a struct or tuple that holds one.
+# Such a value prints through text that is made as the program runs (emit/sum_types.snail).
+fn holds_sum(t: *Ty, depth: int) -> bool
+    if depth > 16: return false
+    if t.kind == KTuple
+        for elem in (t as *TupleTy).elems
+            if holds_sum(elem, depth + 1): return true
+        return false
+    if t.kind != KStruct: return false
+    let struct_ty = t as *StructTy
+    if struct_ty.members != null: return true
+    for field in struct_ty.fields
+        if holds_sum(field.ty, depth + 1): return true
+    return false
+
+# Notes that the checked `e` is printed in `scope`: if it holds a value of a sum type, the block
+# releases the text that printing it makes.
+fn note_printed(e: *Expr, scope: *Scope)
+    if holds_sum(e.ty, 0): note_temp_text(e.pos, scope)
+
+# Returns true if one of `binds` names a value where it is stored, with `ref`.
+fn binds_by_ref(binds: *[..]ArmBind) -> bool
+    for bind in binds
+        if bind.sym.is_ref: return true
+    return false

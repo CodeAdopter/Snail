@@ -380,7 +380,8 @@ extend Parser
                 method.attrs = join_attrs(method.attrs, attrs)
                 methods.push(method)
             else
-                fail_declaration_habit(peek())
+                # In an enum, a name before brackets is a member with the values it carries.
+                if not (body == BodyEnum and carries_values()): fail_declaration_habit(peek())
                 if attrs.len > 0
                     pending_field_attrs = attrs
                     has_pending_attrs = true
@@ -415,20 +416,10 @@ extend Parser
             BodyEnum
                 # Several members may share a line, separated by commas. A trailing comma is
                 # allowed.
-                var pos = here()
-                var name = expect_ident("enum member")
-                var value: *Expr = null
-                if accept(Assign)
-                    value = parse_expr()
-                members.push(enum_member(name, value, pos))
+                members.push(parse_enum_member())
                 while accept(Comma)
                     if at(Newline): break
-                    pos = here()
-                    name = expect_ident("enum member")
-                    value = null
-                    if accept(Assign)
-                        value = parse_expr()
-                    members.push(enum_member(name, value, pos))
+                    members.push(parse_enum_member())
                 if not at(Dedent)
                     expect(Newline, "end of line")
             BodyPacked
@@ -445,6 +436,49 @@ extend Parser
                 members.push(field)
             BodyDistinct: fail(here(), "a distinct type's body may only hold methods")
             BodyExtend: fail(here(), "an extend block may only hold methods")
+
+    # Returns true if a name comes next, then brackets that hold something and are not followed
+    # by `->`: an enum member with the values it carries, where a method written without `fn`
+    # has a result type or no parameters.
+    fn carries_values() -> bool
+        if not at(Ident) or peek_at(1).kind != LParen or peek_at(2).kind == RParen: return false
+        var depth = 0
+        var look: i64 = 1
+        loop
+            let kind = peek_at(look).kind
+            if kind == Eof: return false
+            if kind == LParen
+                depth += 1
+            if kind == RParen
+                depth -= 1
+                if depth == 0: return peek_at(look + 1).kind != Arrow
+            look += 1
+
+    # Parses one enum member: its name, the values it carries, in brackets, and its value after
+    # '='. A member that carries values makes its enum a sum type (check/sum_types.snail).
+    fn parse_enum_member() -> *EnumMemberDecl
+        let pos = here()
+        let member = enum_member(expect_ident("enum member"), null, pos)
+        if accept(LParen)
+            if at(RParen)
+                fail(here(), cat2("a member that carries nothing is written without brackets: ", member.name))
+            let mark = stack.mark()
+            loop
+                let field = take(sizeof(FieldDecl)) as *FieldDecl
+                field.pos = here()
+                field.name = ""
+                if is_name(peek()) and peek_at(1).kind == Colon
+                    field.name = next().text
+                    next()
+                field.type = parse_type()
+                stack.push(field)
+                if not accept(Comma): break
+            expect(RParen, "')' after the values an enum member carries")
+            let (items, count) = stack.pop_to(mark)
+            member.payload = (items as **FieldDecl)[0..count]
+        if accept(Assign)
+            member.value = parse_expr()
+        return member
 
     # Parses the body of a type declaration, storing its methods in `owner`. Returns the members as
     # an arena array and its length.

@@ -23,6 +23,7 @@ use check/soft_floats
 use check/optionals
 use check/type_tests
 use check/membership
+use check/sum_types
 
 # Checks the expression `e` and sets its type. `expected` is the type the context wants, or null.
 # It guides inference (untyped constants, enum members written without their enum, lambda
@@ -59,6 +60,7 @@ fn check_expr(e: *Expr, scope: *Scope, expected: *Ty)
                 # its bytes, so it is printed through the one in use.
                 let kind = part.expr.ty.kind
                 require_printable_value(part.expr)
+                note_printed(part.expr, scope)
                 if kind == KStruct and struct_is_union(part.expr.ty as *StructTy)
                     fail(part.expr.pos, cat(["cannot print the union ", ty_name(part.expr.ty),
                         "; print the field in use"]))
@@ -277,6 +279,10 @@ fn check_expr(e: *Expr, scope: *Scope, expected: *Ty)
             return
         ESizeOf
             let type_op = e as *TypeOpExpr
+            # `v is Num`, of a value of a sum type, where `T is U` compares two types.
+            if is_member_test(type_op, scope)
+                check_member_test(type_op, scope)
+                return
             type_op.measured = resolve_type(type_op.type)
             if type_op.measure == MeasureIs or type_op.measure == MeasureIsKind
                 if type_op.measure == MeasureIs
@@ -383,7 +389,9 @@ fn owner_struct(scope: *Scope) -> *StructTy
 # `else`, an enum subject must have every member covered, and any other subject is an error.
 fn check_match_expr(m: *MatchExpr, scope: *Scope, expected: *Ty)
     check_expr(m.subject, scope, null)
-    let subject = m.subject.ty
+    let sum = matched_sum(m.subject.ty)
+    m.sum = sum
+    let subject = sum != null ? sum.members as *Ty : m.subject.ty
     if not is_integer_like(subject) and subject != ty_str: fail(m.subject.pos,
         "match needs an integer, enum or str value")
     var seen: Set[i64]
@@ -391,10 +399,15 @@ fn check_match_expr(m: *MatchExpr, scope: *Scope, expected: *Ty)
     var ranges: [..]LabelRange
     var result = expected
     for arm in m.arms
-        for label in arm.labels
+        # An arm of a match on a sum type sees the names its label gives to the member's values.
+        let inner = sum != null ? new_scope(scope, null) : scope
+        for index, label in arm.labels
             if subject == ty_str: check_text_label(label, scope, &texts)
+            elif sum != null: check_sum_label(arm.labels, index, sum, scope, inner, &arm.binds, &seen)
             else: check_match_label(label, scope, subject, &seen, &ranges)
-        check_expr(arm.value, scope, result)
+        if binds_by_ref(&arm.binds) and m.subject.ty.kind != KPtr
+            require_lvalue(m.subject, scope)
+        check_expr(arm.value, inner, result)
         if result == null
             result = landed(arm.value)
         require_assignable(arm.value, result)
@@ -665,7 +678,7 @@ fn joined_text(left: *Expr, right: *Expr, pos: Pos) -> *StrLit
     return lit
 
 # Returns why values of type `t` cannot be compared field by field, or null if they can: every
-# field is a number, bool, enum, str, pointer or such a struct. A list's, slice's or array's fields
+# field is a number, bool, enum, str, pointer, or such a struct or sum type. A list's, slice's or array's fields
 # could mean the handle or the items, and a union's share their bytes, so those need an == of their
 # own.
 fn fieldwise_problem(t: *Ty, depth: int) -> str
@@ -673,6 +686,13 @@ fn fieldwise_problem(t: *Ty, depth: int) -> str
         let struct_ty = t as *StructTy
         if struct_is_union(struct_ty): return cat3("the union ", ty_name(t), " shares its fields' bytes")
         if depth > 16: return "it nests too deeply"
+        # Two values of a sum type are equal if they are the same member carrying equal values.
+        if struct_ty.members != null
+            for member in struct_ty.members.members
+                if member.payload == null: continue
+                let why = fieldwise_problem(member.payload as *Ty, depth + 1)
+                if not is_null(why): return why
+            return null_text()
         for f in struct_ty.fields
             let why = fieldwise_problem(f.ty, depth + 1)
             if not is_null(why): return why

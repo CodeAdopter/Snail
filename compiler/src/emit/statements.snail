@@ -865,12 +865,15 @@ fn emit_match(match_stmt: *MatchStmt)
             has_loop_break = true
     if not has_loop_break and match_stmt.else_body != null and contains_break(match_stmt.else_body)
         has_loop_break = true
-    let subject_ty = match_stmt.subject.ty
+    # A match on a value of a sum type tests which member it is, through a pointer to the value
+    # (emit/sum_types.snail).
+    let sum = match_stmt.sum
+    let subject_ty = sum != null ? sum.members as *Ty : match_stmt.subject.ty
     # A match on a str compares the subject with each label in turn, as an if chain.
     if subject_ty == ty_str: has_loop_break = true
 
     # A compile-time subject selects its arm here, and only that arm is written.
-    if is_comptime(match_stmt.subject) and subject_ty != ty_str
+    if sum == null and is_comptime(match_stmt.subject) and subject_ty != ty_str
         let known = eval(match_stmt.subject, em.env, 0)
         if known.ty != null
             for arm in match_stmt.arms
@@ -886,11 +889,17 @@ fn emit_match(match_stmt: *MatchStmt)
             elif match_stmt.closes: emit_block(match_stmt.arms[match_stmt.arms.len - 1].body)
             return
 
+    let held = sum != null ? temp() : ""
+    if sum != null
+        line("{{")
+        em.indent += 1
+        line(hold_sum(held, match_stmt.subject, sum))
     if has_loop_break
         let subject_temp = temp()
         line("{{")
         em.indent += 1
-        line(cat5(c_type(concrete(subject_ty)), " ", subject_temp, " = ", cat2(em_expr(match_stmt.subject, null), ";")))
+        line(cat5(c_type(concrete(subject_ty)), " ", subject_temp, " = ",
+            cat2(sum != null ? sum_member_text(held, sum) : em_expr(match_stmt.subject, null), ";")))
         for arm_index, arm in match_stmt.arms
             var cond: Text
             for j, arm_label in arm.labels
@@ -900,17 +909,20 @@ fn emit_match(match_stmt: *MatchStmt)
             if match_stmt.closes and arm_index == match_stmt.arms.len - 1 and arm_index > 0: line("else")
             else: line(cat4(arm_index == 0 ? "if" : "else if", " (", cond.done(), ")"))
             cond.free_all()
-            emit_block(arm.body)
+            emit_arm_block(arm, held, sum)
         if match_stmt.else_body != null
             line("else")
             emit_block(match_stmt.else_body)
         em.indent -= 1
         line("}")
+        if sum != null
+            em.indent -= 1
+            line("}")
         return
 
     # If the match closes (it names every enum member and each arm returns), a value outside the
     # enum takes the last arm, so that arm is also the default.
-    line(cat3("switch (", em_expr(match_stmt.subject, null), ")"))
+    line(cat3("switch (", sum != null ? sum_member_text(held, sum) : em_expr(match_stmt.subject, null), ")"))
     line("{{")
     em.indent += 1
     for arm_index, arm in match_stmt.arms
@@ -930,6 +942,7 @@ fn emit_match(match_stmt: *MatchStmt)
             line("default:")
         line("{{")
         em.indent += 1
+        emit_binds(arm, held, sum)
         emit_block_body(arm.body)
         line("break;")
         em.indent -= 1
@@ -945,3 +958,6 @@ fn emit_match(match_stmt: *MatchStmt)
         line("}")
     em.indent -= 1
     line("}")
+    if sum != null
+        em.indent -= 1
+        line("}")

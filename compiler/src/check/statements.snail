@@ -25,6 +25,7 @@ use check/fields_loops
 use check/decided_branches
 use check/arrow_bodies
 use check/fixes
+use check/sum_types
 
 # Checks the statements of `block` in `scope`.
 fn check_block(block: *Block, scope: *Scope)
@@ -341,17 +342,26 @@ fn check_stmt(stmt: *Stmt, scope: *Scope)
         SMatch
             let match_stmt = stmt as *MatchStmt
             check_expr(match_stmt.subject, scope, null)
-            let subject = match_stmt.subject.ty
+            # A match on a value of a sum type is a match on which member it is.
+            let sum = matched_sum(match_stmt.subject.ty)
+            match_stmt.sum = sum
+            let subject = sum != null ? sum.members as *Ty : match_stmt.subject.ty
             if not is_integer_like(subject) and subject != ty_str
                 fail(match_stmt.subject.pos, "match needs an integer, enum or str value")
             var seen: Set[i64]
             var texts: Set[str]
             var ranges: [..]LabelRange
             for arm in match_stmt.arms
-                for label in arm.labels
+                let inner = new_scope(scope, null)
+                inner.block = arm.body
+                for index, label in arm.labels
                     if subject == ty_str: check_text_label(label, scope, &texts)
+                    elif sum != null: check_sum_label(arm.labels, index, sum, scope, inner, &arm.binds, &seen)
                     else: check_match_label(label, scope, subject, &seen, &ranges)
-                check_block(arm.body, new_scope(scope, null))
+                # A value named by ref is named where the subject stores it.
+                if binds_by_ref(&arm.binds) and match_stmt.subject.ty.kind != KPtr
+                    require_lvalue(match_stmt.subject, scope)
+                check_block(arm.body, inner)
             # Without an `else`, a match on an enum is exhaustive if its labels cover every member.
             if match_stmt.else_body != null
                 check_block(match_stmt.else_body, new_scope(scope, null))
@@ -616,6 +626,9 @@ fn require_lvalue(e: *Expr, scope: *Scope)
             if ident.name_kind == NLocal
                 let local = ident.target as *LocalSym
                 if not local.mutable and not local.is_ref
+                    if local.carried
+                        fail(e.pos, cat(["'", local.name, "' is a copy of the value the match names; name it with ref, as ",
+                            "Member(ref ", local.name, "), to change the value"]))
                     if local.item_copy
                         fail_fix(e.pos, cat(["'", local.name,
                             "' is a copy of the loop's item; loop with 'for ref' to change the item"]),

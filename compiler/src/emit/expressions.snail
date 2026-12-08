@@ -22,6 +22,7 @@ use emit/array_values
 use emit/defaults
 use emit/optionals
 use emit/membership
+use emit/sum_types
 
 # Returns the C of the condition `e`, without the outer parentheses that the caller writes itself.
 fn em_cond(e: *Expr) -> str
@@ -131,8 +132,12 @@ fn em_expr(e: *Expr, want: *Ty) -> str
             # The subject is evaluated once, into a temporary, and each arm's labels are tested in
             # turn. Without an else, the last arm is the fallback.
             let match_expr = e as *MatchExpr
-            let subject_ty = concrete(match_expr.subject.ty)
+            # A match on a value of a sum type tests which member it is, through a pointer to the
+            # value (emit/sum_types.snail).
+            let sum = match_expr.sum
+            let subject_ty = concrete(sum != null ? sum.members as *Ty : match_expr.subject.ty)
             let subject_temp = temp()
+            let held = sum != null ? temp() : ""
             var conds: [..]str
             var values: [..]str
             for arm in match_expr.arms
@@ -143,7 +148,7 @@ fn em_expr(e: *Expr, want: *Ty) -> str
                     cond.add(label_test(subject_temp, arm_label, subject_ty))
                 conds.push(cond.done())
                 cond.free_all()
-                values.push(em_expr(arm.value, match_expr.ty))
+                values.push(arm_value(arm, match_expr.ty, held, sum))
             var chain = (match_expr.else_value != null ? em_expr(match_expr.else_value, match_expr.ty) :
                 values[values.len - 1])
             let last = match_expr.else_value != null ? conds.len : conds.len - 1
@@ -152,8 +157,9 @@ fn em_expr(e: *Expr, want: *Ty) -> str
                 chain = cat6("(", conds[index], ") ? ", paren(values[index]), " : ", paren(chain))
                 index -= 1
             need_type(match_expr.ty)
-            let head = cat6("({{ ", c_type(subject_ty), " ", subject_temp, " = ",
-                em_expr(match_expr.subject, subject_ty))
+            let head = (sum != null ? cat(["({{ ", hold_sum(held, match_expr.subject, sum), " ", c_type(subject_ty), " ",
+                subject_temp, " = ", sum_member_text(held, sum)]) :
+                cat6("({{ ", c_type(subject_ty), " ", subject_temp, " = ", em_expr(match_expr.subject, subject_ty)))
             let value = cat2(subject_temp, "_v")
             # C can neither initialize an array from another nor yield one from a block: an array
             # is copied into its box, which is yielded and read back through `.items`, alive to the
@@ -183,6 +189,7 @@ fn em_expr(e: *Expr, want: *Ty) -> str
             return str_const(str_lit.parts[0].text)
         ESizeOf
             let type_op = e as *TypeOpExpr
+            if type_op.measure == MeasureIsMember: return member_test_text(type_op.tested, type_op.member)
             if type_op.measure == MeasureIs: return type_op.measured == type_op.compared_ty ? "1" : "0"
             if type_op.measure == MeasureIsKind: return type_has_kind(type_op.measured, type_op.kind_word) ? "1" : "0"
             need_type(type_op.measured)
@@ -203,6 +210,7 @@ fn em_expr(e: *Expr, want: *Ty) -> str
                     return local.is_ref ? cat3("(*", local.cname, ")") : local.cname
                 NSelfField: return cat3(self_cname(), "->", (name_expr.target as *FieldInfo).cname)
                 NSelfMethod: return em_expr(name_expr.target as *Expr, null)
+                NSumMember: return em_expr(name_expr.target as *Expr, want)
                 NGlobal
                     let global_sym = name_expr.target as *GlobalSym
                     if em.device or global_sym.is_shared: return device_global(global_sym, name_expr.pos)
@@ -712,6 +720,7 @@ fn fields_equal(x: str, y: str, t: *Ty) -> str
     if t.kind == KStruct
         let struct_ty = t as *StructTy
         if struct_ty.fields.len == 0: return "1"
+        if struct_ty.members != null: return sums_equal(x, y, struct_ty)
         var tests: [..]str
         for field in struct_ty.fields
             tests.push(fields_equal(cat3(x, ".", field.cname), cat3(y, ".", field.cname), field.ty))
