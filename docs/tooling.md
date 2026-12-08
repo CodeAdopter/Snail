@@ -356,8 +356,9 @@ everything it printed, and how it ended:
 
 The command exits 0 when every test passed and 1 otherwise.
 
-A test that took a second or longer is named with its time, the slowest first and up to five of
-them, so a slow test is found without running the tests one by one:
+A test that ran for a second or longer is named with its time, the slowest first and up to five
+of them, so a slow test is found without running the tests one by one. The time is the test's
+own, measured in its process, so a busy machine that is slow to start processes names none:
 
 ```
        Slow  src\world.snail:88: a million tiles load and save      27.90 s
