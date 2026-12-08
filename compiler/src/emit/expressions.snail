@@ -116,6 +116,9 @@ fn em_expr(e: *Expr, want: *Ty) -> str
                     or is_prim_float(want)) and want.kind != KEnum
                 t = want
             return literal(convert_value(folded, t), t)
+    # The result of u8 or u16 arithmetic wraps around into its type, which the cast says.
+    if want != null and wraps_into(e, want)
+        return cat5("((", c_type(want), ")", paren(em_expr(e, null)), ")")
 
     match e.kind
         ENull
@@ -530,6 +533,42 @@ fn label_holds(arm_label: *Expr, subject_value: i64, subject_ty: *Ty) -> bool
         label_before(subject_value, hi, signed))
     return not label_before(subject_value, eval(range_expr.lo, em.env, 0).bits, signed) and below_hi
 
+# Returns true if `t` is an unsigned integer type narrower than int: u8, u16 or a distinct type
+# over one.
+fn is_narrow_unsigned(t: *Ty) -> bool
+    if not is_prim_int(t) and not distinct_over_int(t): return false
+    let prim = repr(t)
+    return prim.bits() < 32 and not prim.is_signed()
+
+# Returns true if `e` is arithmetic on values of the narrow unsigned type `t` alone, whose result
+# wraps around when it goes back into a `t`, as that of u32 or u64 arithmetic does: `b + 10`,
+# `~a`, `a * b + c` with u8 operands. C computes it in int, so the place that stores it converts
+# the int with a cast, which keeps the low bits. Without one the conversion is implicit, and the
+# `undefined` check stops where an implicit conversion changes the value (driver/builder.snail),
+# as it does for arithmetic that involves any other type: `b + n` with an int `n`.
+fn wraps_into(e: *Expr, t: *Ty) -> bool
+    return is_narrow_unsigned(t) and (e.kind == EBinary or e.kind == EUnary) and is_narrow_arithmetic(e, t)
+
+# Returns true if `e` is an arithmetic or bit operation on operands of type `t`, integer constants
+# and such operations again. A shift's count may be of any type.
+fn is_narrow_arithmetic(e: *Expr, t: *Ty) -> bool
+    if e.kind == EUnary
+        let unary = e as *UnaryExpr
+        if unary.op_call != null or (unary.op != Minus and unary.op != Tilde): return false
+        return is_narrow_operand(unary.operand, t)
+    if e.kind != EBinary: return false
+    let binary = e as *BinaryExpr
+    if binary.op_call != null or binary.joined != null or binary.fieldwise or binary.in_test != null: return false
+    match binary.op
+        Shl, Shr: return is_narrow_operand(binary.left, t)
+        Plus, Minus, Star, Slash, Percent, Amp, Pipe, Caret
+            return is_narrow_operand(binary.left, t) and is_narrow_operand(binary.right, t)
+        else: return false
+
+# Returns true if `e` is a value of type `t`, an integer constant, or arithmetic on such values.
+fn is_narrow_operand(e: *Expr, t: *Ty) -> bool
+    return e.ty == t or e.ty == ty_untyped_int or is_narrow_arithmetic(e, t)
+
 # Returns the C of the binary operation `binary`.
 fn em_binary(binary: *BinaryExpr) -> str
     if binary.joined != null: return em_expr(binary.joined as *Expr, null)
@@ -687,7 +726,7 @@ fn fields_equal(x: str, y: str, t: *Ty) -> str
 fn em_chain(chain: *ChainExpr) -> str
     let first = chain.operands[0]
     if is_comptime(first) or chain.operands.len == 2: return chain_rest(chain, 0, first)
-    let (head, held) = held_operand(first)
+    let (head, held) = held_operand(first, chain.operands[1].ty)
     return cat5("({{ ", head, " ", chain_rest(chain, 0, held), "; })")
 
 # Returns the C of the comparisons of chain `chain` from comparison `i` on, where `left` stands for
@@ -697,20 +736,23 @@ fn chain_rest(chain: *ChainExpr, i: int, left: *Expr) -> str
     if i + 2 == chain.operands.len: return compared(chain.pairs[i], left, right)
     if is_comptime(right)
         return cat5("(", compared(chain.pairs[i], left, right), " && ", chain_rest(chain, i + 1, right), ")")
-    let (head, held) = held_operand(right)
+    let (head, held) = held_operand(right, left.ty)
     return cat6("({{ ", head, " ", compared(chain.pairs[i], left, held), " && ",
         cat2(chain_rest(chain, i + 1, held), "; })"))
 
 # Returns the declaration holding the value of `e` in a temporary, and an expression naming the
-# temporary.
-fn held_operand(e: *Expr) -> (str, *Expr)
+# temporary. `other` is the type of the operand it is compared with: an integer constant is held
+# in that type, as a comparison written out compares it (`constant_want`), so one above an i64's
+# range is not held as a negative number.
+fn held_operand(e: *Expr, other: *Ty) -> (str, *Expr)
     let t = temp()
-    need_type(e.ty)
+    let held_ty = e.ty == ty_untyped_int and is_prim_int(other) ? other : e.ty
+    need_type(held_ty)
     let name = new_name(t, e.pos)
     name.name_kind = NLocal
-    name.target = new_local(t, e.ty)
-    name.ty = e.ty
-    return cat5(c_type(e.ty), " ", t, " = ", cat2(em_expr(e, null), ";")), name as *Expr
+    name.target = new_local(t, held_ty)
+    name.ty = held_ty
+    return cat5(c_type(held_ty), " ", t, " = ", cat2(em_expr(e, held_ty), ";")), name as *Expr
 
 # Returns the C of one comparison of a chain, with `left` and `right` in place of its operands.
 fn compared(pair: *BinaryExpr, left: *Expr, right: *Expr) -> str

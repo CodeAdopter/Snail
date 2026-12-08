@@ -147,10 +147,14 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   built-in; `self.min(o)` always reaches the method.
 - **`self` in an enum's or distinct type's methods is the value**: `self == North`. In a struct's
   methods, fields and methods need no `self.`: `weight`, `len2()`, and `len2` read like a field.
-- **`int` is 32 bits** (`i32`). `len` is an `i64`. Integer variables convert implicitly and
-  truncate silently, as in C, so `var n: int = xs.len` keeps the low 32 bits. Use `i64` or `u64`
-  for big values and hashes. A signed overflow wraps around, but tests stop at one as a likely
-  bug: hash in `u64`, or say that it is meant with `wrapping_add`.
+- **`int` is 32 bits** (`i32`). `len` is an `i64`. Integers convert implicitly, and the value is
+  expected to fit: `var n: int = xs.len` is right until a length passes 2 billion. Tests, and any
+  run with `--check undefined`, stop where a conversion changes the value (a big `i64` kept in an
+  `int`, a negative `int` given to a `u64`); other builds keep the low bits. Where the low bits
+  are what you want, say so with `as`: `hash as u32`, `n as u8`. `u8` and `u16` arithmetic wraps
+  around into its own type (`b += 1`), like `u32` and `u64`. Use `i64` or `u64` for big values and
+  hashes. A signed overflow wraps around too, but tests stop at one as a likely bug: hash in `u64`,
+  or say that it is meant with `wrapping_add`.
 - **A constant takes its partner's type, and must fit it.** With `b: u8`, `1980 + b` is an error,
   as 1980 would be a `u8`: write `b as int + 1980`. `var n: int = 3000000000` is an error too.
   Hex, binary and `~` constants may use every bit (`let m: i32 = 0xFFFFFFFF`, `x & ~7`), and
@@ -402,7 +406,10 @@ instead. Fix the first error and check again: later ones often follow from it. A
 line too: `panic: main.snail:9:14: out of lives` from `panic(...)`, and in a debug build
 `panic: index 5 out of range 0..3 at main.snail:12`. A crash (a null pointer, a stack overflow, a
 division by zero) under `snailc run` or `snailc test` ends with its stack at Snail lines:
-`Crashed  at enemy.snail:5 in hurt`, then `from ...` lines for the callers. `@on_panic` on a free
+`Crashed  at enemy.snail:5 in hurt`, then `from ...` lines for the callers. A test that ends with
+`main.snail:7:18: runtime error: implicit conversion from type 'i64' ... of value 3000000000 ...
+to type 'i32' ... changed the value` gave an integer to a type it does not fit: widen that type,
+or write `as` if the low bits are meant. `@on_panic` on a free
 function taking nothing runs it once at a panic or crash, to save or flush before the program
 ends. If snailc itself crashes, its report says where it was, as in `while checking
 main.snail:243 in main`: change what is on that line, and send the report, which it keeps in

@@ -110,9 +110,23 @@ than something built at startup.
 
 `i8 i16 int (= i32) i64 u8 u16 u32 u64 bool f32 f64 f16 bf16 str cstr`.
 
-Integers convert implicitly among themselves, truncating as in C. Converting to an enum or a
-packed type requires `as`. A byte slice and a `str` have the same representation (pointer and
-length), so `buf[0..n] as str` reads bytes as text and `name as []u8` gives the bytes of a text.
+Integers convert implicitly among themselves, and the value is expected to fit the type it
+converts to, as a constant must (below). The `undefined` check ([tooling.md](tooling.md#checks)),
+which `snailc test` has on, stops where a conversion changes the value: an `i64` above an `int`'s
+range kept in an `int`, a negative `int` given to a `u64`, a `u32` above 2147483647 kept in an
+`int`. A build without the check keeps the low bits, as C does, at no cost. `x as T` converts on
+purpose and keeps the low bits in every build: `hash as u32`, `n as u8`.
+
+Arithmetic on `u8` and `u16` values is done in `int`, as in C, so `a + b` on two `u8` values of
+200 is 400. Its result wraps around when it goes back into their type, as `u32` and `u64`
+arithmetic wraps: `b += 1` on a `u8` of 255 gives 0, and so do `let c: u8 = a + b` and
+`flags = ~flags`. With an operand of another type the operation is that type's, and its result
+must fit: `checksum += n` with an `int` `n` stops the check when the sum passes 255, and
+`checksum += n as u8` wraps.
+
+Converting to an enum or a packed type requires `as`. A byte slice and a `str` have the same
+representation (pointer and length), so `buf[0..n] as str` reads bytes as text and `name as []u8`
+gives the bytes of a text.
 
 An integer constant must fit the integer type it takes, or it would change value silently:
 `var n: int = 3000000000` is an error, and so is `1980 + b` with `b: u8`, as a constant takes the

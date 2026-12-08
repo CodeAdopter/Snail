@@ -428,6 +428,7 @@ fn emit_assign(assign: *AssignStmt)
         let want_ty = assign.op == Assign ? assign.target.ty : null
         line(cat4(c_decl(concrete(value_ty), value_temp), " = ", em_expr(assign.value, want_ty), ";"))
         if assign.op == Assign: line(cat4(em_expr(assign.target, null), " = ", value_temp, ";"))
+        elif compound_wraps(assign): line(wrapping_assign(assign, em_expr(assign.target, null), value_temp))
         else: line(cat5(em_expr(assign.target, null), " ", op_c(assign.op), "= ", cat2(value_temp, ";")))
         em.indent -= 1
         line("}")
@@ -452,8 +453,32 @@ fn emit_assign(assign: *AssignStmt)
     if assign.op == ShlEq and assign.value.kind != EInt and repr(assign.target.ty).bits() == 64
         line(cat4(target, " <<= ", em_expr(assign.value, null), ";"))
         return
-    line(cat6(target, " ", op_c(assign.op), "= ",
-        em_expr(assign.value, assign.op == ShlEq or assign.op == ShrEq ? null : assign.target.ty), ";"))
+    let value = em_expr(assign.value, assign.op == ShlEq or assign.op == ShrEq ? null : assign.target.ty)
+    if compound_wraps(assign)
+        line(wrapping_assign(assign, target, value))
+        return
+    line(cat6(target, " ", op_c(assign.op), "= ", value, ";"))
+
+# Returns true if the compound assignment `assign` is arithmetic on a u8 or u16 alone, such as
+# `b += 10` or `a ^= b` with u8 operands, whose result wraps around into the target's type
+# (`wraps_into`). A shift's count may be of any type.
+fn compound_wraps(assign: *AssignStmt) -> bool
+    if assign.op == Assign or assign.op_call != null or not is_narrow_unsigned(assign.target.ty): return false
+    if assign.op == ShlEq or assign.op == ShrEq: return true
+    return is_narrow_operand(assign.value, assign.target.ty)
+
+# Returns the C of the compound assignment `assign` to a u8 or u16 `target`, with `value` as its
+# right side. C computes the operation in int, and the cast keeps the low bits, where `target +=
+# value` would convert the int implicitly, which the `undefined` check takes for a value that does
+# not fit. A target that calls something is evaluated once, through a pointer.
+fn wrapping_assign(assign: *AssignStmt, target: str, value: str) -> str
+    let narrow = c_type(assign.target.ty)
+    let op = op_c(assign.op)
+    if not calls_something(assign.target)
+        return cat([target, " = (", narrow, ")(", target, " ", op, " ", value, ");"])
+    let pointer = temp()
+    return cat(["{{ ", narrow, " *", pointer, " = &", paren(target), "; *", pointer, " = (", narrow, ")(*", pointer,
+        " ", op, " ", value, "); }"])
 
 # Returns true if `e` designates storage inside a list's items: a list element, or a field of one
 # reached without going through a pointer.

@@ -1375,7 +1375,8 @@ static void sn_crash_install(void)
     struct sigaction action;
     memset(&action, 0, sizeof action);
     action.sa_sigaction = sn_crash_signal;
-    action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
+    // SA_RESETHAND is the int's top bit, written unsigned, so the cast says the bits are meant.
+    action.sa_flags = (int)(SA_SIGINFO | SA_ONSTACK | SA_RESETHAND);
     sigemptyset(&action.sa_mask);
     int signals[] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL };
     for (int i = 0; i < 4; i++)
