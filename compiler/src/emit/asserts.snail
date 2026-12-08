@@ -1,6 +1,7 @@
 # assert: checked in every build. A failed assert of one comparison shows the values it compared,
 # as "assertion failed: 4 == 5", so the report says what went wrong without running again. Each
-# side is held in a temporary, compared, and printed only if the comparison fails.
+# side is held in a temporary, compared, and printed only if the comparison fails. A failed search,
+# `assert(x in c)` or `assert(x not in c)`, shows `x` and what was searched in the same way.
 
 use base/mem
 use base/text
@@ -9,6 +10,7 @@ use check/builtin_types
 use syntax/tokens
 use syntax/ast_exprs
 use check/relations
+use check/eval
 use emit/emitter
 use emit/literals
 use emit/expressions
@@ -16,9 +18,11 @@ use emit/printing
 use emit/places
 
 # Returns the C for `assert cond` at position `at`. If `cond` is one comparison of printable values,
-# a failure prints both values.
+# or one search with `in` or `not in`, a failure prints the values.
 fn em_assert(cond: *Expr, at: Pos) -> str
     let place = place_text(at)
+    let search = searched(cond)
+    if search != null: return em_assert_in(search, cond.kind == EUnary, place)
     if not shows_values(cond)
         return cat5("sn_assert(", em_cond(cond), ", ", str_const(cat2(place, ": assertion failed")), ")")
     let binary = cond as *BinaryExpr
@@ -61,3 +65,95 @@ fn shown_value(e: *Expr, format: *Text, args: *[..]str)
     if quoted: format.ch('"')
     format_typed(em_expr(e, null), e.ty, "%", "", "", true, format, args)
     if quoted: format.ch('"')
+
+# Returns the test `x in c` that `cond` is, alone or under one `not`, if a failed assert can show
+# `x`; otherwise null.
+fn searched(cond: *Expr) -> *BinaryExpr
+    var e = cond
+    if e.kind == EUnary
+        let unary = e as *UnaryExpr
+        if unary.op != Not or unary.op_call != null: return null
+        e = unary.operand
+    if e.kind != EBinary: return null
+    let binary = e as *BinaryExpr
+    if binary.op != In or not printable(binary.left.ty): return null
+    # A contains method takes x as its argument, which must be found to be held.
+    let call = binary.op_call
+    if call != null and not is_comptime(binary.left) and not passes(call, binary.left): return null
+    return binary
+
+# Returns the C for an assert of the search `binary`, `x in c`, or of `x not in c` if `negated`. A
+# failure shows `x`, then `c`: text and an integer's bits as they are, a range as its bounds, an
+# array, slice or list as its count of items, and a type with a contains method as its name. What
+# is shown is held in temporaries that the search reads in place of the operands, so nothing is
+# evaluated twice. The bounds of a range are both evaluated before the search.
+fn em_assert_in(binary: *BinaryExpr, negated: bool, place: str) -> str
+    let x = binary.left
+    let c = binary.right
+    let in_test = binary.in_test
+    var heads: [..]str
+    var format: Text
+    var args: [..]str
+    binary.left = held_once(x, &heads)
+    shown_value(binary.left, &format, &args)
+    format.add(negated ? " not in " : " in ")
+    var low: *BinaryExpr = null
+    var high: *BinaryExpr = null
+    if binary.op_call != null
+        pass_instead(binary.op_call, x, binary.left)
+        let holder = c.ty.kind == KPtr ? (c.ty as *PtrTy).elem : c.ty
+        format.add(replace_text(ty_name(holder), "%", "%%"))
+    elif in_test != null and in_test.form == InRange
+        let range = c as *RangeExpr
+        low = in_test.tests[0] as *BinaryExpr
+        high = in_test.tests[1] as *BinaryExpr
+        low.left = held_once(range.lo, &heads)
+        high.right = held_once(range.hi, &heads)
+        shown_value(low.left, &format, &args)
+        format.add(range.inclusive ? "..=" : "..")
+        shown_value(high.right, &format, &args)
+    elif c.ty.kind == KArray
+        format.add(cat3("[", int_text((c.ty as *ArrayTy).length), " items]"))
+    else
+        binary.right = held_once(c, &heads)
+        shown_value(binary.right, &format, &args)
+    let test = paren(em_binary(binary))
+
+    # The search reads its own operands again wherever else it is written.
+    if binary.op_call != null: pass_instead(binary.op_call, binary.left, x)
+    if low != null
+        low.left = (c as *RangeExpr).lo
+        high.right = (c as *RangeExpr).hi
+    binary.left = x
+    binary.right = c
+
+    var call: Text
+    call.add(cat5("sn_assert_failed_values(", str_const(place), ", ", c_string(format.done()), ""))
+    for value in args
+        call.add(", ")
+        call.add(value)
+    call.ch(')')
+    let head = join_list(" ", &heads)
+    heads.free()
+    return cat(["({{ ", head, " if (__builtin_expect(", negated ? "" : "!", test, ", 0)) ", call.done(), "; })"])
+
+# Returns `e` as a failed assert shows it and as the search reads it: `e` itself if it is a
+# constant, or else a name for a new temporary that holds it, whose C is added to `heads`.
+fn held_once(e: *Expr, heads: *[..]str) -> *Expr
+    if is_comptime(e): return e
+    let (head, name) = held_operand(e, e.ty)
+    heads.push(head)
+    return name
+
+# Returns true if the call `call` passes `value` as an argument.
+fn passes(call: *CallExpr, value: *Expr) -> bool
+    for arg in call.ordered
+        if arg == value: return true
+    return false
+
+# Makes the call `call` pass `to` wherever it passes `from`.
+fn pass_instead(call: *CallExpr, from: *Expr, to: *Expr)
+    for i in 0..call.ordered.len
+        if call.ordered[i] == from: call.ordered[i] = to
+    for arg in call.args
+        if arg.value == from: arg.value = to

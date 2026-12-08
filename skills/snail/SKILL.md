@@ -259,8 +259,9 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   a `panic`, a crash or a memory or overflow bug the default `--check address,undefined` finds. Only
   `snailc test` runs tests; other commands just check them. Passing tests print nothing, a failed
   one shows its title, line, output and how it ended. `assert(a == b)` (or `!=`, `<` and the
-  rest) shows both values when it fails, `assertion failed: 4 == 5`, so one comparison per assert
-  says the most. A library's tests run with its folder as the target: `snailc test lib/base`.
+  rest) shows both values when it fails, `assertion failed: 4 == 5`, and `assert(a in b)` (or
+  `not in`) shows what was looked for and where, `assertion failed: "four" in "one two three"`, so
+  one comparison or search per assert says the most. A library's tests run with its folder as the target: `snailc test lib/base`.
   `fuzz "what it reads"` is a test given `data: []u8` that must survive any bytes: `snailc fuzz`
   runs it under libFuzzer until it crashes, saving the input in `fuzz/<file>-<title>/`, which
   `snailc test` replays. Give every parser one.
