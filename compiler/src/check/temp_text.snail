@@ -3,19 +3,72 @@
 # end of the block that makes it, or until a lambda's body returns. The block releases it at every
 # exit, so a loop's body reuses the same memory on every pass.
 #
-# These rules reject the uses that would keep the text longer: returning it, storing it in a
-# struct, a list or a field, or assigning it to a variable of an outer block. A function that keeps
-# a `str` it is given is not detected, as with any `str` that views memory it does not own.
+# A function whose result is a `str` may return such text. That return releases nothing, so the
+# text lasts until the end of the block that calls the function, and a call of the function is
+# text of the calling block, as if the block had made it. Whether a function returns such text is
+# known once its body is checked, and it may call a function declared after it, so its calls are
+# noted as they are checked and judged by `settle_returned_text` once every body is.
+#
+# These rules reject the uses that would keep the text longer: storing it in a struct, a list or a
+# field, assigning it to a variable of an outer block, or returning it as anything but a `str`. A
+# function that keeps a `str` it is given is not detected, as with any `str` that views memory it
+# does not own.
 
+use base/mem
 use base/error
 use base/text
 use syntax/tokens
 use check/types
+use check/builtin_types
 use check/symbols
 use check/scopes
 use check/checker
 use syntax/ast_exprs
 use syntax/ast_stmts
+
+# What to do with interpolated text that must last, and with text a call returns.
+const LastingHint = "give it the type [..]u8 there, which makes it a new list holding the text, or build it in a [..]u8 with +="
+const ReturnedHint = "build text that must last in a [..]u8 with +=, or have the function return a [..]u8, for its caller to free"
+
+# A call of a function with a body that returns a `str`: its text is the calling block's if the
+# function turns out to return text made as it runs. `block` or `lambda` is where the call is made,
+# and both are null outside any function.
+struct TextCall
+    call: *CallExpr
+    block: *Block
+    lambda: *LambdaExpr
+    loop_header: bool   # the call is in a loop's condition
+
+# A return statement of `function`, whose result is a `str`.
+struct TextReturn
+    function: *FnSym
+    stmt: *ReturnStmt
+
+# A local whose first value may be text that a call returns.
+struct TextLocal
+    local: *LocalSym
+    value: *Expr
+
+# A use that would keep `value` beyond its block, if a call in it returns text made as its function
+# runs. `how` and `hint` are the error's, as `require_lasting` takes them. An assignment has
+# `assigned` set, with the local it assigns to, or null, and whether that local is declared in the
+# block the assignment is in, which the text may then go to.
+struct LastingUse
+    value: *Expr
+    how: str
+    hint: str
+    assigned: bool
+    local: *LocalSym
+    same_block: bool
+
+var text_calls: [..]TextCall
+var text_returns: [..]TextReturn
+var text_locals: [..]TextLocal
+var lasting_uses: [..]LastingUse
+var text_fn_values: [..]*NameExpr
+# Set by `temp_text_in` when it passes a call whose function may yet turn out to return text made
+# as it runs.
+var text_unsettled: bool
 
 # Returns the block whose statements `scope` belongs to. That is its own block, or an outer one's
 # for a scope that a statement opens before checking its body, such as a loop's variables. Returns
@@ -50,51 +103,211 @@ fn note_temp_text(pos: Pos, scope: *Scope, joined: bool = false)
             "literals, as in \"one \" + \"two\""))
     fail(pos, "interpolated text is made while a block runs and lasts until the block ends, so it cannot be a default or the value of a constant or global")
 
-# Returns true if the value of `e` is, or may be, interpolated text that lasts only until the end
-# of its block.
-fn makes_temp_text(e: *Expr) -> bool
-    if e == null: return false
+# Returns true if `call` calls a function with a body whose result is a `str`: one that may return
+# text made as it runs.
+fn calls_text_fn(call: *CallExpr) -> bool
+    let function = call.fn_sym
+    if function == null or function.ret != ty_str or function.body == null: return false
+    return call.call_kind == CFunction or call.call_kind == CMethod or call.call_kind == CInline
+
+# Returns the part of `e` whose value is, or may be, text that lasts only until the end of its
+# block: an interpolated literal, a join, or a call of a function that returns such text. Returns
+# null if `e` has none. A call of a function that may yet turn out to return such text sets
+# `text_unsettled`.
+fn temp_text_in(e: *Expr) -> *Expr
+    if e == null: return null
     match e.kind
         EStr
             let lit = e as *StrLit
-            return not lit.printed and not lit.owned and lit.is_interpolated()
+            return not lit.printed and not lit.owned and lit.is_interpolated() ? e : null
+        ECall
+            let call = e as *CallExpr
+            if not calls_text_fn(call): return null
+            if call.fn_sym.gives_temp: return e
+            text_unsettled = true
+            return null
+        EMember
+            # A method read like a field is a call of it.
+            let access = e as *MemberExpr
+            if access.member_kind != MMethod or access.info == null: return null
+            return temp_text_in(access.info as *Expr)
+        EUnary
+            let unary = e as *UnaryExpr
+            return unary.op_call != null ? temp_text_in(unary.op_call as *Expr) : null
         ETernary
             let ternary = e as *TernaryExpr
-            return makes_temp_text(ternary.then) or makes_temp_text(ternary.otherwise)
+            let then = temp_text_in(ternary.then)
+            return then != null ? then : temp_text_in(ternary.otherwise)
         EBinary
             let binary = e as *BinaryExpr
-            if binary.joined != null: return not binary.joined.owned
-            return (binary.tests_value() and
-                (makes_temp_text(binary.left) or binary.tail == null and makes_temp_text(binary.right)))
+            if binary.op_call != null: return temp_text_in(binary.op_call as *Expr)
+            if binary.joined != null: return binary.joined.owned ? null : e
+            if not binary.tests_value(): return null
+            let left = temp_text_in(binary.left)
+            if left != null or binary.tail != null: return left
+            return temp_text_in(binary.right)
         EMatch
             let match_expr = e as *MatchExpr
             for arm in match_expr.arms
-                if makes_temp_text(arm.value): return true
-            return makes_temp_text(match_expr.else_value)
+                let found = temp_text_in(arm.value)
+                if found != null: return found
+            return temp_text_in(match_expr.else_value)
         ETuple, EArray
             for item in (e as *ListExpr).items
-                if makes_temp_text(item): return true
-            return false
-        ECast: return makes_temp_text((e as *CastExpr).value)
+                let found = temp_text_in(item)
+                if found != null: return found
+            return null
+        ECast: return temp_text_in((e as *CastExpr).value)
+        else: return null
+
+# Returns true if the value of `e` is, or may be, text that lasts only until the end of its block.
+fn makes_temp_text(e: *Expr) -> bool
+    return temp_text_in(e) != null
+
+# Returns true if a function that returns `e` returns text of its own blocks: text that `e` makes,
+# or a local of the function that holds such text.
+fn returns_temp_text(e: *Expr) -> bool
+    if e == null: return false
+    if makes_temp_text(e): return true
+    match e.kind
+        EName
+            let name = e as *NameExpr
+            return name.name_kind == NLocal and (name.target as *LocalSym).temp_text
+        ETernary
+            let ternary = e as *TernaryExpr
+            return returns_temp_text(ternary.then) or returns_temp_text(ternary.otherwise)
+        EMatch
+            let match_expr = e as *MatchExpr
+            for arm in match_expr.arms
+                if returns_temp_text(arm.value): return true
+            return returns_temp_text(match_expr.else_value)
         else: return false
 
+# Reports that `e`, text that lasts until the end of its block, is used in a way that keeps it
+# longer. `how` completes "so it cannot be ...", and `hint` says what to do instead.
+fn fail_lasting(e: *Expr, how: str, hint: str)
+    let made = temp_text_in(e)
+    if made != null and made.kind == ECall
+        let shown = starts_with(hint, "declare ") ? hint : ReturnedHint
+        fail(made.pos, cat(["the text that '", (made as *CallExpr).fn_sym.display(),
+            "' returns lasts until the end of the block that calls it, so it cannot be ", how, "; ", shown]))
+    fail(e.pos, cat(["interpolated text lasts until the end of the block that makes it, so it cannot be ", how,
+        "; ", hint]))
+
 # Reports an error if `e` is interpolated text in a place that keeps its value beyond the block
-# that made it. `how` completes "so it cannot be ...", and `hint` says what to do instead.
-fn require_lasting(e: *Expr, how: str,
-        hint: str = "give it the type [..]u8 there, which makes it a new list holding the text, or build it in a [..]u8 with +=")
-    if makes_temp_text(e)
-        fail(e.pos, cat(["interpolated text lasts until the end of the block that makes it, so it cannot be ", how,
-            "; ", hint]))
+# that made it. `how` completes "so it cannot be ...", and `hint` says what to do instead. A value
+# that a call may yet turn out to make such text is judged once every body is checked.
+fn require_lasting(e: *Expr, how: str, hint: str = LastingHint)
+    text_unsettled = false
+    if makes_temp_text(e): fail_lasting(e, how, hint)
+    if text_unsettled: lasting_uses.push(LastingUse(value: e, how: how, hint: hint))
 
 # Reports an error if the assignment of `value` to `target` keeps interpolated text beyond its
 # block. Such text may only go to a variable declared in the block that made the text, which ends
 # no later than the text does.
 fn require_lasting_assign(target: *Expr, value: *Expr, scope: *Scope)
-    if not makes_temp_text(value): return
+    text_unsettled = false
+    let made = makes_temp_text(value)
+    if not made and not text_unsettled: return
+    var kept = LastingUse(value: value, assigned: true)
     if target.kind == EName and (target as *NameExpr).name_kind == NLocal
-        let local = (target as *NameExpr).target as *LocalSym
-        if not local.is_ref and local.block != null and local.block == enclosing_block(scope): return
-        require_lasting(value, cat3("assigned to '", local.name, "', which outlives that block"),
-            cat3("declare '", local.name,
-                "' in the block that makes the text, or build text that must last in a [..]u8 with +="))
-    require_lasting(value, "stored outside that block")
+        kept.local = (target as *NameExpr).target as *LocalSym
+        kept.same_block = (not kept.local.is_ref and kept.local.block != null and
+            kept.local.block == enclosing_block(scope))
+    if made: judge_assigned(kept)
+    else: lasting_uses.push(kept)
+
+# Judges the assignment `kept`, whose value is text that lasts until the end of its block.
+fn judge_assigned(kept: LastingUse)
+    if kept.local == null: fail_lasting(kept.value, "stored outside that block", LastingHint)
+    if kept.same_block
+        kept.local.temp_text = true
+        return
+    fail_lasting(kept.value, cat3("assigned to '", kept.local.name, "', which outlives that block"),
+        cat3("declare '", kept.local.name,
+            "' in the block that makes the text, or build text that must last in a [..]u8 with +="))
+
+# Notes that `local` starts as `value`. A local that holds text of its block may be returned as
+# that text is.
+fn note_text_local(local: *LocalSym, value: *Expr)
+    if value == null or local.ty != ty_str: return
+    text_unsettled = false
+    if makes_temp_text(value): local.temp_text = true
+    elif text_unsettled: text_locals.push(TextLocal(local, value))
+
+# Notes the checked `call`, made in `scope`, if its function may return text made as it runs.
+fn note_text_call(call: *CallExpr, scope: *Scope)
+    if not calls_text_fn(call): return
+    var entry = TextCall(call: call, loop_header: ck.loop_header)
+    var current = scope
+    while current != null
+        if current.lambda != null
+            entry.lambda = current.lambda
+            break
+        if current.block != null
+            entry.block = current.block
+            break
+        current = current.parent
+    text_calls.push(entry)
+
+# Notes `stmt`, a return statement with a value of `function`, whose result is a `str`.
+fn note_text_return(function: *FnSym, stmt: *ReturnStmt)
+    if returns_temp_text(stmt.value): function.gives_temp = true
+    text_returns.push(TextReturn(function, stmt))
+
+# Notes `name`, which uses `function` as a value, if the function may return text made as it runs.
+fn note_text_fn_value(name: *NameExpr, function: *FnSym)
+    if function.ret == ty_str and function.body != null: text_fn_values.push(name)
+
+# Forgets what was noted, after an error ended the checking.
+fn forget_text_notes()
+    text_calls.clear()
+    text_returns.clear()
+    text_locals.clear()
+    lasting_uses.clear()
+    text_fn_values.clear()
+
+# Judges what was noted, once every body is checked. A function returns text made as it runs if
+# one of its return statements does, which may be the text another such function returns or a
+# local holding it, so the functions are found in rounds. Each of their returns then keeps the
+# text, each block that calls one releases it, and every use that keeps the text of such a call
+# longer is an error.
+fn settle_returned_text()
+    var changed = true
+    while changed
+        changed = false
+        for entry in text_returns
+            if not entry.function.gives_temp and returns_temp_text(entry.stmt.value)
+                entry.function.gives_temp = true
+                changed = true
+        for entry in text_locals
+            if not entry.local.temp_text and makes_temp_text(entry.value)
+                entry.local.temp_text = true
+                changed = true
+        for kept in lasting_uses
+            if kept.same_block and not kept.local.temp_text and makes_temp_text(kept.value)
+                kept.local.temp_text = true
+                changed = true
+    for entry in text_returns
+        entry.stmt.gives_text = returns_temp_text(entry.stmt.value)
+    for entry in text_calls
+        let function = entry.call.fn_sym
+        if not function.gives_temp: continue
+        if entry.loop_header
+            fail(entry.call.pos, cat3("'", function.display(),
+                "' returns text made as it runs, which in a loop's condition would take new memory on every pass; call it in the loop's body"))
+        if entry.lambda != null: entry.lambda.temp_text = true
+        elif entry.block != null: entry.block.temp_text = true
+        else
+            fail(entry.call.pos, cat3("the text that '", function.display(),
+                "' returns is made while a block runs and lasts until the block ends, so it cannot be a default or the value of a constant or global"))
+    for kept in lasting_uses
+        if not makes_temp_text(kept.value): continue
+        if kept.assigned: judge_assigned(kept)
+        else: fail_lasting(kept.value, kept.how, kept.hint)
+    for name in text_fn_values
+        let function = name.target as *FnSym
+        if function.gives_temp
+            fail(name.pos, cat3("'", function.display(),
+                "' returns text that lasts until the end of the block that calls it, so it cannot be a function value: only its direct calls can be checked"))
+    forget_text_notes()

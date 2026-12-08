@@ -236,8 +236,10 @@ program did not link.
   is called (one taking a `seq`), whose copies are their own; one returning a function value; one
   a call ran at compile time, whose result is in its callers' C; a body that uses a generic type or
   function with types the program did not use before, since a full compile names those before it
-  versions the program's types; and a method that changed whether it changes its struct, which
-  decides errors in its callers. The checker records which functions a call ran at compile time.
+  versions the program's types; a method that changed whether it changes its struct, which
+  decides errors in its callers; and a function that changed whether it returns interpolated
+  text, which decides what the blocks that call it release. The checker records which functions
+  a call ran at compile time.
 - **Errors stay fast.** An error in a change, in its syntax or its checks, is reported as a full
   compile reports it. The server then puts back the bodies the program runs, parsed anew from the
   file as it was, and goes on, so the fix comes in the fast way too.

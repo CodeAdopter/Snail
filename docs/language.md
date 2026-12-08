@@ -1097,13 +1097,41 @@ SDL_SetWindowTitle(window, "fps {fps:.0}")      # passes as a C string
 Its text lasts until the end of the block that makes it: each pass of a loop's body is a block of
 its own, and a lambda's body lasts until the lambda returns. The block releases the text at every
 exit, so a loop that makes text on every pass reuses the same memory. The checker rejects the uses
-that would keep the text longer: returning it, pushing it onto a list, storing it in a struct or a
-field, assigning it to a variable declared in an outer block, and making it in a loop's condition,
-a default value or a global's value. A function that keeps a `str` it is given, in a global for
+that would keep the text longer: pushing it onto a list, storing it in a struct or a field,
+assigning it to a variable declared in an outer block, and making it in a loop's condition, a
+default value or a global's value. A function that keeps a `str` it is given, in a global for
 instance, must copy it, as with any `str` that views memory it does not own. Text that must last is
 built in a `[..]u8` with `+=`. The text is formatted into per-thread scratch memory that Snail
 reuses (4 KB that the thread owns, then blocks from `malloc`, freed again when the block that made
 them ends), and it ends with a zero byte past its length, which is what lets it pass as a C string.
+
+A function whose result is a `str` may return such text, and the text then lasts until the end of
+the block that calls the function, as if that block had made it:
+
+```snail
+fn describe(t: Token) -> str
+    return "'{t.text}' on line {t.line}"
+
+fn show(n: *Node) -> str                # each call's text stays until the first caller's block ends
+    if n == null: return "."
+    return "({show(n.left)} {n.value} {show(n.right)})"
+
+for t in tokens
+    print(describe(t))                  # released at the end of each pass
+```
+
+- What is returned may be interpolated text, a `+` of two `str`, a local that holds either, or
+  the text another such function returned, also as one side of `? :` or an arm of a `match`. A
+  `@display` method and a `=>` body may give it too.
+- A call of such a function is text of the calling block, under the rules above: it is printed,
+  passed on, compared, joined, kept in a `let` of that block or returned in turn, and it is not
+  pushed, stored in a field, assigned to a variable of an outer block, called in a loop's
+  condition or used as a default or a global's value. The error names the function: `the text
+  that 'describe' returns lasts until the end of the block that calls it`.
+- The function cannot be a function value, as only a direct call tells the calling block to
+  release the text, and a lambda cannot give such text as its result.
+- Only a result of type `str` takes such text. Inside a tuple or as a `str?` it is an error, and
+  a function whose text must outlast its caller's block returns a `[..]u8`.
 
 Where a `[..]u8` is wanted, interpolated text, a `+` of two `str` or a plain literal is instead a
 new list holding the text, which the program owns and frees: it may be returned, pushed, stored

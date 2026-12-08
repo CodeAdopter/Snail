@@ -185,12 +185,18 @@ Each of these is a compile error or a wrong value that costs a build cycle.
 - **`{` starts interpolation in every string.** A literal brace is `\{` or `{{`. A string inside
   the braces is written plainly: `print("{label("x")}")`.
 - **Interpolated text is a `str` until the end of its block, or a `[..]u8` of its own.** `"n{n}"`
-  passes to any `str` or `cstr` parameter, but as a `str` it cannot be returned, pushed, stored in
-  a field or kept in an outer variable. Where a `[..]u8` is wanted it is a new list holding the
-  text, which goes anywhere and is freed with `.free()`: `fn label(n: int) -> [..]u8` can
+  passes to any `str` or `cstr` parameter, but as a `str` it cannot be pushed, stored in a field
+  or kept in an outer variable. Where a `[..]u8` is wanted it is a new list holding the text,
+  which goes anywhere and is freed with `.free()`: `fn label(n: int) -> [..]u8` can
   `return "n{n}"`, and a `[..][..]u8` can `push("item {i}")`. Append with `out += "..."`;
   `str(list)` views a list's bytes until it grows or is freed. A plain literal (`"low"`) lasts
   for the whole program.
+- **A `-> str` function may return interpolated text.** `fn describe(t: Token) -> str` can
+  `return "'{t.text}'"`, or a local holding such text. The text then lasts until the end of the
+  block that calls it, so the call follows the rule above: print it, pass it, keep it in a `let`
+  of that block or return it in turn, and do not push or store it, call it in a `while`
+  condition or use the function as a function value. Text that must outlast the caller's block
+  is a `[..]u8`.
 - **Strings join, compare and match.** `a + b` is the interpolated text `"{a}{b}"`, with its
   lifetime (above). Strings compare with `<` by their bytes, so `names.sort()` works, and
   `match` takes string labels: `"quit", "q": stop()`.
