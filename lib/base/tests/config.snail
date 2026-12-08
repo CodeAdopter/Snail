@@ -43,14 +43,16 @@ private fn error_of(lines: []str) -> str
         text += l
         text += '\n'
     var r: ConfigReader
+    defer r.free()
     assert(r.read[AppConfig](keep(str(text))) == null)
     text.free()
     return r.error
 
 test "settings fill the fields, and the rest keep their defaults"
-    let c = config_of(["name = \"shop\"", "ratio = 1", "mode = \"fast\"", "tags = [\"a\", \"b\"]", "max-users = 300",
+    var c = config_of(["name = \"shop\"", "ratio = 1", "mode = \"fast\"", "tags = [\"a\", \"b\"]", "max-users = 300",
         "pair = [3, 4]", "[tls]", "on = true", "cert = \"x.pem\"", "[[route]]", "path = \"/\"", "[[route]]",
         "path = \"/api\"", "weight = 5"]) or panic("not read")
+    defer free_config(&c)
     assert(c.name == "shop" and c.port == 8080 and c.ratio == 1.0 and c.mode == Fast)
     assert(c.tags.len == 2 and c.tags[1] == "b" and c.max_users == 300 and c.limit == null and c.pair[1] == 4)
     assert(c.tls.on and c.tls.cert == "x.pem")
@@ -66,9 +68,29 @@ test "a wrong setting says which and why"
     assert(error_of(["pair = [1, 2, 3]"]) == "'pair' holds at most 2 items")
     assert(error_of(["cache = 1"]) == "there is no setting called 'cache'")
     var r: ConfigReader
+    defer r.free()
     assert(r.read[AppConfig]("a = 1\n\nport = true\n") == null)
     assert(r.error_line == 1)
     assert(r.read[AppConfig]("name = \"x\"\n\nport = true\n") == null and r.error_line == 3)
+
+# A config with lists inside a list, and a list that may be left out.
+private struct Grid
+    rows: [..][..]int
+    spare: [..]int?
+
+test "free_config frees lists at any depth, and a read that fails leaves none allocated"
+    var r: ConfigReader
+    defer r.free()
+    var grid = r.read[Grid]("rows = [[1, 2], [3]]\nspare = [4]\n") or panic("not read: {r.error}")
+    assert(grid.rows.len == 2 and grid.rows[1][0] == 3 and grid.spare != null)
+    free_config(&grid)
+    assert(grid.rows.len == 0)
+    assert(r.read[AppConfig]("tags = [\"a\", \"b\"]\nport = \"x\"\n") == null)
+    assert(r.error == "'port' needs a whole number")
+    assert(r.read[Grid]("rows = [[1, 2], [3, \"x\"]]\n") == null)
+    assert(r.error == "'rows' needs a whole number")
+    assert(r.read[Grid]("spare = [1, \"x\"]\n") == null)
+    assert(from_toml[AppConfig]("[[route]]\npath = \"/\"\n[[route]]\npath = 1\n") == null)
 
 fuzz "config reads any text"
     var r: ConfigReader

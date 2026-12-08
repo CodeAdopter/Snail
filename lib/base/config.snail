@@ -17,45 +17,80 @@
 #   leaves a field out.
 # - An integer must fit its field. An enum value is a member's name, in any case. A `T?` field is
 #   none when its key is missing.
-# - Strings point into the reader's memory. `read_config` and `from_toml` never free it, so it
-#   lasts for the rest of the run. A program that reads configs more than once should use a
-#   `ConfigReader` and call its `free`.
+# - `read_config` and `from_toml` copy the strings into the arena (base/mem), so they last for the
+#   rest of the run, and free everything else the read allocated. A program that reads configs more
+#   than once should use a `ConfigReader`, whose strings point into its memory, and call its `free`.
+# - The lists a read fills belong to the struct read, and `free_config` frees them. A read that
+#   fails leaves none allocated.
 
 use base/mem
 use base/text
 use base/sys
 use base/toml
 
-# Reads the TOML file at `path` into a `T`. On failure, prints the problem to standard error, as
-# `path:line: problem` for bad TOML, and returns none.
+# Reads the TOML file at `path` into a `T`, whose lists the caller frees with `free_config`. On
+# failure, prints the problem to standard error, as `path:line: problem` for bad TOML, and returns
+# none.
 fn read_config[T](path: str) -> T?
     let data = read_file(path)
     if data == null
         write_stderr("cannot read {path}\n")
         return null
-    var reader: ConfigReader
+    var reader = ConfigReader(lasting: true)
+    defer reader.free()
     let result = reader.read[T](str(data ?? []))
     if result == null: write_stderr("{path}:{reader.error_line}: {reader.error}\n")
     return result
 
-# Parses `text` as TOML into a `T`. Returns none if the text is not valid TOML or its keys do not
-# match `T`'s fields.
+# Parses `text` as TOML into a `T`, whose lists the caller frees with `free_config`. Returns none
+# if the text is not valid TOML or its keys do not match `T`'s fields.
 fn from_toml[T](text: str) -> T?
-    var reader: ConfigReader
+    var reader = ConfigReader(lasting: true)
+    defer reader.free()
     return reader.read[T](text)
+
+# Frees the lists that a config read made in `*value`, in its fields and items at any depth, and
+# leaves them empty. Its str fields point into the arena or a reader's memory, so they are not
+# freed.
+fn free_config[T](value: *T)
+    if T is list
+        free_config_items(value)
+    elif T is array
+        free_config_slots(*value)
+    elif T is optional
+        free_config_some(value)
+    elif T is struct
+        for field in fields(T)
+            if not field.has("skip"): free_config(&value.(field))
+
+private fn free_config_items[U](list: *[..]U)
+    for i in 0..list.len
+        free_config(&list[i])
+    list.free()
+
+private fn free_config_slots[U](items: []U)
+    for i in 0..items.len
+        free_config(&items[i])
+
+private fn free_config_some[U](optional: *(U?))
+    # A T? holds its value first.
+    free_config(optional as *U)
 
 # Reads TOML text into a struct. After a read returns none, `error` says what was wrong and
 # `error_line` gives its line.
 struct ConfigReader
     error: str
     error_line: int
+    lasting: bool       # string values are copied into the arena, where they outlast `free`
     toml: TomlReader
 
-    # Frees everything the reads allocated, including the text of string values.
+    # Frees everything the reads allocated, including the text of string values unless `lasting`
+    # is set. The lists in the structs read are the caller's, and `free_config` frees them.
     fn free()
         toml.free()
 
-    # Parses `text` as TOML into a `T`. Returns none and sets `error` if it fails.
+    # Parses `text` as TOML into a `T`, whose lists the caller frees with `free_config`. Returns
+    # none and sets `error` if it fails, with none of the lists left allocated.
     fn read[T](text: str) -> T?
         toml.text = text
         let root = toml.read()
@@ -64,7 +99,9 @@ struct ConfigReader
             error_line = toml.error_line
             return null
         var result: T
-        if not value(root, &result, ""): return null
+        if not value(root, &result, "")
+            free_config(&result)
+            return null
         return result
 
     # Converts the TOML value `node` to a `T` and stores it in `*out`. `key` is the value's dotted
@@ -88,7 +125,7 @@ struct ConfigReader
             return true
         elif T is str
             if node.kind != TomlString and node.kind != TomlDate: return wrong(node, key, "text")
-            *out = node.text
+            *out = lasting ? keep(node.text) : node.text
             return true
         elif T is [..]u8
             if node.kind != TomlString: return wrong(node, key, "text")
@@ -133,13 +170,19 @@ struct ConfigReader
 
     fn some[U](node: *TomlValue, out: *(U?), key: str) -> bool
         var item: U
-        value(node, &item, key) or return false
+        if not value(node, &item, key)
+            free_config(&item)
+            return false
         *out = item
         return true
 
+    # Reads `node` as one more item of `out`. An item that fails is not added, and the lists read
+    # into it are freed.
     fn push_value[U](node: *TomlValue, out: *[..]U, key: str) -> bool
         var item: U
-        value(node, &item, key) or return false
+        if not value(node, &item, key)
+            free_config(&item)
+            return false
         out.push(item)
         return true
 
