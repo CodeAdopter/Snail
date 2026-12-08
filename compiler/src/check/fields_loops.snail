@@ -16,6 +16,14 @@
 #
 # So `break`, `continue` and every later stage treat it as the loop it is, and an optimized build
 # folds it into the copies alone, at the cost of code written by hand.
+#
+# `for m in members(T)` does the same over the members of an enum or a sum type. In each copy:
+#
+#   m.name, m.index, m.has("tag"), m.tag("tag")     as for a field
+#   m.count         how many values the member carries: 0 in a plain enum
+#   m.value         a T that is the member, each value it carries at its default
+#   value is m      whether value is the member
+#   value.(m)       what value, which is the member, carries: the one value, or a struct of them
 
 use base/mem
 use base/text
@@ -29,21 +37,47 @@ use syntax/ast_exprs
 use syntax/ast_stmts
 use syntax/parser
 
-# Returns true if `for_stmt` goes over `fields(T)`: the parser kept its body, and `fields` is the
-# built-in. A function of the program called `fields` takes values, so `fields` of a type, which no
-# local hides, is still the built-in, as it must be in a library's generic code.
+# What a loop's name stands for in one copy of its body: a field of a struct, or a member of an
+# enum.
+struct Copied
+    name: str
+    index: i64
+    attrs: []*Attr          # its tags
+    member: *EnumMember     # the member, in a loop over members(T); null in one over fields(T)
+    type_name: str          # the T of members(T), as the loop writes it
+
+    # Returns the ways the loop's name `loop_name` is used, for a message.
+    fn uses(loop_name: str) -> str
+        if member == null
+            return cat(["a field of fields(T) is used as ", loop_name, ".name, ", loop_name, ".index, ", loop_name,
+                ".has(\"tag\"), ", loop_name, ".tag(\"tag\") or value.(", loop_name, ")"])
+        return cat(["a member of members(T) is used as ", loop_name, ".name, ", loop_name, ".index, ", loop_name,
+            ".count, ", loop_name, ".value, ", loop_name, ".has(\"tag\"), ", loop_name, ".tag(\"tag\"), value is ",
+            loop_name, " or value.(", loop_name, ")"])
+
+    # Returns the member as an expression: `T.Run()` with the values it carries at their defaults,
+    # or `T.Bench` for one that carries nothing.
+    fn value_text() -> str
+        return cat([type_name, ".", name, member.payload != null ? "()" : ""])
+
+    # Returns the test `value is m` from its `is` on. A plain enum's values compare as numbers.
+    fn test_text() -> str
+        return member.owner.sum != null ? cat2("is ", name) : cat2("== ", value_text())
+
+# Returns true if `for_stmt` goes over `fields(T)` or `members(T)`: the parser kept its body, and
+# the name is the built-in. A function of the program called `fields` takes values, so `fields` of
+# a type, which no local hides, is still the built-in, as it must be in a library's generic code.
 fn is_fields_loop(for_stmt: *ForStmt, scope: *Scope) -> bool
     if for_stmt.body_tokens.len == 0: return false
-    if not ck.functions.has("fields"): return true
-    let arg = (for_stmt.iter as *CallExpr).args[0].value
+    let call = for_stmt.iter as *CallExpr
+    if not ck.functions.has((call.callee as *NameExpr).name): return true
+    let arg = call.args[0].value
     if arg.kind != EName: return false
     let name = (arg as *NameExpr).name
     return scope.find(name) == null and lookup_type(name, arg.pos.file) != null
 
-# Replaces `for_stmt`, a loop over `fields(T)`, with the loop over its written-out copies.
-fn expand_fields_loop(for_stmt: *ForStmt)
-    let call = for_stmt.iter as *CallExpr
-    let arg = call.args[0].value
+# Returns the struct type that the `arg` of `fields(T)` names.
+fn fields_struct(arg: *Expr) -> *StructTy
     if arg.kind != EName
         fail(arg.pos, "fields takes the name of a struct type: fields(Point), or fields(T) in a generic function")
     let name = (arg as *NameExpr).name
@@ -53,16 +87,42 @@ fn expand_fields_loop(for_stmt: *ForStmt)
     let struct_ty = t as *StructTy
     if struct_ty.members != null
         fail(arg.pos, cat3("fields takes a struct type, and '", name,
-            "' is a sum type, whose values a match names: match value"))
+            "' is a sum type: go over its members with members(T), or name a value's with match"))
     if not struct_ty.resolved: fail(arg.pos, cat3("the fields of '", name, "' are not known yet here"))
+    return struct_ty
+
+# Returns the enum that the `arg` of `members(T)` names: a plain enum, or the enum of a sum type's
+# members.
+fn members_enum(arg: *Expr) -> *EnumTy
+    if arg.kind != EName
+        fail(arg.pos, "members takes the name of an enum: members(Command), or members(T) in a generic function")
+    let name = (arg as *NameExpr).name
+    let t = lookup_type(name, arg.pos.file)
+    if t != null and t.kind == KEnum: return t as *EnumTy
+    if t == null or t.kind != KStruct or (t as *StructTy).members == null
+        fail(arg.pos, cat3("members takes an enum, and '", name, "' is not one"))
+    if not (t as *StructTy).resolved: fail(arg.pos, cat3("the members of '", name, "' are not known yet here"))
+    return (t as *StructTy).members
+
+# Replaces `for_stmt`, a loop over `fields(T)` or `members(T)`, with the loop over its written-out
+# copies.
+fn expand_fields_loop(for_stmt: *ForStmt)
+    let call = for_stmt.iter as *CallExpr
+    let arg = call.args[0].value
+    let over_members = (call.callee as *NameExpr).name == "members"
+    var struct_ty: *StructTy = null
+    var enum_ty: *EnumTy = null
+    if over_members: enum_ty = members_enum(arg)
+    else: struct_ty = fields_struct(arg)
     if (for_stmt.index_var.len > 0 or for_stmt.has_names or for_stmt.is_ref or for_stmt.reverse or
             for_stmt.step != null or for_stmt.filter != null)
-        fail(for_stmt.pos, "a loop over fields(T) names each field once: for f in fields(T)")
+        fail(for_stmt.pos, over_members ? "a loop over members(T) names each member once: for m in members(T)" :
+            "a loop over fields(T) names each field once: for f in fields(T)")
 
     var out: [..]Token
     let at = for_stmt.pos
     let counter = cat2("sn_field_", int_text(hidden_name()))
-    let count = struct_ty.fields.len
+    let count = over_members ? enum_ty.members.len : struct_ty.fields.len
     add_token(&out, For, "for", at)
     add_token(&out, Ident, counter, at)
     add_token(&out, In, "in", at)
@@ -79,9 +139,18 @@ fn expand_fields_loop(for_stmt: *ForStmt)
         add_token(&out, Ident, counter, at)
         add_token(&out, Newline, "", at)
         add_token(&out, Indent, "", at)
-        for i, field in struct_ty.fields
+        for i in 0..count
+            var item = Copied(index: i)
+            if over_members
+                item.member = enum_ty.members[i]
+                item.name = item.member.name
+                item.attrs = member_attrs(enum_ty, item.name)
+                item.type_name = (arg as *NameExpr).name
+            else
+                item.name = struct_ty.fields[i].name
+                item.attrs = field_attrs(struct_ty, item.name)
             add_int(&out, i, at)
-            write_copy(&out, for_stmt, struct_ty, i, field)
+            write_copy(&out, for_stmt, &item)
         add_token(&out, Dedent, "", at)
     add_token(&out, Dedent, "", at)
     add_token(&out, Eof, "", at)
@@ -91,31 +160,45 @@ fn expand_fields_loop(for_stmt: *ForStmt)
     unrolled.of_fields = true
     for_stmt[0] = unrolled[0]
 
-# Appends to `out` the body of `for_stmt` for one field: its kept tokens, with each use of the
-# loop's name replaced by what it stands for in this copy.
-fn write_copy(out: *[..]Token, for_stmt: *ForStmt, struct_ty: *StructTy, index: i64, field: *FieldInfo)
+# Appends to `out` the body of `for_stmt` for `item`, one field or member: its kept tokens, with
+# each use of the loop's name replaced by what it stands for in this copy.
+fn write_copy(out: *[..]Token, for_stmt: *ForStmt, item: *Copied)
     let body = for_stmt.body_tokens
     let name = for_stmt.var_name
-    let attrs = field_attrs(struct_ty, field.name)
     var at: i64 = 0
     # The last token is the Eof that ends the kept tokens.
     let end = body.len - 1
     while at < end
         let token = &body[at]
-        # `value.(f)`: the field itself.
+        # `value.(f)`: the field itself. `value.(m)` stays in its brackets, with the member's name,
+        # for the checker to make what the member carries of (check/sum_types.snail).
         let is_access = (token.kind == Dot and at + 3 < end and body[at + 1].kind == LParen and
             body[at + 2].kind == Ident and body[at + 2].text == name and body[at + 3].kind == RParen)
         if is_access
             out.push(body[at])
-            out.push(made_token(Ident, field.name, &body[at + 2]))
+            if item.member != null: out.push(body[at + 1])
+            out.push(made_token(Ident, item.name, &body[at + 2]))
+            if item.member != null: out.push(body[at + 3])
             at += 4
             continue
         # Interpolated text keeps its {...} parts as text inside the token, parsed later.
         if token.kind == String and contains_char(token.text, '{')
             var copy = body[at]
-            copy.text = copy_text(token.text, name, field.name, index, attrs, token.pos(for_stmt.pos.file))
+            copy.text = copy_text(token.text, name, item, token.pos(for_stmt.pos.file))
             out.push(copy)
             at += 1
+            continue
+        # `value is m`: the test of a sum type's member, or a plain enum's two numbers compared.
+        let is_test = (item.member != null and token.kind == Ident and token.text == "is" and at + 1 < end and
+            body[at + 1].kind == Ident and body[at + 1].text == name and body[at + 2].kind != Dot)
+        if is_test
+            if item.member.owner.sum != null
+                out.push(body[at])
+                out.push(made_token(Ident, item.name, &body[at + 1]))
+            else
+                out.push(made_token(EqEq, "==", token))
+                add_member_value(out, item, &body[at + 1])
+            at += 2
             continue
         let is_name = token.kind == Ident and token.text == name and not (at > 0 and body[at - 1].kind == Dot)
         if not is_name
@@ -123,35 +206,54 @@ fn write_copy(out: *[..]Token, for_stmt: *ForStmt, struct_ty: *StructTy, index: 
             at += 1
             continue
         if at + 2 >= end or body[at + 1].kind != Dot or body[at + 2].kind != Ident
-            fail(token.pos(for_stmt.pos.file), cat(["a field of fields(T) is used as ", name, ".name, ", name,
-                ".index, ", name, ".has(\"tag\"), ", name, ".tag(\"tag\") or value.(", name, ")"]))
+            fail(token.pos(for_stmt.pos.file), item.uses(name))
         let member = &body[at + 2]
         if member.text == "name"
-            out.push(made_token(String, field.name, token))
+            out.push(made_token(String, item.name, token))
             at += 3
-        elif member.text == "index"
-            var number_token = made_token(Int, int_text(index), token)
-            number_token.value = index as u64
+        elif member.text == "index" or member.text == "count" and item.member != null
+            let number = member.text == "index" ? item.index : carried_count(item.member)
+            var number_token = made_token(Int, int_text(number), token)
+            number_token.value = number as u64
             out.push(number_token)
+            at += 3
+        elif member.text == "value" and item.member != null
+            add_member_value(out, item, token)
             at += 3
         elif member.text == "has" or member.text == "tag"
             if (at + 5 >= end or body[at + 3].kind != LParen or body[at + 4].kind != String or
                     body[at + 5].kind != RParen)
                 fail(member.pos(for_stmt.pos.file), cat(["write ", name, ".", member.text,
                     "(\"tag\") with the tag's name as text"]))
-            let tag = find_tag(attrs, body[at + 4].text)
+            let tag = find_tag(item.attrs, body[at + 4].text)
             if member.text == "has"
                 out.push(made_token(tag != null ? True : False, tag != null ? "true" : "false", token))
             else
                 out.push(made_token(String, tag_text(tag), token))
             at += 6
         else
-            fail(member.pos(for_stmt.pos.file), cat(["a field has name, index, has(\"tag\") and tag(\"tag\"), not '",
-                member.text, "'"]))
+            fail(member.pos(for_stmt.pos.file), cat([item.member != null ?
+                "a member has name, index, count, value, has(\"tag\") and tag(\"tag\"), not '" :
+                "a field has name, index, has(\"tag\") and tag(\"tag\"), not '", member.text, "'"]))
 
-# Returns the text of a string token for one field. In each {...} part, the loop's name is replaced
-# as it is in code: `f.name` by "hp" and `value.(f)` by `value.hp`. {{ and \{ stay literal braces.
-fn copy_text(raw: str, name: str, field: str, index: i64, attrs: []*Attr, at: Pos) -> str
+# Appends to `out` the tokens of `item`, a member, as a value: `T.Run()`, or `T.Bench` for one that
+# carries nothing. They take the place of `from`.
+fn add_member_value(out: *[..]Token, item: *Copied, from: *Token)
+    out.push(made_token(Ident, item.type_name, from))
+    out.push(made_token(Dot, ".", from))
+    out.push(made_token(Ident, item.name, from))
+    if item.member.payload == null: return
+    out.push(made_token(LParen, "(", from))
+    out.push(made_token(RParen, ")", from))
+
+# Returns how many values `member` carries.
+fn carried_count(member: *EnumMember) -> i64
+    return member.payload != null ? member.payload.fields.len : 0
+
+# Returns the text of a string token for `item`, one field or member. In each {...} part, the loop's
+# name is replaced as it is in code: `f.name` by "hp" and `value.(f)` by `value.hp`. {{ and \{ stay
+# literal braces.
+fn copy_text(raw: str, name: str, item: *Copied, at: Pos) -> str
     var out: Text
     var i: i64 = 0
     var depth = 0
@@ -176,22 +278,41 @@ fn copy_text(raw: str, name: str, field: str, index: i64, attrs: []*Attr, at: Po
         if not quoted
             if ch == '}'
                 depth = 0
-            # `value.(f)`
+            # `value.(f)`, and `value.(m)`, which keeps its brackets.
             let access = cat3(".(", name, ")")
             if starts_with(raw[i..raw.len], access)
-                out.ch('.')
-                out.add(field)
+                out.add(item.member != null ? cat3(".(", item.name, ")") : cat2(".", item.name))
                 i += access.len
                 continue
             let starts_word = is_word_start(raw as []u8, i) and (i == 0 or not is_word_char(raw[i - 1]))
+            # `value is m`
+            if item.member != null and starts_word and starts_with(raw[i..raw.len], "is ")
+                var after = i + 3
+                while after < raw.len and raw[after] == ' '
+                    after += 1
+                let tested = raw[after..raw.len]
+                let is_test = (starts_with(tested, name) and not continues_word(tested, name.len) and
+                    not (name.len < tested.len and tested[name.len] == '.'))
+                if is_test
+                    out.add(item.test_text())
+                    i = after + name.len
+                    continue
             if starts_word and starts_with(raw[i..raw.len], cat2(name, ".")) and (i == 0 or raw[i - 1] != '.')
                 let rest = raw[i + name.len + 1..raw.len]
                 if starts_with(rest, "name") and not continues_word(rest, 4)
-                    out.add(cat3("\"", field, "\""))
+                    out.add(cat3("\"", item.name, "\""))
                     i += name.len + 5
                     continue
                 if starts_with(rest, "index") and not continues_word(rest, 5)
-                    out.add(int_text(index))
+                    out.add(int_text(item.index))
+                    i += name.len + 6
+                    continue
+                if item.member != null and starts_with(rest, "count") and not continues_word(rest, 5)
+                    out.add(int_text(carried_count(item.member)))
+                    i += name.len + 6
+                    continue
+                if item.member != null and starts_with(rest, "value") and not continues_word(rest, 5)
+                    out.add(item.value_text())
                     i += name.len + 6
                     continue
                 var replaced = false
@@ -199,16 +320,14 @@ fn copy_text(raw: str, name: str, field: str, index: i64, attrs: []*Attr, at: Po
                     if not replaced and starts_with(rest, cat2(member, "(\""))
                         let close = index_of_text(rest, "\")")
                         if close < 0: fail(at, cat(["write ", name, ".", member, "(\"tag\") with the tag's name as text"]))
-                        let tag = find_tag(attrs, rest[member.len + 2..close])
+                        let tag = find_tag(item.attrs, rest[member.len + 2..close])
                         if member == "has"
                             out.add(tag != null ? "true" : "false")
                         else
                             out.add(cat3("\"", tag_text(tag), "\""))
                         i += name.len + 1 + close + 2
                         replaced = true
-                if not replaced
-                    fail(at, cat(["a field of fields(T) is used as ", name, ".name, ", name, ".index, ", name,
-                        ".has(\"tag\"), ", name, ".tag(\"tag\") or value.(", name, ")"]))
+                if not replaced: fail(at, item.uses(name))
                 continue
         out.ch(ch)
         i += 1
@@ -226,6 +345,14 @@ fn field_attrs(struct_ty: *StructTy, name: str) -> []*Attr
     if struct_ty.decl == null or struct_ty.decl.kind != DStruct: return none
     for field_decl in (struct_ty.decl as *StructDecl).fields
         if field_decl.name == name: return field_decl.attrs
+    return none
+
+# Returns the attributes written on the member `name` of `enum_ty`, which are its tags.
+fn member_attrs(enum_ty: *EnumTy, name: str) -> []*Attr
+    var none: []*Attr
+    if enum_ty.decl == null or enum_ty.decl.kind != DEnum: return none
+    for member_decl in (enum_ty.decl as *EnumDecl).members
+        if member_decl.name == name: return member_decl.attrs
     return none
 
 # Returns the attribute called `name` in `attrs`, or null if there is none.

@@ -223,7 +223,9 @@ fn double(v: *Value)
   that is given no value is the first member, with its values zero.
 - The values are reached only through a match, never as fields, so each use is checked against
   the member. `E.count`, `for m in E`, an array `[E]T` and `fields(E)` are for plain enums and
-  structs, and `T is struct` and `T is enum` are both false for a sum type.
+  structs, and `T is struct` and `T is enum` are both false for a sum type: `T is sum` is true.
+  Generic code goes over a sum type's members with
+  [`for m in members(T)`](#members-of-an-enum).
 
 ### Structs and unions
 
@@ -837,11 +839,11 @@ apply(21, |x| x * 2)        # T is int, and U is int from the lambda's body
   it is a function value anywhere: `let f = describe[Shop]`, or `spawn(run_job[Shop], &job)` to
   start that instance on a thread.
 - Methods may be generic too: `fn get[T](key: str) -> T`.
-- `T is int` tests a type at compile time. `T is struct`, `enum`, `integer` (any integer type,
-  or a distinct type over one), `float`, `list`, `slice`, `array`, `optional` (a `U?`),
-  `pointer` and `tuple` test its kind; a kind word other than `struct` and `enum` is a kind only
-  where no type of that name is declared. A sum type is neither a struct nor an enum to these
-  tests. After a value, `v is Num` asks which member of a [sum type](#sum-types) it is, as the
+- `T is int` tests a type at compile time. `T is struct`, `enum`, `sum` (a sum type), `integer`
+  (any integer type, or a distinct type over one), `float`, `list`, `slice`, `array`, `optional`
+  (a `U?`), `pointer` and `tuple` test its kind; a kind word other than `struct` and `enum` is a
+  kind only where no type of that name is declared. A sum type is neither a struct nor an enum to
+  these tests. After a value, `v is Num` asks which member of a [sum type](#sum-types) it is, as the
   program runs. A generic helper takes the element type from what it is
   given, as `fn first[U](xs: []U)` does from an array or a list, or `fn fill[U](p: *[..]U)` from
   a pointer to a list. In an instance, a branch the test rules out is not checked, so it may hold
@@ -1029,6 +1031,42 @@ An `if` whose condition is known at compile time, such as `f.name == "hp"` or `f
 keeps only its live branch, and in a copy of a fields loop or an instance of a generic function the
 other branches are not checked either: `if f.name == "hp": x.(f) += 1` adds to `hp` alone, though
 the other fields are text or floats. Elsewhere every branch is checked.
+
+### Members of an enum
+
+`for m in members(T)` goes over the members of an enum or a [sum type](#sum-types) the same way:
+the body is written out once per member. A library reads commands, or saves and loads any sum type,
+with one generic function.
+
+```snail
+enum Command
+    Run(RunOptions) @help("run a script")
+    Add(name: str, force: bool)
+    Version @help("print the version")
+
+# Makes `into` the member called `name`, and returns false if there is none.
+fn pick[T](name: str, into: *T) -> bool
+    for m in members(T)
+        if name == m.name
+            *into = m.value
+            return true
+    return false
+
+fn describe[T](x: T)
+    for m in members(T)
+        if x is m: print("{m.index} {m.name} carries {m.count} values: {m.tag("help")}")
+```
+
+In each copy, `m.name`, `m.index`, `m.has("help")` and `m.tag("help")` are as for a field: a tag
+is written after a member, or on the line before it. `m.count` is how many values the member
+carries, 0 for every member of a plain enum. `m.value` is a `T` that is the member, each value it
+carries at its default, and `x is m` tests whether `x` is the member. `x.(m)` is what `x` carries:
+the value itself if the member carries one, as a `RunOptions` for `Run`, and a struct of the
+values if it carries more, with the fields `name` and `force` for `Add`, or `_0`, `_1` for values
+without names. It is read or assigned in place, and only in a copy where `m.count` is not 0, so
+test `m.count` or `m.name` first. Nothing checks that `x` is that member: as with a union, reading
+what another member carries gives its bytes, so make the value with `m.value` or test it with
+`x is m` before.
 
 ## Strings and printing
 
@@ -1277,8 +1315,9 @@ build.
 | `@when(cond)` | functions | a call runs, and its arguments are evaluated, only while `cond` holds, so `log_debug("{state}")` costs one test while debug lines are off; the function gives nothing, and `cond` reads globals and constants, not parameters |
 
 Any other attribute name is an error, so a misspelled one does not go unnoticed, except on a
-struct's field, where any other attribute is a tag for `fields(T)` to read (see
-[Fields of a type](#fields-of-a-type)).
+struct's field or an enum's member, where any other attribute is a tag for `fields(T)` or
+`members(T)` to read (see [Fields of a type](#fields-of-a-type) and
+[Members of an enum](#members-of-an-enum)).
 
 `@nosave` uses clang's `preserve_none` calling convention. It targets deeply recursive functions
 and the hot functions they call: on Windows every call otherwise saves and restores all eight
