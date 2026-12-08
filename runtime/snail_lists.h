@@ -80,6 +80,12 @@ static __attribute__((unused)) i64 sn_list_empty(void)
 // Removes and yields the last item. Panics if the list is empty.
 #define sn_list_pop(l) ({ __auto_type sn_l_ = (l); if (sn_l_->len <= 0) sn_list_empty(); sn_l_->ptr[--sn_l_->len]; })
 
+// Puts `v` at index `i`, which is 0 to the length, and moves the items from there on up by one.
+// The index is checked in every build, after `v` is evaluated, which may change the list. The
+// value is held in a temporary before the list grows, so inserting an item of the same list
+// (`l.insert(0, l[2])`) never reads the freed buffer.
+#define sn_list_insert(l, i, v) ({ __auto_type sn_l_ = (l); i64 sn_ix_ = (i64)(i); __typeof__(*sn_l_->ptr) sn_v_ = (v); i64 sn_at_ = sn_check(sn_ix_, sn_l_->len + 1); if (sn_l_->len == sn_l_->cap) sn_list_grow((void **)&sn_l_->ptr, &sn_l_->cap, (i64)sizeof(*sn_l_->ptr), sn_l_->len + 1); memmove(&sn_l_->ptr[sn_at_ + 1], &sn_l_->ptr[sn_at_], (size_t)(sn_l_->len - sn_at_) * sizeof(*sn_l_->ptr)); sn_l_->ptr[sn_at_] = sn_v_; sn_l_->len++; (void)0; })
+
 // Removes item `i`, shifting the later items down, and yields it. The index is checked in every
 // build.
 #define sn_list_remove(l, i) ({ __auto_type sn_l_ = (l); i64 sn_at_ = sn_check((i), sn_l_->len); __typeof__(*sn_l_->ptr) sn_r_ = sn_l_->ptr[sn_at_]; memmove(&sn_l_->ptr[sn_at_], &sn_l_->ptr[sn_at_ + 1], (size_t)(sn_l_->len - sn_at_ - 1) * sizeof(*sn_l_->ptr)); sn_l_->len--; sn_r_; })

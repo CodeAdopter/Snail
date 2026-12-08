@@ -221,12 +221,14 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   on pointers and `ok or return false` on bools too. A call giving a `T?` cannot stand alone
   (`let _ = f()` drops it), `let (v, _) = f()` is an error (write `f() or fallback`), and a `T?`
   prints only through its value: `{port ?? 0}`.
-- **Lists.** `push`, `pop`, `add()` (a pointer to a new zeroed item), `remove(i)` (keeps order),
-  `swap_remove(i)` (constant time), `retain(keep)`, `resize(n)`, `reserve(n)`, `clear()`,
-  `free()`, `sort()`, `sort(|a, b| a.score > b.score)` (true when `a` goes first), `len`. There
-  is no `insert`: for a queue, push and keep a head index, or `remove(0)`. A list passes where a
-  slice is expected. Copying a list copies its handle, not its items. `[]` is an empty list where
-  one is wanted: `list_dir(path) or []`.
+- **Lists.** `push`, `pop`, `add()` (a pointer to a new zeroed item), `insert(i, v)` and
+  `remove(i)` (both keep order and move the items after `i`), `swap_remove(i)` (constant time),
+  `retain(keep)`, `resize(n)`, `reserve(n)`, `clear()`, `free()`, `sort()`,
+  `sort(|a, b| a.score > b.score)` (true when `a` goes first), `len`. A list starts from items
+  where one is wanted: `var xs: [..]int = [1, 2, 3]` is a new list, yours to free. A constant
+  or a field's default cannot be one. For a queue, push and keep a head index. A list passes
+  where a slice is expected. Copying a list copies its handle, not its items. `[]` is an empty
+  list where one is wanted: `list_dir(path) or []`.
 - **Structs.** Literals by position or name, `..base` copies the rest: `Style(width: 3, ..base)`.
   `a == b` compares fields when the struct declares no `==` (not through list or array fields).
   `union`, `packed Cell: u16` (bit fields: `x: u8 : 6`), `type Port = u16` and

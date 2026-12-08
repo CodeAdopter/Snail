@@ -282,7 +282,13 @@ type Celsius = i32
   it excludes, so it holds `b - a` items; `xs[a..=b]` includes `b`.
 - `[..]T` is a list that grows as items are pushed. A zeroed list is empty, so lists need no setup
   as locals or fields, and `[]` is an empty list wherever one is wanted, as in
-  `list_dir(path) or []`. Methods: `push(v)`, `pop()`, `add()` (a pointer to a new zeroed item),
+  `list_dir(path) or []`. Items where a list is wanted are a new list holding them, as in
+  `var primes: [..]int = [2, 3, 5]`, `return [first, second]` or `Deck(cards: [7, 8, 9])`: the
+  program owns it and frees it, like any list. A constant or a field's default cannot be one,
+  since such a list is made while the program runs: a constant is an array (`const Primes =
+  [2, 3, 5]`), and a field is filled where its struct is made. Methods: `push(v)`, `pop()`,
+  `add()` (a pointer to a new zeroed item), `insert(i, v)` (puts `v` at index `i`, 0 to `len`,
+  and moves the items from there on up by one),
   `remove(i)` (preserves order, returns the item), `swap_remove(i)` (moves the last item into
   `i`'s place and returns the removed one: constant time, but the order changes), `retain(keep)`
   (keeps, in order, the items for which `keep` is true, as in `enemies.retain(|e| e.hp > 0)`, in

@@ -151,6 +151,7 @@ from the Snail declaration and checked against C's when the program builds.
 | `list.push(v)` | | Appends `v`. |
 | `list.pop()` | the item type | Removes and returns the last item; panics on an empty list. |
 | `list.add()` | `*T` | Appends a zeroed item (with field defaults) and returns a pointer to it, valid until the list next grows. |
+| `list.insert(i, v)` | | Puts `v` at index `i`, 0 to the length, shifting the items from there on up. The index is checked in every build. |
 | `list.remove(i)` | the item type | Removes item `i`, shifting later items down, and returns it. The index is checked in every build. |
 | `list.resize(n)`, `list.reserve(n)` | | Sets the length, zeroing new items; ensures capacity without changing the length. |
 | `list.clear()`, `list.free()` | | Empties the list, keeping its buffer; releases the buffer. |
