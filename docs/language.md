@@ -952,7 +952,9 @@ the other fields are text or floats. Elsewhere every branch is checked.
 
 ## Strings and printing
 
-`str` is a pointer and a length. Strings support slicing (`s[a..b]`, or `s[a..=b]` with `b`),
+`str` is a pointer and a length, so it may hold any bytes, a zero byte (`"\0"`) included:
+interpolation, `+`, `print`, `write` and `format` keep every byte. Strings support slicing
+(`s[a..b]`, or `s[a..=b]` with `b`),
 comparison (`s == "go"`, and `<`, `<=`, `>`, `>=` by their bytes, so a list of `str` sorts with `sort()`) and
 indexing (`s[i]` is a `u8`), and convert with `parse_int(s)`, `parse_hex(s)` and `parse_float(s)`. A
 `cstr` passes wherever a `str` is expected and is measured there; `str(bytes)` reads a `[]u8`, such

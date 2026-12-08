@@ -59,7 +59,7 @@ static __attribute__((unused, format(printf, 1, 2))) str sn_temp_format(const ch
     i64 room = cap - sn_temp_at.used;
     va_list args;
     va_start(args, format);
-    int n = vsnprintf((char *)base + sn_temp_at.used, (size_t)room, format, args);
+    int n = sn_vformat((char *)base + sn_temp_at.used, (size_t)room, format, args);
     va_end(args);
     if (n < 0) sn_panic(sn_str("an interpolated string could not be formatted"));
     if ((i64)n >= room)
@@ -74,7 +74,7 @@ static __attribute__((unused, format(printf, 1, 2))) str sn_temp_format(const ch
         sn_temp_at.used = 0;
         base = (u8 *)(b + 1);
         va_start(args, format);
-        vsnprintf((char *)base, (size_t)n + 1, format, args);
+        sn_vformat((char *)base, (size_t)n + 1, format, args);
         va_end(args);
     }
     str s = { base + sn_temp_at.used, n };

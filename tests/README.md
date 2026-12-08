@@ -31,6 +31,7 @@ alter the generated code.
 | `examples/` | The programs that teach the language, from `easy` to `features`: each prints exactly its `NAME.out` or `expected.out` (see `examples/README.md`). |
 | `quiet/` | A program the tests start sees `SDL_AUDIO_DRIVER=dummy`, which tools/test sets so no test plays sound. |
 | `main_args/` | `fn main(args: []str)` gets the arguments after the program's name, quoted and non-ASCII ones as UTF-8. |
+| `zero_bytes/` | `write` and `print` give standard output every byte of their text, a zero byte in a `str` or in a literal included. |
 | `library/` | Libraries: `library.toml`, C headers, embedded files and versions. |
 | `embed/` | `embed()` and `embed_dir()`. |
 | `tune/` | Tune builds and their errors. |

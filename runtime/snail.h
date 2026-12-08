@@ -176,16 +176,210 @@ static u64 sn_pdep(u64 x, u64 mask)
 // Flushes stdout, for `flush()` and when main returns.
 static void sn_flush(void) { fflush(stdout); }
 
-// Prints formatted text, for `print()` and `write()`. Every call ends with a flush, so output is
-// never left waiting in the buffer. Because stdout is fully buffered (see `sn_start`), a call that
-// fits the buffer reaches the OS as one write. The format attribute lets clang check each
-// generated format string against its arguments.
-__attribute__((format(printf, 1, 2))) static void sn_print(const char *format, ...)
+// Adds `count` bytes at `bytes` to the text in `out`, which holds `used` bytes of the `room` it
+// has, and returns how many it holds then. Bytes past the room are counted and not written, as
+// `snprintf` counts them. It is not inlined: clang writes the copy out at every call, which put
+// 2 KB of code in every program.
+static __attribute__((noinline)) size_t sn_format_put(char *out, size_t room, size_t used, const void *bytes, size_t count)
+{
+    if (used < room) memcpy(out + used, bytes, count < room - used ? count : room - used);
+    return used + count;
+}
+
+// Adds `count` spaces to the text in `out`, as `sn_format_put` adds bytes.
+static __attribute__((noinline)) size_t sn_format_pad(char *out, size_t room, size_t used, size_t count)
+{
+    if (used < room) memset(out + used, ' ', count < room - used ? count : room - used);
+    return used + count;
+}
+
+// Formats as `vsnprintf` does, with its result and its zero byte after what fits, except that
+// "%.*s" writes every byte of the text it is given. A `str` is a pointer and a length and may hold
+// zero bytes, where printf's %s stops at the first, so "{text}" would lose the rest. Interpolated
+// text, `print`, `write` and `format` all format through this. It takes the conversions the
+// compiler writes (compiler/src/emit/printing.snail): flags, a width and a precision in digits,
+// then s (also as .*s), c, d, i, u, x or X with l, ll or z, f, e, g or p. Text and 64-bit integers
+// are written here, and any other number by `snprintf` with its own conversion. A conversion that
+// is none of these ends the text where it stands.
+static int sn_vformat(char *out, size_t room, const char *format, va_list args)
+{
+    size_t used = 0;
+    const char *rest = format;
+    for (;;)
+    {
+        const char *percent = strchr(rest, '%');
+        used = sn_format_put(out, room, used, rest, percent ? (size_t)(percent - rest) : strlen(rest));
+        if (!percent) break;
+        const char *at = percent + 1;
+        if (*at == '%')
+        {
+            used = sn_format_put(out, room, used, "%", 1);
+            rest = at + 1;
+            continue;
+        }
+        bool left = false, zeros = false, other_flags = false;
+        for (; *at == '-' || *at == '+' || *at == ' ' || *at == '0' || *at == '#'; at++)
+        {
+            if (*at == '-') left = true;
+            else if (*at == '0') zeros = true;
+            else other_flags = true;
+        }
+        size_t width = 0;
+        for (; *at >= '0' && *at <= '9'; at++) width = width * 10 + (size_t)(*at - '0');
+        bool has_precision = false, given_length = false;
+        size_t precision = 0;
+        if (*at == '.')
+        {
+            has_precision = true;
+            at++;
+            if (*at == '*')
+            {
+                given_length = true;
+                at++;
+            }
+            else
+                for (; *at >= '0' && *at <= '9'; at++) precision = precision * 10 + (size_t)(*at - '0');
+        }
+        int longs = 0;
+        bool size_wide = false;
+        for (; *at == 'l' || *at == 'z'; at++)
+        {
+            if (*at == 'l') longs++;
+            else size_wide = true;
+        }
+        char kind = *at;
+        if (kind == 's')
+        {
+            const char *text;
+            size_t count;
+            if (given_length)
+            {
+                int length = va_arg(args, int);
+                text = va_arg(args, const char *);
+                count = length > 0 ? (size_t)length : 0;
+            }
+            else
+            {
+                text = va_arg(args, const char *);
+                if (!text) text = "(null)";
+                count = strlen(text);
+                if (has_precision && precision < count) count = precision;
+            }
+            size_t pad = width > count ? width - count : 0;
+            if (!left) used = sn_format_pad(out, room, used, pad);
+            used = sn_format_put(out, room, used, text, count);
+            if (left) used = sn_format_pad(out, room, used, pad);
+            rest = at + 1;
+            continue;
+        }
+        // A 64-bit integer, which is how the compiler passes every integer, is written here: most
+        // of what a program formats is integers, and a `snprintf` call for each costs more than
+        // its digits do. A sign flag or a precision leaves it to `snprintf` below.
+        if (longs >= 2 && !has_precision && !other_flags && (kind == 'd' || kind == 'u' || kind == 'x' || kind == 'X'))
+        {
+            unsigned long long magnitude;
+            bool negative = false;
+            if (kind == 'd')
+            {
+                long long value = va_arg(args, long long);
+                negative = value < 0;
+                magnitude = negative ? 0ULL - (unsigned long long)value : (unsigned long long)value;
+            }
+            else
+                magnitude = va_arg(args, unsigned long long);
+            char digits[24];
+            size_t count = 0;
+            if (kind == 'd' || kind == 'u')
+                do
+                {
+                    digits[sizeof digits - ++count] = (char)('0' + magnitude % 10);
+                    magnitude /= 10;
+                } while (magnitude);
+            else
+            {
+                const char *set = kind == 'x' ? "0123456789abcdef" : "0123456789ABCDEF";
+                do
+                {
+                    digits[sizeof digits - ++count] = set[magnitude & 15];
+                    magnitude >>= 4;
+                } while (magnitude);
+            }
+            size_t body = count + (negative ? 1 : 0);
+            size_t pad = width > body ? width - body : 0;
+            // Zeros go between the sign and the digits; spaces before the sign, or after the digits.
+            if (!left && !zeros) used = sn_format_pad(out, room, used, pad);
+            if (negative) used = sn_format_put(out, room, used, "-", 1);
+            if (!left && zeros)
+                for (; pad > 0; pad--) used = sn_format_put(out, room, used, "0", 1);
+            used = sn_format_put(out, room, used, digits + sizeof digits - count, count);
+            if (left) used = sn_format_pad(out, room, used, pad);
+            rest = at + 1;
+            continue;
+        }
+        // Any other number: its own conversion, copied out, formats it where the text stands.
+        char one[40];
+        size_t length = (size_t)(at + 1 - percent);
+        if (!kind || given_length || length >= sizeof one) break;
+        memcpy(one, percent, length);
+        one[length] = 0;
+        char *place = used < room ? out + used : NULL;
+        size_t space = used < room ? room - used : 0;
+        int wrote;
+        if (kind == 'd' || kind == 'i' || kind == 'u' || kind == 'x' || kind == 'X')
+        {
+            if (longs >= 2) wrote = snprintf(place, space, one, va_arg(args, long long));
+            else if (longs == 1) wrote = snprintf(place, space, one, va_arg(args, long));
+            else if (size_wide) wrote = snprintf(place, space, one, va_arg(args, size_t));
+            else wrote = snprintf(place, space, one, va_arg(args, int));
+        }
+        else if (kind == 'c') wrote = snprintf(place, space, one, va_arg(args, int));
+        else if (kind == 'f' || kind == 'e' || kind == 'g') wrote = snprintf(place, space, one, va_arg(args, double));
+        else if (kind == 'p') wrote = snprintf(place, space, one, va_arg(args, void *));
+        else break;
+        if (wrote < 0) return wrote;
+        used += (size_t)wrote;
+        rest = at + 1;
+    }
+    if (room > 0) out[used < room ? used : room - 1] = 0;
+    return (int)used;
+}
+
+// Formats into the `room` bytes at `out` as `snprintf` does, through `sn_vformat`, for `format()`.
+__attribute__((format(printf, 3, 4))) static int sn_format(char *out, size_t room, const char *format, ...)
 {
     va_list args;
     va_start(args, format);
-    vfprintf(stdout, format, args);
+    int count = sn_vformat(out, room, format, args);
     va_end(args);
+    return count;
+}
+
+// Prints formatted text, for `print()` and `write()`. Every call ends with a flush, so output is
+// never left waiting in the buffer. Because stdout is fully buffered (see `sn_start`), a call that
+// fits the buffer reaches the OS as one write. The text is formatted first, on the stack if it is
+// short, and written by its length, so a zero byte in it is written like any other. The format
+// attribute lets clang check each generated format string against its arguments.
+__attribute__((format(printf, 1, 2))) static void sn_print(const char *format, ...)
+{
+    char stack_text[1024];
+    va_list args;
+    va_start(args, format);
+    int count = sn_vformat(stack_text, sizeof stack_text, format, args);
+    va_end(args);
+    if (count >= 0 && (size_t)count < sizeof stack_text)
+        fwrite(stack_text, 1, (size_t)count, stdout);
+    else if (count >= 0)
+    {
+        char *heap_text = (char *)malloc((size_t)count + 1);
+        if (heap_text)
+        {
+            va_start(args, format);
+            sn_vformat(heap_text, (size_t)count + 1, format, args);
+            va_end(args);
+            fwrite(heap_text, 1, (size_t)count, stdout);
+            free(heap_text);
+        }
+    }
     fflush(stdout);
 }
 
@@ -263,7 +457,7 @@ __attribute__((noreturn, cold, format(printf, 2, 3))) static void sn_assert_fail
     {
         va_list args;
         va_start(args, format);
-        vsnprintf(text + n, sizeof text - (size_t)n, format, args);
+        sn_vformat(text + n, sizeof text - (size_t)n, format, args);
         va_end(args);
     }
     sn_panic((str){ (u8 *)text, (i64)strlen(text) });

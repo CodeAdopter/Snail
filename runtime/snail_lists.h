@@ -41,21 +41,21 @@ static __attribute__((unused)) void sn_text_append(u8 **ptr, i64 *len, i64 *cap,
 }
 
 // Appends to a `[..]u8` what `print` would write, for `text += "...{x}..."`. It formats into the
-// spare capacity first. If that is too small, it grows to fit and formats again. `vsnprintf`
+// spare capacity first. If that is too small, it grows to fit and formats again. `sn_vformat`
 // writes a zero byte after the text, inside the capacity but past the length.
 static __attribute__((unused)) void sn_text_appendf(u8 **ptr, i64 *len, i64 *cap, const char *format, ...)
 {
     va_list args;
     va_start(args, format);
     i64 room = *cap - *len;
-    int n = vsnprintf(room > 0 ? (char *)*ptr + *len : NULL, room > 0 ? (size_t)room : 0, format, args);
+    int n = sn_vformat(room > 0 ? (char *)*ptr + *len : NULL, room > 0 ? (size_t)room : 0, format, args);
     va_end(args);
     if (n < 0) return;
     if ((i64)n >= room)
     {
         sn_list_grow((void **)ptr, cap, 1, *len + n + 1);
         va_start(args, format);
-        vsnprintf((char *)*ptr + *len, (size_t)n + 1, format, args);
+        sn_vformat((char *)*ptr + *len, (size_t)n + 1, format, args);
         va_end(args);
     }
     *len += n;
