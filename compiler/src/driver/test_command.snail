@@ -1,7 +1,8 @@
 # `snailc test`: builds the program's test blocks into one executable (emit/tests.snail) and runs
 # each test in a process of its own, as many at once as there are cores. A test passes if its
 # process exits with code 0. A failed assert, a panic or a crash ends only that test's process, and
-# the report shows what the test printed and how it ended. Passing tests print nothing.
+# the report shows what the test printed and how it ended. Passing tests print nothing, except
+# that a test that took a second or longer is named with its time.
 #
 # A fuzz block runs on the empty input and on every file of its corpus (`fuzz_corpus`), so an input
 # that `snailc fuzz` once found crashing stays fixed.
@@ -23,6 +24,11 @@ use driver/builder
 use driver/debug_build
 use driver/status
 use driver/crash_reports
+
+# A test that took this long is named with its time, so a slow test is found without a search.
+private const SlowTestMs = 1000.0
+# At most this many slow tests are named, the slowest first.
+private const SlowTestsNamed = 5
 
 # Builds and runs the tests. `entry` is the program's main file, or for a library folder a stand-in
 # program that uses every file of the library at `root`. If `filter` is not null, only tests whose
@@ -79,11 +85,29 @@ fn test_command(entry: str, root: str, filter: str, release: bool, options: *Opt
         if result.code == 0: continue
         if failed_tests.add(i): failed += 1
         report_failure(em.tests[i].init, result, &names)
+    report_slow(owners.ptr[0..owners.len], results.ptr[0..results.len])
     var summary = cat2(count_text(chosen.len - failed, "passed"), failed > 0 ? cat2(", ", count_text(failed, "failed")) : "")
     if chosen.len < em.tests.len
         summary = cat([summary, ", ", int_text(em.tests.len - chosen.len), " left out by '", filter, "'"])
     status(failed > 0 ? "Failed" : "Tested", cat3(name, ": ", summary), now_ms() - started)
     return failed > 0 ? 1 : 0
+
+# Prints a line for each test that took `SlowTestMs` or longer, the slowest first, up to
+# `SlowTestsNamed` of them. `owners` gives the test that each of `results` ran, and a fuzz block's
+# time is that of all its runs.
+fn report_slow(owners: []i64, results: []RunResult)
+    let took = take(em.tests.len * sizeof(f64)) as *f64
+    for command_index, i in owners
+        took[i] += results[command_index].ms
+    for named in 0..SlowTestsNamed
+        var slowest: i64 = -1
+        for i in 0..em.tests.len
+            if took[i] >= SlowTestMs and (slowest < 0 or took[i] > took[slowest]): slowest = i
+        if slowest < 0: return
+        let decl = em.tests[slowest].init
+        status("Slow", cat5(shown_path(file_name(decl.pos.file)), ":", int_text(decl.pos.line), ": ", decl.title),
+            took[slowest])
+        took[slowest] = 0.0
 
 # Adds the runs of fuzz block `i` over the files of its corpus, up to 64 files a process.
 fn add_corpus_runs(exe: str, i: i64, corpus: str, commands: *[..]str, owners: *[..]i64)

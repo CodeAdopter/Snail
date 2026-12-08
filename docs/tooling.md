@@ -356,6 +356,14 @@ everything it printed, and how it ended:
 
 The command exits 0 when every test passed and 1 otherwise.
 
+A test that took a second or longer is named with its time, the slowest first and up to five of
+them, so a slow test is found without running the tests one by one:
+
+```
+       Slow  src\world.snail:88: a million tiles load and save      27.90 s
+     Tested  game: 42 passed                                  28.41 s
+```
+
 - The program's own files are those its main file reaches through `use` lines, apart from
   libraries. A library's tests check the library, so they run only when the target is its folder:
   `snailc test lib/base`.
