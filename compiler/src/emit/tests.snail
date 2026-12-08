@@ -40,6 +40,10 @@ const TestMsMark = "snailc-test-ms "
 # each file's bytes in turn (driver/test_command.snail replays its corpus that way). Given
 # arguments, main ends by writing how long its tests ran (`TestMsMark`), so that `snailc test` can
 # name a slow test whatever the machine made of starting its process.
+#
+# A build with the leak check (SN_LEAKS, runtime/snail_leaks.c) looks for lost memory once its
+# tests have passed, and ends with code 1 if it finds any. What was allocated before the tests,
+# as the program's globals started, is not theirs.
 fn test_main_text() -> str
     let count = em.test_instances.len
     var out: Text
@@ -59,9 +63,13 @@ fn test_main_text() -> str
     if count == 0
         out.add("    0,\n")
     out.add("};\n\n")
+    out.add("static int sn_tests_passed(f64 began, int timed)\n{{\n    sn_flush();\n")
+    out.add("    f64 took = sn_now_ms() - began;\n")
+    out.add("#ifdef SN_LEAKS\n    if (sn_leak_check()) return 1;\n#endif\n")
+    out.add(cat3("    if (timed) fprintf(stderr, \"", TestMsMark, "%.0f\\n\", took);\n    return 0;\n}\n\n"))
     out.add("int main(int argc, char **argv)\n{{\n    sn_start(argc, argv);\n    sn_init();\n")
+    out.add("#ifdef SN_LEAKS\n    sn_leak_begin();\n#endif\n")
     out.add("    f64 sn_began = sn_now_ms();\n")
-    let took = cat3("fprintf(stderr, \"", TestMsMark, "%.0f\\n\", sn_now_ms() - sn_began);\n")
     out.add(cat3("    int count = ", int_text(count), ";\n"))
     if fuzzing
         out.add("    if (argc >= 3 && strcmp(argv[2], \"--inputs\") == 0)\n    {{\n")
@@ -71,16 +79,13 @@ fn test_main_text() -> str
         out.add("            if (!sn_fuzz_read(argv[a])) return 2;\n")
         out.add("            sn_tests[i]();\n")
         out.add("            free(sn_fuzz_input.ptr);\n            sn_fuzz_input.ptr = 0;\n")
-        out.add("            sn_fuzz_input.len = 0;\n        }\n        sn_flush();\n        ")
-        out.add(took)
-        out.add("        return 0;\n    }\n")
+        out.add("            sn_fuzz_input.len = 0;\n        }\n")
+        out.add("        return sn_tests_passed(sn_began, 1);\n    }\n")
     out.add("    if (argc < 2)\n        for (int i = 0; i < count; i++) sn_tests[i]();\n")
     out.add("    for (int a = 1; a < argc; a++)\n    {{\n        int i = atoi(argv[a]);\n")
     out.add("        if (i < 0 || i >= count)\n        {{\n")
     out.add("            fprintf(stderr, \"no test numbered %s\\n\", argv[a]);\n            return 2;\n        }\n")
-    out.add("        sn_tests[i]();\n    }\n    sn_flush();\n    if (argc >= 2) ")
-    out.add(took)
-    out.add("    return 0;\n}\n")
+    out.add("        sn_tests[i]();\n    }\n    return sn_tests_passed(sn_began, argc >= 2);\n}\n")
     let result = out.done()
     out.free_all()
     return result

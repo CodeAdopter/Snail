@@ -1,0 +1,83 @@
+# Leak reports (runtime/snail_leaks.c). A test of `snailc test` that ends with memory it allocated
+# and can no longer reach writes a line for each group of lost blocks, followed by the calls that
+# allocated them as offsets in its executable:
+#
+#     leak: 800 bytes in 1 block, allocated and never freed
+#         0x1a2b0
+#         0x3c4d0
+#
+# These functions put the Snail lines of those calls in place of the offsets, as a crash report's
+# frames are placed (driver/crash_reports.snail).
+
+use base/mem
+use base/text
+use base/maps
+use driver/crash_reports
+
+# What starts each line of a leak report.
+private const LeakMark = "leak: "
+# How many calls are shown for a group of lost blocks: the ones nearest the allocation, and the
+# outermost.
+private const LeakCallsShown = 8
+# What a leak report ends with: how to fix it, and how to run without the check.
+private const LeakAdvice = "free what a test allocates before it ends (defer list.free(), defer free(p)), or keep it in a global; --check address,undefined runs the tests without this check"
+
+# Returns true if `text`, a test's standard error, holds a leak report.
+fn has_leak_report(text: str) -> bool
+    return starts_with(text, LeakMark) or contains_text(text, cat2("\n", LeakMark))
+
+# Returns `text`, a test's standard error that holds a leak report, with the offsets under each
+# line of the report replaced by the Snail places of those calls in `exe`, innermost first, and
+# with `LeakAdvice` as its last line. A group none of whose calls can be placed keeps its line
+# alone: there is no llvm-symbolizer, or the build has no debug information.
+fn with_leak_places(text: str, exe: str, names: *Map[str, str]) -> str
+    var body = text
+    while body.len > 0 and (body[body.len - 1] == '\n' or body[body.len - 1] == '\r')
+        body = body[0..body.len - 1]
+    # Every call of the report, and the group each is in, counting the report's lines from 0.
+    var frames: [..]CrashFrame
+    var groups: [..]i64
+    var group: i64 = -1
+    for raw in split_char(body, '\n')
+        let line = without_return(raw)
+        if starts_with(line, LeakMark)
+            group += 1
+        elif group >= 0 and starts_with(trim(line), "0x")
+            frames.push(CrashFrame(parse_hex(trim(line)), exe))
+            groups.push(group)
+    var (places, owners) = frame_places(&frames, names, true)
+
+    var out: Text
+    var first = true
+    group = -1
+    for raw in split_char(body, '\n')
+        let line = without_return(raw)
+        if group >= 0 and starts_with(trim(line), "0x"): continue
+        if not first: out.ch('\n')
+        first = false
+        out.add(line)
+        if not starts_with(line, LeakMark): continue
+        group += 1
+        var own: [..]i64    # the places of this group's calls
+        for i in 0..places.len
+            if groups[owners[i]] == group: own.push(i)
+        for n in 0..own.len
+            # A long chain keeps both its ends: the calls nearest the allocation, and the outermost
+            # one, which is the test's own line.
+            if own.len > LeakCallsShown and n >= LeakCallsShown - 1 and n < own.len - 1
+                if n == LeakCallsShown - 1: out.add("\n    ...")
+                continue
+            out.add(cat2(n == 0 ? "\n    at " : "\n    from ", places[own[n]]))
+        own.free()
+    out.add(cat2("\n", LeakAdvice))
+    let result = out.done()
+    out.free_all()
+    frames.free()
+    groups.free()
+    places.free()
+    owners.free()
+    return result
+
+# Returns `line` without the carriage return that ends it on Windows.
+fn without_return(line: str) -> str
+    return line.len > 0 and line[line.len - 1] == '\r' ? line[0..line.len - 1] : line

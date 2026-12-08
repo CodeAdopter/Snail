@@ -53,6 +53,17 @@ after `snail.h` only when a program makes one. A block that makes such text reco
 position when it starts and restores it at every exit; the first 4 KB are a thread-local array,
 and text beyond it goes into blocks from `malloc` that restoring frees.
 
+### `runtime/snail_leaks.c`
+
+The leak check of `snailc test`. A test build compiles the runtime with `SN_LEAKS`, so `snail.h`
+tells this file of every block it hands out and takes back, with the calls that asked for it.
+When a test ends, the file reads the program's globals and every block they lead to for pointers,
+and reports the blocks the test allocated that nothing points to. It is a C file of its own,
+compiled once into the shared object cache and added to the link, because its state must exist
+once while the runtime header is in every object of a split build. It reads the Windows PE header
+or the ELF program headers for the globals, and the stack with `RtlCaptureStackBackTrace` or
+`backtrace`.
+
 ### `runtime/snail_lists.h`
 
 The operations of the built-in list type `[..]T`. They are generic over the element type, and the

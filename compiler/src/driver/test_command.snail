@@ -1,8 +1,9 @@
 # `snailc test`: builds the program's test blocks into one executable (emit/tests.snail) and runs
 # each test in a process of its own, as many at once as there are cores. A test passes if its
 # process exits with code 0. A failed assert, a panic or a crash ends only that test's process, and
-# the report shows what the test printed and how it ended. Passing tests print nothing, except
-# that a test that took a second or longer is named with its time.
+# the report shows what the test printed and how it ended. A test that ends with memory it lost
+# fails too, with the lines that allocated it (driver/leak_reports.snail). Passing tests print
+# nothing, except that a test that took a second or longer is named with its time.
 #
 # A fuzz block runs on the empty input and on every file of its corpus (`fuzz_corpus`), so an input
 # that `snailc fuzz` once found crashing stays fixed.
@@ -25,6 +26,7 @@ use driver/builder
 use driver/debug_build
 use driver/status
 use driver/crash_reports
+use driver/leak_reports
 
 # A test that took this long is named with its time, so a slow test is found without a search.
 private const SlowTestMs = 1000.0
@@ -45,10 +47,10 @@ fn test_command(entry: str, root: str, filter: str, release: bool, options: *Opt
     if release
         options.build_dir = dir
     # The C of a debug build names Snail lines, so a failed bounds check reports where it was; a
-    # release build's C does when checks are on, for the sanitizers' reports.
+    # release build's C does when checks are on, for the sanitizers' reports and the leak report.
     var line_file = "split"
     if release
-        line_file = options.checks_on() ? change_extension(exe, ".c") : null_text()
+        line_file = options.checks_on() or options.leaks ? change_extension(exe, ".c") : null_text()
     let c_text = compile_program(entry, not release, line_file, options)
     status("Checking", cat4(name, ": ", int_text(ck.files.len), " files"), now_ms() - clock)
     if em.tests.len == 0
@@ -85,7 +87,7 @@ fn test_command(entry: str, root: str, filter: str, release: bool, options: *Opt
         let result = &results[command_index]
         if result.code == 0: continue
         if failed_tests.add(i): failed += 1
-        report_failure(em.tests[i].init, result, &names)
+        report_failure(em.tests[i].init, result, exe, &names)
     report_slow(owners.ptr[0..owners.len], results.ptr[0..results.len])
     var summary = cat2(count_text(chosen.len - failed, "passed"), failed > 0 ? cat2(", ", count_text(failed, "failed")) : "")
     if chosen.len < em.tests.len
@@ -165,8 +167,9 @@ fn count_text(count: i64, word: str) -> str
     return cat3(int_text(count), " ", plural ? "tests" : word)
 
 # Prints a failed test: where it is and its title, then what it wrote, indented, and how it ended
-# if its output does not already say. A crash's frames are shown at their Snail lines.
-fn report_failure(decl: *InitDecl, result: *RunResult, names: *Map[str, str])
+# if its output does not already say. A crash's frames are shown at their Snail lines, and so are
+# the calls that allocated memory the test lost. `exe` is the test executable.
+fn report_failure(decl: *InitDecl, result: *RunResult, exe: str, names: *Map[str, str])
     let on = stderr_colors()
     var out: Text
     out.add(cat5("     ", error_color(on, "1;31"), "FAIL", error_color(on, "0"), "  "))
@@ -181,10 +184,14 @@ fn report_failure(decl: *InitDecl, result: *RunResult, names: *Map[str, str])
     if headline.len > 0
         var crash_frames = frames
         places = crash_places(&crash_frames, names)
-    add_indented(&out, replace_text(places.len > 0 ? with_places(err, &places) : err, here, ""))
-    # A panic, a crash report and a sanitizer's report (--check) say themselves how the test ended.
+    var shown = places.len > 0 ? with_places(err, &places) : err
+    let leaked = has_leak_report(err)
+    if leaked: shown = with_leak_places(err, exe, names)
+    add_indented(&out, replace_text(shown, here, ""))
+    # A panic, a crash report, a sanitizer's report (--check) and a leak report say themselves how
+    # the test ended.
     let said = (contains_text(err, "panic:") or headline.len > 0 or contains_text(err, "Sanitizer") or
-        contains_text(err, "runtime error:"))
+        contains_text(err, "runtime error:") or leaked)
     if not said
         out.add(cat3("           ", ended_text(result.code), "\n"))
     write_stderr(out.view())

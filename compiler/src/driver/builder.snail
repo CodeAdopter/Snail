@@ -89,7 +89,9 @@ fn add_include_flags(options: *Options, flags: *[..]str)
 # pad some calls with int3 or nop and can reorder a block, so only builds made for debugging have
 # them.
 fn clang_flags(options: *Options) -> [..]str
-    var flags = base_flags(options.debug or options.debug_info)
+    # The leak check reads the calls that allocated a block from the stack, which takes unwind
+    # tables (runtime/snail_leaks.c).
+    var flags = base_flags(options.debug or options.debug_info or options.leaks)
     if options.debug
         flags.push("-O1")
         flags.push("-g")
@@ -100,6 +102,13 @@ fn clang_flags(options: *Options) -> [..]str
     flags.push(overflow_flag(options))
     add_check_flags(options, &flags)
     if options.on_panic: flags.push("-DSN_ON_PANIC")
+    if options.leaks
+        flags.push("-DSN_LEAKS")
+        # A leak report names Snail lines, which a release build knows only with debug information.
+        # The sanitizers bring their own.
+        if not options.debug and not options.checks_on()
+            flags.push("-g")
+            if on_windows(): flags.push("-gcodeview")
     add_include_flags(options, &flags)
     return flags
 
@@ -130,15 +139,20 @@ fn use_llvm_symbolizer()
     let option = cat3("external_symbolizer_path='", tool, "'")
     set_env_var("ASAN_OPTIONS", has and current.len > 0 ? cat3(current, ":", option) : option)
 
-# Returns the C files that a checked link adds, written into `dir`.
+# Returns the files that a checked link adds: C files, written into `dir`, and objects.
+#
+# The leak check of `snailc test` (--check leaks) is an object (`leak_object`).
 #
 # On Linux the address checks also look for leaks at exit by default. But a Snail program's arenas
 # are meant to live until it ends, so every arena would be reported, and scanning them makes each
 # exit slow. ASan reads its defaults from a function the program defines. The runtime header cannot
 # define it, since a split build includes the header in every object, so it gets a file of its own.
-# ASAN_OPTIONS=detect_leaks=1 still asks for the leak report. Windows has no leak checks.
+# ASAN_OPTIONS=detect_leaks=1 still asks for ASan's leak report.
 fn check_sources(options: *Options, dir: str) -> [..]str
     var files: [..]str
+    if options.leaks
+        let object = leak_object(options)
+        if object.len > 0: files.push(object)
     if on_windows() or not options.checks_on() or not contains_text(options.checks, "address"): return files
     let path = combine(dir, "sn_check_options.c")
     let text = "// snailc --check address: ASan's defaults (driver/builder.snail, check_sources).\nconst char *__asan_default_options(void) {{ return \"detect_leaks=0\"; }\n"
@@ -148,6 +162,27 @@ fn check_sources(options: *Options, dir: str) -> [..]str
         write_text(path, text)
     files.push(path)
     return files
+
+# Returns the object file of the leak check (runtime/snail_leaks.c), or "" after writing clang's
+# errors if it does not compile. The check is a file of its own because its state must exist once,
+# and the runtime header is in every object of a split build.
+#
+# It is compiled once and kept among the objects that every build of the user shares
+# (`object_cache`), named by its text and clang: compiling it with each link took longer than the
+# link itself. It is built without clang's checks, which it has no use for, so the one object
+# serves every --check list.
+fn leak_object(options: *Options) -> str
+    let clang = find_tool("clang", options.cc)
+    let text = leak_runtime_text()
+    let object = cached_object(sha_of(["leaks", tool_identity(clang), text]))
+    if file_exists(object): return object
+    make_dirs_for(object_cache())
+    let (ok, said) = capture_input(clang, ["-x", "c", "-", "-c", "-O2", "-std=gnu17", "-o", object], text)
+    forget_listings()
+    if not ok or not file_exists(object)
+        write_stderr(cat3("snailc: the leak check (runtime/snail_leaks.c) did not compile:\n", said, "\n"))
+        return ""
+    return object
 
 # Copies the address checks' runtime DLL next to a checked executable on Windows, where clang links
 # it dynamically. Elsewhere the runtime is linked into the executable. Returns false if the copy
@@ -188,6 +223,9 @@ fn link_flags(options: *Options) -> [..]str
         flags.push("-Wl,/STACK:16777216")
     if options.checks_on()
         flags.push(cat2("-fsanitize=", options.checks))
+        flags.push("-g")
+    elif options.leaks and not options.debug
+        # A release build with the leak check alone keeps the debug information its report needs.
         flags.push("-g")
     return flags
 

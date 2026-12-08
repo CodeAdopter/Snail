@@ -41,6 +41,7 @@ alter the generated code.
 | `panic_hook/` | `@on_panic` runs once after a panic, a failed assert and a crash, in debug and release builds, and a panic inside it ends the program at once. |
 | `checks/` | `--check`: a use after free, a read past an `alloc` block, a signed overflow, an implicit integer conversion that changes the value and (on Linux) a data race, each stopped at its Snail line in debug and release builds; signed overflows that wrap around and conversions that keep the low bits in builds without the checks; and `as` and `u8` arithmetic, which the checks let through. |
 | `testing/` | `snailc test`: the report of tests that pass, fail an assert, panic and crash, the title filter and a release build. The runner also runs `snailc test` on `lib/base`, `lib/web` and `lib/sculpt`, the tests in each library's `tests/` folder. |
+| `leaking/` | The leak check of `snailc test`: tests that lose a list, a block held by a lost block, five blocks at one line and a block allocated twelve calls down fail at the lines that allocated them; memory kept by a global, a slice or an `alloc_large` block, or allocated before the tests, is no leak. Also the check left out, alone, and in a release build. |
 | `windows_header/` | A program that includes `windows.h` before the runtime (Windows only). |
 | `shaders/`, `shader_lib/`, `shader_space/`, `shared/` | `shader()` with DXC, includes from libraries, register-space errors. |
 | `hlsl_headers/` | HLSL headers written from `@hlsl`, shared by several Snail files. |

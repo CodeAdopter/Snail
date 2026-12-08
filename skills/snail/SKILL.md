@@ -22,7 +22,7 @@ games run `snailc guide game`, and for changing a running game `snailc guide hot
 | `snailc test`, `snailc test combo` | Runs the `test` blocks, each in its own process; a word runs only titles with it |
 | `snailc api math`, `snailc api base json` | A library's public declarations, signatures and comments: read before guessing a name |
 | `snailc fuzz`, `snailc fuzz json --seconds 60` | Runs a `fuzz` block under libFuzzer until a crash, which it saves for `snailc test` |
-| `snailc run --check address,undefined` | Stops at a use after free, a read past an `alloc` block or a signed overflow, naming the Snail line. Tests have it on by default |
+| `snailc run --check address,undefined` | Stops at a use after free, a read past an `alloc` block or a signed overflow, naming the Snail line. Tests have it on by default, with a leak check |
 | `snailc check file.snail`, `snailc run file.snail` | A lone file, with no `snail.toml` |
 | `snailc servers`, `snailc servers stop` | Lists the compile servers that builds leave running to make the next build fast; ends them. They end by themselves after 10 minutes, or when the program's main file is gone |
 | `snailc run file.snail --lib base` | A lone file, with the `base` library mounted |
@@ -297,8 +297,11 @@ Each of these is a compile error or a wrong value that costs a build cycle.
 - **Clean-up.** `defer stmt` runs when the block is left however it is left. `with r = open(x)`
   calls `r.end()` at the end of its block. `init` blocks run once at startup, to fill tables.
 - **Tests.** A top-level `test "what it checks"` block, beside the code, fails on a failed `assert`,
-  a `panic`, a crash or a memory or overflow bug the default `--check address,undefined` finds. Only
-  `snailc test` runs tests; other commands just check them. Passing tests print nothing (one that
+  a `panic`, a crash, a memory or overflow bug the default `--check address,undefined,leaks` finds,
+  or a leak: memory the test allocated, never freed and can no longer reach, reported at the line
+  that allocated it. So a test frees what it makes (`var words = split(text)` then
+  `defer words.free()`; `defer free(p)`; `defer thing.free_all()`); what a global keeps is no leak.
+  Only `snailc test` runs tests; other commands just check them. Passing tests print nothing (one that
   took a second or longer gets a `Slow` line with its time), a failed one shows its title, line,
   output and how it ended. `assert(a == b)` (or `!=`, `<` and the rest) shows both values when it
   fails, `assertion failed: 4 == 5`, and `assert(a in b)` (or `not in`) shows what was looked for

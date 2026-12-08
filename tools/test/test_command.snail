@@ -1,7 +1,7 @@
 # `snailc test`: the report of tests/testing, whose tests pass and fail in each way a test can,
-# under the default checks and without them; the title filter; a release build of the tests; and
-# the tests of lib/base, lib/web and lib/sculpt. Then `snailc fuzz` finds a planted crash, which
-# `snailc test` replays.
+# under the default checks and without them; the title filter; a release build of the tests; the
+# leak check on tests/leaking; and the tests of lib/base, lib/web and lib/sculpt. Then
+# `snailc fuzz` finds a planted crash, which `snailc test` replays.
 
 use base/mem
 use base/text
@@ -14,6 +14,7 @@ fn run_test_command_suite()
     for library in ["sculpt", "base", "web", "math"]
         if step(): library_tests(library)
     if step(): testing_project()
+    if step(): leaking_project()
     if step(): fuzz_finds_a_crash()
 
 # Checks that `snailc test` passes the tests of lib/`library`.
@@ -55,6 +56,48 @@ fn testing_project()
         result.code != 0 ? exit_problem(result) : check_contains(result.err, [
         "release:", "main: 1 passed, 6 left out by 'empty'"]))
 
+# Checks the leak check of `snailc test` on tests/leaking: a test that ends with memory it lost
+# fails, at the Snail lines that allocated it, with blocks from one line counted together and a
+# long chain of calls cut in its middle, and memory that a global, a slice or an alloc_large block
+# keeps is no leak. The check is off with a --check list that leaves it out, works alone and in a
+# release build, and belongs to test only.
+fn leaking_project()
+    let project = test_path("leaking")
+    var result = snailc(["test", project])
+    var problem = result.code != 1 ? cat2("wanted exit 1 for leaking tests; ",
+        exit_problem(result)) : check_contains(result.err, [
+        "words.snail:39: words that are never freed are a leak", "leak: 128 bytes in 1 block, allocated and never freed",
+        "words.snail:19 in words_of", "words.snail:40 in test \"words that are never freed are a leak\"",
+        "words.snail:43: a block is lost with the lost block that holds it", "leak: 24 bytes in 1 block",
+        "words.snail:44 in test", "words.snail:45 in test",
+        "words.snail:49: blocks lost at one line are counted together", "leak: 120 bytes in 5 blocks",
+        "words.snail:51 in test", "words.snail:76: a long chain of calls keeps the line of its test",
+        "words.snail:73 in deep", "words.snail:74 in deep", "               ...",
+        "words.snail:77 in test \"a long chain of calls keeps the line of its test\"",
+        "free what a test allocates before it ends", "main: 4 passed, 4 failed"])
+    for title in ["words that are freed", "what a global keeps", "a slice into a list", "what memory from alloc_large"]
+        if is_null(problem) and contains_text(result.err, title)
+            problem = cat4("the passing test '", title, "' was reported:\n", result.err)
+    record("snailc test leaking/", problem)
+
+    result = snailc(["test", "--check", "address,undefined", project])
+    record("snailc test --check address,undefined leaking/", result.code != 0 ? exit_problem(result) :
+        check_contains(result.err, ["main: 8 passed"]))
+
+    # Without clang's checks a debug build on Windows has no PDB until the report asks for one.
+    result = snailc(["test", "--check", "leaks", project, "never"])
+    record("snailc test --check leaks leaking/ never", result.code != 1 ? cat2("wanted exit 1; ",
+        exit_problem(result)) : check_contains(result.err, [
+        "leak: 128 bytes in 1 block", "words.snail:19 in words_of", "main: 0 passed, 1 failed, 7 left out by 'never'"]))
+
+    result = snailc(["test", "-c", "release", project, "never"])
+    record("snailc test -c release leaking/ never", result.code != 1 ? cat2("wanted exit 1; ",
+        exit_problem(result)) : check_contains(result.err, [
+        "release:", "leak: 128 bytes in 1 block", "words.snail:19 in words_of", "main: 0 passed, 1 failed"]))
+
+    result = snailc(["build", "--check", "leaks", project])
+    record("snailc build --check leaks is refused", result.code != 2 ? cat2("wanted exit 2; ",
+        exit_problem(result)) : check_contains(result.err, ["--check leaks is a check of snailc test"]))
 
 # Checks `snailc fuzz` on a block that panics on the bytes "bug". libFuzzer finds them within
 # seconds, the input is saved in the block's corpus, and `snailc test` then fails on it, naming the

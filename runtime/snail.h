@@ -807,6 +807,15 @@ void sn_hot_note_alloc(void *p, unsigned long long bytes);
 int sn_hot_note_free(void *p);
 #endif
 
+#ifdef SN_LEAKS
+// The leak check of `snailc test` hears of each block that is handed out and taken back, and looks
+// for lost ones when a test ends (runtime/snail_leaks.c).
+void sn_leak_note(void *p, unsigned long long bytes, int large);
+void sn_leak_forget(void *p);
+void sn_leak_begin(void);
+int sn_leak_check(void);
+#endif
+
 // Allocates zeroed memory aligned to a 64-byte cache line, for `alloc()`. The size is rounded up
 // to a multiple of 64, at least 64, because `aligned_alloc` requires a multiple of the alignment.
 // Panics if out of memory. Release it with `sn_free`, since Windows memory from `_aligned_malloc`
@@ -830,6 +839,9 @@ static void *sn_alloc(u64 bytes)
 #ifdef SN_HOT
     sn_hot_note_alloc(p, bytes);
 #endif
+#ifdef SN_LEAKS
+    sn_leak_note(p, bytes, 0);
+#endif
     return p;
 }
 
@@ -838,6 +850,9 @@ static void sn_free(void *p)
 #ifdef SN_HOT
     // A block a checkpoint holds stays, so the checkpoint can come back (runtime/snail_hot_save.c).
     if (sn_hot_note_free(p)) return;
+#endif
+#ifdef SN_LEAKS
+    sn_leak_forget(p);
 #endif
 #ifdef _WIN32
     _aligned_free(p);
@@ -900,6 +915,9 @@ static void *sn_alloc_large(u64 bytes)
                 if (p)
                 {
                     sn_large_pages_active = true;
+#ifdef SN_LEAKS
+                    sn_leak_note(p, size, 1);
+#endif
                     return p;
                 }
             }
@@ -916,12 +934,18 @@ static void *sn_alloc_large(u64 bytes)
         fprintf(stderr, "panic: out of memory (%llu bytes)\n", (unsigned long long)bytes);
         exit(1);
     }
+#ifdef SN_LEAKS
+    sn_leak_note(p, bytes, 1);
+#endif
     return p;
 }
 
 // 0x8000 is MEM_RELEASE.
 static void sn_free_large(void *p)
 {
+#ifdef SN_LEAKS
+    sn_leak_forget(p);
+#endif
     if (p) VirtualFree(p, 0, 0x8000);
 }
 #else
@@ -965,11 +989,17 @@ static void *sn_alloc_large(u64 bytes)
     ((void **)p)[-1] = base;
     ((size_t *)p)[-2] = total;
     sn_large_pages_active = sn_huge_pages_enabled() && madvise(p, size, MADV_HUGEPAGE) == 0;
+#ifdef SN_LEAKS
+    sn_leak_note(p, size, 1);
+#endif
     return p;
 }
 
 static void sn_free_large(void *p)
 {
+#ifdef SN_LEAKS
+    sn_leak_forget(p);
+#endif
     if (p) munmap(((void **)p)[-1], ((size_t *)p)[-2]);
 }
 #endif

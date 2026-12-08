@@ -222,7 +222,7 @@ These override `snail.toml`.
 | `--dxc dxc.exe` | The HLSL compiler for `shader()`. |
 | `--gpu-arch sm_NN,...` | The NVIDIA architectures `@kernel` code is compiled for (default `sm_75,sm_80`, see [gpu.md](gpu.md)). |
 | `--hot` | A hot build (Windows and Linux): a debug build whose functions can be replaced while it runs. With `run`, the program takes each change saved while it runs (see below). |
-| `--check list` | Build in clang's sanitizers, which stop the program at the first bug they find and name its Snail line (see [Checks](#checks)). `list` is `address`, `undefined`, `thread` or `none`, comma-separated. `snailc test` uses `address,undefined` unless told otherwise. |
+| `--check list` | Build in clang's sanitizers, which stop the program at the first bug they find and name its Snail line (see [Checks](#checks)). `list` is `address`, `undefined`, `thread` or `none`, comma-separated, and for `snailc test` also `leaks`, its own check for lost memory. `snailc test` uses `address,undefined,leaks` unless told otherwise. |
 | `-q`, `--quiet` | No step lines on standard error; errors are still reported. |
 
 ### Checks
@@ -235,6 +235,7 @@ finding bugs, in tests and debugging runs, never for a build to ship:
 | `address` | Reads and writes of freed memory, and past the end of an `alloc` block, a list's storage or a C buffer | About 2x slower, 2-3x the memory |
 | `undefined` | Signed integer overflow (which wraps around in a build without this check, where the generated C is built with `-fwrapv`), an implicit integer conversion that changes the value (which keeps the low bits without this check; `as` says they are meant), null pointer use, out-of-range shifts, misaligned access | Small |
 | `thread` | Data races between threads: memory one thread writes while another reads or writes it, with no atomic or lock between (Linux only) | 5-15x slower |
+| `leaks` | Memory a test allocated, never freed and can no longer reach (`snailc test` only; see [Leaks](#leaks)) | About 0.3 microseconds for each block allocated |
 
 The first problem stops the program with a report on standard error that names the Snail file,
 line and column, followed by the calls that led there:
@@ -261,6 +262,7 @@ Give the value a type it fits, or write `as` where the low bits are what is want
   universal build `snail.toml` asks for, and cannot be a hot or tune build.
 - On Linux the address checks do not report memory that is still allocated when the program ends,
   since arenas live until then by design; `ASAN_OPTIONS=detect_leaks=1` asks for that report.
+  `snailc test` has a check of its own for lost memory, on every platform (see [Leaks](#leaks)).
 
 ### Changing a running program
 
@@ -376,13 +378,51 @@ own, measured in its process, so a busy machine that is slow to start processes 
   `snailc test combo`.
 - Tests build as a debug build by default, with bounds checks naming Snail lines; `-c release`
   runs them optimized.
-- Tests run with `--check address,undefined` by default, so every test is also a check for memory
-  errors and undefined behavior (see [Checks](#checks)); `--check none` runs them unchecked and
-  about twice as fast. A test build is always a plain build: `snail.toml`'s `pgo`, `universal`
-  and `tune` do not apply to it.
+- Tests run with `--check address,undefined,leaks` by default, so every test is also a check for
+  memory errors, undefined behavior (see [Checks](#checks)) and lost memory (see [Leaks](#leaks));
+  `--check none` runs them unchecked and about twice as fast. A test build is always a plain
+  build: `snail.toml`'s `pgo`, `universal` and `tune` do not apply to it.
 - A test program's executable can also be run directly, under a debugger: with test numbers as its
   arguments it runs those tests, and with none it runs every test in order. It is kept in the
   program's build folder (see [Build configurations](#build-configurations)).
+
+### Leaks
+
+A test that passes still fails if it ends with memory it lost: blocks it allocated, with `alloc`
+or as the storage of a list, that are still allocated and that the program can no longer reach.
+The report names the line that allocated each group of blocks and the calls that led there, and
+the groups that lost the most bytes come first:
+
+```
+     FAIL  src\words.snail:39: a sentence splits into its words
+           leak: 128 bytes in 1 block, allocated and never freed
+               at src\words.snail:19 in words_of
+               from src\words.snail:40 in test "a sentence splits into its words"
+           free what a test allocates before it ends (defer list.free(), defer free(p)), or keep it in a global; --check address,undefined runs the tests without this check
+```
+
+So a test frees what it makes, usually with a `defer` on the line after: `defer words.free()` for
+a list, `defer free(p)` for a block, the type's own function (`free_all()` by convention) for a
+struct that owns memory. A leak the program itself has, in a function that forgets a temporary or
+overwrites a list without freeing it, shows up the same way in every test that calls it, at the
+line in the program. A list's storage is reported at the `push` that last grew it, which may be
+deep in a function that returns the list; the lines after it lead back to the test that kept it.
+A chain of more than eight calls shows the ones nearest the allocation and the outermost.
+
+- Memory is reached if a global holds a pointer to it or into it, or if memory that is reached
+  does. So what the program keeps on purpose, in a global list, a cache or a table, is no leak,
+  and neither is a list that only a slice in a global still refers to.
+- Memory from `alloc_large` is never reported, and what it holds counts as reached: arenas are
+  made of it and live until the program ends, as `take` and the text helpers of `base/mem` do.
+- What the program allocated before the tests, in its `init` blocks and global initializers, is
+  the program's and not a test's.
+- The check does not read stacks, since the test has returned. Memory that only a thread still
+  running refers to counts as lost: a test stops and joins the threads it starts.
+- It sees the memory the Snail runtime hands out. Memory a C library allocates is not checked, and
+  a Snail block that only a C library's memory points to counts as lost.
+- `--check address,undefined` leaves the check out, and `--check leaks` runs it alone, without
+  clang's sanitizers. The check costs about 0.3 microseconds for each block allocated, for
+  recording the calls that asked for it.
 
 ## Fuzzing
 

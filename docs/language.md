@@ -726,8 +726,10 @@ test "an empty list adds to zero"
 ```
 
 `snailc test` builds the test blocks and runs each one in a process of its own (see
-[tooling.md](tooling.md#tests)). Every other command checks test blocks for errors but leaves them
-out of the program, so they cost a normal build nothing. A test sees every declaration of the
+[tooling.md](tooling.md#tests)). A test also fails if it ends with memory it allocated, never
+freed and can no longer reach, so it frees what it makes: `defer words.free()` on the line after
+`var words = words_of(text)` ([tooling.md](tooling.md#leaks)). Every other command checks test
+blocks for errors but leaves them out of the program, so they cost a normal build nothing. A test sees every declaration of the
 program, its file's `private` ones included. Its title is plain text, used once per file. `test`
 is not a keyword: a function or variable may still be called `test`.
 
