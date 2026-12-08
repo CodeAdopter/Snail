@@ -8,6 +8,14 @@
 # public one. Positions follow the source, so a generic function's body, a default argument or a
 # field default resolves in the file that declares it, wherever it is used. A private
 # declaration's C name carries a tag of its file's path below its root, the same on every machine.
+#
+# A program's own names. A program may declare a name that one of its libraries declares too: a
+# library's public names are many, and a program that never named the library meets them once
+# another file uses it. The program's declaration is then its own: it is filed under name@0, a
+# file number no file has, and the program's files find it in place of the library's, of whatever
+# kind that is. The library's files go on finding the library's. A generic struct and a type that
+# is not generic may share a name, so neither hides the other. Two libraries that declare one name
+# still clash, as two files of the program do.
 
 use base/mem
 use base/text
@@ -17,30 +25,121 @@ use base/paths
 use syntax/ast_types
 use syntax/ast_decls
 
-# Returns the key that `decl` is filed under: its name, or name@file for a private
-# one.
+# The file number in the key of a program's own declaration of a library's name. Files are
+# numbered from 1.
+const OwnFile = 0
+
+# What a program's own declaration of a name hides in the program's files: the libraries' types,
+# functions, constants and globals of that name, their generic struct of that name, or both. A
+# generic struct may share its name with a type that is not generic, so neither hides the other.
+const HidesNames = 1
+const HidesGeneric = 2
+
+# The kinds of public name that a file declares for every file to use.
+const DeclaresType = 1      # a type that is not generic
+const DeclaresValue = 2     # a function, constant or global
+const DeclaresGeneric = 4   # a generic struct
+
+# Notes which files are the program's, and which names the program declares that a library
+# declares too, with what each hides. It runs before any name is filed, so that such a name is
+# known for the program's own whichever of the two declarations the checker meets first. The
+# program's `main` is where it starts, so that name is never taken for another.
+fn note_own_names()
+    var library_names: Map[str, int]
+    defer library_names.free()
+    for file in ck.files
+        if in_program_file(file)
+            ck.program_files.add(file.file as i64)
+            continue
+        for decl in file.decls
+            let kind = declared_kind(decl)
+            if kind != 0: library_names.set(decl.name, library_names.get_or(decl.name, 0) | kind)
+    if library_names.len == 0: return
+    for file in ck.files
+        if not in_program_file(file): continue
+        for decl in file.decls
+            let kind = declared_kind(decl)
+            if kind == 0 or decl.name == "main": continue
+            let theirs = library_names.get_or(decl.name, 0)
+            var hides = 0
+            if kind == DeclaresGeneric
+                if (theirs & DeclaresGeneric) != 0: hides |= HidesGeneric
+                if (theirs & DeclaresValue) != 0: hides |= HidesNames
+            else
+                if (theirs & (DeclaresType | DeclaresValue)) != 0: hides |= HidesNames
+                if kind == DeclaresValue and (theirs & DeclaresGeneric) != 0: hides |= HidesGeneric
+            if hides != 0: ck.own_names.set(decl.name, ck.own_names.get_or(decl.name, 0) | hides)
+
+# Returns the kind of public name that `decl` declares for every file to use, or 0 if it declares
+# none: a private declaration is seen in its file, an operator is found by its operands' types and
+# a method by its type.
+fn declared_kind(decl: *Decl) -> int
+    if decl.is_private or is_null(decl.name) or decl.name.len == 0: return 0
+    if decl.kind == DStruct and (decl as *StructDecl).tparams.len > 0: return DeclaresGeneric
+    if decl.is_type(): return DeclaresType
+    if decl.kind == DFn: return (decl as *FnDecl).is_operator ? 0 : DeclaresValue
+    return decl.kind == DConst or decl.kind == DGlobal ? DeclaresValue : 0
+
+# Returns true if `file` is one of the program's own files, not a library's.
+fn in_program_file(file: *SourceFile) -> bool
+    return file != null and (is_null(file.library) or file.library.len == 0)
+
+# Returns true if `decl` is a program's own declaration of a name that a library declares too.
+fn hides_library_name(decl: *Decl) -> bool
+    if ck.own_names.len == 0 or decl.is_private: return false
+    return ck.own_names.has(decl.name) and in_program_file(decl.file)
+
+# Returns the name that messages and `print` show the type declared by `decl` by, or "" if that is
+# the name its C names are made from.
+fn type_shown_as(decl: *Decl) -> str
+    return decl.is_private or hides_library_name(decl) ? decl.name : ""
+
+# Returns the key that `decl` is filed under: `name`, name@file for a private one, or name@0 for
+# a program's own declaration of a library's name. `name` is the declaration's name, or a name
+# made from it for one of its parts.
 fn declared_key(name: str, decl: *Decl) -> str
-    if decl == null or not decl.is_private: return name
-    ck.private_names.add(name)
-    return private_key(name, decl.pos.file)
+    if decl == null: return name
+    if decl.is_private
+        ck.private_names.add(name)
+        return private_key(name, decl.pos.file)
+    if hides_library_name(decl)
+        # A part's name holds a `.` or a `#`, which no declaration's name does. It is a type.
+        if not ck.own_names.has(name): ck.own_names.set(name, HidesNames)
+        return private_key(name, OwnFile)
+    return name
 
 # Returns the key of a private declaration of `name` in `file`: name@file.
 fn private_key(name: str, file: int) -> str
     return cat3(name, "@", int_text(file))
 
-# Returns what `name`, written in `file`, finds in `names`: the file's private declaration of it, or
-# else the public one.
+# Returns what `name`, written in `file`, finds in `names`, which holds types, functions, globals
+# or constants: the file's private declaration of it, or else the public one. In a file of the
+# program, a name that the program declares for its own finds that declaration, and not a
+# library's of the same name, whatever its kind.
 fn find_named[V](names: *Map[str, V], name: str, file: int) -> V
+    return find_hiding(names, name, file, HidesNames)
+
+# Returns what `name`, written in `file`, finds in `names`. `hidden` is what a program's own
+# declaration must hide to keep the libraries' entry in `names` from the program's files:
+# `HidesNames`, or `HidesGeneric` for the generic structs.
+fn find_hiding[V](names: *Map[str, V], name: str, file: int, hidden: int) -> V
     if file > 0 and ck.private_names.has(name)
         let own = names.get_or(private_key(name, file), null)
         if own != null: return own
+    if file > 0 and ck.own_names.len > 0
+        let hides = ck.own_names.get_or(name, 0)
+        if hides != 0 and ck.program_files.has(file as i64)
+            let own = names.get_or(private_key(name, OwnFile), null)
+            if own != null or (hides & hidden) != 0: return own
     return names.get_or(name, null)
 
 # Returns the name that the C names of `decl` are made from. That is its own name, or for a private
-# declaration the name with its file's tag, so two files' private helpers stay apart in the C.
+# declaration the name with its file's tag, so two files' private helpers stay apart in the C. A
+# program's own declaration of a library's name is marked too.
 fn private_cname(name: str, decl: *Decl) -> str
-    if decl == null or not decl.is_private: return name
-    return cat3(name, "__p", private_tag(decl.file))
+    if decl == null: return name
+    if decl.is_private: return cat3(name, "__p", private_tag(decl.file))
+    return hides_library_name(decl) ? cat2(name, "__own") : name
 
 # Returns a hash of the library of `source` and its path below its root, as hex digits.
 fn private_tag(source: *SourceFile) -> str
@@ -49,9 +148,18 @@ fn private_tag(source: *SourceFile) -> str
     let hash = hash_folded(cat3(source.library, ":", within)) as u32
     return keep(format(&scratch, "{hash:08X}"))
 
-# Returns true if `decl` may be seen from `file`.
+# Returns true if `decl` may be seen from `file`. A private declaration is seen in its own file. Of
+# a name that the program declares for its own, the program's files see the program's declaration
+# and a library's files see the library's.
 fn visible_from(decl: *Decl, file: int) -> bool
-    return decl == null or not decl.is_private or decl.pos.file == file
+    if decl == null: return true
+    if decl.is_private: return decl.pos.file == file
+    let hides = ck.own_names.len > 0 ? ck.own_names.get_or(decl.name, 0) : 0
+    if hides == 0: return true
+    let in_program = ck.program_files.has(file as i64)
+    # The program's own is filed where only the program's files look.
+    if in_program_file(decl.file): return in_program
+    return not in_program or (hides & HidesNames) == 0
 
 # Returns the declared type or generic struct that `name`, written in `file`, finds.
 fn named_type_in(name: str, file: int) -> *NamedTy
@@ -59,7 +167,7 @@ fn named_type_in(name: str, file: int) -> *NamedTy
 
 # Returns the generic struct that `name`, written in `file`, finds.
 fn struct_template_in(name: str, file: int) -> *StructTemplate
-    return find_named(&ck.struct_templates, name, file)
+    return find_hiding(&ck.struct_templates, name, file, HidesGeneric)
 
 # Returns the members that may be named bare in `file`. Those of another file's private enum are
 # left out.
@@ -74,11 +182,16 @@ fn visible_members(members: []*EnumMember, file: int) -> []*EnumMember
     return kept.ptr[0..kept.len]
 
 # Returns the name that a map key shows in `file`: the key itself, the name of a private
-# declaration of that file, or null for another file's private declaration.
+# declaration of that file or of the program's own declaration in a file of the program, or null
+# for a declaration that the file cannot see: another file's private one, the program's own in a
+# library's file, and a library's that the program's own hides.
 fn key_seen_from(key: str, file: int) -> str
     let at = last_index_of(key, '@')
-    if at < 0: return key
-    return parse_int(key[at + 1..key.len]) == file ? key[0..at] : null_text()
+    let in_program = ck.program_files.has(file as i64)
+    if at < 0: return in_program and (ck.own_names.get_or(key, 0) & HidesNames) != 0 ? null_text() : key
+    let owner = parse_int(key[at + 1..key.len])
+    if owner == OwnFile: return in_program ? key[0..at] : null_text()
+    return owner == file ? key[0..at] : null_text()
 
 # Returns a note for an error about a name not found: " (it is private to <file>)" if some file
 # declares it private, or else "".
@@ -95,7 +208,10 @@ fn private_note(name: str) -> str
 # Returns -1 if there is none.
 fn private_file[V](names: *Map[str, V], prefix: str) -> int
     for (key, _) in names.items()
-        if starts_with(key, prefix): return parse_int(key[prefix.len..key.len]) as int
+        if not starts_with(key, prefix): continue
+        let file = parse_int(key[prefix.len..key.len]) as int
+        # A program's own declaration of a library's name is public.
+        if file != OwnFile: return file
     return -1
 
 # Returns the declared name that a map key stands for, without a private declaration's @file.

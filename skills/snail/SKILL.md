@@ -150,13 +150,14 @@ Each of these is a compile error or a wrong value that costs a build cycle.
 - **A kept function parameter takes no capturing lambda.** A function that stores a parameter of
   a function type (`on_click = handler`) makes every caller pass a function's name or a lambda that
   uses only its parameters: `'Box.set' keeps 'g', so it needs a value that reaches no variables`.
-- **One namespace, unless `private`.** Every public top-level name of every file and library is
-  global, and two declarations of one are an error. Mark a file's helpers `private fn`,
-  `private struct`, `private const` and so on: they are seen only in their file and never clash.
-  A game's own `const Frame` or `struct Light` clashes with the engine's once `game/scene3d` is
-  used, so keep a game's constants `private` too. A library's names arrive with any file that
-  uses it, so a file that never names the library can meet the clash: the error is at the
-  program's declaration and names the library's.
+- **One namespace, unless `private`; your own names first.** Every public top-level name of every
+  file and library is global, and two declarations of one in a program's own files are an error.
+  Mark a file's helpers `private fn`, `private struct`, `private const` and so on: they are seen
+  only in their file and never clash. A name of your own that a library declares too is no clash:
+  your files find yours (a game's `const Frame` or `struct Light` beside the engine's), the
+  library's files find the library's, and the library's is out of your reach while yours has the
+  name. So `expected Light, found Light: the one expected is declared at ...` means a library
+  function wants its own type: rename yours to use both.
   `use path/file` only loads a file, once however many files name it, so each file may `use` what
   it needs. Enum members are not global: two enums may both have `South`, written bare where the
   type is clear and `Heading.South` elsewhere.

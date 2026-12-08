@@ -45,11 +45,16 @@ files and build options, see [tooling.md](tooling.md). For calling C libraries, 
       .mirror()
   ```
 - Each file lists the files it depends on with `use`: `use geometry/vector`. Dependencies are
-  loaded first. All files share one namespace, so public names must be unique across a program
-  (`snailc names` reports clashes; see [tooling.md](tooling.md)). A library's public names are
-  part of it from the first file that uses the library, so a clash can appear in a file that
-  never names it: the error is reported at the program's declaration, names the library's, and
-  is ended by another name or by `private`.
+  loaded first. All files share one namespace, so public names must be unique across a program's
+  own files, and across its libraries (`snailc names` reports clashes; see
+  [tooling.md](tooling.md)).
+- A program's own name comes before a library's. A library's public names arrive with the first
+  file that uses it, in every file, so a program may declare a type, function, constant or global
+  of a name that a library declares too. The program's files then find the program's own, of
+  whatever kind it is, and the library's files go on finding the library's, which the program
+  cannot name while its own has the name. A generic struct and a type that is not generic may
+  share a name, so a program's `struct Map` leaves `Map[K, V]` the library's. An error between
+  two types of one name says where each is declared.
 - `private` before a top-level `fn`, `struct`, `union`, `enum`, `packed`, `type`, `const` or `var`
   keeps it to its file: no other file sees it, so two files, or a file and a library, may each
   have a private `helper` of their own. Inside its file a private name comes before a public one
