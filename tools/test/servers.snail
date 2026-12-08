@@ -1,12 +1,13 @@
 # Compile servers of debug builds (compiler/src/driver/build_server.snail): a build that compiled the
 # program starts one, a change to a function's body is built by it, an error in such a change is
 # reported and its fix built the fast way too, a change elsewhere is compiled by the build itself,
-# and a server ends once its build folder is gone.
+# and a server ends once its build folder or its program's main file is gone.
 
 use base/mem
 use base/text
 use base/sys
 use base/paths
+use base/process
 use harness
 use split_builds
 
@@ -167,12 +168,37 @@ fn build_servers()
     if is_null(problem)
         write_helper(program, ", x: int = 0", "4")
         problem = served_build(program, exe, false, "value 4")
-    # With its build folder gone, the server ends.
+    # With its program's main file gone, the server ends, though its build folder, which is in the
+    # build cache and not in the program's folder, is still there.
+    let builds = combine3(cache, "snailc", "builds")
     if is_null(problem)
         server = ready_server(cache)
-        remove_tree(combine3(cache, "snailc", "builds"))
-        let started = now_ms()
-        while server != 0 and process_running(server) and now_ms() - started < 10000.0
-            sleep_ms(20)
-        if server != 0 and process_running(server): problem = "a server went on after its build folder was deleted"
+        delete_file(combine(program, "main.snail"))
+        if server == 0: problem = "no server became ready after a full build"
+        elif not ended_within(server, 10000.0): problem = "a server went on after its program's main file was deleted"
+        elif not dir_exists(builds): problem = "the build folder went with the program's main file"
+    # With its build folder gone, the server ends.
+    if is_null(problem)
+        write_served_program(program)
+        problem = served_build(program, exe, false, "value 1")
+    if is_null(problem)
+        server = ready_server(cache)
+        remove_tree(builds)
+        if server == 0: problem = "no server became ready after the program was written again"
+        elif not ended_within(server, 10000.0): problem = "a server went on after its build folder was deleted"
+    # A server started after that, as the next server of one that built a change is, ends at once
+    # and does not make the folder again, where it would wait for 10 minutes.
+    if is_null(problem)
+        var late = start_program(h.snailc, ["build", program, "--build-serve", "-o", exe])
+        if not late.ended(10000).0
+            late.stop()
+            problem = "a server started after its build folder was deleted went on"
+        elif dir_exists(builds): problem = "a server started after its build folder was deleted made it again"
     record("build servers", problem)
+
+# Returns true if the process `id` ends within `ms`.
+fn ended_within(id: int, ms: f64) -> bool
+    let started = now_ms()
+    while process_running(id) and now_ms() - started < ms
+        sleep_ms(20)
+    return not process_running(id)

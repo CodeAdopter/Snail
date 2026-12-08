@@ -112,7 +112,10 @@ code and what the build said, which `write_stderr` collected (`stderr_capture`).
 it answers "full", and the build compiles itself. After a build it starts the next server, which
 compiles the program from its files and builds it, so what the fast way missed is put right and no
 server holds more than one compile. A split release build has servers too, started and asked from
-the release path of `compiler/src/main.snail`.
+the release path of `compiler/src/main.snail`. A server ends after 10 minutes without a request,
+when its folder is deleted, when the program's main file has been gone for 1.5 seconds (the build
+folder is in the build cache, so a deleted program leaves it), and for a build that must replace
+its snailc. One started after its build folder was deleted ends at once, without making it again.
 
 ### Building
 

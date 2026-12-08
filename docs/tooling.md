@@ -154,8 +154,12 @@ again, the way a hot session takes such a change: a 35,000-line game's edit buil
 way instead of 260. Any other change, such as a new field, a changed signature or snail.toml, the
 build compiles itself. After each build a fresh server compiles the program from its files and
 builds it, which puts right anything the fast way could have missed. A server waits in the
-temporary folder, ends after 10 minutes without a build, or when its build folder is deleted, and
-keeps its files in the build folder (`server-<key>`). A release build compiled split has servers
+temporary folder and keeps its files in the build folder (`server-<key>`). That folder is not the
+`build/` beside the program, which holds only the executable: it is in the build cache,
+`%LOCALAPPDATA%\snailc\builds\<name>-<config>-<hash>` on Windows and under `$XDG_CACHE_HOME` or
+`~/.cache` on Linux. A server ends after 10 minutes without a build, a second or two after the
+program's main file is deleted, as it is with its folder, or when its folder in the build cache is
+deleted. Deleting `build/` ends no server. A release build compiled split has servers
 too (a release edit of the same game: 560 -> 490 ms); one small enough to be built as one file has
 none. A build that must replace the snailc a server runs from, as a build of the compiler does, ends
 the server first. `SNAILC_BUILD_SERVER=0` turns

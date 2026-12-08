@@ -18,8 +18,10 @@
 # out, its build puts right, and no server holds more than one compile. A server that a build
 # started after compiling the whole program builds nothing: a file changed since is taken at the
 # next request. A server waits in the temporary folder, so the program's folder and the build
-# folder can be deleted meanwhile, and ends after 10 minutes without a request or when its folder
-# is gone.
+# folder can be deleted meanwhile. It ends after 10 minutes without a request, when its folder is
+# gone, or when the program's main file is: the build folder is in the build cache
+# (`build_folder`, driver/debug_build.snail), not in the program's folder, so a deleted program
+# leaves it in place.
 #
 # SNAILC_BUILD_SERVER=0 turns servers off, as tools/test does for every test but the one of servers.
 
@@ -41,9 +43,11 @@ use driver/status
 use driver/server_registry
 use emit/split
 
-# How long a server waits for a request before it ends, and how long a build waits for a busy server
-# to become ready before it compiles itself.
+# How long a server waits for a request before it ends, how long its program's main file must be
+# gone before it ends, and how long a build waits for a busy server to become ready before it
+# compiles itself.
 private const ServerIdleMs = 600000.0
+private const ServerGoneMs = 1500.0
 private const ServerBusyWaitMs = 3000.0
 
 # Marks the line of a reply that holds the exit code, before what the build said.
@@ -156,6 +160,9 @@ fn build_serve_command(entry: str, exe: str, dir: str, options: *Options, manife
         release: bool) -> int
     # Only the compile's reads are inputs of the build, not the server's own files.
     watching = false
+    # A build folder deleted since the server was started is not made again: the server would wait
+    # in it for a program that is often gone too, as a test's is.
+    if not dir_exists(dir): return 0
     let folder = server_folder(dir, key)
     make_dirs_for(folder)
     let (state, pid, held_key) = server_state(folder)
@@ -197,8 +204,10 @@ fn build_serve_command(entry: str, exe: str, dir: str, options: *Options, manife
     stderr_capture = null
     said.free_all()
     set_server_state(folder, "ready", key)
+    let main_file = full_path(entry)
     set_current_dir(temp_dir())
     var last_request = now_ms()
+    var gone_since = 0.0
     var watch = watch_folders([folder])
     defer watch.close()
     loop
@@ -212,6 +221,12 @@ fn build_serve_command(entry: str, exe: str, dir: str, options: *Options, manife
         let request = next_request(folder)
         if request.len == 0
             if now_ms() - last_request > ServerIdleMs: break
+            # A program whose main file is gone, as when its folder was deleted, is not built again.
+            # The build folder is elsewhere, in the build cache, so it tells nothing of that. The
+            # file must stay gone for a while: an editor may save it by deleting and renaming.
+            if file_exists(main_file): gone_since = 0.0
+            elif gone_since == 0.0: gone_since = now_ms()
+            elif now_ms() - gone_since > ServerGoneMs: break
             watch.wait(0, 1000)
             continue
         last_request = now_ms()
