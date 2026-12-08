@@ -24,6 +24,7 @@ project files, libraries and build configurations.
 | `snailc emit [target] [-o out.c]` | Write the generated C. |
 | `snailc size [target] [options]` | Report machine-code size by function, compile-time copy, inlined call and line. |
 | `snailc uses [target \| library]` | Report `use` lines each file should add or remove. |
+| `snailc servers [stop] [text]` | List the compile servers that builds left running on this machine, each with its process id, its state and its program; `stop` ends them, or with `text` only those whose program's path holds it (see [Build configurations](#build-configurations)). |
 | `snailc names <library> [programs...]` | Report global names declared more than once. |
 | `snailc api <library> [name]` | Every public declaration of a library with its signature and comment; a name narrows it to the files and declarations that hold it. |
 | `snailc bind <header.h> --prefix P_ [-I dir] [-o out.snail]` | Generate extern declarations for a C library. |
@@ -163,7 +164,9 @@ program's main file is deleted, as it is with its folder, or when its folder in 
 deleted. Deleting `build/` ends no server. A release build compiled split has servers
 too (a release edit of the same game: 560 -> 490 ms); one small enough to be built as one file has
 none. A build that must replace the snailc a server runs from, as a build of the compiler does, ends
-the server first. `SNAILC_BUILD_SERVER=0` turns
+the server first. `snailc servers` lists the servers running on this machine and
+`snailc servers stop` ends them, which loses nothing: the next build compiles the program itself
+and starts another. `SNAILC_BUILD_SERVER=0` turns
 servers off; hot builds have their session's server instead.
 
 Options that only a release build supports (`--pgo`, `--universal`, `--opt`, `--whole`,

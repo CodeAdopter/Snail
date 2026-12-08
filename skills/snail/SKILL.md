@@ -24,6 +24,7 @@ games run `snailc guide game`, and for changing a running game `snailc guide hot
 | `snailc fuzz`, `snailc fuzz json --seconds 60` | Runs a `fuzz` block under libFuzzer until a crash, which it saves for `snailc test` |
 | `snailc run --check address,undefined` | Stops at a use after free, a read past an `alloc` block or a signed overflow, naming the Snail line. Tests have it on by default |
 | `snailc check file.snail`, `snailc run file.snail` | A lone file, with no `snail.toml` |
+| `snailc servers`, `snailc servers stop` | Lists the compile servers that builds leave running to make the next build fast; ends them. They end by themselves after 10 minutes, or when the program's main file is gone |
 | `snailc run file.snail --lib base` | A lone file, with the `base` library mounted |
 | `snailc init name`, `snailc init --game name` | A new project folder that runs at once |
 | `snailc init --web name` (`--api`, `--service`, `--net`) | A web app, JSON API, background service or TCP server, with an `app.toml` of settings |

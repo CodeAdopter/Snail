@@ -1,0 +1,72 @@
+# `snailc servers [stop] [text]`: the compile servers that builds on this machine left running
+# (driver/build_server.snail), and a way to end them.
+#
+#   snailc servers              lists them: process id, state and the program each one builds
+#   snailc servers stop         ends them
+#   snailc servers stop slate   ends those whose program's path holds "slate"
+#
+# Ending a server loses nothing: the next build compiles the program itself and starts another.
+#
+# The registry (driver/server_registry.snail) lists a server until it ends by itself. One that was
+# killed leaves its line, which is dropped here once no process has its id. That id may since be
+# another program's: the server's own server.txt names the process that wrote it, which tells
+# such a line, and it is passed over.
+
+use base/mem
+use base/text
+use base/sys
+use base/paths
+use base/process
+use driver/server_registry
+
+const ServersUsage = "usage: snailc servers [stop] [text]"
+
+# Runs `snailc servers` with the command line `args`. Returns the exit code: 1 if a server that was
+# asked to end went on, 2 for wrong arguments.
+fn servers_run(args: *[..]str) -> int
+    var stop = false
+    var filter = ""
+    for i in 1..args.len
+        let word = args.ptr[i]
+        if i == 1 and word == "stop"
+            stop = true
+        elif starts_with(word, "-") or filter.len > 0
+            write_stderr(cat2(ServersUsage, "\n"))
+            return 2
+        else
+            filter = word
+    var found = 0
+    var left = 0
+    for entry in list_dir(server_registry()) or []
+        if entry.is_dir or not ends_with(entry.name, ".txt"): continue
+        let pid = parse_int(entry.name[0..entry.name.len - 4]) as int
+        if not process_running(pid)
+            delete_file(combine(server_registry(), entry.name))
+            continue
+        let (folder, program) = registered_server(pid)
+        let state = live_state(folder, pid)
+        if state.len == 0: continue
+        let shown = program.len > 0 ? program : folder
+        if filter.len > 0 and not contains_ignore_case(shown, filter): continue
+        found += 1
+        if not stop
+            write_stdout(cat(["  pid ", int_text(pid), "  ", state, "  ", shown, " (",
+                file_name_of(directory_name(folder)), ")\n"]))
+        elif end_server_process(pid)
+            write_stdout(cat(["  ended pid ", int_text(pid), "  ", shown, "\n"]))
+        else
+            left += 1
+            write_stderr(cat(["snailc servers: pid ", int_text(pid), " of ", shown, " did not end\n"]))
+    if found == 0
+        write_stdout(filter.len > 0 ? cat3("no compile server's program has '", filter, "' in its path\n") :
+            "no compile server is running\n")
+    return left > 0 ? 1 : 0
+
+# Returns the state that the server in `folder` gave last, "starting", "ready" or "busy", if the
+# running process `pid` is that server, or else "".
+private fn live_state(folder: str, pid: int) -> str
+    if folder.len == 0: return ""
+    let text = (read_file(combine(folder, "server.txt")) or return "") as str
+    let fields = split_char(trim(text), ' ')
+    if fields.len < 2 or parse_int(fields[1]) as int != pid: return ""
+    return keep(fields[0])
