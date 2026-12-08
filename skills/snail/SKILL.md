@@ -194,7 +194,12 @@ Each of these is a compile error or a wrong value that costs a build cycle.
 - **Strings join, compare and match.** `a + b` is the interpolated text `"{a}{b}"`, with its
   lifetime (above). Strings compare with `<` by their bytes, so `names.sort()` works, and
   `match` takes string labels: `"quit", "q": stop()`.
-- **A string ends on its line.** There is no multi-line string. Long text is literals joined by
+- **Text of several lines is a `"""` block.** `const Script = """` ends its line, the lines below
+  are the text, and `"""` at the start of a line closes it, indented deeper than the statement.
+  The text is raw: no escapes, no `{values}`, quotes and `#` are text. The closing quotes'
+  indentation is cut from every line, and the text ends without a line break unless its last
+  line is empty.
+- **A string in one pair of quotes ends on its line.** Long text with values is literals joined by
   `+`, one a line: `const Usage = "usage: tool <command>\n" +` and `"  run   run a file\n"` on
   the next line are one plain literal, so it can be a constant, a default or a global's value.
 - **No `if` expression.** Use `cond ? a : b`, or a `match` expression.

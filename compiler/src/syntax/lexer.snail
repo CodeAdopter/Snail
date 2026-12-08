@@ -376,14 +376,18 @@ struct Lexer
     # between the quotes. A string literal inside an interpolated expression does not end the outer
     # literal.
     fn lex_string()
+        if i + 2 < src.len and src[i + 1] == '"' and src[i + 2] == '"'
+            lex_text_block()
+            return
         let at = here()
         i += 1
         let start = i
         let end = src.len
         loop
             if i >= end or src[i] == '\n'
-                fail(at, cat2("unterminated string: a string ends on the line it starts on; write long text as ",
-                    "literals joined by +, one a line, as in \"first\\n\" + and then \"second\\n\" on the next line"))
+                fail(at, cat3("unterminated string: a string ends on the line it starts on; write long text as a ",
+                    "\"\"\" block, whose lines are taken as written, or as literals joined by +, one a line, as in ",
+                    "\"first\\n\" + and then \"second\\n\" on the next line"))
             let ch = src[i]
             if ch == '"'
                 add(String, src[start..i] as str, at)
@@ -418,6 +422,74 @@ struct Lexer
                         if nest == 0: break
                 continue
             i += 1
+
+    # Reads a block of raw text: `"""` ending its line, the lines of the text, and the closing `"""`
+    # at the start of a line. The text is taken as written, with no escapes and no {values}. The
+    # indentation of the closing quotes is cut from every line, and the lines are joined by line
+    # breaks, so the text ends in one only if its last line is empty. The token's text is the text
+    # itself, not a slice of the source.
+    #
+    # The closing quotes are indented deeper than the line their statement starts on, and no line
+    # of the text less than they are, so every line of the block reads as part of its statement
+    # to whatever goes through the source by its lines.
+    fn lex_text_block()
+        let at = here()
+        let end = src.len
+        i += 3
+        while i < end and src[i] == ' '
+            i += 1
+        if i < end and src[i] != '\n'
+            fail(here(), cat2("the text of a \"\"\" block starts on the next line, and ends before a line that starts ",
+                "with \"\"\"; text on one line takes one pair of quotes"))
+
+        # The closing quotes start the first line that has them after its spaces.
+        let first = i + 1
+        var closing = first
+        var quotes = first
+        var found = false
+        while closing < end and not found
+            quotes = closing
+            while quotes < end and src[quotes] == ' '
+                quotes += 1
+            if quotes + 2 < end and src[quotes] == '"' and src[quotes + 1] == '"' and src[quotes + 2] == '"'
+                found = true
+            else
+                while quotes < end and src[quotes] != '\n'
+                    quotes += 1
+                closing = quotes + 1
+        if not found
+            fail(at, cat2("this \"\"\" block has no end: its text ends before a line that starts with \"\"\", whose ",
+                "indentation is cut from every line"))
+        let width = quotes - closing
+
+        var text: Text
+        var start = first
+        var number = at.line + 1
+        while start < closing
+            var stop = start
+            while src[stop] != '\n'
+                stop += 1
+            var cut = start
+            while cut < stop and cut - start < width and src[cut] == ' '
+                cut += 1
+            if cut < stop and cut - start < width
+                let under = Pos(file, number, (cut - start + 1) as int)
+                if src[cut] == '\t': fail(under, "tabs are not allowed for indentation; use spaces")
+                fail(under, cat2("this line is indented less than the closing \"\"\" of its block, whose indentation ",
+                    "is cut from every line of the text"))
+            if start > first: text.ch('\n')
+            text.add(src[cut..stop] as str)
+            start = stop + 1
+            number += 1
+        line = number
+        new_line(closing)
+        i = quotes
+        if width <= indents[indents.len - 1]
+            fail(here(), cat2("indent the text of a \"\"\" block and its closing \"\"\" deeper than the line their ",
+                "statement starts on"))
+        i += 3
+        add(TextBlock, text.len > 0 ? text.done() : "", at)
+        text.free_all()
 
     # Reads a character literal: one character or one escape. Its value is the code point.
     fn lex_char()

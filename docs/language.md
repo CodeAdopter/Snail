@@ -1046,7 +1046,36 @@ fields, `Item(name: coin, at: Vec(x: 0.5, y: 1.0))`, a value of a sum type as it
 what it carries, `Num(2.5)`, a tuple as its items, a list or slice as its length and a pointer as
 its address; a union cannot be printed whole.
 
-A string literal ends on the line it starts on. Long text is written as literals joined by `+`,
+Text of several lines is a `"""` block. The opening quotes end their line, the text is the lines
+below, and the closing quotes start a line of their own, after which the statement goes on:
+
+```snail
+const Script = """
+    fn fib(n) { if n < 2 { return n }; return fib(n - 1) + fib(n - 2) }
+    print("fib: {fib(30)}\n")
+    """
+
+let found = run("""
+    let x = 1
+      print(x)
+    """, trace: true)
+```
+
+- The text is taken as written. Nothing in it is an escape or a value: `\n` is two characters,
+  `{name}` is braces around a name, a quote is a quote and a `#` starts no comment. So it holds
+  another language's code, JSON or a pattern without a backslash added. Text that needs a value
+  is a block joined to a one-line literal by `+`, or a one-line literal.
+- The indentation of the closing quotes is cut from every line, and what a line is indented
+  beyond it is text. No line is indented less, but for a blank one, and the closing quotes are
+  indented deeper than the line their statement starts on.
+- The lines are joined by line breaks, so the text has none after its last line: `Script` ends
+  in `")`. An empty line before the closing quotes ends the text with a line break.
+- No line of the text starts with `"""`, as that line would close the block.
+- A block is a literal like any other: a constant, a default of a field or a parameter, an
+  argument, one side of `+` or `==`.
+
+A string literal in one pair of quotes ends on the line it starts on. Long text with escapes or
+values in it is written as literals joined by `+`,
 one a line, which are one literal: with no values in them it is plain text, so it can be a
 constant, a field's default or a global's value, and takes no memory as the program runs.
 
