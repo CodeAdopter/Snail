@@ -26,7 +26,7 @@ project files, libraries and build configurations.
 | `snailc uses [target \| library]` | Report `use` lines each file should add or remove. |
 | `snailc servers [stop] [text]` | List the compile servers that builds left running on this machine, each with its process id, its state and its program; `stop` ends them, or with `text` only those whose program's path holds it (see [Build configurations](#build-configurations)). |
 | `snailc names <library> [programs...]` | Report global names declared more than once. |
-| `snailc api <library> [name]` | Every public declaration of a library with its signature and comment; a name narrows it to the files and declarations that hold it. |
+| `snailc api <library> [name]` | Every public declaration of a library with its signature and comment; a name narrows it to the files and declarations that hold it, and a file shown for its name starts with the comment at its top. |
 | `snailc bind <header.h> --prefix P_ [-I dir] [-o out.snail]` | Generate extern declarations for a C library. |
 | `snailc version` | Print the compiler's version and platform. |
 | `snailc help [command]` | Print every command, the settings of `snail.toml` and the build configurations, or one command's usage and the options it takes. |
