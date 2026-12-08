@@ -109,9 +109,9 @@ sets, whose positions come out as `T`:
 | `has_pext()` | `bool` | Whether `pext` and `pdep` use the instructions in this build. |
 | `mul_high(a, b)` | `u64` | The upper 64 bits of the 128-bit product of two `u64` values, as in `mul_high(hash, buckets)` to map a hash onto a table of any size. |
 
-Signed overflow is undefined behavior in the generated C, so `x + y` on `int` values that overflows
-may be compiled as if it cannot happen. The `wrapping_` and `checked_` built-ins have defined
-results for every input. Operands of one type, or one typed operand and an untyped constant, give
+`x + y` on `int` values that overflows wraps around too, but a build with the `undefined` check,
+such as a test, stops there as at a likely bug. The `wrapping_` built-ins say that the wrap is
+meant, so no check stops at them, and the `checked_` ones tell whether the result fit. Operands of one type, or one typed operand and an untyped constant, give
 that type: `wrapping_add` on two `u8` values wraps at 8 bits, where `+` would promote them to
 `int`. Operands of two different types combine as the operator would combine them, and two untyped
 constants need an expected integer type: `let h: u32 = wrapping_mul(2654435761, 7)`.

@@ -149,8 +149,8 @@ Each of these is a compile error or a wrong value that costs a build cycle.
   methods, fields and methods need no `self.`: `weight`, `len2()`, and `len2` read like a field.
 - **`int` is 32 bits** (`i32`). `len` is an `i64`. Integer variables convert implicitly and
   truncate silently, as in C, so `var n: int = xs.len` keeps the low 32 bits. Use `i64` or `u64`
-  for big values and hashes. Signed overflow is undefined behavior: hash in `u64`, or use
-  `wrapping_add`.
+  for big values and hashes. A signed overflow wraps around, but tests stop at one as a likely
+  bug: hash in `u64`, or say that it is meant with `wrapping_add`.
 - **A constant takes its partner's type, and must fit it.** With `b: u8`, `1980 + b` is an error,
   as 1980 would be a `u8`: write `b as int + 1980`. `var n: int = 3000000000` is an error too.
   Hex, binary and `~` constants may use every bit (`let m: i32 = 0xFFFFFFFF`, `x & ~7`), and

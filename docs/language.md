@@ -425,6 +425,11 @@ Conditions accept bools, integers (non-zero is true) and pointers.
 The generated C is always fully parenthesized.
 
 - An untyped constant shifted by a run-time amount is 64 bits wide, so `1 << n` does not overflow.
+- Integer arithmetic that overflows wraps around, in signed types as in unsigned ones: on `int`
+  values `2147483647 + 1` is `-2147483648` in every build, and nothing is compiled as if an
+  overflow could not happen. A signed overflow is still a likely bug, so the `undefined` check
+  ([tooling.md](tooling.md#checks)), which `snailc test` has on, stops at one. `wrapping_add`,
+  `wrapping_sub` and `wrapping_mul` say that the wrap is meant, and no check stops at them.
 - `x in c` searches `c` ([searching with in](#searching-with-in)); with an integer on the right,
   `i in bits` tests whether bit `i` is set.
 - `a ?? b` gives `a` unless it is null, and otherwise `b`, which must have `a`'s type. It applies

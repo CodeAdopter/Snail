@@ -225,7 +225,7 @@ finding bugs, in tests and debugging runs, never for a build to ship:
 | Check | Finds | Cost |
 |---|---|---|
 | `address` | Reads and writes of freed memory, and past the end of an `alloc` block, a list's storage or a C buffer | About 2x slower, 2-3x the memory |
-| `undefined` | Signed integer overflow (undefined in the generated C, which is not built with `-fwrapv`), null pointer use, out-of-range shifts, misaligned access | Small |
+| `undefined` | Signed integer overflow (which wraps around in a build without this check, where the generated C is built with `-fwrapv`), null pointer use, out-of-range shifts, misaligned access | Small |
 | `thread` | Data races between threads: memory one thread writes while another reads or writes it, with no atomic or lock between (Linux only) | 5-15x slower |
 
 The first problem stops the program with a report on standard error that names the Snail file,
