@@ -194,10 +194,11 @@ static void sn_flush(void) { fflush(stdout); }
 // Adds `count` bytes at `bytes` to the text in `out`, which holds `used` bytes of the `room` it
 // has, and returns how many it holds then. Bytes past the room are counted and not written, as
 // `snprintf` counts them. It is not inlined: clang writes the copy out at every call, which put
-// 2 KB of code in every program.
+// 2 KB of code in every program. An empty text may have no address, as that of an empty list has
+// none, and `memcpy` takes none even for no bytes.
 static __attribute__((noinline)) size_t sn_format_put(char *out, size_t room, size_t used, const void *bytes, size_t count)
 {
-    if (used < room) memcpy(out + used, bytes, count < room - used ? count : room - used);
+    if (used < room && count > 0) memcpy(out + used, bytes, count < room - used ? count : room - used);
     return used + count;
 }
 
@@ -691,7 +692,7 @@ static f64 sn_parse_float(str s)
     char buffer[64];
     char *text = n < (i64)sizeof buffer ? buffer : (char *)malloc((size_t)n + 1);
     if (!text) return 0;
-    memcpy(text, s.ptr, (size_t)n);
+    if (n > 0) memcpy(text, s.ptr, (size_t)n);
     text[n] = 0;
     f64 value = strtod(text, NULL);
     if (text != buffer) free(text);
