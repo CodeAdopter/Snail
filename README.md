@@ -11,6 +11,7 @@
   </p>
   <p>
     <a href="#install">Install</a> ·
+    <a href="#hot-mode">Hot mode</a> ·
     <a href="docs/language.md">Language</a> ·
     <a href="examples/README.md">Examples</a> ·
     <a href="#documentation">Docs</a>
@@ -67,6 +68,50 @@ fn main()
 snailc run hello.snail                 # a debug build, then run
 snailc build -c release hello.snail    # an optimized executable
 ```
+
+## Hot mode
+
+`snailc run --hot` keeps a program running while you change its code. Each time you save, the
+functions that changed go into the running program at its next frame. Its window, its state and
+where you were in it all stay.
+
+<p align="center">
+  <img src="assets/hot.svg" width="558" alt="A saved change reaches the running game about 0.1 s later, and the game keeps running">
+</p>
+
+```
+snailc init --game mygame
+cd mygame
+snailc run --hot           # a window opens: edit main.snail and save
+```
+
+The session says what each save did:
+
+```
+        Hot  mygame: save a change to its code and the running program takes it
+    Patched  Shot.move (shots.snail:12), fire (shots.snail:20)    96 ms
+       Kept  shots; Shot: new life
+panic: index 3 out of range 0..3 at shots.snail:14
+     Paused  a panic; save a fix, or run snailc hot resume or snailc hot reset
+    Patched  Shot.move (shots.snail:12)                         93 ms
+    Resumed  the program goes on with the new code
+```
+
+- **Fast at any size.** A change to function bodies compiles in about 0.1 s however large the
+  program is: 104 ms in a game of 431k lines.
+- **More than function bodies.** A struct's fields, an enum's members, a function's parameters and
+  constants can change too. The program's values move to the new layout, field by field.
+- **Mistakes keep the window.** A change that does not compile is reported, and the program goes
+  on with its last good code. A panic pauses the program with its window and state, and the next
+  save lets it go on.
+- **Checkpoints.** `snailc hot save` keeps the program's whole state, and `snailc hot restore`
+  puts it back for the newest code to go on from.
+- **Made for AI agents.** From another terminal, `snailc hot wait` says what came of the last
+  save, `hot shot` saves a picture of the next frame, `hot get` reads values by name, and
+  `hot send` presses keys and clicks.
+
+Hot mode runs on Windows and Linux. [docs/tooling.md](docs/tooling.md#changing-a-running-program)
+lists its commands, and [docs/hot.md](docs/hot.md) describes how it works.
 
 ## What you can build
 
@@ -126,8 +171,7 @@ snailc build -c release hello.snail    # an optimized executable
 - **GPU kernels.** Functions marked `@kernel` run on NVIDIA GPUs. They compile to PTX with the rest
   of the program, with no CUDA toolkit.
 - **Fast iteration.** Debug builds are incremental and parallel, with bounds checks that report
-  Snail lines, and `snailc run --hot` changes a running program each time you save
-  ([docs/hot.md](docs/hot.md)).
+  Snail lines, and [hot mode](#hot-mode) changes a running program each time you save.
 
 ## A taste
 
