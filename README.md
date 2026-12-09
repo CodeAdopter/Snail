@@ -34,9 +34,9 @@ Snail is a compiled systems language with a small, indentation-based syntax. `sn
 program into C and builds it with clang, so a Snail program is an ordinary native executable: no
 garbage collector, no virtual machine, and C close to what you would write by hand.
 
-```
-*.snail  ──snailc──►  C  ──clang──►  native executable
-```
+<p align="center">
+  <img src="assets/pipeline.svg" width="760" alt="A .snail file goes through snailc to C, and through clang to a native executable">
+</p>
 
 > **Status: alpha (0.1).** Usable and well tested, but syntax and libraries may still change
 > between releases. The compiler runs on and targets **Windows and Linux on x86-64**.
@@ -70,14 +70,46 @@ snailc build -c release hello.snail    # an optimized executable
 
 ## What you can build
 
-| To make | Start with | Read |
-|---|---|---|
-| Command-line programs | `snailc init` | [docs/language.md](docs/language.md) |
-| 2D games | `snailc init --game` | [docs/game.md](docs/game.md) |
-| 3D games and rich UI (Windows for now) | `libs = ["engine"]` | [docs/engine.md](docs/engine.md) |
-| Web apps, JSON APIs and services | `snailc init --web`, `--api`, `--service` | [docs/web.md](docs/web.md) |
-| Kernels for NVIDIA GPUs | `@kernel` and `libs = ["cuda"]` | [docs/gpu.md](docs/gpu.md) |
-| Programs that call C libraries | `snailc bind` | [docs/c-interop.md](docs/c-interop.md) |
+<div align="center">
+<table>
+  <tr>
+    <td align="center" valign="top" width="33%">
+      <a href="docs/language.md"><img src="assets/icon-cli.svg" width="64" alt=""></a><br>
+      <b><a href="docs/language.md">Command-line programs</a></b><br>
+      <code>snailc init</code>
+    </td>
+    <td align="center" valign="top" width="33%">
+      <a href="docs/game.md"><img src="assets/icon-game.svg" width="64" alt=""></a><br>
+      <b><a href="docs/game.md">2D games</a></b><br>
+      <code>snailc init --game</code>
+    </td>
+    <td align="center" valign="top" width="33%">
+      <a href="docs/engine.md"><img src="assets/icon-3d.svg" width="64" alt=""></a><br>
+      <b><a href="docs/engine.md">3D games and rich UI</a></b><br>
+      <code>libs = ["engine"]</code><br>
+      <sub>Windows for now</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="33%">
+      <a href="docs/web.md"><img src="assets/icon-web.svg" width="64" alt=""></a><br>
+      <b><a href="docs/web.md">Web apps, APIs and services</a></b><br>
+      <code>snailc init --web</code><br>
+      <sub>or <code>--api</code>, <code>--service</code></sub>
+    </td>
+    <td align="center" valign="top" width="33%">
+      <a href="docs/gpu.md"><img src="assets/icon-gpu.svg" width="64" alt=""></a><br>
+      <b><a href="docs/gpu.md">Kernels for NVIDIA GPUs</a></b><br>
+      <code>@kernel</code> and <code>libs = ["cuda"]</code>
+    </td>
+    <td align="center" valign="top" width="33%">
+      <a href="docs/c-interop.md"><img src="assets/icon-c.svg" width="64" alt=""></a><br>
+      <b><a href="docs/c-interop.md">Programs that call C libraries</a></b><br>
+      <code>snailc bind</code>
+    </td>
+  </tr>
+</table>
+</div>
 
 `snailc init --example survivors` copies a whole example game to play and change.
 
